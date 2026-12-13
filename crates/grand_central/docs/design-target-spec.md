@@ -305,7 +305,7 @@ A decode worker reports once a second: it reports 7, and 30 requests wait.
 Its load reads 7 until the next report, so all 30 go to it, one behind the other.
 With `sent.requests` in that limit the first one makes it 8, and 29 wait.
 
-**A second limit starts to count.**
+**A worker under two limits.**
 An example first.
 Four decode workers have two limits:
 
@@ -325,13 +325,12 @@ The gateway has sent nothing since the last report.
 Two workers have 4 queued requests each, at a KV usage of 500.
 The other two have 1 queued request each, at a KV usage of 900.
 
-Main adds each limit up over the role.
-That makes 10 queued requests against 16, and a KV usage of 2,800 against 3,200.
-Neither sum is reached, so on main no request waits.
+Each of the four is overloaded: two by their queues, and two by their caches.
+A request whose priority has a queue waits.
 
-In the target design each of the four is overloaded: two by their queues, and two by their caches.
-A request whose priority has a queue now waits, where main would send it at once.
-So a second limit can make requests wait that never waited: check that limit when you rewrite the spec.
+Added up over the role, neither limit is reached: 10 queued requests against 16, and a KV usage of 2,800 against 3,200.
+No such sum judges a request.
+So a limit that the role never reaches as a whole can still hold requests: read a second limit with one worker in mind.
 
 A load limit has these keys:
 
@@ -410,7 +409,8 @@ One leaves: 3 times 30 is 90 until the three hear, then 3 times 40.
 
 Each gateway divides by the count that it last heard.
 A join can pass one new part too much until the others have heard, and a leave passes less.
-A gateway that watches for its peers takes a part of nothing until its first count.
+Before its first count, a gateway that watches for peers can pass one request under its auto load limits.
+Its auto rate limits stay shut.
 
 ## The filter `has-capacity`
 
@@ -644,6 +644,7 @@ The spec check says so where no caller can claim a value of the table.
 
 A gateway that is started from flags keeps the cap that its flags state.
 The spec that it builds writes `"*"` with `max_priority` at the class of `--priority-scheduler-default-max-class`, and one entry for each tenant of its scheduler file.
+It writes no `"*"` where that class is `default`: the table's `default` is the same number.
 A preset writes no tenant, so under a preset a header can only lower a priority.
 
 A spec that writes no `view.priority` reads the header `x-smg-priority`.
@@ -1099,8 +1100,7 @@ The interfaces that a gateway or a plugin builds on stay.
 |---|---|---|
 | Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
-| A load limit's test | The scheduler adds a pool's workers up, and a filter judges one worker. | One test: each worker by itself. The scheduler holds a request while every worker is overloaded. |
-| A role with two load limits | Requests wait once the role's workers reach a limit together. A limit that few workers reach makes nobody wait. | Each worker is judged under each of its limits, and one that reaches either is overloaded. Requests can wait that never waited. |
+| A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
 | Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
 | `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
@@ -1108,8 +1108,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
-| A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
-| A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
 | A rate limit | Up to six amounts per tenant or one budget for all under `shared: true`. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |

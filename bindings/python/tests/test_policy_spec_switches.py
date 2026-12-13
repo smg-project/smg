@@ -120,6 +120,14 @@ def test_the_print_is_the_document_alone(printed):
     assert document["profiles"] and document["bindings"]
 
 
+def test_the_print_holds_the_schedulers_default_cap():
+    # A start caps every tenant at the default class: the print states that cap.
+    line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]
+    answer = launcher(*line, "interactive", "--print-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert yaml.safe_load(answer.stdout)["tenants"]["*"]["max_priority"] == 100
+
+
 def test_the_printed_document_passes_the_check_of_a_start_line(printed, spec):
     path = spec(printed)
     answer = launcher(*START, str(path), "--check-policy-spec")

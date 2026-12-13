@@ -97,18 +97,12 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | Flag | Default | Effect |
 |---|---|---|
 | `--tls-cert`, `--tls-key` | none | The PEM server chain and its key, for the gRPC listeners. Give the two together. |
-| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. |
+| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
-- A client CA requires server TLS.
-  It conflicts with `--identity-as-told` on that listener.
-
-- A client CA requires a verified certificate at transport level.
-  This build has no certificate-to-principal mapping.
-
-- Calls requiring a principal use a listener configured with `--identity-as-told`.
-
+- A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
+- Only `Replicate` uses the certificate to identify the caller.
+- Other calls requiring a principal use a listener configured with `--identity-as-told`.
 - A stated subject is a visible ASCII token of at most 253 bytes without commas.
-
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -636,11 +630,12 @@ The `client` feature turns on `follower` and `controller` together.
   The default is 5 ms.
   A service ticket extends the wait if it has more time left.
 
-- The ask states the caller's tenant under a spec that reads one, and the band under one that reads a band.
-  The tenant crosses as the fingerprint of its tenant id, never as the id's text, and a controller compares `match.tenant` by it ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
+- The gateway sends the [priority](policy-spec.md#tenants) its request asks for, before the cap.
+  The controller cuts that number by its own spec and counts the cut at the request's first decision.
+  Where the spec reads a tenant, only its fingerprint crosses for [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band).
 
-- A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
-  It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
+- A spec reads a tenant by `match.tenant`, a canary's `tenants`, a named `tenants` entry's `priority` or `max_priority`, or an active admission's rate limit `by: tenant`, the default.
+  The binding's priority match and the admission's queues read the same cut band.
 
 - A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
@@ -1073,14 +1068,17 @@ The call takes no principal.
   Its gateways decide over the lists they kept.
   The `WatchWorkers` list below says when.
 
-- A request's tenant and priority band are the ones its frame states (`RequestFacts.tenant`, `.priority`), and a binding can [match by them](policy-spec.md#the-tenant-and-the-priority-band).
+- A binding can [match by tenant and priority](policy-spec.md#the-tenant-and-the-priority-band).
+  It reads the frame's `RequestFacts.tenant` and the number from `RequestFacts.priority` after the cap.
   The service checks no caller: a frame's tenant is what its client's own check resolved.
 
-- A client that states no tenant is of no tenant, and one that states no band is in band 0.
-  A binding by a tenant takes none of its requests, and each goes to the next binding that takes it.
+- A frame with no tenant matches no binding by tenant.
+  It goes to the next binding that takes it.
+  The controller applies its cap even when the number in the frame is 0.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
+  A host without `stating_tenants` refuses a push with `match.tenant` by the field's path and keeps its current spec.
+  Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
   The controller takes the estimate itself, where it decides a single request's frame.
@@ -1539,12 +1537,18 @@ The spec slice includes retained generations with a store.
   Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
 
 **`Replicate`.**
-Automatic following uses the advertised leader host and the same fixed replication port on each replica.
-A replica that follows refuses port 0 on its replication listener.
-It runs in cleartext with `--identity-as-told replication`.
+A standby dials the leader's advertised host at the same fixed, nonzero replication port on every replica.
+For cleartext, use `--identity-as-told replication` on a trusted network.
 
-A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
-It starts a takeover with no worker list and no spec generations from its old leader.
+TLS replication requires `--tls-cert`, `--tls-key` and `--replication-client-ca` on every replica.
+Both replicas present their server certificates and verify each other's chains against the replication CA.
+The standby checks the leader's advertised host, and the leader ignores `x-smg-principal`.
+The standby's leaf certificate must list `ReplicaHello.replica_id` exactly, including case, as a DNS or IPv4 subject alternative name.
+Without its own ID, a replica can [accept standbys during an upgrade](run-as-a-service.md#6-run-more-than-one-controller) but makes no outbound replication calls.
+
+Under a shared lease, a replica without a replication credential warns and reports `smg_grand_central_replication_off` as 1.
+It takes over without the leader's workers or spec generations.
+If a dial fails, the gauge stays at 0 and the standby logs the cause.
 
 A standby leaves its stream at once when its lease names another leader or another term, unless the lease records the take the stream's first frame stated.
 A release under the same term leaves the stream open so the leader can name its successor.
@@ -1573,6 +1577,9 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
   The keeper's `read_pushes()` starts that reader, and its `stop()` ends it.
 
 - Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
+
+- Each hello of the link states the digest of the engine's spec in force.
+  A hello states a settings digest only once the host names its breaker settings (`Link::state_breaker_settings`); a keeper names them from its `Objects`.
 
 - A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write.
   The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.

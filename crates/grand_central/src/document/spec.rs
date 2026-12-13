@@ -83,6 +83,22 @@ pub const DENIED_HEADERS: [&str; 7] = [
 /// header by its position in one byte.
 pub const MAX_HEADERS: usize = 256;
 
+/// The header of `view.priority` in a document that writes none.
+const PRIORITY_HEADER: &str = "x-smg-priority";
+
+/// The values of `view.priority` in a document that writes none, each with
+/// the priority it states.
+const PRIORITY_VALUES: [(&str, i32); 4] = [
+    ("system", 200),
+    ("interactive", 100),
+    ("default", 0),
+    ("bulk", -100),
+];
+
+/// The most values `view.priority.values` may list: the bound of
+/// `view.runtimes`.
+const MAX_PRIORITY_VALUES: usize = MAX_ENGINES;
+
 /// Header names no routing key source may carry: the credentials of
 /// [`DENIED_HEADERS`]. `cookie` may be a source, and stays off every
 /// allow-list: a key read from it leaves as its fingerprint alone
@@ -467,6 +483,10 @@ pub struct ViewSpec {
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
+    /// How a request states its priority: a header, and the table of the
+    /// header's values.
+    #[serde(skip_serializing_if = "is_default")]
+    pub priority: PrioritySpec,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
     /// record learned from an engine's events wins at run time.
@@ -559,6 +579,7 @@ impl Default for ViewSpec {
     fn default() -> Self {
         Self {
             headers: Vec::new(),
+            priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
             max_block_hashes: 256,
@@ -586,9 +607,9 @@ impl ViewSpec {
     }
 
     /// Whether this view and `other` are equal but for what no stage is
-    /// built from: their header lists and their routing keys. A host reads
-    /// both of a request, and a stage reads what the host made of them.
-    /// Two equal views are such a pair.
+    /// built from: their header lists, their priority tables and their
+    /// routing keys. A host or the engine reads each of a request, and a
+    /// stage reads what was made of them. Two equal views are such a pair.
     #[cfg(feature = "in-process")]
     pub(crate) fn same_for_stages(&self, other: &Self) -> bool {
         // Every field stands here by its name, with no `..`. So a field
@@ -596,6 +617,7 @@ impl ViewSpec {
         // or names it as left out.
         let Self {
             headers: _,
+            priority: _,
             block_size,
             boundaries,
             max_block_hashes,
@@ -612,6 +634,51 @@ impl ViewSpec {
             && *labels == other.labels
             && *zones == other.zones
             && *engines == other.engines
+    }
+}
+
+/// How a request states its priority: `view.priority`. A request's
+/// priority is the first that is stated of three: its header's value
+/// through the table, its tenant's `priority`, the table's `default`. A
+/// host of the engine that states a number of its own for a request, as
+/// the gateway does not, is read behind the header and ahead of the
+/// tenant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PrioritySpec {
+    /// The request header that states a priority, by the rules of a name
+    /// in `view.headers`. Unwritten: `x-smg-priority`.
+    #[schemars(extend("pattern" = HEADER_NAME_PATTERN))]
+    pub header: String,
+    /// The header's values, each with the priority it states. A value is
+    /// read trimmed and with no regard to ASCII case, and a value the
+    /// table lacks states nothing. At most 64, none empty, each once as it
+    /// is read. Unwritten: `system` 200, `interactive` 100, `default` 0
+    /// and `bulk` -100.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "maxProperties" = MAX_PRIORITY_VALUES,
+        "propertyNames" = { "minLength": 1 }
+    ))]
+    pub values: BTreeMap<String, i32>,
+    /// The priority of a request that states none: no listed value in its
+    /// header, no number other than 0 from its host, and none under its
+    /// tenant. Also the cap of a tenant for which neither its entry nor
+    /// that of `"*"` writes a `max_priority`. Unwritten: 0.
+    pub default: i32,
+}
+
+impl Default for PrioritySpec {
+    fn default() -> Self {
+        Self {
+            header: PRIORITY_HEADER.to_owned(),
+            values: PRIORITY_VALUES
+                .into_iter()
+                .map(|(value, priority)| (value.to_owned(), priority))
+                .collect(),
+            default: 0,
+        }
     }
 }
 
@@ -1557,7 +1624,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
+const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -1747,22 +1814,20 @@ fn metrics_required(schema: &mut Schema) {
     }
 }
 
-/// One load limit of an admission: what the workers of one role carry
-/// against what they can carry. A worker's load is each metric times its
-/// multiplier, added up. The load limit's ceiling is the limit less the
-/// headroom, summed over the role's workers. A crossed load limit clears
-/// where the role's load is back at `reopen_at_percent` of that ceiling.
+/// A load limit applies separately to each worker of a role. Its load is the sum of its
+/// metrics times their multipliers. It is overloaded when the load reaches its ceiling,
+/// the limit less headroom. It has capacity again below that ceiling and at or below
+/// `reopen_at_percent` of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = metrics_required)]
 #[non_exhaustive]
 pub struct AdmissionLoadLimit {
-    /// The most for one worker, in the units of `metrics`: a number from
-    /// 1e-12 to 1e12, a declared signal written `signal.<name>` (a value
-    /// above zero reads within those bounds), or `load.max_running`, the most
-    /// requests the worker runs at once, by its fresh report, else by its
-    /// registration's label. A worker that states neither has no ceiling,
-    /// and a role that counts it holds nobody under the limit. Required.
+    /// Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared
+    /// `signal.<name>` (positive values are clamped to that range), or `load.max_running`.
+    /// The running window comes from the latest fresh report or the registration label.
+    /// A worker with neither has capacity under this limit. The engine warns once and
+    /// counts it in `smg_policy_admission_load_limit_workers_without_window`. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
@@ -1772,15 +1837,15 @@ pub struct AdmissionLoadLimit {
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
-    /// The percent of the ceiling at which a crossed load limit clears: a
-    /// whole number from 1 to 100 (default 90).
+    /// An overloaded worker reopens below its ceiling and at or below this percentage
+    /// of it. A whole number from 1 to 100 (default 90).
     #[serde(
         default = "AdmissionLoadLimit::default_reopen",
         skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
     )]
     #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
     pub reopen_at_percent: f64,
-    /// The percent of the limit kept free: a whole number from 0 to 99.
+    /// The percentage kept free on each worker, a whole number from 0 to 99.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "maximum" = 99, "multipleOf" = 1))]
     pub headroom_percent: f64,
@@ -1817,8 +1882,8 @@ pub struct AdmissionLoadLimit {
 }
 
 impl AdmissionLoadLimit {
-    /// The percent of its ceiling at which a load limit clears where the
-    /// document writes none.
+    /// The percent of its ceiling at which an overloaded worker has
+    /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
     /// The one name of a load limit's metrics that no stage's rule takes:
@@ -1979,9 +2044,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// The order in which a queue's waiting tickets take their turns where
-/// room opens. The queue of the higher priority goes first, but for a
-/// starved ticket.
+/// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
+/// and `best-fit` require a ticket to fit one worker in each required role.
+/// That worker must have room under each limit that counts sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1992,19 +2057,15 @@ pub enum QueueOrder {
     /// The earliest of the queue's first 32 tickets whose part fits goes.
     /// No ticket passes a starved one.
     FirstFit,
-    /// Of the queue's first 32 tickets whose part fits, the one that leaves
-    /// the least room on the tightest load limit goes, at every turn of
-    /// the queue. A tie goes to the earliest. No ticket passes a starved
-    /// one.
+    /// Of the candidates in the first 32 tickets, choose the one leaving the least room on
+    /// the tightest load limit. Ties go to the earliest. No ticket passes a starved one.
     BestFit,
-    /// The smallest of the queue's 32 smallest tickets whose part fits
-    /// goes: by its tokens left to prefill where a load limit of the
-    /// admission reads them, and else by its prompt's tokens. A tie goes
-    /// to the earliest. No ticket passes a starved one.
+    /// Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill
+    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the
+    /// earliest. No ticket passes a starved one.
     SmallestFirst,
-    /// Tenants take turns in a ring: the next tenant whose earliest ticket
-    /// fits goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
+    /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
+    /// in the ring. No ticket passes a starved one.
     TenantFair,
 }
 
@@ -2061,18 +2122,15 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of every load limit's ceiling that the bands under the
-    /// queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
+    /// The share of each worker's ceiling that lower bands leave free unless starved.
+    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
+    /// with a band below it can reserve a share.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
-    /// The age, in milliseconds, at which the first waiting ticket of the
-    /// queue's bands is starved: where room opens, it is tried ahead of
-    /// every higher band, against each load limit's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
+    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -2165,10 +2223,9 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
     deserializer.deserialize_option(OnePriority)
 }
 
-/// The scheduler of an admission's hold: whether it holds, the range of a
-/// refusal's retry hint, the cap over all its queues, and the queues. An
-/// admission states one where it has a load limit, and only there. A
-/// request whose band no queue takes never waits.
+/// A scheduler sets the queues, their combined size and the retry hint.
+/// Only a limit that counts sends can hold a request. A request outside
+/// the queues' priority bands never waits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2215,23 +2272,18 @@ impl AdmissionScheduler {
     }
 }
 
-/// An admission of a document's `admissions`, which its bindings name: a
-/// hold, a list of rate limits, or both. With a load limit it is a hold: it
-/// states a scheduler, and keeps one cap in a host, and one order and its
-/// load limits' sums for each model. An admission that a binding names is
-/// on. One that no binding names is checked for its shape and does
-/// nothing.
+/// A binding can name an admission with load limits, rate limits or both.
+/// Only load limits with a `sent.` metric require a scheduler. Each model has
+/// its own order and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
-    /// The part of a load limit's room and of a rate limit's budget one
-    /// host may use, where several hosts decide alone: a number above 0,
-    /// at most 1, or `auto`, the default. Under `auto` the part is 1 over
-    /// the count of hosts that decide alone under the spec, as each host
-    /// states it to its engine. A host that states a count hands out
-    /// nothing of its part until its first. A host that states none is
-    /// one host alone, and its part is the whole.
+    /// The host's share of each worker's room and each rate limit's budget. Use a number
+    /// above 0 and at most 1, or `auto` (default) to divide by the number of hosts.
+    /// Until the first count, a host that reports counts may pass one request under its
+    /// load limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.
+    /// A host without `stating_hosts` takes the whole share.
     //
     // The schema's text of the key ends above: it is this doc comment.
     // In Rust the field reads 0 under `auto`, written or left out
@@ -2258,13 +2310,11 @@ pub struct Admission {
         extend("maxItems" = MAX_ADMISSION_LIMITS)
     )]
     pub rate_limits: Vec<AdmissionRateLimit>,
-    /// The load limits of the hold, by the role whose workers each list
-    /// measures: `single`, `prefill`, `decode` or `encode`. A role that is
-    /// written lists one load limit or more, and the roles list 4 together
-    /// at the most: the reader counts them over the roles, where the schema
-    /// bounds each role's list alone. An admission with a load limit states
-    /// a `scheduler`. One with none holds no request, and states a rate
-    /// limit where a binding names it.
+    /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
+    /// Each role listed has at least one limit. The schema bounds each list
+    /// separately. A worker is overloaded if any limit of its role closes.
+    /// A missing or stale required measurement closes that limit. Limits
+    /// that read only reports or signals steer placement without holding a request.
     #[serde(
         default,
         deserialize_with = "by_role",
@@ -2280,8 +2330,7 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// The scheduler of the hold: written where the admission has a load
-    /// limit, and only there.
+    /// Required exactly when a load limit names a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An
@@ -2826,8 +2875,10 @@ pub enum PluginFailure {
 }
 
 /// The most tenant ids a document's `tenants` lists. The key `"*"` stands
-/// beside them and is not counted.
-const MAX_TENANTS: usize = 1_024;
+/// beside them and is not counted. The number follows the most tenants
+/// that one rate limit counts (`limits::TENANTS`): a case holds the two
+/// equal. A written document is bound sooner, by its own size.
+const MAX_TENANTS: usize = 65_536;
 
 /// The key of `tenants` that stands for every request no id of the section
 /// names.
@@ -2838,11 +2889,42 @@ pub(crate) const EVERY_OTHER_TENANT: &str = "*";
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct TenantSpec {
-    /// The tenant's highest priority band. The engine cuts the band that a
-    /// request of the tenant states to it, ahead of every match. Absent: no
-    /// bound.
+    /// The tenant's cap: the engine cuts the priority that a request of
+    /// the tenant asks to it, ahead of every match. A request may lower
+    /// its priority freely, and is raised no higher than the cap. Absent:
+    /// that of the `"*"` entry, and with none there
+    /// `view.priority.default`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_priority: Option<i32>,
+    /// The priority of a request of the tenant that states none: no listed
+    /// value in its header, and no number other than 0 from its host.
+    /// One written above the tenant's cap is refused. The cap is the first
+    /// that is written of three: the entry's `max_priority`, that of the
+    /// `"*"` entry, `view.priority.default`. An entry that writes none
+    /// reads that of the `"*"` entry, which is cut to the entry's own cap
+    /// and never refused by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+impl TenantSpec {
+    /// The tenant's cap: the first that is written of the entry's own
+    /// `max_priority`, that of `every_other`, the `"*"` entry, and
+    /// `default`, the default of `view.priority`. The one statement of the
+    /// rule: the check of a written `priority` and the engine's table both
+    /// read it.
+    pub(crate) fn cap(&self, every_other: &Self, default: i32) -> i32 {
+        let written = self.max_priority.or(every_other.max_priority);
+        written.unwrap_or(default)
+    }
+
+    /// Whether the entry states a priority: its own, or its cap. An entry
+    /// that states neither only lists its tenant for the bindings that
+    /// name it: it turns no table on, and its tenant's words are those of
+    /// the `"*"` entry.
+    pub(crate) fn states_priority(&self) -> bool {
+        self.priority.is_some() || self.max_priority.is_some()
+    }
 }
 
 /// One plugin the document names: a plugin its process holds loaded. The
@@ -2958,7 +3040,7 @@ pub struct PolicySpec {
     ))]
     pub admissions: BTreeMap<String, Admission>,
     /// What the document states of a tenant, by the tenant's id as
-    /// `match.tenant` writes one: at least one character. At most 1,024
+    /// `match.tenant` writes one: at least one character. At most 65,536
     /// ids. The key `"*"` stands beside them, for every request that no id
     /// names: one of no tenant too.
     #[serde(

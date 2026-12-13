@@ -1650,8 +1650,6 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             assert_eq!(pair, alone, "{preset}, seed {seed}");
         }
         let handed = std::mem::take(&mut *opens.lock());
-        // Each side that was asked opened its scope once, over rows that
-        // carry its side's veto.
         let said = side_kinds(&host);
         let asked = said.map(|side| side.iter().sum::<u64>() - side[3]);
         assert_eq!(

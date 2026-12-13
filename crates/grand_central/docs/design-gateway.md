@@ -737,6 +737,13 @@ The engine still sheds by each binding's own word, so no request is refused agai
 The shed word reaches no request today.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
 
+The controller publishes its own overload verdict for each worker in the worker's health bits, which snapshots and status events carry.
+A missing bit gives no veto.
+The controller publishes a veto at once and lifts it after two consecutive clear readings of that worker in one term and policy generation.
+A poll counts only if at least one polled rank remains after the monitor merges newer pushes.
+On relabel, policy change or takeover the leader withdraws a veto if it cannot dial the worker or no threshold remains.
+A gateway stores the published bit in its worker table and does not act on it yet.
+
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
 If the gateway refuses a push, its engine keeps the document it ran.
 The controller decides under the new one until it pushes a document the gateway takes.

@@ -24,17 +24,14 @@ pub(super) fn by_turns() -> PolicySpec {
 }
 
 /// An engine under `document`, whose first binding names the admission
-/// `batch` as `written` states it, under a host that states each request's
-/// priority band.
+/// `batch` as `written` states it.
 pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
     // The host holds a binding's labels too: one case lists them.
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }
@@ -318,17 +315,10 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     );
 }
 
-/// At a `share` under 1 an admission under `count-only` keeps a booking. An
-/// encode request books its part as a pair does, with an item as with
-/// none: the part is kept under its pair's lease, and that lease's word
-/// ends the booking. A request that finds no room behind the kept bookings
-/// is counted as one the admission would hold, and is placed all the same
-/// with nothing booked. The host's half of the room and one part more
-/// book: the request behind them is the one that finds no room.
 #[test]
 fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
-    // Two prefills of two sends each: this host's half of that room is two,
-    // and it places one part more.
+    // Two prefills of two sends each: this host's half of a prefill's room
+    // is one.
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
@@ -349,40 +339,40 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
         engine.place(&request).expect("a placement")
     };
 
-    // With an item, three requests book their parts: this host's half and
-    // one part more.
-    let mut with_item: Vec<_> = (0..3).map(|_| place(Some(item))).collect();
-    assert_eq!(counted(engine), (3, 0));
+    // With an item, two requests book their parts, one on each prefill:
+    // this host's half of each.
+    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
+    assert_eq!(counted(engine), (2, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0)],
-        "three parts stand booked"
+        [(2.0, 4.0)],
+        "two parts stand booked"
     );
-    let fourth = place(Some(item));
-    assert_eq!(counted(engine), (3, 1), "no room behind the kept bookings");
+    let third = place(Some(item));
+    assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
     let late = place(None);
     assert_eq!(
         counted(engine),
-        (3, 2),
+        (2, 2),
         "three lists with no item are judged against that room too"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 4.0)], "neither books a part");
+    assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
 
     // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
+        [(1.0, 4.0)],
         "the given-up part ended"
     );
-    // Three lists with no item book in the room that opened: the one part
-    // past the half.
+    // Three lists with no item pass by the room that opened, and their
+    // part books.
     let bare = place(None);
-    assert_eq!(counted(engine), (4, 2));
+    assert_eq!(counted(engine), (3, 2));
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0)],
+        [(2.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, fourth, late));
+    drop((with_item, bare, third, late));
 }

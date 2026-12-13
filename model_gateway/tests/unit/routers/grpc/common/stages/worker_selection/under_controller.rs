@@ -21,9 +21,8 @@
 //! The controller steps it aside from the pair it names, and judges a
 //! request for an admission at its first attempt alone.
 //!
-//! A request states its caller's priority band to the controller, and the
-//! controller's spec finds the request's binding by it: a single request's
-//! and a pair's.
+//! The engine reads the priority header of a single request or a pair and
+//! states its band to the controller, which finds the binding by it.
 //!
 //! A limit of the controller's spec under `count-only` refuses no request:
 //! the controller counts what the limit would refuse.
@@ -1622,6 +1621,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         decode_needs_vision: false,
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
+        runtime_pin: None,
     }
 }
 
@@ -2866,8 +2866,8 @@ async fn single_turn(
 
 /// Asks turns of the single stage ([`single_turn`]) until its controller
 /// refuses one, [`WITHIN`] at most, each request `sized` or stating no
-/// size. Answers that refusal, how many requests were placed ahead of it,
-/// and how many of those the controller's answer placed.
+/// size. Answers that refusal, how many requests were asked ahead of it,
+/// placed or refused here, and how many the controller's answer placed.
 ///
 /// A request whose answer came behind the wait is decided by the gateway's
 /// own engine, against that engine's own budget, which is no fault. Its
@@ -2876,6 +2876,11 @@ async fn single_turn(
 /// the case waits a moment and asks on, since a turn that asks nobody never
 /// waits. So the refusal this answers moved no count of the gateway's own
 /// engine: it is the controller's. A wait that runs out says its counts.
+///
+/// The controller counts such a late ask too, and may have passed it while
+/// this engine refused it. So the controller's budget is spent by the asks
+/// ahead of its refusal, placed or passed over, and not by the placed ones
+/// alone.
 async fn asked_until_refused(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -2909,7 +2914,7 @@ async fn asked_until_refused(
              {by_controller} by the controller, {passed_over} refused here"
         )
     });
-    (refusal, placed, by_controller)
+    (refusal, placed + passed_over, by_controller)
 }
 
 /// A limit its controller counts refuses a gRPC single request. The
@@ -2922,24 +2927,24 @@ async fn asked_until_refused(
 /// gateway's own engine ([`asked_until_refused`]): it is the controller's.
 #[tokio::test]
 async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_429() {
-    use crate::app_context::worker_follower_tests::{
-        assert_controller_grants, limited_to, limits_refusal,
-    };
+    use crate::app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal};
 
     const BUDGET: u32 = 3;
     let served = served_under(limited_to("requests_per_minute", BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8441").await;
 
-    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, false).await;
+    let (refusal, asked, by_controller) = asked_until_refused(&stage, &app, false).await;
     limits_refusal(refusal);
-    assert_controller_grants(
-        &app,
-        served.admin,
-        BUDGET,
-        placed.into(),
-        by_controller.into(),
-    )
-    .await;
+    assert!(
+        asked >= BUDGET,
+        "the gateway asked the controller its budget at least: {asked} asked"
+    );
+    assert_eq!(
+        limit_counted(served.admin, "passed").await,
+        u64::from(BUDGET),
+        "the controller passed its budget"
+    );
+    assert!(by_controller <= BUDGET, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
@@ -3127,6 +3132,7 @@ fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"*":{{"max_priority":200}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[{{"match":{{"model":"*","priority":{{"min":1}}}},{plan}}}]}}"#
     );
@@ -3238,16 +3244,13 @@ async fn turn_as(
 /// A request under a controller is taken by the binding its caller's band
 /// names, in a stage of `mode`. The controller's spec binds the bands over
 /// `default` alone ([`binding_the_bands_over_default`]), and the gateway
-/// takes that spec. Every tenant's highest class is `system` at this
-/// gateway, so a tenant's request under the priority header `interactive`
-/// or `system` is in such a band. The gateway states the band with its ask
-/// and the controller finds the binding by it: the controller's own answer
-/// places such a request.
+/// takes that spec. Its cap of 200 lets the engine ask for the band of
+/// `interactive` or `system` from the priority header, with or without
+/// tenant meta. The controller's own answer places such a request.
 ///
-/// A tenant's request under no priority header or under `bulk` is bound to
-/// nothing. So is a request that states no caller: it is in band zero under
-/// any header. The stage answers each the 501 of a model with no plan
-/// bound, and the request takes no worker.
+/// A request under no priority header or under `bulk` is bound to nothing.
+/// The stage answers it the 501 of a model with no plan bound, and the
+/// request takes no worker.
 ///
 /// An answer that comes behind the stage's wait leaves its request to the
 /// gateway's own engine, which runs the same spec. So the case asks until
@@ -3268,12 +3271,8 @@ async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionM
     } else {
         tell("grpc://127.0.0.1:8481", Role::Single);
     }
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "system".to_owned(),
-        ..RouterConfig::default()
-    };
     let told = if pair { 2 } else { 1 };
-    let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, told, mode).await;
     let turn = |caller, class| turn_in_class(&stage, &app, caller, class);
 
     let mut last = None;
@@ -3292,18 +3291,19 @@ async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionM
         theirs.is_ok(),
         "its controller places the band: last {last:?}"
     );
-    for class in ["interactive", "system"] {
-        let placed = turn(true, Some(class)).await;
-        assert!(placed.is_ok(), "under {class}: {placed:?}");
-    }
     let unbound = Err((StatusCode::NOT_IMPLEMENTED, NO_PLAN_BOUND_CODE.to_owned()));
-    for (caller, class) in [
-        (true, None),
-        (true, Some("bulk")),
-        (false, Some("interactive")),
-    ] {
-        let refused = turn(caller, class).await;
-        assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+    for caller in [true, false] {
+        for class in ["interactive", "system"] {
+            let placed = turn(caller, Some(class)).await;
+            assert!(
+                placed.is_ok(),
+                "a caller: {caller}, under {class}: {placed:?}"
+            );
+        }
+        for class in [None, Some("bulk")] {
+            let refused = turn(caller, class).await;
+            assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+        }
     }
     assert!(stands(&app), "the session stood throughout");
 

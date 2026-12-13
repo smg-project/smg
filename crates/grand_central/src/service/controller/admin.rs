@@ -84,19 +84,22 @@ async fn liveness() -> Response {
 
 async fn readiness(AxumState(admin): AxumState<Admin>) -> Response {
     let state = admin.readiness.state();
-    if state.is_ready() {
+    let (status, mut body) = if state.is_ready() {
         (
             StatusCode::OK,
-            Json(json!({ "status": "ready", "role": state.as_str() })),
+            json!({ "status": "ready", "role": state.as_str() }),
         )
-            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not ready", "reason": state.as_str() })),
+            json!({ "status": "not ready", "reason": state.as_str() }),
         )
-            .into_response()
+    };
+    let count = admin.metrics.settings_mismatches();
+    if count != 0 {
+        body["settings_mismatches"] = count.into();
     }
+    (status, Json(body)).into_response()
 }
 
 async fn version() -> Json<Version> {

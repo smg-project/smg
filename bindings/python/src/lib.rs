@@ -1333,6 +1333,9 @@ impl Router {
             .worker_overload_protection(self.worker_overload_protection)
             .worker_overload_shed(self.worker_overload_shed)
             .tenant_header_name(&self.tenant_header_name)
+            .trust_tenant_header(self.trust_tenant_header)
+            .priority_scheduler_default_max_class(self.priority_scheduler_default_max_class.clone())
+            .priority_scheduler_config(self.priority_scheduler_config.clone())
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
             .routing_key_override(config::RoutingKeyOverrideConfig {
@@ -1513,8 +1516,6 @@ impl Router {
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
             .priority_scheduler_enabled(self.priority_scheduler_enabled)
-            .priority_scheduler_default_max_class(self.priority_scheduler_default_max_class.clone())
-            .priority_scheduler_config(self.priority_scheduler_config.clone())
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
             .tenant_rate_limit_enabled(self.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.tenant_rate_limit_config.clone())
@@ -1579,7 +1580,6 @@ impl Router {
             .maybe_jemalloc_prof_dir(self.jemalloc_prof_dir.as_ref())
             .maybe_log_level(self.log_level.as_ref())
             .maybe_request_id_headers(self.request_id_headers.clone())
-            .trust_tenant_header(self.trust_tenant_header)
             .maybe_storage_context_headers(
                 (!self.storage_context_headers.is_empty())
                     .then(|| self.storage_context_headers.clone()),

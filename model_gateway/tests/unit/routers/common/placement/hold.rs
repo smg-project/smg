@@ -22,22 +22,23 @@
 //! `queues`. The band's longest wait refuses its ticket while another
 //! band's ticket waits on. The band's cap refuses its next request while
 //! another band still takes a ticket. The queue's reserve holds the bands
-//! under it at their part of the load limit, while its own band is placed
+//! under it at their part of a worker's room, while its own band is placed
 //! into the reserve. Past the band's threshold its starved ticket takes
 //! the next room ahead of a higher band's ticket.
 //!
-//! Three more are of a tenant's highest band, the spec's `tenants`. The
-//! engine cuts a request's band to it ahead of the admission, so a request
-//! that states a higher band is held as one of its tenant's highest is.
-//! The key `"*"` bounds a request of no tenant too, and a pair's band is
-//! cut as a single request's is.
+//! A spec built from the routing settings cuts a `system` request to the
+//! scheduler's `interactive` cap. Three more cases follow a tenant's cap
+//! through admission. The engine cuts the band the header asks for before
+//! the admission decides whether the request waits. The key `"*"` bounds
+//! a request of no tenant too, and a pair's band is cut as a single
+//! request's is.
 //!
-//! Three cases are of a band's queue order, under a load limit that sizes
-//! a request by its tokens. Room opens for a small request alone, behind a
-//! large one of its band. Under `fifo` it waits, and under `first-fit` it
-//! is placed while the large one waits. Past the queue's threshold no
-//! request passes the large one. The orders that choose among the tickets
-//! that fit have their cases in a file of their own ([`queue_orders`]).
+//! Three cases are of a band's queue order, under a load limit that reads
+//! a worker's tokens. Room opens for a small request alone, behind a large
+//! one of its band. Under `fifo` it waits, and under `first-fit` it is
+//! placed while the large one waits. Past the queue's threshold no request
+//! passes the large one. The orders that choose among the tickets that fit
+//! have their cases in a file of their own ([`queue_orders`]).
 //!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
@@ -65,7 +66,7 @@ use crate::{
     config::types::{PolicyConfig, RouterConfig},
     middleware::{shutdown_notice::SERVER_SHUTTING_DOWN_CODE, test_support::json_of},
     policies::EngineCaches,
-    routers::common::retry::is_retryable_response,
+    routers::common::{place_request::callers::asking, retry::is_retryable_response},
 };
 
 mod queue_orders;
@@ -76,7 +77,8 @@ const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
 /// A spec that holds. The admission `batch` holds every band up to zero
 /// behind one load limit of one send a worker: a pair's load limit reads
 /// its prefill workers. So it holds a request that states no band too, as a
-/// route's case sends one. It keeps one ticket, waits `wait_ms` at the
+/// route's case sends one. Every tenant may ask for `interactive` (100)
+/// and pass the hold. It keeps one ticket, waits `wait_ms` at the
 /// longest and hints three seconds. A case under a controller's address
 /// runs this spec too.
 pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
@@ -106,6 +108,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+            "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"{pool}":[{{"limit":1,"metrics":[{used}]}}]}},
@@ -116,10 +119,10 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// `document` with its first binding under the admission `batch`, whose
-/// limits are `limits` as a spec writes them.
+/// `document` with `limits` on its first binding under `batch`. A share of 1
+/// gives the gateway the full budget even before the first host count.
 pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
-    let limits = serde_json::json!({ "rate_limits": limits });
+    let limits = serde_json::json!({ "share": 1.0, "rate_limits": limits });
     let limits = serde_json::from_value(limits).expect("an admission");
     document.admissions.insert("batch".to_owned(), limits);
     document.bindings[0].admission = Some("batch".to_owned());
@@ -326,12 +329,6 @@ pub(crate) async fn amount_with_no_room(refusal: Response) -> String {
     amount.to_owned()
 }
 
-/// A request that finds no room takes a ticket, and its route's hold keeps
-/// it. The route waits, and no ask stands in its frame meanwhile. Room
-/// opens where the request ahead is given up, and the turn comes at the
-/// engine's upkeep. The next ask states the ticket with the wait left to
-/// it, and the engine places the request. That ask leaves nothing in its
-/// hold.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_waits_for_its_turn_and_is_placed_with_its_ticket() {
     let (registry, policies) = single(60_000);
@@ -565,20 +562,18 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
     assert!(other.waits(), "a band of another queue takes a ticket");
 }
 
-/// A gateway's two regular workers, and its policies under [`banded_spec`]
-/// whose queue reserves half of every load limit. The spec's one load
-/// limit takes one send a worker, so its ceiling is two sends. The bands
+/// A gateway's one regular worker, and its policies under [`banded_spec`]
+/// whose queue reserves half of a worker's room under every load limit.
+/// The spec's one load limit takes two sends a worker here. The bands
 /// under the queue's band -100 read one of them, and that band reads both.
 fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
-    let workers = [
-        ("http://w:1", WorkerType::Regular, None),
-        ("http://w:2", WorkerType::Regular, None),
-    ];
-    let registry = Arc::new(pd_registry(&workers));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let words = serde_json::json!({ "reserved_share": 0.5 });
-    policies.set_engine(engine_under(&registry, &banded_spec(words)));
-    (registry, policies)
+    let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
+    let two =
+        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    text["admissions"]["batch"]["load_limits"] = two;
+    let document = serde_json::from_value(text).expect("a spec of two sends a worker");
+    single_under(&document)
 }
 
 /// One ask of the gateway's engine for a request of the band -200, which
@@ -596,15 +591,6 @@ fn ask_under_the_queue(
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
-/// A queue's reserve keeps its share of a load limit from the bands under
-/// the queue, in a gateway alone. The admission's queue of one band
-/// names the band -100 and reserves half of the load limit, which takes
-/// two sends. A request of the band -200 takes one. The next of that band
-/// finds its band's part full and takes a ticket, with one send free. A
-/// request of the queue's band is placed meanwhile: it takes the reserve's
-/// send. With the first placement given up that send still fills the lower
-/// band's part, and the ticket waits on. Once it is given up too the held
-/// request's turn comes, and it is placed.
 #[tokio::test(start_paused = true)]
 async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
     let (registry, policies) = reserving();
@@ -612,14 +598,14 @@ async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed()
     let first = ask_low(None).expect("under its band's part");
     let hold = RequestHold::default();
     let held = ask_low(Some(&hold)).is_err();
-    assert!(held, "its band's part is one send");
+    assert!(held, "its band's part of the worker is one send");
     assert!(hold.waits(), "the request takes a ticket");
     let mut wait = turn(hold, &policies).expect("the request waits");
     let own = ask(&registry, &policies, None).expect("the reserve's send");
     drop(first);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waits = futures::poll!(&mut wait).is_pending();
-    assert!(waits, "one send in flight fills the lower band's part");
+    assert!(waits, "one send in flight holds the lower band's mark");
     drop(own);
     let hold = wait.await.expect("the turn comes");
     let placed = ask_low(Some(&hold));
@@ -643,12 +629,10 @@ pub(crate) fn tenant_bound_spec(wait_ms: u32, tenant: &str, others: bool) -> Pol
 fn tenant_bound(document: &PolicySpec, tenant: &str, others: bool) -> PolicySpec {
     let mut text = serde_json::to_value(document).expect("the spec's text");
     let highest = serde_json::json!({ "max_priority": 0 });
-    let mut tenants = serde_json::Map::new();
-    tenants.insert(tenant.to_owned(), highest.clone());
+    text["tenants"][tenant] = highest.clone();
     if others {
-        tenants.insert("*".to_owned(), highest);
+        text["tenants"]["*"] = highest;
     }
-    text["tenants"] = tenants.into();
     serde_json::from_value(text).expect("a spec with the section `tenants`")
 }
 
@@ -659,31 +643,80 @@ fn cuts(policies: &PolicyRegistry) -> u64 {
     counted(policies, row).expect("the family of the cuts")
 }
 
+/// A placement with `class` in the priority header. The gateway states
+/// only the tenant's fingerprint, or zero for a request with no tenant.
+fn ask_in_class(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    tenant: &str,
+    class: &'static str,
+    hold: Option<&RequestHold>,
+) -> Result<Placed, SingleMiss> {
+    let headers = asking(class);
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        hold,
+        ..PlacementInputs::default()
+    };
+    select_single(registry, policies, MODEL, POOL, None, inputs, || {
+        caller(tenant, 0)
+    })
+}
+
+/// With the scheduler on or off, the spec built from its settings caps a
+/// `system` request at `interactive`. The engine counts that cut and lets
+/// the header at the cap and the one below it through at their own bands.
+#[tokio::test]
+async fn the_built_spec_cuts_a_system_request_to_the_schedulers_interactive_cap() {
+    for scheduler in [false, true] {
+        let config = RouterConfig {
+            grand_central: true,
+            policy: PolicyConfig::RoundRobin,
+            priority_scheduler_enabled: scheduler,
+            priority_scheduler_default_max_class: "interactive".to_owned(),
+            ..RouterConfig::default()
+        };
+        let spec = config
+            .policy_document_in_force()
+            .expect("the settings' spec");
+        assert_eq!(spec.tenants["*"].max_priority, Some(100));
+        let (registry, policies) = single_under(&spec);
+        for (class, cut) in [("bulk", 0), ("interactive", 0), ("system", 1)] {
+            let placed = ask_in_class(&registry, &policies, "", class, None);
+            assert!(placed.is_ok(), "{class}, scheduler {scheduler}");
+            assert_eq!(cuts(&policies), cut, "{class}, scheduler {scheduler}");
+        }
+    }
+}
+
 /// The gateway's own engine cuts a request's band to its tenant's highest,
 /// ahead of its admission. The spec holds every band up to zero behind the
 /// worker's one send, and its `tenants` holds one tenant to the band zero.
 /// That tenant's request of the band -100 keeps its band and takes the
-/// send: nothing is cut. Its next request states the band 100. The engine
+/// send: nothing is cut. Its next request asks for `interactive`. The engine
 /// cuts it to zero, so it takes a ticket and waits. Another tenant's
 /// request of the band 100 is held by nothing, and is placed though the
 /// load limit is full. The engine's page counts the one cut.
 #[tokio::test(start_paused = true)]
-async fn a_tenants_highest_band_holds_its_request_that_states_a_higher_one() {
+async fn a_tenants_highest_band_holds_its_request_that_asks_for_a_higher_one() {
     let spec = tenant_bound_spec(60_000, BOUND_TENANT, false);
     let (registry, policies) = single_under(&spec);
     let hold = RequestHold::default();
-    let first = ask_as(&registry, &policies, (BOUND_TENANT, -100), &hold);
+    let ask = |tenant: &str, class, hold: &RequestHold| {
+        ask_in_class(&registry, &policies, tenant, class, Some(hold))
+    };
+    let first = ask(BOUND_TENANT, "bulk", &hold);
     let _first = first.expect("the load limit has room");
     assert_eq!(cuts(&policies), 0, "a lower band is its request's own");
 
     let hold = RequestHold::default();
-    let cut = ask_as(&registry, &policies, (BOUND_TENANT, 100), &hold);
+    let cut = ask(BOUND_TENANT, "interactive", &hold);
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
 
     let other = RequestHold::default();
-    let free = ask_as(&registry, &policies, ("auth:other", 100), &other);
+    let free = ask("auth:other", "interactive", &other);
     assert!(free.is_ok(), "another tenant's band is its own");
     assert!(!other.waits(), "no ticket is taken for it");
     assert_eq!(cuts(&policies), 1, "nothing of it is cut");
@@ -691,19 +724,57 @@ async fn a_tenants_highest_band_holds_its_request_that_states_a_higher_one() {
 
 /// The key `"*"` of `tenants` bounds every tenant that the section does
 /// not name, and a request of no tenant with them: here to the band zero.
-/// A request that states no tenant and the band 100 is cut to zero behind
-/// the worker's one send. It takes a ticket and waits, and the engine's
-/// page counts the cut.
+/// The spec's default would allow 100. A request with no tenant that
+/// asks for `interactive` is cut to zero behind the worker's one send.
+/// It takes a ticket and waits, and the engine's page counts the cut.
 #[tokio::test(start_paused = true)]
 async fn the_key_of_every_other_tenant_bounds_a_request_of_no_tenant() {
-    let spec = tenant_bound_spec(60_000, BOUND_TENANT, true);
+    let mut spec = tenant_bound_spec(60_000, BOUND_TENANT, true);
+    spec.view.priority.default = 100;
     let (registry, policies) = single_under(&spec);
     let _first = ask(&registry, &policies, None).expect("the load limit has room");
     let hold = RequestHold::default();
-    let cut = ask_as(&registry, &policies, ("", 100), &hold);
+    let cut = ask_in_class(&registry, &policies, "", "interactive", Some(&hold));
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
+}
+
+/// A reload between a request's read and its admission. The request is
+/// read under a spec that reads no tenant, so it states none. The spec
+/// that admits it caps its tenant and `"*"` at zero: it counts against
+/// `"*"`, never against no cap. Its `interactive` band is cut to zero
+/// behind the worker's one send, and it takes a ticket.
+#[tokio::test(start_paused = true)]
+async fn a_request_read_before_a_reload_counts_against_the_star() {
+    use crate::{
+        routers::common::place_request::Callers,
+        tenant::{RouteRequestMeta, TenantKey},
+    };
+
+    let config = RouterConfig::default();
+    let old = config.hosted_policy(&holding_spec(60_000, false), &config.stage_table(None));
+    let callers = Callers::default();
+    callers.read_spec(&old.expect("the spec before the reload"));
+    let meta = RouteRequestMeta::new(TenantKey::new(BOUND_TENANT));
+    let stated = callers.states(Stated::nothing(), Some(&meta));
+    assert_eq!(stated, Stated::nothing(), "the old spec reads no tenant");
+
+    let (registry, policies) = single_under(&tenant_bound_spec(60_000, BOUND_TENANT, true));
+    let _first = ask(&registry, &policies, None).expect("the load limit has room");
+    let (hold, headers) = (RequestHold::default(), asking("interactive"));
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        hold: Some(&hold),
+        ..PlacementInputs::default()
+    };
+    let placed = select_single(&registry, &policies, MODEL, POOL, None, inputs, || stated);
+    assert!(
+        placed.is_err(),
+        "the cut band is one that the admission holds"
+    );
+    assert!(hold.waits(), "the request takes a ticket");
+    assert_eq!(cuts(&policies), 1, "the cut to the star's cap is counted");
 }
 
 /// [`ask_as`] for a pair over `pairs`.
@@ -728,33 +799,42 @@ fn ask_pair_as(
 /// The spec holds every band up to zero behind the one send of the pair's
 /// prefill worker, and its `tenants` holds one tenant to the band zero.
 /// That tenant's pair of the band -100 keeps its band and takes the send:
-/// nothing is cut. Its next pair states the band 100. The engine cuts it
+/// nothing is cut. Its next pair asks for `interactive`. The engine cuts it
 /// to zero, so the pair takes a ticket and waits. Another tenant's pair of
 /// the band 100 is held by nothing, and is placed though the load limit is
 /// full. The engine's page counts the one cut.
 #[tokio::test(start_paused = true)]
-async fn a_tenants_highest_band_holds_its_pair_that_states_a_higher_one() {
+async fn a_tenants_highest_band_holds_its_pair_that_asks_for_a_higher_one() {
     let registry = Arc::new(one_pair());
     let spec = tenant_bound(&holding_spec(60_000, true), BOUND_TENANT, false);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     policies.set_engine(engine_under(&registry, &spec));
     let pairs = pairs_of(&registry, &policies);
-    let ask = |stated: (&str, i32), hold: &RequestHold| {
-        ask_pair_as(&registry, &policies, &pairs, stated, hold)
+    let ask = |tenant: &str, class, hold: &RequestHold| {
+        let headers = asking(class);
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            hold: Some(hold),
+            ..PlacementInputs::default()
+        };
+        let stated = || caller(tenant, 0);
+        select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+        )
     };
     let hold = RequestHold::default();
-    let first = ask((BOUND_TENANT, -100), &hold);
+    let first = ask(BOUND_TENANT, "bulk", &hold);
     let _first = first.expect("the load limit has room");
     assert_eq!(cuts(&policies), 0, "a lower band is its pair's own");
 
     let hold = RequestHold::default();
-    let cut = ask((BOUND_TENANT, 100), &hold);
+    let cut = ask(BOUND_TENANT, "interactive", &hold);
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the pair takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
 
     let other = RequestHold::default();
-    let free = ask(("auth:other", 100), &other);
+    let free = ask("auth:other", "interactive", &other);
     assert!(free.is_ok(), "another tenant's band is its own");
     assert!(!other.waits(), "no ticket is taken for it");
     assert_eq!(cuts(&policies), 1, "nothing of it is cut");
@@ -815,9 +895,9 @@ async fn a_starved_ticket_of_a_band_is_tried_first_past_its_threshold() {
 /// is the count of them that it states.
 static IDS: [u32; 8] = [0; 8];
 
-/// [`banded_spec`] whose load limit sizes a request by its tokens: ten
-/// tokens a worker, in the place of one send. Its queue of the band -100
-/// states a threshold of ten seconds, and `order` as its order.
+/// [`banded_spec`] whose load limit reads a worker's tokens: ten tokens a
+/// worker, in the place of one send. Its queue of the band -100 states a
+/// threshold of ten seconds, and `order` as its order.
 fn ordered_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 10_000,
@@ -834,11 +914,6 @@ fn ordered_spec(order: &str) -> PolicySpec {
 fn ordered(order: &str) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&ordered_spec(order))
 }
-
-/// The time a case of a band's order sleeps behind room that opens: a
-/// second and a half. The engine's upkeep comes once a second, so one whole
-/// pass of it reads the room ahead of the case's next row.
-const PAST_A_PASS: Duration = Duration::from_millis(1_500);
 
 /// One ask of the gateway's engine for a request of the band -100 whose
 /// prompt is `size` tokens, with `hold` lent.
@@ -857,18 +932,18 @@ fn ask_sized(
 }
 
 /// A large request and a small one behind it in the queue of the band
-/// -100. Two requests of five and of four tokens are placed, so that one
-/// token of the load limit's ten stays free. A request of eight tokens
-/// then takes a ticket, and one of two tokens takes the next. The answer
-/// is the two placements, and the two waits in the order of their tickets.
-/// The end of the second placement leaves five tokens free: room for the
-/// small request, and none for the large one.
+/// -100. Two requests of six and of four tokens are placed, so that the
+/// worker stands at its limit of ten. A request of eight tokens then
+/// takes a ticket, and one of two tokens takes the next. The answer is
+/// the two placements, and the two waits in the order of their tickets.
+/// The end of the second placement leaves the worker at six tokens: it
+/// has room again.
 fn small_behind_large(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
 ) -> ([Placed; 2], [Turning; 2]) {
-    let stays = ask_sized(registry, policies, 5, None).expect("room for five tokens");
-    let leaves = ask_sized(registry, policies, 4, None).expect("room for four more");
+    let stays = ask_sized(registry, policies, 6, None).expect("an idle worker has room");
+    let leaves = ask_sized(registry, policies, 4, None).expect("room at six tokens");
     let large = RequestHold::default();
     assert!(ask_sized(registry, policies, 8, Some(&large)).is_err());
     let large = turn(large, policies).expect("the large request waits");
@@ -878,54 +953,45 @@ fn small_behind_large(
     ([stays, leaves], [large, small])
 }
 
-/// Under `fifo` a small request waits behind a large one of its band. Room
-/// opens for the small request alone, and neither goes: the band's first
-/// ticket does not fit, and no ticket passes it.
 #[tokio::test(start_paused = true)]
-async fn under_fifo_a_small_request_waits_behind_a_large_one_that_does_not_fit() {
+async fn under_fifo_a_small_request_waits_behind_a_large_one() {
     let (registry, policies) = ordered("fifo");
-    let ([_stays, leaves], [mut large, mut small]) = small_behind_large(&registry, &policies);
+    let ([_stays, leaves], [large, mut small]) = small_behind_large(&registry, &policies);
     drop(leaves);
-    tokio::time::sleep(PAST_A_PASS).await;
+    let hold = large.await.expect("the large request's turn comes");
+    let placed = ask_sized(&registry, &policies, 8, Some(&hold));
+    assert!(placed.is_ok(), "the large request is placed at its turn");
     let waits = futures::poll!(&mut small).is_pending();
     assert!(waits, "the small request waits behind the large one");
-    let waits = futures::poll!(&mut large).is_pending();
-    assert!(waits, "the large request does not fit");
 }
 
-/// Under `first-fit` the small request is placed while the large one
-/// waits. Room opens for the small request alone, under the queue's
-/// threshold: its turn comes past the band's first ticket, and it is
-/// placed with its ticket. The large request still waits.
 #[tokio::test(start_paused = true)]
-async fn under_first_fit_a_small_request_is_placed_while_a_large_one_waits() {
+async fn under_first_fit_a_small_request_passes_a_large_one_that_cannot_fit() {
     let (registry, policies) = ordered("first-fit");
     let ([_stays, leaves], [mut large, small]) = small_behind_large(&registry, &policies);
     drop(leaves);
-    let hold = small.await.expect("the small request's turn comes");
-    let waits = futures::poll!(&mut large).is_pending();
-    assert!(waits, "the large request still waits");
+    let hold = small
+        .await
+        .expect("four tokens are free for a request of two");
     let placed = ask_sized(&registry, &policies, 2, Some(&hold));
     assert!(placed.is_ok(), "the small request is placed at its turn");
+    assert!(
+        futures::poll!(&mut large).is_pending(),
+        "eight tokens still do not fit"
+    );
 }
 
-/// Past the queue's threshold no request passes the large one. The two
-/// requests wait eleven seconds, a second past the threshold: under a
-/// paused clock a ticket's age reads a moment short of the time slept.
-/// Room then opens for the small request alone, and neither goes: the
-/// large request is starved, and under `first-fit` no ticket passes a
-/// starved one.
 #[tokio::test(start_paused = true)]
 async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
     let (registry, policies) = ordered("first-fit");
-    let ([_stays, leaves], [mut large, mut small]) = small_behind_large(&registry, &policies);
+    let ([_stays, leaves], [large, mut small]) = small_behind_large(&registry, &policies);
     tokio::time::sleep(Duration::from_secs(11)).await;
     drop(leaves);
-    tokio::time::sleep(PAST_A_PASS).await;
+    let hold = large.await.expect("the starved request's turn comes");
+    let placed = ask_sized(&registry, &policies, 8, Some(&hold));
+    assert!(placed.is_ok(), "the starved request is placed at its turn");
     let waits = futures::poll!(&mut small).is_pending();
     assert!(waits, "no request passes the starved one");
-    let waits = futures::poll!(&mut large).is_pending();
-    assert!(waits, "the large request does not fit");
 }
 
 /// The policies of a gateway over `registry` under a controller's address,
@@ -1198,14 +1264,6 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
     })
 }
 
-/// The gateway's start takes an admission under `count-only` that states a
-/// share under 1, and the engine books a request that passes until its
-/// send. The one worker's load limit has room for four sends, and this host's
-/// half is two. Three requests of a held band pass, the half and one request
-/// more, and nothing of them is sent yet: the fourth finds their parts in the
-/// load limit and is counted `would-hold`. It is placed all the same, since
-/// no request waits under `count-only`. A request given up ahead of its send
-/// books its part no more: with the four given up, the next passes.
 #[tokio::test]
 async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
@@ -1214,23 +1272,23 @@ async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let unsent = [place(), place(), place(), place()];
     assert_eq!(
         logged(&policies),
-        [3, 1],
-        "three parts stand in the load limit ahead of a send"
+        [2, 2],
+        "two parts bring the worker to this host's half ahead of a send"
     );
     drop(unsent);
     let next = place();
     assert_eq!(
         logged(&policies),
-        [4, 1],
+        [3, 2],
         "a request given up books its part no more"
     );
     drop(next);
 }
 
 /// [`holding_spec`] for a single request, with a sessions rule beside the
-/// admission. The rule pins a key under the header `x-talk` to its worker,
-/// with no cap, and keeps a request it places alone from the profile
-/// (`rule_placed: untold`).
+/// admission, whose load limit takes two sends a worker. The rule pins a
+/// key under the header `x-talk` to its worker, with no cap, and keeps a
+/// request it places alone from the profile (`rule_placed: untold`).
 fn keeping_spec() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"]},
@@ -1238,7 +1296,7 @@ fn keeping_spec() -> PolicySpec {
         "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535,
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
-            "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+            "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
@@ -1261,62 +1319,39 @@ fn ask_with(
     select_single(registry, policies, MODEL, POOL, None, inputs, bulk)
 }
 
-/// An admission's load limit stands beside a sessions rule that keeps its picks
-/// from the profile, and counts the send of a request the rule kept. The
-/// gateway's table takes the two together. The load limit takes one send a
-/// worker, and the gateway has two workers: two sends fill it. A key's
-/// first request is the profile's own: its send takes one place on the
-/// load limit and pins the key. The key's next request is placed by that pin
-/// alone, on the key's worker, where the profile's turn would take the
-/// other: the profile is told nothing of it. Its send is said. No
-/// profile's count takes it, the admissions' own count does, and the load limit
-/// is full: a request with no key finds no room and takes a ticket. No
-/// request is asked between the two sends: a load limit that a request finds
-/// full stays closed until the engine's next pass, whatever is counted on
-/// it then.
+/// A key's two requests under [`keeping_spec`], each sent: the answer and
+/// the send's guard of each. The key's first request is the profile's own,
+/// and its send pins the key. Its next request is placed by that pin
+/// alone: the profile is told nothing of it.
+fn pinned_then_kept(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    key: &str,
+) -> [(Placed, WorkerLoadGuard); 2] {
+    let mut keyed = HeaderMap::new();
+    keyed.insert("x-talk", key.parse().expect("a header value"));
+    let first = ask_with(registry, policies, Some(&keyed), None).expect("the worker has room");
+    let first_sent = first.guard(None);
+    let kept = ask_with(registry, policies, Some(&keyed), None);
+    let kept = kept.expect("the key's pin places its next request");
+    let kept_sent = kept.guard(None);
+    [(first, first_sent), (kept, kept_sent)]
+}
+
 #[tokio::test]
 async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_line() {
-    let registry = Arc::new(pd_registry(&[
-        ("http://w:1", WorkerType::Regular, None),
-        ("http://w:2", WorkerType::Regular, None),
-    ]));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    policies.set_engine(engine_under(&registry, &keeping_spec()));
-    let mut keyed = HeaderMap::new();
-    keyed.insert("x-talk", "a".parse().expect("a header value"));
-    let ask = |headers: Option<&HeaderMap>, hold: Option<&RequestHold>| {
-        ask_with(&registry, &policies, headers, hold)
-    };
-
-    let first = ask(Some(&keyed), None).expect("the load limit has room for two");
-    let _first = first.guard(None);
-    let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
-    assert_eq!(kept.url(), first.url(), "the pin's worker, not the turn's");
-    let _kept = kept.guard(None);
-
+    let (registry, policies) = single_under(&keeping_spec());
+    let _sent = pinned_then_kept(&registry, &policies, "a");
     let hold = RequestHold::default();
-    assert!(ask(None, Some(&hold)).is_err());
+    assert!(ask(&registry, &policies, Some(&hold)).is_err());
     assert!(hold.waits(), "the kept request's send is counted");
 }
 
-/// The end of a request that a sessions rule kept from the profile is told
-/// to the admissions' own count, which took its send: the send leaves the
-/// load limit at that end, as any send does. The load limit is filled as in
-/// the case above, by the key's first request and by the one the rule kept,
-/// and a request with no key waits. The kept request then ends, and the
-/// turn comes at the engine's upkeep, inside five seconds of the case's own
-/// clock. No worker reports in the case, and the key's first request stays
-/// in flight: the room is of the kept request's end alone. A turn books its
-/// request's part in the same step: the load limit reads the first
-/// request's send and that part, two of two.
 #[tokio::test(start_paused = true)]
 async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_end() {
     use smg_worker::load::state::TestFeed;
 
-    let registry = Arc::new(pd_registry(&[
-        ("http://w:1", WorkerType::Regular, None),
-        ("http://w:2", WorkerType::Regular, None),
-    ]));
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let engine = engine_under(&registry, &keeping_spec());
     policies.set_engine(engine);
@@ -1330,20 +1365,11 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
         engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
         lines
     };
-    let mut keyed = HeaderMap::new();
-    keyed.insert("x-talk", "a".parse().expect("a header value"));
-    let ask = |headers: Option<&HeaderMap>, hold: Option<&RequestHold>| {
-        ask_with(&registry, &policies, headers, hold)
-    };
 
-    let first = ask(Some(&keyed), None).expect("the load limit has room for two");
-    let _first = first.guard(None);
-    let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
-    assert_eq!(kept.url(), first.url(), "the pin's worker, not the turn's");
-    let kept_sent = kept.guard(None);
+    let [_first, (_kept, kept_sent)] = pinned_then_kept(&registry, &policies, "a");
     let hold = RequestHold::default();
-    assert!(ask(None, Some(&hold)).is_err());
-    let wait = turn(hold, &policies).expect("the load limit is full: the request waits");
+    assert!(ask(&registry, &policies, Some(&hold)).is_err());
+    let wait = turn(hold, &policies).expect("the worker is at its limit: the request waits");
 
     drop(kept_sent);
     let turned = tokio::time::timeout(Duration::from_secs(5), wait).await;
@@ -1351,11 +1377,11 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
     let hold = hold.expect("the turn comes");
     assert_eq!(
         lines(),
-        [(2.0, 2.0)],
-        "the first request's send and the part the turn books"
+        [(1.0, 2.0)],
+        "the first request's send alone: a turn puts nothing on a worker"
     );
     assert!(
-        ask(None, Some(&hold)).is_ok(),
+        ask(&registry, &policies, Some(&hold)).is_ok(),
         "the request is placed at its turn"
     );
 }

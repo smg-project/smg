@@ -129,7 +129,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 |---|---|
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
 | No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
-| `smg_grand_central_replication_synced` is 0 on a standby, where standbys copy their leader's worker list. A standby that copies nothing, as under TLS, reads 0 for good. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| `smg_grand_central_replication_synced` stays at 0 on a standby. Check `smg_grand_central_replication_off` and the standby's log. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
 | On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | On a gateway under a controller, `smg_policy_placed_without_controller_total` rises under `no-session`, `late`, `no-credit` or `unsent`. | The link to the controller fails: the controller is away or slow. Leave out `no-target-held`, which rises with prefill queueing. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
@@ -138,7 +138,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_spec_store_refused` is above 0. | A controller's start refused stored specs newer than the one it runs: a counter's rate misses these, counted before the first scrape. Read and fix them, then apply. |
 | On a gateway under a controller, `smg_policy_spec_apply_total{result="applied"}` does not rise after a spec change that the controller applied. | That gateway did not take the pushed spec, unless it ran that spec already. Its `rejected` count tells a refusal. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
+| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so no worker has capacity: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
 | `smg_policy_sheds_total{reason="no-endpoints"}` rises. | Requests find no worker. The label `name` says which stage or check left none. |
 
@@ -146,7 +146,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A load limit that reads a `load.` name counts only the workers with a fresh report, so with none left it reads as over its ceiling.
+- A load limit that reads a `load.` name counts only the workers with a fresh report, so with none left no worker has capacity.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 

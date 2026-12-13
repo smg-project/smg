@@ -82,12 +82,12 @@
       }
     },
     "tenants": {
-      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 1,024\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
+      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 65,536\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TenantSpec"
       },
-      "maxProperties": 1025,
+      "maxProperties": 65537,
       "propertyNames": {
         "minLength": 1
       }
@@ -129,6 +129,10 @@
           "maxItems": 256,
           "default": [],
           "uniqueItems": true
+        },
+        "priority": {
+          "description": "How a request states its priority: a header, and the table of the\nheader's values.",
+          "$ref": "#/$defs/PrioritySpec"
         },
         "block_size": {
           "description": "The token block size the host hashes prefixes by when no engine has\npublished one; absent, the host's own default. The block size of\nrecord learned from an engine's events wins at run time.",
@@ -227,6 +231,43 @@
           "engines"
         ]
       }
+    },
+    "PrioritySpec": {
+      "description": "How a request states its priority: `view.priority`. A request's\npriority is the first that is stated of three: its header's value\nthrough the table, its tenant's `priority`, the table's `default`. A\nhost of the engine that states a number of its own for a request, as\nthe gateway does not, is read behind the header and ahead of the\ntenant.",
+      "type": "object",
+      "properties": {
+        "header": {
+          "description": "The request header that states a priority, by the rules of a name\nin `view.headers`. Unwritten: `x-smg-priority`.",
+          "type": "string",
+          "default": "x-smg-priority",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+        },
+        "values": {
+          "description": "The header's values, each with the priority it states. A value is\nread trimmed and with no regard to ASCII case, and a value the\ntable lacks states nothing. At most 64, none empty, each once as it\nis read. Unwritten: `system` 200, `interactive` 100, `default` 0\nand `bulk` -100.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "default": {
+            "bulk": -100,
+            "default": 0,
+            "interactive": 100,
+            "system": 200
+          },
+          "maxProperties": 64,
+          "propertyNames": {
+            "minLength": 1
+          }
+        },
+        "default": {
+          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Also the cap of a tenant for which neither its entry nor\nthat of `\"*\"` writes a `max_priority`. Unwritten: 0.",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
     },
     "RoutingKeySpec": {
       "description": "Where a spec's requests take their routing key from, written once under\n`view.routing_key`: the sources a host reads in order, and the first\nthat holds a value is the key. A ring places by the key and a sessions\nrule pins it. In a gateway's own process a ring's prefix form places by\na header's key alone. No value enters a view, so the list is not held\nto `view.headers`.",
@@ -899,6 +940,13 @@
               "type": "null"
             }
           ]
+        },
+        "proportional": {
+          "description": "Score runner-up prefix holders proportionally between `0.5` and `1.0`\n(`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest\nholders to `0.5` (default `false`). Under a `decay`, scores by decayed\nstanding over the leading standing (`0.5 + 0.5 * stands / lead`), so a\ndeepest holder with more backlog also scores in `(0.5, 1.0)`. Cannot be\nenabled with `temperature` above zero.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -1561,11 +1609,11 @@
       ]
     },
     "Admission": {
-      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of rate limits, or both. With a load limit it is a hold: it\nstates a scheduler, and keeps one cap in a host, and one order and its\nload limits' sums for each model. An admission that a binding names is\non. One that no binding names is checked for its shape and does\nnothing.",
+      "description": "A binding can name an admission with load limits, rate limits or both.\nOnly load limits with a `sent.` metric require a scheduler. Each model has\nits own order and worker counts. The queues share one cap per admission.",
       "type": "object",
       "properties": {
         "share": {
-          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: a number above 0,\nat most 1, or `auto`, the default. Under `auto` the part is 1 over\nthe count of hosts that decide alone under the spec, as each host\nstates it to its engine. A host that states a count hands out\nnothing of its part until its first. A host that states none is\none host alone, and its part is the whole.",
+          "description": "The host's share of each worker's room and each rate limit's budget. Use a number\nabove 0 and at most 1, or `auto` (default) to divide by the number of hosts.\nUntil the first count, a host that reports counts may pass one request under its\nload limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.\nA host without `stating_hosts` takes the whole share.",
           "anyOf": [
             {
               "type": "number",
@@ -1591,12 +1639,12 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "The load limits of the hold, by the role whose workers each list\nmeasures: `single`, `prefill`, `decode` or `encode`. A role that is\nwritten lists one load limit or more, and the roles list 4 together\nat the most: the reader counts them over the roles, where the schema\nbounds each role's list alone. An admission with a load limit states\na `scheduler`. One with none holds no request, and states a rate\nlimit where a binding names it.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nA missing or stale required measurement closes that limit. Limits\nthat read only reports or signals steer placement without holding a request.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 4,
+            "maxItems": 6,
             "items": {
               "$ref": "#/$defs/AdmissionLoadLimit"
             }
@@ -1611,7 +1659,7 @@
           }
         },
         "scheduler": {
-          "description": "The scheduler of the hold: written where the admission has a load\nlimit, and only there.",
+          "description": "Required exactly when a load limit names a `sent.` metric.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"
@@ -1774,11 +1822,11 @@
       "additionalProperties": false
     },
     "AdmissionLoadLimit": {
-      "description": "One load limit of an admission: what the workers of one role carry\nagainst what they can carry. A worker's load is each metric times its\nmultiplier, added up. The load limit's ceiling is the limit less the\nheadroom, summed over the role's workers. A crossed load limit clears\nwhere the role's load is back at `reopen_at_percent` of that ceiling.",
+      "description": "A load limit applies separately to each worker of a role. Its load is the sum of its\nmetrics times their multipliers. It is overloaded when the load reaches its ceiling,\nthe limit less headroom. It has capacity again below that ceiling and at or below\n`reopen_at_percent` of it.",
       "type": "object",
       "properties": {
         "limit": {
-          "description": "The most for one worker, in the units of `metrics`: a number from\n1e-12 to 1e12, a declared signal written `signal.<name>` (a value\nabove zero reads within those bounds), or `load.max_running`, the most\nrequests the worker runs at once, by its fresh report, else by its\nregistration's label. A worker that states neither has no ceiling,\nand a role that counts it holds nobody under the limit. Required.",
+          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest fresh report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
           "anyOf": [
             {
               "$ref": "#/$defs/Capacity",
@@ -1799,7 +1847,7 @@
           "minItems": 1
         },
         "reopen_at_percent": {
-          "description": "The percent of the ceiling at which a crossed load limit clears: a\nwhole number from 1 to 100 (default 90).",
+          "description": "An overloaded worker reopens below its ceiling and at or below this percentage\nof it. A whole number from 1 to 100 (default 90).",
           "type": "number",
           "format": "double",
           "minimum": 1,
@@ -1807,7 +1855,7 @@
           "multipleOf": 1
         },
         "headroom_percent": {
-          "description": "The percent of the limit kept free: a whole number from 0 to 99.",
+          "description": "The percentage kept free on each worker, a whole number from 0 to 99.",
           "type": "number",
           "format": "double",
           "minimum": 0,
@@ -1867,7 +1915,7 @@
       ]
     },
     "AdmissionScheduler": {
-      "description": "The scheduler of an admission's hold: whether it holds, the range of a\nrefusal's retry hint, the cap over all its queues, and the queues. An\nadmission states one where it has a load limit, and only there. A\nrequest whose band no queue takes never waits.",
+      "description": "A scheduler sets the queues, their combined size and the retry hint.\nOnly a limit that counts sends can hold a request. A request outside\nthe queues' priority bands never waits.",
       "type": "object",
       "properties": {
         "mode": {
@@ -1969,14 +2017,14 @@
           "maximum": 3599999
         },
         "reserved_share": {
-          "description": "The share of every load limit's ceiling that the bands under the\nqueue leave free, but for a starved ticket: from 0 to under 1\n(default 0). A scheduler's shares sum under 1, and a queue reserves\nonly where another queue's band lies under it.",
+          "description": "The share of each worker's ceiling that lower bands leave free unless starved.\nFrom 0 to under 1 (default 0). The shares must total less than 1. Only a queue\nwith a band below it can reserve a share.",
           "type": "number",
           "format": "double",
           "minimum": 0,
           "exclusiveMaximum": 1
         },
         "starvation_threshold_ms": {
-          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: no\nqueue's `reserved_share` holds it back. From 1 to under the queue's\n`timeout_ms`. Left out, the queue's tickets do not age.",
+          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling. From 1\nto under the queue's `timeout_ms`. Omit this field to disable ageing.",
           "type": [
             "integer",
             "null"
@@ -2008,7 +2056,7 @@
       "additionalProperties": false
     },
     "QueueOrder": {
-      "description": "The order in which a queue's waiting tickets take their turns where\nroom opens. The queue of the higher priority goes first, but for a\nstarved ticket.",
+      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -2021,17 +2069,17 @@
           "const": "first-fit"
         },
         {
-          "description": "Of the queue's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe queue. A tie goes to the earliest. No ticket passes a starved\none.",
+          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest. No ticket passes a starved one.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "The smallest of the queue's 32 smallest tickets whose part fits\ngoes: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest. No ticket passes a starved one.",
+          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the\nearliest. No ticket passes a starved one.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Tenants take turns in a ring: the next tenant whose earliest ticket\nfits goes, and requests of no tenant take turns as one tenant.\nNo ticket passes a starved one.",
+          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring. No ticket passes a starved one.",
           "type": "string",
           "const": "tenant-fair"
         }
@@ -2062,7 +2110,15 @@
       "type": "object",
       "properties": {
         "max_priority": {
-          "description": "The tenant's highest priority band. The engine cuts the band that a\nrequest of the tenant states to it, ahead of every match. Absent: no\nbound.",
+          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there\n`view.priority.default`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "priority": {
+          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the first\nthat is written of three: the entry's `max_priority`, that of the\n`\"*\"` entry, `view.priority.default`. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
           "type": [
             "integer",
             "null"

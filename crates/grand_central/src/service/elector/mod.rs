@@ -414,10 +414,7 @@ pub enum TickOutcome {
     /// [`TickOutcome::Waiting`] there.
     Gone { term: u64 },
     /// The lease stands free, released or unrenewed past its duration, and
-    /// this candidate waits its turn: it left on a word and takes nothing
-    /// until its hold ends ([`Elector::step_down`]). Nobody is followed, and
-    /// the lease is taken at the hold's end unless another candidate takes it
-    /// first. `term` is the highest this candidate saw: its take is above it.
+    /// this candidate waits for its hold or cleanup. `term` is the highest term it saw.
     Waiting { term: u64 },
     /// The lease looked free, but another candidate wrote first; the next
     /// tick reads what it wrote.
@@ -1015,6 +1012,15 @@ impl Elector {
         now: Instant,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
+        self.tick_with_readiness(now, true, taken)
+    }
+
+    pub(crate) fn tick_with_readiness(
+        &mut self,
+        now: Instant,
+        ready: bool,
+        taken: impl FnOnce(u64) -> bool,
+    ) -> Result<TickOutcome, ElectError> {
         self.step_at(now);
         let current = self.read_lease()?;
         // A first sight is dated when the read returned, never before it: a
@@ -1031,7 +1037,7 @@ impl Elector {
             // never a renewal.
             Some(mine) if self.hold.is_some() => self.leave(current, &mine),
             Some(mine) => self.renew(current, mine, now),
-            None => self.acquire(current, now, seen, taken),
+            None => self.acquire(current, now, seen, ready, taken),
         }
     }
 
@@ -1499,6 +1505,7 @@ impl Elector {
         current: Option<LeaseRecord>,
         now: Instant,
         seen: Instant,
+        ready: bool,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         // A new term is the one after the highest this run saw, whatever the
@@ -1643,9 +1650,7 @@ impl Elector {
                 (next_term, 0)
             }
         };
-        // This run's turn has not come: it left on a word and takes nothing
-        // until its hold ends. A write of its own that landed is no take.
-        if !landed && self.hold.is_some_and(|until| now < until) {
+        if !ready || (!landed && self.hold.is_some_and(|until| now < until)) {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term,
             });

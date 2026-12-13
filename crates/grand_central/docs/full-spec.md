@@ -221,7 +221,7 @@ admissions:                        # at most 16
 # ====================================================================================================
 # 9. tenants
 # ====================================================================================================
-tenants:                           # at most 1,024 ids; a tenant that a binding, a canary or a rate limit names is listed here
+tenants:                           # at most 65,536 ids; a tenant that a binding, a canary or a rate limit names is listed here
   "*":                             # every tenant, for a key that its own entry does not write, and a request of no tenant
     priority:                      # the tenant's own priority, for a request whose header states none
     max_priority:                  # the cap: a request is raised only as far as this, and may always state less
@@ -470,7 +470,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | On main | In the target spec | What changed |
 |---|---|---|
 | A sticky rule's `sticky_header` and `headers` | Removed | The spec's `view.routing_key` is the one way to name a rule's key. |
-| No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
@@ -479,7 +478,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
-| A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
 | No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | An admission's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
@@ -488,8 +486,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
-| No key | `tenants.<id>.priority` | New: a tenant's own priority, for a request whose header states none. |
-| `tenants.<id>.max_priority`, unset: no cap | `tenants.<id>.max_priority`, unset: that of `"*"`, then the table's `default` | A request may lower its priority freely. It is raised only as far as its tenant's `max_priority`. |
 | `bindings[].match.phase` | Removed | A single request passes over a binding of `pd-pair` or `epd`. A spec writes those bindings first. |
 | `bindings[].match.labels` | `bindings[].labels` | Moved out of `match`: labels choose workers, not requests. |
 | `bindings[].profile` and `bindings[].profiles` | `bindings[].profile` | One key: a name, or a map of role to profile name. |

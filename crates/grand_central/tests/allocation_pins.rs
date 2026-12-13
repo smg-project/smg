@@ -330,6 +330,7 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
     {
         let mut view = fleet(n);
         for (step, row) in (0u32..).zip(view.iter_mut().step_by(8)) {
+            row.role = smg_grand_central::engine::Role::Prefill;
             row.in_flight = 0;
             if let Some(load) = row.load.as_mut() {
                 load.running = 1;
@@ -656,6 +657,7 @@ fn row_of(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -684,6 +686,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             id,
             from: WorkerStatus::Pending,
             to: WorkerStatus::Ready,
+            overloaded: false,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
         let landed = MemoryStore::epoch(&store);

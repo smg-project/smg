@@ -93,12 +93,9 @@ fn heard(limits: Value) -> PolicySpec {
     document
 }
 
-/// `document` as applied by a host that states each request's tenant and
-/// its priority band.
+/// `document` as applied by a host that states each request's tenant.
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -121,10 +118,7 @@ pub(super) fn among_hosts(limits: Value) -> &'static InProcess {
     let document = limiting(stock("round_robin"), 1, limits);
     let mut admissions = document.admissions.values();
     assert!(admissions.all(Admission::share_is_auto), "a share left out");
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities()
-        .stating_hosts();
+    let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted_as(applied.expect("the document validates"))
 }
@@ -1202,11 +1196,11 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, then the count of hosts and the spec's two.
-    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
-    // The count's head of two lines and its row, then the spec's two
+    // The limit's two, then the hosts' two and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    // The hosts' two heads of two lines and their rows, then the spec's two
     // heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 3 + 7, "{page}");
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 6 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries

@@ -89,6 +89,13 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
                 at_or_above_zero,
                 "a finite number at or above zero",
             )?;
+            if p.proportional == Some(true) && p.temperature.is_some_and(|t| t > 0.0) {
+                return Err(at.bad(
+                    "proportional",
+                    true,
+                    "left off when `temperature` is above zero",
+                ));
+            }
             match &p.spill {
                 Some(spill) => at.sub("spill").number(
                     "rel",
