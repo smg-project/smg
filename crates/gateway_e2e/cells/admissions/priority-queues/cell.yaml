@@ -1,0 +1,69 @@
+shows: Of two held requests in one admission's queues, the one of the higher priority is placed first, though it was sent second.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      gateway_reads: { worker: a, running: 1 }
+  - send:
+      as: low
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: high
+      open: true
+      held: true
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "100", result: held }
+        is: 1
+  # `ahead` ends after 6 seconds. The interactive class is band 100, in
+  # the top queue; the request with no class is band 0.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "100", end: turn }
+        is: 1
+  # `high` runs 6 seconds, so `low` has had no turn yet.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  # The gateway counts a streamed body only after the request takes its turn.
+  - until:
+      metric:
+        name: smg_router_request_body_path_total
+        labels: { path: streamed }
+        is: 3
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1

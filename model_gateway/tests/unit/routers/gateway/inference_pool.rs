@@ -14,6 +14,7 @@ use axum::{
 };
 use openai_protocol::{
     chat::ChatCompletionRequest,
+    generate::GenerateRequest,
     model_card::ModelCard,
     realtime_session::RealtimeSessionCreateRequest,
     worker::{ProviderType, WorkerStatus},
@@ -28,7 +29,7 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    middleware::{RouteRequestMeta, TenantKey},
+    middleware::{logging::ReportedRefusal, RouteRequestMeta, TenantKey},
     routers::{
         error::extract_error_code_from_response,
         factory::router_ids,
@@ -60,6 +61,16 @@ impl RouterTrait for TagRouter {
         _model_id: &str,
     ) -> Response {
         (StatusCode::OK, self.0).into_response()
+    }
+
+    async fn route_generate(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: GenerateRequest,
+        model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, format!("{}/{model_id}", self.0)).into_response()
     }
 }
 
@@ -202,6 +213,125 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
         extract_error_code_from_response(&resp),
         "inference_pool_unavailable"
     );
+}
+
+/// A model-less `/generate` in a pool takes the one model that pool serves; a
+/// pool with no worker is unavailable, and its refusal names no model of another pool.
+#[tokio::test]
+async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
+    let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
+    // (extra worker: its model and its pool, the pool asked, status, answer)
+    let rows = [
+        (
+            Some((Some("outside-model"), None)),
+            "pool-http",
+            StatusCode::OK,
+            "http/llama-3",
+        ),
+        (
+            Some((Some("second-model"), Some("ml/pool-http"))),
+            "pool-http",
+            StatusCode::BAD_REQUEST,
+            "missing_model",
+        ),
+        (
+            Some((None, Some("ml/pool-untagged"))),
+            "pool-untagged",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
+        ),
+        (
+            None,
+            "pool-empty",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
+        ),
+    ];
+    for (extra, pool, status, answer) in rows {
+        let registry = Arc::new(WorkerRegistry::new());
+        registry
+            .register(pool_worker(
+                "http://10.0.0.1:8000",
+                ConnectionMode::Http,
+                Some("ml/pool-http"),
+            ))
+            .unwrap();
+        if let Some((model, extra_pool)) = extra {
+            let mut extra = BasicWorkerBuilder::new("http://10.0.0.2:8000")
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready);
+            if let Some(model) = model {
+                extra = extra.model(ModelCard::new(model));
+            }
+            if let Some(extra_pool) = extra_pool {
+                extra = extra
+                    .label(INFERENCE_POOL_LABEL, extra_pool)
+                    .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER);
+            }
+            registry.register(Arc::new(extra.build())).unwrap();
+        }
+        let scope = Arc::new(InferencePoolScope::new(
+            InferencePoolKey::new("ml", pool).unwrap(),
+            None,
+        ));
+
+        let resp = igw_gateway(registry)
+            .route_generate(
+                None,
+                &meta_with_scope(scope),
+                model_less.clone(),
+                &model_less.model,
+            )
+            .await;
+
+        let got_status = resp.status();
+        let code = extract_error_code_from_response(&resp).to_string();
+        let body = body_text(resp).await;
+        let got = if got_status.is_success() {
+            body.clone()
+        } else {
+            code
+        };
+        assert_eq!(
+            (got_status, got.as_str()),
+            (status, answer),
+            "{pool}: {body}"
+        );
+        assert!(
+            got_status.is_success() || !body.contains(MODEL),
+            "{pool}: {body}"
+        );
+    }
+}
+
+/// Outside a pool an empty index is a reported 503 and an untagged fleet a 400.
+#[tokio::test]
+async fn generate_without_a_model_outside_a_pool_tells_an_empty_index_from_an_untagged_fleet() {
+    let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
+    for (untagged, status, code) in [
+        (
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_available_workers",
+        ),
+        (true, StatusCode::BAD_REQUEST, "missing_model"),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        if untagged {
+            let worker = BasicWorkerBuilder::new("http://10.0.0.3:8000")
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready);
+            registry.register(Arc::new(worker.build())).unwrap();
+        }
+        let meta = RouteRequestMeta::new(TenantKey::from("tenant-a"));
+        let resp = igw_gateway(registry)
+            .route_generate(None, &meta, model_less.clone(), &model_less.model)
+            .await;
+        assert_eq!(resp.status(), status, "untagged: {untagged}");
+        assert_eq!(extract_error_code_from_response(&resp), code);
+        let reported = resp.extensions().get::<ReportedRefusal>().is_some();
+        assert_eq!(reported, !untagged, "untagged: {untagged}");
+    }
 }
 
 #[tokio::test]

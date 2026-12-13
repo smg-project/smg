@@ -163,7 +163,7 @@ fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
 fn names_target_on_a_ring(document: &mut PolicySpec) {
     names_target(document);
     for profile in document.profiles.values_mut() {
-        profile.score = consistent_hashing::profile().score;
+        profile.score = vec!["consistent-hash".into()];
     }
 }
 
@@ -293,7 +293,7 @@ fn a_header_that_is_empty_or_not_text_names_no_worker() {
 /// `model_gateway/src/policies/consistent_hashing.rs:154-160`). A request
 /// that names its worker lifts no overload veto there (`:262-264`). The
 /// gateway holds the rule in a case of its own
-/// (`model_gateway/tests/routing/header_routing_hints_test.rs:262-268`).
+/// (`model_gateway/integration/tests/routing/header_routing_hints_test.rs:262-268`).
 #[test]
 fn the_number_counts_the_workers_that_are_available() {
     let engine = hosted(preset("consistent_hashing"));

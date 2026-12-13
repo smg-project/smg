@@ -1,26 +1,19 @@
 shows: A request that finds the load limit crossed is held, and placed once the request ahead of it ends.
 
 workers:
-  # One decode pass every 250 ms: a request of N output tokens runs N passes.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # The admission counts a worker once the gateway has read its first load
-  # report: until then the limit counts no worker and holds every request.
-  - until:
-      gateway_reads: { worker: a, running: 0 }
   # 24 passes of 250 ms: this request runs 6 seconds, and fills the load
   # limit while it runs.
   - send:
       as: ahead
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
-  # The script goes on within 2 seconds of that send, or the cell fails.
   - until:
       gateway_reads: { worker: a, running: 1 }
       within_ms: 2000
-  # One output token: placed at once, it is answered in one pass.
   - send:
       as: behind
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
@@ -37,17 +30,16 @@ expect:
   - received: { a: 2 }
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: passed }
+      labels: { admission: gate, band: "0", result: passed }
       is: 1
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: held }
+      labels: { admission: gate, band: "0", result: held }
       is: 1
   - metric:
       name: smg_policy_admission_tickets_total
-      labels: { admission: gate, end: turn }
+      labels: { admission: gate, band: "0", end: turn }
       is: 1
-  # Open requests turn the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }

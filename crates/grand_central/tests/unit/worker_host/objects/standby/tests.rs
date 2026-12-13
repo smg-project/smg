@@ -54,12 +54,21 @@ fn told(leader: &Replica) -> (MembershipChange, Option<WorkerRow>) {
     (change, row)
 }
 
+fn status_change(id: WorkerId, from: WorkerStatus, to: WorkerStatus) -> MembershipChange {
+    MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    }
+}
+
 /// The leader's last status write as its stream tells it: an event that
 /// names the row and holds none.
 fn told_status(leader: &Replica) -> MembershipChange {
     let told = leader.statuses();
     let &(id, from, to, _) = told.last().expect("a status write was told");
-    MembershipChange::StatusChanged { id, from, to }
+    status_change(id, from, to)
 }
 
 /// Hand `standby`'s holder one event, at the epoch `ahead` of the
@@ -566,7 +575,7 @@ fn a_told_change_answers_whether_the_store_took_it() {
         .expect("the row stands")
         .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(!hand(&standby, 2, status, None), "a status out of place");
     assert!(hand(&standby, 1, status, None), "a status");
     assert!(!hand(&standby, 1, status, None), "a status its row left");
@@ -590,12 +599,7 @@ fn a_told_status_is_on_the_object_when_the_event_returns() {
     follow(&standby, &leader);
     let id = standby.one_row(A).id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    hand(
-        &standby,
-        1,
-        MembershipChange::StatusChanged { id, from, to },
-        None,
-    );
+    hand(&standby, 1, status_change(id, from, to), None);
     let table = standby
         .objects
         .told_row_under(&standby.store, A)
@@ -653,7 +657,7 @@ fn a_followed_status_tells_the_journal_the_very_list_its_holder_handed() {
     let list = Some(Arc::clone(&handed));
     let landed = standby
         .store
-        .status_followed(at(epoch), epoch, id, from, to, list);
+        .status_followed(at(epoch), epoch, id, from, (to, false), list);
     assert!(landed, "the store took the status");
     let statuses = standby.statuses();
     let [(.., models)] = statuses.as_slice() else {
@@ -674,7 +678,7 @@ fn a_told_status_of_a_row_with_no_object_names_the_tables_models() {
     assert!(standby.object(A).is_none(), "no object stands");
     let id = standby.store.by_key(A).expect("the row stands").id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(hand(&standby, 1, status, None), "a status");
     let served: Arc<[String]> = facts(1, "gold").models.into();
     assert_eq!(standby.statuses(), [(id, from, to, served)]);
@@ -693,7 +697,7 @@ fn a_status_handed_with_a_row_fits_no_table() {
         .told_row_under(&standby.store, A)
         .expect("the row stands");
     let (id, from, to) = (row.id, WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     let epoch = standby.store.epoch() + 1;
     standby.store.follow(at(epoch), epoch, status, Some(row));
     assert_eq!(standby.store.epoch() + 1, epoch, "no write landed");
@@ -720,7 +724,7 @@ fn a_host_that_tells_no_entry_takes_a_told_status_behind_a_refresh() {
         .expect("the row stands")
         .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(hand(&watcher, 1, status, None), "a status");
     let table = watcher.store.told().status(id);
     assert_eq!(table, Some(WorkerStatus::Ready));
@@ -766,7 +770,7 @@ fn a_refused_tell_leaves_the_object_at_the_status_its_row_holds() {
     // The same, with the new leader's word laid between the two.
     moves();
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let told = MembershipChange::StatusChanged { id: row, from, to };
+    let told = status_change(row, from, to);
     assert!(hand(&replica, 1, told, None));
     assert_eq!(refused(), None);
     assert_eq!(statuses(), (ObjectStatus::Ready, WorkerStatus::Ready));
@@ -801,7 +805,7 @@ fn a_tell_between_an_appliers_two_holds_leaves_object_and_table_at_one_status() 
         assert!(told.stands().is_some(), "the store takes the tell");
     });
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let told = MembershipChange::StatusChanged { id: row, from, to };
+    let told = status_change(row, from, to);
     assert!(hand(&standby, 1, told, None), "the leader's status lands");
     let registry = standby.objects.registry();
     let object = registry.get(&id).expect("it stands").status();
@@ -827,7 +831,7 @@ fn a_status_at_the_held_epoch_is_refused_though_it_names_the_status_its_row_hold
     follow(&standby, &leader);
     let id = standby.one_row(A).id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(!hand(&standby, 0, status, None), "at the held epoch");
     assert_eq!(standby.one_row(A).status, WorkerStatus::Pending);
     assert_eq!(standby.store.epoch(), 1, "the store took nothing");
@@ -1887,7 +1891,7 @@ fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() 
     // event is the follower's object ready with the id the engine left.
     let (from, to) = (WorkerStatus::NotReady, WorkerStatus::Ready);
     let relabelled = MembershipChange::Relabelled { id: row };
-    let readied = MembershipChange::StatusChanged { id: row, from, to };
+    let readied = status_change(row, from, to);
     let told = [
         (relabelled, (not_ready, engine("engine-2"))),
         (readied, (ready, engine("engine-2"))),

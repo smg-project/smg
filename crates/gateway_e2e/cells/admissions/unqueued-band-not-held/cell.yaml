@@ -1,26 +1,19 @@
 shows: While the load limit is crossed, a request whose band no queue takes is placed at once, and a request of a queue's band is held.
 
 workers:
-  # One decode pass every 250 ms: a request of N output tokens runs N passes.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # The admission counts a worker once the gateway has read its first load
-  # report: until then the limit counts no worker and holds every request.
-  - until:
-      gateway_reads: { worker: a, running: 0 }
   # Unmarked, band 0, so never held. 32 passes of 250 ms: it runs 8
   # seconds, and fills the load limit while it runs.
   - send:
       as: ahead
       open: true
       body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
-  # The script goes on within 2 seconds of that send, or the cell fails.
   - until:
       gateway_reads: { worker: a, running: 1 }
       within_ms: 2000
-  # Unmarked too: placed at once beside `ahead`, answered in its own pass.
   - send:
       as: unmarked
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
@@ -31,8 +24,6 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
-  # Placed at once: one pass, well under the 3 seconds that a hold would
-  # take at the least.
   - answers:
       of: unmarked
       status: 200

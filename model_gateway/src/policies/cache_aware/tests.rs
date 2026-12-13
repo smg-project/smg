@@ -3439,17 +3439,17 @@ fn an_emptied_worker_gets_its_share_of_hits_until_it_refills() {
         "about forty requests of 64 blocks (seven heads of 60, then tails of 4) at one in eight: \
          {decisions} decisions, {received} received"
     );
-    // At the ratio the diversion stops: the hit counter runs on without a
-    // reset (w7 now holds the heads too and may win a tie as a holder,
-    // which is affinity, not a diversion).
-    let hits_before = policy.divert_hits.load(Ordering::Relaxed);
+    // A refresh can stop the hit counter. Only a diversion marks w7,
+    // even when it wins a tie as a holder after refilling.
+    assert_ne!(workers[7].divert_until_ms(), 0, "a hit was diverted to w7");
+    workers[7].note_diverted(0);
     for i in 0..32 {
         let tokens = request(decisions + i);
         route_tokens(&policy, &workers, &tokens);
     }
     assert_eq!(
-        policy.divert_hits.load(Ordering::Relaxed),
-        hits_before + 32,
+        workers[7].divert_until_ms(),
+        0,
         "no diversion once the worker is no longer thin"
     );
 }
