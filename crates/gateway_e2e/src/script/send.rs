@@ -1,0 +1,311 @@
+//! The `send` step: its requests built and sent, then read whole or left
+//! open, and counted by the workers they reach.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context, Result};
+use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
+use serde_json::{json, Value};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+use super::{
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
+};
+use crate::{bed::Bed, cell::SendStep, http};
+
+/// The model every mock worker serves.
+const MODEL: &str = "mock-model";
+/// The header in which the gateway names the worker it sent a request to.
+const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
+/// One token of a prompt the harness writes: a mock HTTP worker counts one
+/// token for each word, and the word with its space is four bytes.
+const PROMPT_TOKEN: &str = "tok ";
+/// How long an answer may take. A request with no answer by then is one
+/// the cell did not expect to wait.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the workers may take to count the open requests of a step. A
+/// worker counts a request when the request arrives.
+const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Sends a step's requests: read whole into `seen`, or left open in `open`
+/// until the workers have counted them. A held send waits for no count: it
+/// leaves in `held` the count of requests held before it, and how many it sends.
+pub(super) async fn run<'a>(
+    send: &'a SendStep,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+    own: &mut BTreeMap<&'a str, u64>,
+    held: &mut Option<(f64, u64)>,
+    seen: &mut Seen,
+) -> Result<()> {
+    let requests = requests(send, bed, client)?;
+    // What the workers this send's requests go to have counted
+    // so far: the worker a send names, or all of them together.
+    // A read send to the gateway is held against no count, and
+    // reads none.
+    let to = send.to.as_deref();
+    let before = match (to, send.open && !send.held) {
+        (None, false) => 0,
+        _ => counted(bed, client, to).await?,
+    };
+    let sent = u64::from(send.count);
+    if send.held {
+        let page = page_beside(open, client, bed).await?;
+        *held = Some((held_so_far(&page), sent));
+    }
+    if send.open {
+        for (number, request) in requests.into_iter().enumerate() {
+            open.spawn(held_open(send.name.clone(), number, request));
+        }
+        // The requests are on their way: each is counted when it
+        // arrives, and the step ends when all are. So nothing of
+        // this script is on its way behind a step: a worker's
+        // count that is read later holds every request sent
+        // before it, and one that rises over a later step rises
+        // by that step's own requests alone. Held requests reach
+        // a worker when the gateway lets them, so the cell reads
+        // no worker's count behind them; the `until` behind their
+        // step waits for the count of held requests to rise by
+        // their number.
+        if !send.held {
+            until_counted(bed, client, open, to, before + sent, sent).await?;
+        }
+    } else {
+        let mut answers = if send.at_once {
+            together(requests).await
+        } else {
+            in_turn(requests).await
+        };
+        for answer in &mut answers {
+            answer.worker = served_by(answer, send, bed);
+        }
+        seen.answers.insert(send.name.clone(), answers);
+    }
+    if let Some(worker) = to {
+        // The script's own share of that worker's count: what
+        // the count rose by over the step. Every answer of a
+        // read send is in, so the worker has counted what it
+        // counts of the requests. One it refused ahead of its
+        // generation route, as a body over its size limit, is
+        // none of them, and its answer is still read against
+        // the cell.
+        let now = counted(bed, client, to).await?;
+        let rise = own_rise(worker, before, now, sent)?;
+        *own.entry(worker).or_default() += rise;
+    }
+    Ok(())
+}
+
+/// What the workers have counted: the worker `to` names, or all of them
+/// together.
+async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
+    let mut all = 0;
+    for worker in &bed.workers {
+        if to.is_none_or(|name| name == worker.name) {
+            all += bed.received(client, worker).await?;
+        }
+    }
+    Ok(all)
+}
+
+/// Waits until the workers have counted the open requests of a step: the
+/// worker the send names, or, for a send to the gateway, the workers
+/// together. A worker counts a generation request when it arrives, and a
+/// request on another route never. An open request that has failed fails
+/// the step at once: one that was refused reaches no worker. A request that
+/// the gateway holds back reaches none either, and fails the step when the
+/// time is up.
+///
+/// For a send to the gateway the sum counts on each request reaching one
+/// worker, once. A request that the gateway tried again at a second worker
+/// would be counted twice, and the wait could end with another request of
+/// the step still on its way: so the bed holds the gateway of a cell with
+/// such a send to one attempt a request. A request to a pair would be
+/// counted twice as well, and no cell has a pair yet.
+async fn until_counted(
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+    to: Option<&str>,
+    at_least: u64,
+    sent: u64,
+) -> Result<()> {
+    let deadline = Instant::now() + COUNT_TIMEOUT;
+    let arrived = async {
+        loop {
+            // A failure read with the count fails the step, though the count was reached.
+            let count = beside_open(open, counted(bed, client, to)).await??;
+            while let Some(ended) = open.try_join_next() {
+                ended??;
+            }
+            // A count read after the step's time does not end the wait.
+            if count >= at_least && Instant::now() < deadline {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
+        }
+    };
+    match timeout(COUNT_TIMEOUT, arrived).await {
+        Ok(arrived) => arrived,
+        Err(_) => bail!(
+            "within {} s {} did not count the {sent} open requests of the step: a worker counts \
+             generation requests alone, and one that the gateway holds back reaches none",
+            COUNT_TIMEOUT.as_secs(),
+            to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
+        ),
+    }
+}
+
+/// What a send to a worker itself added to that worker's count: the rise
+/// of the count over the step. No request of the gateway is on its way
+/// then, so a count that fell, or that rose by more than the step sent,
+/// holds a request of some other sender, and fails the run.
+fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
+    let rise = now.checked_sub(before).filter(|rise| *rise <= sent);
+    rise.with_context(|| {
+        format!(
+            "`{worker}` counted {before} requests before a step that sent it {sent} itself, \
+             and {now} after it"
+        )
+    })
+}
+
+/// The requests of one send, ready to leave.
+fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
+    let target = match &send.to {
+        Some(worker) => bed.worker(worker)?.url.as_str(),
+        None => bed.gateway.as_str(),
+    };
+    let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
+    // A send that names its own content type sends that one alone: the
+    // gateway reads the first value of a header that is written twice.
+    let typed = send
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
+    let requests = (0..send.count)
+        .map(|number| {
+            let body = match &send.body {
+                Some(body) => filled(body, number, bed),
+                None => chat(send.prompt_tokens),
+            };
+            let request = if typed {
+                client.post(&url).body(body.to_string())
+            } else {
+                http::with_json(client.post(&url), &body)
+            };
+            send.headers.iter().fold(request, |request, (name, value)| {
+                request.header(name, fill(value, Some(number), bed))
+            })
+        })
+        .collect();
+    Ok(requests)
+}
+
+/// The chat the harness writes for a send that states no body: a prompt of
+/// `prompt_tokens` tokens, or of one word, and a short answer asked.
+fn chat(prompt_tokens: Option<u32>) -> Value {
+    let prompt = match prompt_tokens {
+        Some(tokens) => PROMPT_TOKEN.repeat(tokens as usize),
+        None => "hello".to_string(),
+    };
+    json!({
+        "model": MODEL,
+        "max_tokens": 4,
+        "messages": [{ "role": "user", "content": prompt }],
+    })
+}
+
+/// A body with the placeholders of its texts filled.
+fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    match body {
+        Value::String(text) => Value::String(fill(text, Some(number), bed)),
+        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
+    }
+}
+
+/// Sends the requests one after another, each when the one before it was
+/// answered.
+async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+    let mut answers = Vec::with_capacity(requests.len());
+    for request in requests {
+        answers.push(answer(request).await);
+    }
+    answers
+}
+
+/// Sends the requests together. The answers stand in the requests' order.
+async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+    let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
+    let mut sent = JoinSet::new();
+    for (index, request) in requests.into_iter().enumerate() {
+        sent.spawn(async move { (index, answer(request).await) });
+    }
+    while let Some(joined) = sent.join_next().await {
+        if let Ok((index, answer)) = joined {
+            if let Some(slot) = answers.get_mut(index) {
+                *slot = answer;
+            }
+        }
+    }
+    answers
+}
+
+/// Sends one request and reads its answer to the end.
+async fn answer(request: RequestBuilder) -> Answer {
+    let start = Instant::now();
+    let read = async {
+        let response = request.timeout(ANSWER_TIMEOUT).send().await?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                (name.as_str().to_string(), value)
+            })
+            .collect();
+        let body = response.text().await?;
+        Ok::<_, reqwest::Error>((status, headers, body))
+    };
+    let mut answer = match read.await {
+        Ok((status, headers, body)) => Answer {
+            status,
+            headers,
+            body,
+            ..Answer::default()
+        },
+        Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
+    };
+    answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer
+}
+
+/// The cell's name of the worker that served an answer.
+fn served_by(answer: &Answer, send: &SendStep, bed: &Bed) -> Option<String> {
+    match &send.to {
+        Some(worker) => Some(worker.clone()),
+        None => answer
+            .headers
+            .get(ROUTED_WORKER)
+            .and_then(|routed| bed.name_of(routed))
+            .map(str::to_string),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/script/send/tests.rs"]
+mod tests;

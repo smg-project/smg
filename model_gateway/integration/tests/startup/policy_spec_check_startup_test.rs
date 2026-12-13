@@ -235,7 +235,7 @@ bindings:
             r#"- "beside": filter=["healthy"] score=[] pick="random""#,
             r#"- "live": filter=["healthy"] score=[] pick="round-robin""#,
             r#"- "spare\nprofile": filter=[] score=[] pick="random""#,
-            r#"- "trial": filter=[] score=["least-requests"] pick="best""#,
+            r#"- "trial": filter=[] score=[{"least-requests":{"weight":2.0}}] pick="best""#,
         ]
     );
 }
