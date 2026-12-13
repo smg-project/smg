@@ -1360,6 +1360,46 @@ async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
     });
 }
 
+/// A count that arrives before any recompute has seen a replacement answers
+/// no 200 from the snapshot taken before it: `/readiness` waits for a
+/// recompute to record startup, and that recompute waits for the
+/// replacement's report.
+#[tokio::test(start_paused = true)]
+async fn a_count_ahead_of_a_recompute_answers_no_ready_for_a_stale_snapshot() {
+    let config = counting_config();
+    let registry = WorkerRegistry::new();
+    let first = "http://first:8080";
+    let old = registry
+        .register(http_worker(first, WorkerStatus::Ready))
+        .expect("register");
+    let spec = counting_spec(&config, 1, json!("auto"));
+    let (policies, engine, _feed) = counting_engine(&config, spec, &registry, first);
+    let state = probe(&policies);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().startup_complete, "the first reported");
+
+    // The replacement's events are still queued when the count arrives.
+    registry.remove(&old);
+    registry
+        .register(http_worker("http://second:8080", WorkerStatus::Ready))
+        .expect("register");
+    count_one(engine);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_of(response).await["reason"],
+        "load report not yet kept"
+    );
+    recompute(&state, &registry, &config);
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the replacement has not reported"
+    );
+}
+
 /// A gateway that answered ready keeps its startup when a reload turns its
 /// share to `auto`: `/readiness` then waits for the count alone, not for
 /// the report of a worker that joined since.
@@ -1411,7 +1451,7 @@ async fn an_outage_queued_as_the_bound_runs_out_restarts_it() {
         .register(http_worker(first, WorkerStatus::Ready))
         .expect("register");
     let spec = counting_spec(&config, 1, json!("auto"));
-    let (policies, engine, _feed) = counting_engine(&config, spec, &registry, first);
+    let (policies, engine, feed) = counting_engine(&config, spec, &registry, first);
     let state = probe(&policies);
     let mut task = pin!(engine.run());
     assert!(futures::poll!(task.as_mut()).is_pending());
@@ -1423,7 +1463,19 @@ async fn an_outage_queued_as_the_bound_runs_out_restarts_it() {
     );
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(state.readiness().startup_complete, "the first reported");
-    advance(Duration::from_secs(28)).await;
+    // Reports outlive their 15 s age only when renewed: keep the first fresh
+    // so startup still reads complete when the outage is queued.
+    for _ in 0..4 {
+        advance(Duration::from_secs(7)).await;
+        feed.send(reports(&registry, &[first]))
+            .expect("the engine reads");
+        assert!(futures::poll!(task.as_mut()).is_pending());
+    }
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        state.readiness().startup_complete,
+        "complete just before the outage"
+    );
 
     // Queued while the bound has half a second left, seen after it ran out.
     registry.remove(&old);

@@ -547,7 +547,10 @@ impl ProbeState {
     /// While a count is awaited `/readiness` answers 503 whatever the
     /// snapshot says, so each recompute judges the reports of the workers
     /// then, and a worker that replaces a reported one is waited for when the
-    /// count arrives. Only a recompute records the bound's end: the events
+    /// count arrives. `/readiness` answers ready only once a recompute has
+    /// recorded completion, so a snapshot taken before the count never
+    /// answers for a worker that joined since. Only a recompute records the
+    /// bound's end: the events
     /// queued ahead of it are still replayed, so an outage just before the
     /// bound ran out restarts it.
     fn startup_latched(&self) -> bool {
@@ -827,7 +830,14 @@ impl ProbeState {
         }
 
         let snapshot = self.readiness.load();
-        if snapshot.workers_ready && snapshot.tokenizers_ready && snapshot.startup_complete {
+        // A snapshot taken while the count was awaited may read startup
+        // complete without the latch; once the count arrives, only the next
+        // recompute, which judges the workers then, may answer ready.
+        if snapshot.workers_ready
+            && snapshot.tokenizers_ready
+            && snapshot.startup_complete
+            && self.startup_latched()
+        {
             let mut body = json!({
                 "status": "ready",
                 "healthy_workers": snapshot.healthy_workers,
