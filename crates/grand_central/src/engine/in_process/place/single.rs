@@ -27,7 +27,7 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, DerivedKey},
     engine::{
-        decision::{Decision, Target, ADMITS},
+        decision::{Decision, LiftedVeto, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
         framework::{AloneAsks, HeldAhead, DRAW_FROM},
         in_process::{
@@ -567,7 +567,7 @@ fn charge_ahead_of_draw(
 /// ([`drawn_ahead`]): its place, or what its decision said where it named
 /// no worker, with the place's profile and the draw's instant.
 type Drawn = (
-    Result<Target, Unplaced>,
+    Result<(Target, LiftedVeto), Unplaced>,
     super::super::AloneProfile,
     Instant,
 );
@@ -681,9 +681,10 @@ fn drawn_unruled<'a>(
     let Some((first, profile, now)) = drawn.map_err(Unplaced::Refused)? else {
         return single(engine, request, Some(list), &mut Call::default());
     };
-    let target = first?;
+    let (target, lifted) = first?;
     let worker = list.workers.get(target.position as usize);
     let worker = worker.ok_or(Unplaced::NoWorkers)?;
+    request.note_lifted(lifted);
     let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(profile.0));
     let rank = (target.id, target.dp_rank);
     placement.encoders = owing(engine, request, now, counted.get(), rank);
@@ -1094,6 +1095,7 @@ where
             // build copies it at each.
             match taken {
                 Ok(Some(mut placement)) => {
+                    request.note_lifted(decided.decision.trace().lifted);
                     placement.routing_key = key;
                     Ok(placement)
                 }

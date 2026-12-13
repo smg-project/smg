@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
+    time::Duration,
 };
 
 use dashmap::DashMap;
@@ -44,6 +45,7 @@ use super::{
 use crate::{
     config::types::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
@@ -364,13 +366,9 @@ pub struct PolicyRegistry {
     /// every request.
     engine: Arc<OnceLock<&'static InProcess>>,
 
-    /// The gateway's side of its controller, where the gateway is under one
-    /// (`grand_central_address`): the cell the link's keeper hands, set
-    /// once at start ([`Self::set_controller`]), where the gateway's one
-    /// link is dialed. The keeper empties it once, where the gateway
-    /// leaves its controller. A request's ask of the controller goes
-    /// through it. Never set, it costs a request the read of one word.
+    /// The link keeper sets this cell at dial and clears it when the gateway leaves.
     controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+    controller_answer_wait: Duration,
 
     /// The trees Grand Central is lent, in their cell: filled where a
     /// document put in force first reads sent prefixes, at the start
@@ -558,16 +556,8 @@ impl PolicyRegistry {
         }
     }
 
-    /// The registry of a gateway of `config`: the classic one
-    /// ([`Self::with_override`]), or the one that makes no classic policy
-    /// where Grand Central places the gateway's requests
-    /// (`RouterConfig::engine_decides`, [`Self::for_engine`]),
-    /// under the pairing mode in force
-    /// (`RouterConfig::pd_pairing_in_force`): a supplied document's own
-    /// where Grand Central runs one, else the configuration's. It
-    /// knows whether the engine decides under a supplied document
-    /// (`Self::runs_supplied_document`). The one place that reads the
-    /// option for the registry.
+    /// When Grand Central places requests, the registry builds no classic policies.
+    /// The gateway sets the answer wait even when a document sets the pairing mode.
     pub fn of_config(config: &RouterConfig) -> Self {
         let (policy, routing_key_override) =
             (config.policy.clone(), config.routing_key_override.clone());
@@ -577,6 +567,8 @@ impl PolicyRegistry {
         } else {
             Self::with_override(policy, routing_key_override)
         };
+        registry.controller_answer_wait =
+            Duration::from_millis(config.grand_central_answer_wait_ms as u64);
         // Under a controller the spec that runs is the one it pushes.
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
@@ -637,6 +629,9 @@ impl PolicyRegistry {
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
             controller: Arc::new(OnceLock::new()),
+            controller_answer_wait: Duration::from_millis(
+                DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
+            ),
             lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
             routing_key_override: routing_key_override.enabled,
@@ -1086,6 +1081,10 @@ impl PolicyRegistry {
     #[inline]
     pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
         self.controller.get()?.get()
+    }
+
+    pub(crate) fn controller_answer_wait(&self) -> Duration {
+        self.controller_answer_wait
     }
 
     /// Hands the registry the cell of the gateway's side of its controller,

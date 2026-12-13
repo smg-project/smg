@@ -566,8 +566,8 @@ Under the option a gateway follows the controller's list into its own registry, 
 The option needs `--grand-central on`, and is refused beside worker URLs, a discovery provider or a mesh.
 
 The regular HTTP router asks the controller for a single request's worker: for a typed request, for one it streams through, for a multipart transcription and for a realtime session's set-up.
-The gateway waits 5 ms for the answer: one constant, and no option.
-An ask that states its controller's ticket waits as long as that ticket has left.
+The gateway waits up to `--grand-central-answer-wait-ms` for the answer, 5 ms by default.
+A controller ticket extends the wait if the ticket has more time left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
 A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.

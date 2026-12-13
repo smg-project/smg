@@ -20,7 +20,7 @@ A request reaches the first gateway:
 
 | Step | Who | What happens |
 |---|---|---|
-| 1 | Gateway | Asks the controller for a worker, and waits 5 ms for the answer. |
+| 1 | Gateway | Asks the controller for a worker and waits up to 5 ms by default. |
 | 2 | Controller | Runs the policy spec over its worker list, and answers with a worker. |
 | 3 | Gateway | Sends the request to that worker itself. |
 | 4 | Gateway | Tells the controller when the request went out and how it ended. |
@@ -188,8 +188,11 @@ It then registers, checks and polls its workers itself, and runs its own spec fr
 The gateway asks the controller for the worker of a single request, and for the workers of a request that several workers serve together.
 A *pair* is such a request: one worker reads the prompt (prefill) and another writes the answer (decode).
 [Prefill-decode and encode](prefill-decode-and-encode.md) explains pairs.
-The gateway waits 5 ms for each answer, and no option changes that wait.
-It decides a request by itself, under the spec it runs, in these cases:
+The gateway waits up to 5 ms for each answer by default.
+Set `--grand-central-answer-wait-ms` on the command line or `grand_central_answer_wait_ms` in the gateway configuration to a whole number from 1 to 50.
+
+Watch `smg_policy_placed_without_controller_total{reason="late"}` for requests the gateway sends after the wait expires.
+The gateway uses its own policy in the following cases.
 
 | Case | What the gateway does |
 |---|---|
@@ -377,7 +380,7 @@ When both replicas support it, [replication](guarantees.md#replication) copies r
 A promoted standby keeps the last spending it received, with the usual refill.
 A burst after the last copy can pass again, adding up to one more bucket.
 
-A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
+The controller and the gateway can both charge a request when the answer arrives after the gateway's wait expires.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
 
@@ -394,7 +397,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 - A held request waits at its gateway with a *ticket* from the controller: its place in the queue.
   When the ticket's turn comes, the gateway asks the controller again, with the ticket.
-- This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
+- If the ticket has more time left than the configured wait, the gateway waits that long for the answer.
   With no answer the request keeps its ticket, and the gateway asks again.
 - When its first question gets no answer, the gateway does not decide by itself a request whose priority its own spec holds.
   It holds the request on its own ticket, waits for that answer, and asks again where no question is out, until the ticket's wait ends.

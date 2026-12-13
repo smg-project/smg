@@ -186,6 +186,7 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     let sides = [&cx, &cx, &lifted];
     let (decision, placed) = decide_under(&bed, &shedding, &facts, bed.pools(), sides);
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::None);
     assert_eq!(placed.encoders().len(), 1);
 
     // An unready encoder beside one over its thresholds was refused ahead
@@ -257,23 +258,16 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), saturated);
 }
 
-/// Under a binding that steers, encoders the overload veto left none of
-/// take the items: the pass reads them once more with the veto lifted, and
-/// the encode profile places each key among them, as a pair's decode side
-/// picks among its rows under that binding. An encoder that is not ready
-/// takes no item, and where none reached the veto the request is answered
-/// as one whose encoders are not ready, under the encode profile. One
-/// encoder open under the veto keeps it standing for every other. A stage
-/// behind the veto that refuses the encoder the lift would open leaves a
-/// missing endpoint.
+/// The decision records the encoder fallback once for all the items it places.
 #[test]
 fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     let stock = engine();
     let missing = (ShedReason::NoEndpoints, "encoders");
     // The rows of the encoders a decision placed its keys on.
-    let taken = |bed: &Bed, engine: &Engine| {
-        let (decision, placed) = bed.decide_with(engine);
+    let taken = |bed: &Bed, lifted| {
+        let (decision, placed) = bed.decide_with(&stock);
         assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+        assert_eq!(decision.trace().lifted, lifted);
         let rows = placed.encoders().iter().map(|target| target.position);
         rows.collect::<Vec<_>>()
     };
@@ -285,10 +279,10 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
         overloaded(row(1, Role::Encode, 0, 1)),
     ];
     bed.facts = vec![pushing(1), pushing(1)];
-    assert_eq!(taken(&bed, &stock), [1]);
+    assert_eq!(taken(&bed, LiftedVeto::Overload), [1]);
     // Each key's run lifts the veto: two items are placed.
     bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
-    assert_eq!(taken(&bed, &stock), [1, 1]);
+    assert_eq!(taken(&bed, LiftedVeto::Overload), [1, 1]);
     bed.keys.truncate(1);
     // A pair's decode side over its thresholds is picked among under that
     // binding: the rule steers there too.
@@ -298,7 +292,7 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     assert!(matches!(pair, Decision::Pick(_)), "{pair:?}");
     // An unready encoder beside one over its thresholds takes no item.
     bed.encoders[1] = unready(row(1, Role::Encode, 0, 1));
-    assert_eq!(taken(&bed, &stock), [0]);
+    assert_eq!(taken(&bed, LiftedVeto::Overload), [0]);
     // No encoder reached the veto: a missing endpoint, as before.
     bed.encoders[0] = unready(row(0, Role::Encode, 0, 3));
     let shed = bed.decide().0;
@@ -311,7 +305,7 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
         row(0, Role::Encode, 0, 3),
         overloaded(row(1, Role::Encode, 0, 0)),
     ];
-    assert_eq!(taken(&bed, &stock), [0]);
+    assert_eq!(taken(&bed, LiftedVeto::None), [0]);
     // A hard filter listed behind the veto refuses the one encoder, which
     // is over its thresholds: the lift opens none, a missing endpoint.
     bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
@@ -324,7 +318,21 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     }
     assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
     // Without that filter the encoder takes the item.
-    assert_eq!(taken(&bed, &stock), [0]);
+    assert_eq!(taken(&bed, LiftedVeto::Overload), [0]);
+}
+
+/// A pair placed by its liveness lift keeps that mark when its encoders are
+/// all over their thresholds too: the encoders' overload lift does not
+/// replace it.
+#[test]
+fn a_pair_placed_by_its_liveness_lift_keeps_its_mark_over_overloaded_encoders() {
+    let mut bed = Bed::new();
+    bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    bed.decodes[0].health.stalled = true;
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert_eq!(placed.encoders().len(), 1);
 }
 
 #[test]

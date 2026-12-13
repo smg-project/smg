@@ -59,7 +59,7 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
         return Some(UrlRefusal::new(
             named_in_a_refusal(url),
             "grpcs:// workers are not supported: the gateway's gRPC channel speaks plain \
-             HTTP/2 and holds no certificate store to validate an engine's; use grpc://"
+             HTTP/2 and holds no certificate store to validate an engine's certificate"
                 .to_string(),
         ));
     }

@@ -311,7 +311,7 @@ A request of the whole amount takes up to one over `share` minutes to pay: four 
 One that asks more than the limit's amount is refused, and no retry helps.
 
 Under a controller, the controller counts once for every gateway, and reads no `share`.
-A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
+A gateway still decides some requests itself, for example when the controller answers too late or replies `Busy` without deciding.
 It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
@@ -325,7 +325,7 @@ The rate does not rise: each such gateway then refuses until the refill has paid
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
-A request can be charged twice there: by the controller, and by its gateway where the controller's answer comes behind the gateway's 5 ms wait.
+If the answer arrives after `--grand-central-answer-wait-ms`, both the controller and the gateway can charge the request.
 A controller's validator refuses `enforce` where an amount times `share` is under 1 too, though it counts the whole amount.
 
 ## Try a limit first in `count-only`
