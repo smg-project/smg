@@ -115,22 +115,19 @@ impl Affinity {
 }
 
 const MODEL: &str = "model-a";
-/// Tokens a block.
 const BLOCK: u32 = 16;
 /// An instant of the decision clock, in microseconds.
 const NOW: u64 = 10_000_000;
 const SECOND: u64 = 1_000_000;
 
-/// The document of a built-in preset.
 fn preset(name: &str) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
     AppliedSpec::validate(&document).expect("the preset validates")
 }
 
-/// The document of a built-in preset under a hash index with a boundary at
-/// every block ([`keyed_by_block`]): a decision that is named its rows can
-/// read and write the record of sent prefixes there.
+/// [`preset`] under a hash index with a boundary at every block ([`keyed_by_block`]),
+/// so a decision can read and write the record of sent prefixes.
 fn recorded(name: &str) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -193,18 +190,15 @@ fn pool(count: usize) -> (Vec<Arc<dyn Worker>>, Vec<WorkerId>) {
 #[derive(Default)]
 struct Host {
     index: Option<Arc<ChainIndex>>,
-    /// The host hands its index while the index holds no block too, and the
-    /// index says so itself ([`CacheIndex::holds_a_block`]): the first of
-    /// the two ways the trait gives a host.
+    /// The host hands its index while it holds no block too ([`CacheIndex::holds_a_block`]
+    /// says so itself): the first of the two ways the trait gives a host.
     whenever: bool,
     asked: AtomicUsize,
     tree: Option<Arc<TokenTree>>,
     text: Option<Arc<StringTree>>,
-    /// The host's placement map of the prompts it sent, where it keeps one.
     placed: Option<Arc<PlacementMap>>,
     /// The host lends that map at every phase: it asks no phase.
     everywhere: bool,
-    /// How often the host was asked for that map.
     maps: AtomicUsize,
 }
 
@@ -241,10 +235,8 @@ impl CacheIndexes for Host {
     }
 }
 
-/// An engine's affinity over a host that keeps a placement map of the
-/// prompts it sent and lends it, as its policy reads and writes one under a
-/// hash index. With a chain index that holds a block beside it, or with
-/// none. The host too, for how often it was asked.
+/// An affinity over a host that lends a placement map, with a chain index that holds a
+/// block beside it or none; also the host, for its ask counts, and the map.
 fn lending_placed(indexed: bool) -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
     let placed = Arc::new(PlacementMap::default());
     let index = indexed.then(|| {
@@ -262,9 +254,8 @@ fn lending_placed(indexed: bool) -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
     (affinity, host, placed)
 }
 
-/// An engine's affinity over a host that lends its placement map at every
-/// phase, and keeps no index of cache events. The host too, for how often
-/// it was asked, and its map.
+/// An affinity over a host that lends its placement map at every phase and keeps no index;
+/// also the host and the map.
 fn lending_everywhere() -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
     let placed = Arc::new(PlacementMap::default());
     let host = Arc::new(Host {
@@ -319,17 +310,14 @@ fn hosted(indexed: bool) -> (Affinity, Arc<Host>, Option<Arc<ChainIndex>>) {
     (affinity, host, index)
 }
 
-/// An engine's affinity over a host that keeps a token tree of the prompts
-/// it sent, a page a block, and lends it: with a chain index beside it, or
-/// with none. The tree is the host's own, as its policy would read and
-/// write it.
+/// An affinity over a host that lends a token tree (a page a block), with a chain index
+/// beside it or none.
 fn lending(indexed: bool) -> (Affinity, Arc<TokenTree>) {
     lending_by(BLOCK as usize, indexed)
 }
 
-/// [`lending`], the host's tree made with pages of `page` tokens. The
-/// index it hands holds a block, as the trait asks of a host: it hands
-/// none while its index is empty ([`CacheIndexes::index`]).
+/// [`lending`] with pages of `page` tokens. The index it hands holds a block, as the trait
+/// asks: none while it is empty ([`CacheIndexes::index`]).
 fn lending_by(page: usize, indexed: bool) -> (Affinity, Arc<TokenTree>) {
     let tree = Arc::new(TokenTree::with_config(page, Default::default()));
     let index = indexed.then(|| {
@@ -347,9 +335,8 @@ fn lending_by(page: usize, indexed: bool) -> (Affinity, Arc<TokenTree>) {
     (affinity, tree)
 }
 
-/// An engine's affinity over a host that keeps a string tree of the prompts
-/// it sent as text and lends it: with a chain index that holds a block
-/// beside it, or with none. It lends no token tree.
+/// An affinity over a host that lends a string tree, with a chain index that holds a block
+/// beside it or none. It lends no token tree.
 fn lending_text(indexed: bool) -> (Affinity, Arc<StringTree>) {
     let tree = Arc::new(StringTree::new());
     let index = indexed.then(|| {
@@ -367,9 +354,7 @@ fn lending_text(indexed: bool) -> (Affinity, Arc<StringTree>) {
     (affinity, tree)
 }
 
-/// An engine's affinity over a host that lends its token tree and its
-/// string tree and keeps no index: what a host that keeps both trees of a
-/// model lends.
+/// An affinity over a host that lends a token tree and a string tree and keeps no index.
 fn lending_both() -> (Affinity, Arc<TokenTree>, Arc<StringTree>) {
     let tree = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
     let text = Arc::new(StringTree::new());
@@ -414,7 +399,6 @@ fn tokens(first: u32, blocks: u32) -> Vec<u32> {
     (first..first + blocks * BLOCK).collect()
 }
 
-/// What a host hashes of a tokenized prompt.
 fn hashed(tokens: &[u32]) -> PromptHashes {
     let spec = preset("cache_aware");
     PromptHashes::under_document(&spec, Some(BLOCK), Some(tokens), None, HashSeeds::PLAIN)
@@ -428,10 +412,8 @@ fn prompt(first: u32, blocks: u32) -> PromptHashes {
 /// Bytes a window of text: a block's tokens at four bytes a token.
 const WINDOW: usize = 4 * BLOCK as usize;
 
-/// A prompt of text of `windows` whole windows, each a number counted from
-/// `first` and written `char` by `char` behind its digits: a text that
-/// begins with a shorter one of the same `first`. `fill` is one char of
-/// some bytes, and a window is filled to its bytes.
+/// A text of `windows` whole windows, each its number counted from `first` filled with
+/// `fill` to a window's bytes: a text begins with a shorter one of the same `first`.
 fn text_of(first: u32, windows: u32, fill: char) -> String {
     let window = |at: u32| {
         let mut window = (first + at).to_string();
@@ -453,13 +435,11 @@ fn text(first: u32, windows: u32) -> String {
     text_of(first, windows, '.')
 }
 
-/// What a host hashes of a prompt it holds as text.
 fn worded(text: &str) -> PromptHashes {
     let spec = preset("cache_aware");
     PromptHashes::under_document(&spec, Some(BLOCK), None, Some(text), HashSeeds::PLAIN)
 }
 
-/// The hashes of `prompt`'s blocks.
 fn hashes_of(prompt: &PromptHashes) -> Vec<u64> {
     let mut facts = RequestFacts::default();
     prompt.write_to(&mut facts);
@@ -478,7 +458,6 @@ fn request(prompt: &PromptHashes, seed: u64, now: u64) -> RequestFacts<'_> {
     facts
 }
 
-/// What a decision was named.
 #[derive(Debug, Default, PartialEq)]
 struct Named {
     holders: Vec<(u32, u32, u32)>,
@@ -490,7 +469,6 @@ struct Named {
 }
 
 impl Named {
-    /// The rows a decision was handed, kept for a case's reads.
     fn of(rows: AffinityRows<'_>) -> Self {
         let holder =
             |holder: &AffinityHolder| (holder.row, holder.overlap_blocks, holder.predicted_blocks);
@@ -572,9 +550,8 @@ fn ruled_twice(profile: &mut ProfileSpec) {
     );
 }
 
-/// The cache-aware preset with a second warm-up stage that rules by another
-/// window: no one ruling names its warming rows, so the profile is named no
-/// row and its decision is handed the column whole.
+/// The cache-aware preset with a second warm-up stage ruling by another window: no one
+/// ruling names the warming rows, so the decision is handed the column whole.
 fn handed_whole() -> AppliedSpec {
     named_no_row(|document| document)
 }
@@ -692,9 +669,8 @@ impl Bed {
         self.decide_entered(facts, places, (key, None), target)
     }
 
-    /// [`Self::decide_among`] for a request whose host names its entry in
-    /// each tree it lends, where it names one: `key` in the token tree,
-    /// `text` in the string tree.
+    /// [`Self::decide_among`] where the host names its entry in each tree it lends:
+    /// `key` in the token tree, `text` in the string tree.
     fn decide_entered(
         &self,
         facts: &RequestFacts<'_>,
@@ -726,12 +702,11 @@ impl Bed {
         named
     }
 
-    /// What a request is named whose host names `key` as its entry in the
-    /// placement map it lends: the prompt's tokens behind `marker` ids of a
-    /// partition's marker. Decided at `now` on the engine's own road, which
-    /// hands the lookup the decision's instant: by picking the worker at
-    /// `target`, which writes the request for it, or by a shed, which
-    /// writes nothing. The entry is asked for at a page of one token.
+    /// What a request is named whose host names `key` as its entry in the lent placement map:
+    /// the tokens behind `marker` ids of a partition's marker. Decided at `now` on the engine's
+    /// own road, which hands the lookup the decision's instant, by picking the worker at
+    /// `target` (writes the request for it) or by a shed (writes nothing). The entry is asked
+    /// for at a page of one token.
     fn placed_at(&self, key: &[u32], marker: usize, target: Option<u32>, now: Instant) -> Named {
         // No test of a pass's: each head stands as named.
         self.placed_kept(key, marker, target, now, |_| None)
@@ -751,15 +726,13 @@ impl Bed {
         self.placed_decided(MODEL, key, marker, target, now, kept).0
     }
 
-    /// [`Self::placed_at`] for a request that names `model`, under no
-    /// partition.
+    /// [`Self::placed_at`] for a request that names `model`, under no partition.
     fn placed_for(&self, model: &str, key: &[u32], target: Option<u32>, now: Instant) -> Named {
         self.placed_decided(model, key, 0, target, now, |_| None).0
     }
 
-    /// What the pick of the worker at `target` states of that worker, for a
-    /// request decided inside the placement map its host lends
-    /// ([`Self::placed_at`]).
+    /// What the pick of the worker at `target` states of it, in the placement map its host
+    /// lends ([`Self::placed_at`]).
     fn stated_in_map(&self, key: &[u32], target: u32, now: Instant) -> Overlap {
         let (_, decision) = self.placed_decided(MODEL, key, 0, Some(target), now, |_| None);
         decision.pick().expect("a pick").overlap()
@@ -851,9 +824,8 @@ impl Bed {
         self.stated_entered(facts, (key, None), answer)
     }
 
-    /// [`Self::stated`] for a request whose host names its entry in each
-    /// tree it lends, where it names one: `key` in the token tree, `text`
-    /// in the string tree.
+    /// [`Self::stated`] where the host names its entry in each tree it lends:
+    /// `key` in the token tree, `text` in the string tree.
     fn stated_entered(
         &self,
         facts: &RequestFacts<'_>,
@@ -889,10 +861,9 @@ impl Bed {
         named.expect("rows named").holders
     }
 
-    /// The holders a request is named whose host names `key` as its entry
-    /// in the token tree: the prompt's tokens behind `marker` ids of a
-    /// partition's marker. Decided by picking the worker at `target`, which
-    /// writes the request for it, or by a shed, which writes nothing.
+    /// The holders of a request whose host names `key` as its entry in the token tree: the
+    /// tokens behind `marker` ids of a partition's marker. Decided by picking the worker at
+    /// `target` (writes the request for it) or by a shed (writes nothing).
     fn keyed(&self, key: &[u32], marker: usize, target: Option<u32>) -> Vec<(u32, u32, u32)> {
         self.keyed_whole(key, marker, target).holders
     }
@@ -906,10 +877,9 @@ impl Bed {
         named.expect("rows named")
     }
 
-    /// The holders a request of text is named whose host names `key` as its
-    /// entry in the string tree: the prompt's text behind `marker` chars of
-    /// a partition's marker. Decided by picking the worker at `target`,
-    /// which writes the request for it, or by a shed, which writes nothing.
+    /// The holders of a text request whose host names `key` as its entry in the string tree:
+    /// the text behind `marker` chars of a partition's marker. Decided by picking the worker at
+    /// `target` (writes the request for it) or by a shed (writes nothing).
     fn worded(&self, key: &str, marker: usize, target: Option<u32>) -> Vec<(u32, u32, u32)> {
         self.worded_whole(key, marker, target).holders
     }
@@ -1028,11 +998,9 @@ fn held(column: &[AffinityFacts]) -> Vec<(u32, u32)> {
     column.iter().map(held).collect()
 }
 
-/// A request held to places is named its warming rows among the places,
-/// before the sample cuts them. Of twenty warming workers, a request held
-/// to one is named it under every seed. The classic policy takes its
-/// pool's warming workers whole and passes over each that is no candidate
-/// (`warmup_slice`, `model_gateway/src/policies/cache_aware.rs`).
+/// A request held to places is named its warming rows among them, before the sample cuts:
+/// of twenty warming workers, one held to one is named it under every seed. Classic
+/// skips each non-candidate (`warmup_slice`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_its_warming_rows_among_its_places() {
     let (affinity, _, index) = hosted(true);
@@ -1048,7 +1016,6 @@ fn a_held_request_is_named_its_warming_rows_among_its_places() {
         .held_to(&request(&other, 7, NOW), &[9])
         .warming
         .is_empty());
-    // Four workers gain their first blocks, and twenty stay short of them.
     let second = hashes_of(&prompt(2_000, 8));
     for at in 20..24 {
         store(&index, at, &second);
@@ -1063,11 +1030,8 @@ fn a_held_request_is_named_its_warming_rows_among_its_places() {
     }
 }
 
-/// The workers sent a prefix are named among the places too. Twenty
-/// workers were sent the prompt, and a request held to two of them is named
-/// both under every seed, by the blocks they were sent. The classic policy
-/// takes every candidate among its tree's matched workers, with no cut
-/// (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
+/// The workers sent a prefix are named among the places too: twenty were sent the prompt, a request held to two of them is named both under every seed.
+/// Classic takes every candidate among matched workers (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_the_workers_sent_its_prefix_among_its_places() {
     let (affinity, _, _) = hosted(false);
@@ -1080,16 +1044,11 @@ fn a_held_request_is_named_the_workers_sent_its_prefix_among_its_places() {
         let named = bed.held_to(&request(&asked, seed, NOW), &[3, 17]);
         assert_eq!(named.holders, [(3, 0, 4), (17, 0, 4)], "seed {seed}");
     }
-    // Stated to no place, the sample cuts the twenty to sixteen.
     assert_eq!(bed.holders(&asked, NOW).len(), 16);
 }
 
-/// A token tree's workers are named among the places too. A tree hands the
-/// eight workers of its deepest node at most, so the built-in sample of
-/// sixteen never cuts them: under a sample of four, a request held to two of
-/// the eight is named both under every seed. The classic policy takes every
-/// candidate among the workers its tree hands
-/// (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
+/// A token tree's workers are named among the places too: it hands eight at most, so under a sample of four a request held to two of them is named both under every seed.
+/// Classic takes every candidate among them (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_a_trees_workers_among_its_places() {
     let (affinity, _) = lending(false);
@@ -1106,26 +1065,21 @@ fn a_held_request_is_named_a_trees_workers_among_its_places() {
         let named = named.expect("rows named");
         assert_eq!(named.holders, [(2, 0, 4), (5, 0, 4)], "seed {seed}");
     }
-    // Stated to no place, the sample cuts the eight to four.
     assert_eq!(bed.keyed(&asked, 0, None).len(), 4);
 }
 
-/// With no index the record of sent prefixes speaks for every worker: a
-/// pick writes the request's prefix for its worker, a later request that
-/// begins alike names that worker by the blocks it was sent, and a worker
-/// told gone is named no more.
+/// With no index the record speaks for every worker: a pick writes its prefix for the worker,
+/// a later request that begins alike is named it by the blocks sent, a worker told gone no more.
 #[test]
 fn the_record_names_the_worker_a_prefix_was_sent_to() {
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     assert!(bed.holders(&asked, NOW).is_empty());
-    // A shed writes nothing.
     assert!(bed.holders(&asked, NOW).is_empty());
     let named = bed.decide(&request(&asked, 7, NOW), Some(1));
     assert!(named.expect("rows").holders.is_empty());
     assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
-    // A longer prompt that begins with it is named by the four blocks sent.
     let longer = prompt(1_000, 6);
     assert_eq!(bed.holders(&longer, NOW), [(1, 0, 4)]);
     // A second worker sent the longer prompt is the deeper holder of it,
@@ -1160,12 +1114,8 @@ fn an_entrys_debug_form_holds_no_token() {
     assert_eq!(format!("{key:?}"), "TextKey { text: 16, marker: 2 }");
 }
 
-/// A request whose host names its entry is decided inside the host's token
-/// tree. A pick writes the whole prompt for its worker, a later request that
-/// begins alike is named that worker by the blocks the two share, the
-/// deepest holders alone are named, a shed writes nothing and a worker its
-/// host took out of the tree is named no more. The record of hashed
-/// prefixes stays empty.
+/// A request whose host names its entry is decided in the host's token tree: a pick writes the prompt, a later request is named by the shared blocks (deepest holders alone),
+/// a shed writes nothing, a worker the host took out is named no more. The record of hashed prefixes stays empty.
 #[test]
 fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     let (affinity, tree) = lending(false);
@@ -1175,14 +1125,10 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     // The pick's own decision is named what stood before it.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
     assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 4)]);
-    // A longer prompt that begins with it is named by the four blocks sent.
     let longer = tokens(1_000, 6);
     assert_eq!(bed.keyed(&longer, 0, Some(3)), [(1, 0, 4)]);
-    // The worker sent the longer prompt is its one deepest holder, and both
-    // hold the shorter one.
     assert_eq!(bed.keyed(&longer, 0, None), [(3, 0, 6)]);
     assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 4), (3, 0, 4)]);
-    // The tree is the host's to keep: it takes out a worker that left.
     tree.remove_tenant_all(&TenantId::from(address(3)));
     assert_eq!(bed.keyed(&longer, 0, None), [(1, 0, 4)]);
     // A prompt under one block is one no engine's cache serves: the tree
@@ -1195,14 +1141,8 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     assert!(bed.holders(&prompt(1_000, 4), NOW).is_empty());
 }
 
-/// A decision made inside a lent tree's walk is written into the room its
-/// keeper lends, which the lookup is handed beside the pass's test
-/// ([`Lending`]). The room holds the decision that a caller which lends
-/// nothing is answered, stated as that one is, with no lease and no later
-/// decode. Behind the lookup the value it was handed says that the room
-/// was taken ([`Keeps::took`]), and the value answered states no decision.
-/// A request that names no entry is decided in no tree: it is answered as
-/// a value, its room stays empty and nothing is said taken.
+/// A decision made in a lent tree's walk is written into the room its keeper lends ([`Lending`]), stated as for a caller that lends nothing (no lease, no later decode);
+/// the value handed back says the room was taken ([`Keeps::took`]). A request that names no entry is decided in no tree: answered as a value, room empty, nothing taken.
 #[test]
 fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
     /// The lookup's answer for the entry `key` behind the decision
@@ -1246,8 +1186,6 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
     let (valued, took) = through(&bed, &facts, entry(), answer, None);
     assert!(!took, "a caller that lends nothing has no room taken");
     assert_eq!(unstated(valued), answer, "the answer handed");
-    // The tree's match names the worker at 1: sixty-four tokens of
-    // sixty-four.
     let stated = valued.pick().map(Pick::overlap).unwrap_or_default();
     assert_eq!(
         stated,
@@ -1273,15 +1211,8 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
     assert!(!took, "and no walk took it");
 }
 
-/// The tree stores a prompt for the first target of the pick its caller
-/// sends to, asked best first, and for no worker where the caller sends to
-/// none: a worker the caller passed over is named no holder.
-///
-/// The classic policy stores the worker it selected, among the candidates
-/// its router can send to
-/// (`select_worker_with_tokens`,
-/// `model_gateway/src/policies/cache_aware.rs`, behind
-/// `model_gateway/src/routers/common/placement.rs:504-509`, `:536-553`).
+/// The tree stores a prompt for the first target of the pick its caller sends to, asked best first, and for no worker where the caller sends to none.
+/// Classic stores the worker it selected among those its router can send to (`select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`, behind `model_gateway/src/routers/common/placement.rs:504-509`, `:536-553`).
 #[test]
 fn a_tree_stores_a_prompt_for_the_first_target_its_caller_sends_to() {
     let (affinity, tree) = lending(false);
@@ -1342,37 +1273,20 @@ fn a_tree_stores_a_prompt_for_the_first_target_its_caller_sends_to() {
     assert_eq!(held.len(), 2);
 }
 
-/// A request its host holds as text and names an entry for is decided
-/// inside the host's string tree, as a tokenized one is inside its token
-/// tree. A pick writes the whole text for its worker, a later request that
-/// begins alike is named that worker by the windows the two share, the
-/// deepest holders alone are named, a shed writes nothing and a worker its
-/// host took out of the tree is named no more. A text under one window is
-/// named the worker it was sent to as well, with no window held. The
-/// record of hashed windows stays empty.
-///
-/// The classic policy matches and writes its string tree for a request
-/// that holds no token ids (`select_worker_with_text` in
-/// `model_gateway/src/policies/cache_aware.rs`), and makes every tenant of
-/// a match a candidate whatever its blocks (`select_matched_candidate`
-/// there).
+/// A text request with a named entry is decided in the host's string tree as a tokenized one is in its token tree, by windows; a text under one window is named its worker too, with no window held.
+/// Classic: `select_worker_with_text` and `select_matched_candidate` (every tenant of a match is a candidate), `model_gateway/src/policies/cache_aware.rs`.
 #[test]
 fn a_string_tree_names_the_worker_a_text_was_sent_to() {
     let (affinity, tree) = lending_text(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = text(1_000, 4);
     assert!(bed.worded(&asked, 0, None).is_empty());
-    // The pick's own decision is named what stood before it.
     assert!(bed.worded(&asked, 0, Some(1)).is_empty());
     assert_eq!(bed.worded(&asked, 0, None), [(1, 0, 4)]);
-    // A longer text that begins with it is named by the four windows sent.
     let longer = text(1_000, 6);
     assert_eq!(bed.worded(&longer, 0, Some(3)), [(1, 0, 4)]);
-    // The worker sent the longer text is its one deepest holder, and both
-    // hold the shorter one.
     assert_eq!(bed.worded(&longer, 0, None), [(3, 0, 6)]);
     assert_eq!(bed.worded(&asked, 0, None), [(1, 0, 4), (3, 0, 4)]);
-    // The tree is the host's to keep: it takes out a worker that left.
     tree.remove_tenant_all(&TenantId::from(address(3)));
     assert_eq!(bed.worded(&longer, 0, None), [(1, 0, 4)]);
     // A text under one window is named the worker it was sent to, which
@@ -1385,22 +1299,8 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
     assert!(bed.holders(&worded(&asked), NOW).is_empty());
 }
 
-/// A request of text reads no index of cache events: an index speaks of
-/// token blocks. So a host whose index holds a block still lends its string
-/// tree, and a request of text is decided inside it. A tokenized request
-/// under the same host is never asked for a text entry, and neither is a
-/// request of text whose host lends no string tree: that one is named no
-/// holder where its host names it no entry in its token tree either.
-///
-/// A host that keeps no index and lends both trees has each request
-/// decided in the tree of its kind. A request of text is asked for its
-/// token entry first, names none, and is decided in the string tree. A
-/// tokenized one is decided in the token tree, and is never asked for a
-/// text entry.
-///
-/// The classic policy asks its index only where the request holds token
-/// ids, and sends every request of text to its string tree (`select_worker`
-/// in `model_gateway/src/policies/cache_aware.rs`).
+/// A text request reads no index (an index speaks of token blocks): beside an index that holds a block it is still decided in the string tree, and a tokenized one is never asked for a text entry.
+/// With both trees and no index each request is decided in the tree of its kind. Classic asks its index only for token ids (`select_worker`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (affinity, _tree) = lending_text(true);
@@ -1476,7 +1376,6 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     assert_eq!(entries, (1, 1), "a request of text");
     let entries = asks(&request(&tokenized, 7, NOW), Some(&ids), None);
     assert_eq!(entries, (1, 0), "a tokenized request");
-    // Each prompt stands in the tree of its kind, for the worker picked.
     let found = sent_words.match_prefix_with_counts(&words);
     assert_eq!(found.matched_char_count, words.chars().count());
     assert_eq!(found.matched_tenants, [TenantId::from(address(1))]);
@@ -1485,11 +1384,8 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     assert_eq!(sent_ids.total_token_size(), ids.len(), "no text");
 }
 
-/// An engine's affinity over a host that keeps a chain index and a token
-/// tree of the prompts it sent, and lends both: the index whenever it is
-/// asked, while it holds no block too, as a gateway lends its own
-/// (`KvEventMonitor::index`,
-/// `model_gateway/src/policies/kv_index/event_monitor.rs`).
+/// An affinity over a host that lends a chain index and a token tree: the index whenever asked,
+/// even holding no block, as a gateway lends its own (`KvEventMonitor::index`, `model_gateway/src/policies/kv_index/event_monitor.rs`).
 fn lending_whenever() -> (Affinity, Arc<ChainIndex>, Arc<TokenTree>) {
     let index = Arc::new(ChainIndex::new());
     let tree = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
@@ -1518,11 +1414,9 @@ fn records(ids: &[WorkerId]) -> Vec<Candidate> {
     rows.collect()
 }
 
-/// What the lookup states of `answer`'s first target, for a request of
-/// `key`'s tokens whose host names them as its entry in the token tree it
-/// lends: the request is decided inside the tree's match, and its descent
-/// writes the prompt for the worker a pick the profile is told of goes to.
-/// The lookup returns the answer it was handed but for that statement.
+/// What the lookup states of `answer`'s first target for a request whose host names `key` as its
+/// entry in the lent token tree: decided inside the tree's match, whose descent writes the prompt
+/// for the worker a pick the profile is told of goes to. The lookup returns `answer` but for that.
 fn answered_in_tree(bed: &Bed, key: &[u32], answer: Decision) -> Overlap {
     let hashes = hashed(key);
     let entry = TokenKey::of(Cow::Borrowed(key), 0);
@@ -1535,7 +1429,6 @@ fn stated_in_tree(bed: &Bed, key: &[u32], row: u32) -> Overlap {
     answered_in_tree(bed, key, picked(row, bed.ids[row as usize]))
 }
 
-/// A millisecond of the decision clock.
 const MS: u64 = 1_000;
 
 /// The cache-aware preset, under its tree index, with its prefix stage
@@ -1544,7 +1437,6 @@ fn accounted(time: Option<u64>) -> AppliedSpec {
     AppliedSpec::validate(&accounted_document(time)).expect("the document validates")
 }
 
-/// The document of [`accounted`].
 fn accounted_document(time: Option<u64>) -> PolicySpec {
     use crate::document::spec::ScoreSpec;
 
@@ -1572,7 +1464,6 @@ fn accounting_bed(time: Option<u64>) -> Bed {
     Bed::new(affinity, accounted(time), 4)
 }
 
-/// The blocks the model's record of sent prefixes holds.
 fn recorded_blocks(bed: &Bed) -> usize {
     let standing = bed.pool.table.load();
     let table = standing.as_deref().expect("the list's table");
