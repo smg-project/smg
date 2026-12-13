@@ -283,6 +283,11 @@ impl Take {
     }
 }
 
+enum ReleaseUse {
+    Frame,
+    Nomination,
+}
+
 impl LeaseRecord {
     /// The take this record states: its holder and its acquire stamp.
     pub(crate) fn take(&self) -> Take {
@@ -292,13 +297,22 @@ impl LeaseRecord {
         }
     }
 
-    fn releases(&self, take: &Take, term: u64) -> bool {
-        self.term >= term
-            && self.acquired_at_micros == take.stamp
-            && self
-                .released_by
-                .as_ref()
-                .is_some_and(|(holder, under)| *holder == take.holder && *under == term)
+    /// A release can raise the fencing term. A nomination names the exact term.
+    fn allows(&self, purpose: ReleaseUse, take: &Take, term: u64) -> bool {
+        if self.term == 0 {
+            return matches!(purpose, ReleaseUse::Frame) && *self == Self::default();
+        }
+        if self.acquired_at_micros != take.stamp {
+            return false;
+        }
+        let same = self
+            .released_by
+            .as_ref()
+            .is_some_and(|(holder, original)| *holder == take.holder && *original == term);
+        match purpose {
+            ReleaseUse::Frame => self.term >= term && same,
+            ReleaseUse::Nomination => self.term == term && (same || self.released_by.is_none()),
+        }
     }
 }
 
@@ -330,11 +344,12 @@ pub enum ConditionalWriteOutcome {
 ///
 /// Both calls may block the election thread (a file lock held for
 /// microseconds, a round trip to an API server); neither is on a decision
-/// path. A backend stores a record so that `read` returns it equal, field
-/// for field: the elector's renewals and releases are conditional on the
-/// record it wrote last. A backend keeps whatever makes its `write`
-/// conditional (the object's resource version); the elector hands it the
-/// record it last read.
+/// path. Renewals and releases depend on the last write, so `read` must
+/// return the record unchanged. The one exception is a Kubernetes release
+/// wait, rounded up to whole seconds for both writes and comparisons.
+/// The backend keeps what makes its `write` conditional, such as the
+/// object's resource version. The elector supplies the record it last
+/// read or wrote.
 pub trait LeaseBackend: Send {
     /// The record as stored now; `None` when no lease exists yet.
     fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError>;
@@ -533,7 +548,6 @@ const UNSYNCED_WAIT_PERIODS: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Named {
     term: u64,
-    stamp: u64,
     /// Whether the word named this replica: it waits nothing for its sync.
     successor: bool,
     /// Whether a release matched inside the word's lapse: it keeps its waiver.
@@ -622,10 +636,9 @@ pub struct Elector {
     /// (`Elector::names_a_successor`), and none otherwise. Kept to the
     /// run's next take, so a release that failed is written again with it.
     stated: Duration,
-    /// The take whose leader told this run that it left for a named
-    /// successor (`Elector::named_under`): its term and its acquire
-    /// stamp. Inside the word's lapse, or once matched there, this run
-    /// waits out no duration a matching release states.
+    /// A nomination bound to `held_take` under its term (`Elector::named_under`).
+    /// Inside the word's lapse, or once matched there, this run waits
+    /// out no duration a matching release states.
     /// A later word takes its place. The run's next take ends it, and so
     /// does a sight of another take held.
     named: Option<Named>,
@@ -768,7 +781,7 @@ impl Elector {
         self.tell = Some(Box::new(tell));
     }
 
-    /// A lost record has no release to compare. A release can raise the term.
+    /// Only a missing or wholly empty record leaves no evidence of a release.
     fn lease_take(&self, current: Option<&LeaseRecord>) -> Option<(&Take, u64)> {
         let (take, ..) = self.held_take.as_ref()?;
         let (term, _) = self.last_held?;
@@ -776,8 +789,7 @@ impl Elector {
             return None;
         }
         current
-            .filter(|record| record.term != 0)
-            .is_none_or(|record| record.releases(take, term))
+            .is_none_or(|record| record.allows(ReleaseUse::Frame, take, term))
             .then_some((take, term))
     }
 
@@ -872,9 +884,9 @@ impl Elector {
     /// steps the named run at once, and every other run one renew period
     /// later.
     ///
-    /// A release also identifies its holder and original term. An older
-    /// leader omits them, so its nomination still relies on term and stamp
-    /// alone at release. Both can repeat across a lost record.
+    /// Without the release's original holder and term, a nomination matches
+    /// on term and stamp alone. Both can repeat after lease loss. An older
+    /// build can omit the identity on release or when rewriting a file lease.
     ///
     /// And no rule covers a record that a hand puts back. Until the word ends
     /// the bound take's own release put back is taken at once by each run
@@ -892,14 +904,13 @@ impl Elector {
     /// Built with the controller, its one caller.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn named_under(&mut self, term: u64, take: &Take) {
-        let held = self.last_held.is_some_and(|(held, _)| held == term);
-        let take = self
-            .held_take
-            .as_ref()
-            .filter(|&(held_take, alone, _)| held && *alone && take.counts_for(held_take));
-        self.named = take.map(|(take, ..)| Named {
+        let bound = self.last_held.is_some_and(|(held, _)| held == term)
+            && self
+                .held_take
+                .as_ref()
+                .is_some_and(|(held, alone, _)| *alone && take.counts_for(held));
+        self.named = bound.then_some(Named {
             term,
-            stamp: take.stamp,
             successor: false,
             matched: false,
         });
@@ -922,8 +933,7 @@ impl Elector {
         let (Some(named), Some((take, _, held))) = (self.named, &self.held_take) else {
             return false;
         };
-        (named.term, named.stamp) == (record.term, record.acquired_at_micros)
-            && (record.released_by.is_none() || record.releases(take, named.term))
+        record.allows(ReleaseUse::Nomination, take, named.term)
             && (named.matched
                 || seen.saturating_duration_since(*held) <= self.settings.renew_deadline)
     }

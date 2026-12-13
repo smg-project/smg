@@ -22,7 +22,7 @@
 //! round trip blocks that thread on the runtime handle the backend was
 //! given. A shard thread never waits on it.
 
-use std::{collections::BTreeMap, fmt, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
 use k8s_openapi::{
     api::coordination::v1::{Lease, LeaseSpec},
@@ -239,6 +239,12 @@ impl LeaseBackend for KubernetesLease {
                 Some(_) => Ok(ConditionalWriteOutcome::Moved),
             };
         };
+        // A term raise can follow a release before the elector reads its rounded wait.
+        let mut expected = Cow::Borrowed(expected);
+        if expected.is_released() && !expected.duration_ms.is_multiple_of(1_000) {
+            expected.to_mut().duration_ms =
+                release_seconds(expected.duration_ms).saturating_mul(1_000);
+        }
         for _ in 0..MOVES_UNDER_AN_UNCHANGED_RECORD {
             let Some(seen) = self.seen.clone() else {
                 return Ok(ConditionalWriteOutcome::Moved);
@@ -272,14 +278,16 @@ impl LeaseBackend for KubernetesLease {
     }
 }
 
+fn release_seconds(duration_ms: u64) -> u64 {
+    duration_ms.div_ceil(1_000)
+}
+
 /// The spec for `record`, over `base` for the fields the record has no say
 /// in (a preferred holder, a strategy).
 fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectError> {
-    // A holder's duration is a setting, refused with a fraction of a second.
-    // A released record's is a wait handed on: it rounds up to the spec's
-    // whole seconds, the safe side of a wait.
+    // A release rounds up to cover the wait still owed. A holder's duration is a setting.
     let whole = if record.is_released() {
-        record.duration_ms.div_ceil(1_000)
+        release_seconds(record.duration_ms)
     } else if record.duration_ms.is_multiple_of(1_000) {
         record.duration_ms / 1_000
     } else {

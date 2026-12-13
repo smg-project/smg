@@ -357,8 +357,13 @@ fn write(lease: &MemoryLease, holder: &str, term: u64, stamp: u64) {
     backend.write(current.as_ref(), &record).expect("the write");
 }
 
-/// The renew periods b waits after c releases a lease with the same stamp as a's.
-fn takes_after_equal_stamps(sees_c: bool, a_floor: u64, above: Option<u64>) -> (u32, bool) {
+/// The renew periods b waits after a second acquisition with the same stamp as a's.
+fn takes_after_equal_stamps(
+    holder: &str,
+    sees_next: bool,
+    a_floor: u64,
+    above: Option<u64>,
+) -> (u32, bool) {
     let p = Duration::from_secs(1);
     let lease = MemoryLease::new();
     let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
@@ -367,11 +372,12 @@ fn takes_after_equal_stamps(sees_c: bool, a_floor: u64, above: Option<u64>) -> (
     let t0 = lag.origin + Duration::from_secs(3_600);
     let settings = ElectionSettings::default();
     let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
-    let mut c = Elector::new(Box::new(lease.clone()), "c@host:3", settings).expect("valid");
+    let mut next = Elector::new(Box::new(lease.clone()), holder, settings).expect("valid");
     a.step_down(Some(a_floor), t0).expect("a's term floor");
     // Both candidates see the same timestamp ahead of their clocks.
     write(&lease, "", 1, u64::MAX / 2);
-    c.tick_with_readiness(t0, false, |_| true).expect("a look");
+    next.tick_with_readiness(t0, false, |_| true)
+        .expect("a look");
     a.tick(t0).expect("a takes the lease");
     let (term, first) = take_of(&lease);
     assert_eq!(term, a_floor + 1);
@@ -384,13 +390,13 @@ fn takes_after_equal_stamps(sees_c: bool, a_floor: u64, above: Option<u64>) -> (
     assert!(counts(&lag, t0 + p));
     lease.lose();
     let sight = t0 + 3 * p;
-    c.lead_at(sight);
-    assert_eq!(take_of(&lease), (2, take("c@host:3", first.stamp)));
-    if sees_c {
+    next.lead_at(sight);
+    assert_eq!(take_of(&lease), (2, take(holder, first.stamp)));
+    if sees_next {
         let seen = b.tick(sight).expect("a look");
         assert!(matches!(seen, TickOutcome::Following { term: 2, .. }));
     }
-    assert!(c.step_down(above, sight).expect("c releases the lease"));
+    assert!(next.step_down(above, sight).expect("the release"));
     for k in 0..10 {
         if let TickOutcome::Acquired { .. } = b.tick(sight + p * k).expect("a step") {
             return (k, b.took_unsynced());
@@ -399,18 +405,29 @@ fn takes_after_equal_stamps(sees_c: bool, a_floor: u64, above: Option<u64>) -> (
     panic!("no take in ten periods");
 }
 
-/// A take read held between the frame's take and the release ends the
-/// frame's count: c's release of a's stamp counts no frame of a's.
+/// Seeing c hold the lease invalidates a's frame even if both chose the same stamp.
 #[test]
 fn a_take_read_held_since_the_frames_take_ends_its_count_for_a_release() {
-    assert_eq!(takes_after_equal_stamps(true, 1, None), (2, true));
+    assert_eq!(
+        takes_after_equal_stamps("c@host:3", true, 1, None),
+        (2, true)
+    );
 }
 
 #[test]
 fn an_unseen_holders_release_cannot_give_an_old_frame_priority() {
-    assert_eq!(takes_after_equal_stamps(false, 1, None), (2, true));
-    assert_eq!(takes_after_equal_stamps(false, 1, Some(3)), (2, true));
-    assert_eq!(takes_after_equal_stamps(false, 2, None), (5, true));
+    for (holder, floor, above, periods) in [
+        ("c@host:3", 1, None, 2),
+        ("c@host:3", 1, Some(3), 2),
+        ("c@host:3", 2, None, 5),
+        ("a@host:1", 2, Some(3), 2),
+    ] {
+        assert_eq!(
+            takes_after_equal_stamps(holder, false, floor, above),
+            (periods, true),
+            "{holder}, floor {floor}, raised to {above:?}"
+        );
+    }
 }
 
 /// The term of the lease's record now, and the take it names.
