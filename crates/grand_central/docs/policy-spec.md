@@ -461,7 +461,7 @@ Each required pool needs a worker with room under all such limits.
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
-An SMG gateway answers that shed 429 under `policy_rate_limit_exceeded`, with the hint as `Retry-After` unless it is zero.
+The SMG gateway returns `policy_rate_limit_exceeded` with status 429 by default and sends a nonzero hint as `Retry-After`.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 
 The standalone service charges a request at the ask it decides, by the size the ask states.
@@ -551,7 +551,7 @@ Such a request stands on no worker's load from that decision to its send.
 The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a queue is at its own `size` while the scheduler has room.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
-A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
+A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
@@ -665,19 +665,19 @@ refusal:
     x-busy: queue
 ```
 
-The engine hands the block to the request's host beside the refusal, and the host answers by it.
-The host lends each placing call a cell that holds none, `PlaceRequest::refusal_block_kept`, and reads the block with `PlaceRequest::refusal_block`.
-It keeps the cell of the call that held a request, for the wait that runs out.
-A request that is put back reads no block yet: where its second wait runs out, its host answers by the scheduler's own status.
+For a rate limit, the SMG gateway uses the block for the first amount that could not cover the request.
+A full queue uses the scheduler's block.
+The gateway keeps that block with the ticket in case the wait times out.
+A request put back after preemption has no block for its second wait.
 
-A limit's refusal reads the block of the limit whose amount had no room.
-A request that the scheduler holds reads the scheduler's block with its ticket, for the refusal that its wait may end in.
-A place that writes no block hands its own status and no header.
-A request that another place refuses reads none: a host reads the block behind the refusal that it answers.
-A request that a controller refuses reads none either: a controller says no such word, and refuses a spec that writes a block.
+The status defaults to 429 even when the block adds headers.
+The status sets the JSON error type and leaves the code, message and retry hint unchanged.
+On bound admissions the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
+A controller rejects a spec that sets a block on a bound admission.
 
-A host that answers by the block says `answering_refusal_blocks` on its catalog: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog).
-Under any other host the validator refuses a block in an admission that a binding names, at the block's path.
+The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
+It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
+For hosts without this support, the validator rejects the spec at the first block in a bound admission.
 [The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
 A queue states what the scheduler keeps for the priorities it holds:
@@ -727,7 +727,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A request above the highest queue is placed at once, even at a full load limit, and takes no ticket.
   To hold every request, leave `priority` out on the top queue.
-  A rate limit still counts it, and may refuse it with 429.
+  A rate limit still counts it and may refuse it with its own status, 429 by default.
 
 - To hold only the bands under 0, as the old layout did by default, write `priority: -1` on the queue.
   A lone queue with no `priority` holds band 0 and every band above it too; beside `priority: 100` it holds 101 and up.
