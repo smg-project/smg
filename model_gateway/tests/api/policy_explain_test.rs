@@ -871,6 +871,29 @@ fn pairs_by_request() -> PolicySpec {
     serde_json::from_value(spec).expect("a well-formed policy spec")
 }
 
+async fn grpc_pair_app(model: &'static str, spec: PolicySpec, prefills: usize) -> Router {
+    let canned = || {
+        serve_canned_worker(Canned {
+            model,
+            gen_delay: Duration::ZERO,
+            output_tokens: 2,
+        })
+    };
+    let mut ports = Vec::new();
+    for _ in 0..prefills {
+        ports.push((canned().await, WorkerType::Prefill));
+    }
+    ports.push((canned().await, WorkerType::Decode));
+    let mut config = grpc_router_config()
+        .prefill_decode_mode(vec![], vec![])
+        .build_unchecked();
+    sampled_under(&mut config, spec, 1);
+    let context = grpc_test_context(config, model).await;
+    let workers = grpc_workers(&ports, RuntimeType::TokenSpeed, model);
+    let router: Arc<dyn RouterTrait> = Arc::from(grpc_router(&context, workers).await);
+    create_test_app_with_context(router, context)
+}
+
 /// A pair's first decision runs under the binding its request takes, on
 /// both pair routes. The gateway starts under a policy spec whose `pd-pair`
 /// bindings match on a header and on a prompt's size
@@ -905,27 +928,7 @@ async fn a_pairs_decision_is_kept_under_the_binding_its_request_takes() {
     }
     let http = gateway.create_app();
 
-    // The gRPC pair route, over a canned prefill and a canned decode.
-    let canned = || {
-        serve_canned_worker(Canned {
-            model: MODEL,
-            gen_delay: Duration::ZERO,
-            output_tokens: 2,
-        })
-    };
-    let (prefill, decode) = (canned().await, canned().await);
-    let mut config = grpc_router_config()
-        .prefill_decode_mode(vec![], vec![])
-        .build_unchecked();
-    sampled_under(&mut config, pairs_by_request(), 1);
-    let context = grpc_test_context(config, MODEL).await;
-    let workers = grpc_workers(
-        &[(prefill, WorkerType::Prefill), (decode, WorkerType::Decode)],
-        RuntimeType::TokenSpeed,
-        MODEL,
-    );
-    let router: Arc<dyn RouterTrait> = Arc::from(grpc_router(&context, workers).await);
-    let grpc = create_test_app_with_context(router, context);
+    let grpc = grpc_pair_app(MODEL, pairs_by_request(), 1).await;
 
     for (route, app, model) in [("http", &http, RECORDED_MODEL), ("grpc", &grpc, MODEL)] {
         for (id, text, tier, binding, profile) in [
@@ -952,6 +955,66 @@ async fn a_pairs_decision_is_kept_under_the_binding_its_request_takes() {
     }
 
     gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pairs_side_reads_who_holds_a_prompt_beside_a_match_on_the_request() {
+    const MODEL: &str = "explain-pair-side-holders-model";
+    let spec = json!({
+        "apiVersion": "smg.policy/v1",
+        "view": {"headers": ["x-tier"]},
+        "profiles": {
+            "held": {"filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best"},
+            "turns": {"pick": "round-robin"},
+            "decode": {"pick": "round-robin"},
+        },
+        "bindings": [
+            {
+                "match": {"header": {"name": "x-tier", "values": ["gold"]}},
+                "plan": "pd-pair",
+                "profile": {"prefill": "held", "decode": "decode"},
+            },
+            {"plan": "pd-pair", "profile": {"prefill": "turns", "decode": "decode"}},
+        ],
+    });
+    let spec = serde_json::from_value(spec).expect("a pair with two prefill profiles");
+    let app = grpc_pair_app(MODEL, spec, 2).await;
+    let text = ["Hello world test token"; 64].join(" ");
+    let asked = json!({"model": MODEL, "text": text, "stream": false});
+    let mut targets = Vec::new();
+    for (id, binding, profile) in [
+        ("plain", 1, "turns"),
+        ("cold", 0, "held"),
+        ("next", 1, "turns"),
+        ("warm", 0, "held"),
+    ] {
+        let mut request = posted("/generate", &asked);
+        let headers = request.headers_mut();
+        headers.insert("x-request-id", HeaderValue::from_static(id));
+        if binding == 0 {
+            headers.insert("x-tier", HeaderValue::from_static("gold"));
+        }
+        let (status, _, answer) = sent(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {answer}");
+        let (status, _, kept) = sent(&app, explain(id)).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {kept}");
+        assert_eq!(kept["plan_name"], "pd-pair", "{id}: {kept}");
+        assert_eq!(kept["binding"], binding, "{id}: {kept}");
+        assert_eq!(kept["profile_name"], profile, "{id}: {kept}");
+        let decision = &kept["decision"];
+        let url = decision["pick"]["targets"][0]["url"]
+            .as_str()
+            .expect("a prefill");
+        targets.push(url.to_owned());
+        if binding == 0 {
+            let top = &decision["trace"]["top"];
+            let best = top[0]["score"].as_f64().expect("first score");
+            let other = top[1]["score"].as_f64().expect("second score");
+            assert_eq!(best > other, id == "warm", "{id}: {top}");
+        }
+    }
+    assert_ne!(targets[0], targets[2], "the plain requests take turns");
+    assert_eq!(targets[1], targets[3], "gold returns to the holder");
 }
 
 /// A run in a task of its own states the gateway's id too. A Responses
