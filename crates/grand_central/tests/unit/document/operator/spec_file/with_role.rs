@@ -37,10 +37,10 @@ async fn a_replica_that_follows_rests_and_the_same_role_sent_again_wakes_no_look
     run.end().await;
 }
 
-/// A file that changed while the replica followed was only shown to the
-/// door. The replica's take wakes no look while the role channel shows no
-/// term: a take's lead can open later than the take. The term on the
-/// channel wakes the watch: it looks again and the file is applied.
+/// A file that changed while the replica followed was only shown to the door. A
+/// take wakes no look while the role channel shows no term (a take's lead can
+/// open later than the take); the term wakes the watch, and the file is
+/// applied.
 #[tokio::test(start_paused = true)]
 async fn a_take_wakes_no_look_until_the_role_channel_shows_its_term() {
     let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -107,10 +107,10 @@ async fn a_role_that_turns_to_lead_hands_over_the_starts_document_with_no_look()
 }
 
 /// A take is counted a moment behind the stamp of its fence, so the role
-/// channel can name the term, and a look can read the count, before the
-/// take is counted. The count then wakes the look that reads the file as a
-/// start does. The replica followed another document, so its own file's is
-/// the next generation.
+/// channel can name the term, and a look can read the count, before the take is
+/// counted. The count then wakes the look that reads the file as a start does.
+/// The replica followed another document, so its own file's is the next
+/// generation.
 #[tokio::test(start_paused = true)]
 async fn a_take_counted_behind_the_roles_look_wakes_the_look_that_reads_the_file() {
     let mut elector = election();
@@ -138,11 +138,10 @@ async fn a_take_counted_behind_the_roles_look_wakes_the_look_that_reads_the_file
     run.end().await;
 }
 
-/// A lead can close and open again under one term between two looks: a
-/// renewal that came late, then one in time. The controller sends `None`
-/// and then the same term, and the channel keeps only the last of the
-/// two. The term still wakes a look, which reads the file that was only
-/// shown while the fence stood closed.
+/// A lead can close and open again under one term between two looks (a renewal
+/// that came late, then one in time): the controller sends `None` then the same
+/// term, and the channel keeps the last. The term still wakes a look, which
+/// reads the file that was only shown while the fence stood closed.
 #[tokio::test(start_paused = true)]
 async fn a_term_sent_again_behind_a_none_wakes_the_look_that_reads_a_shown_file() {
     let deadline = Duration::from_secs(30);
@@ -216,10 +215,9 @@ async fn a_wake_short_of_a_poll_does_not_keep_the_directorys_watch() {
 }
 
 /// A step that looks hands the start's document over ahead of keeping the
-/// directory's watch, which reads the file system. Here no watch stands,
-/// so the loop does not rest and no word of the role channel wakes it: the
-/// first step behind the take, a poll behind the last look, hands the
-/// document over.
+/// directory's watch, which reads the file system. Here no watch stands, so the
+/// loop does not rest and no word of the role channel wakes it: the first step
+/// behind the take, a poll behind the last look, hands the document over.
 #[tokio::test(start_paused = true)]
 async fn a_step_that_looks_hands_over_the_starts_document_ahead_of_keeping_the_watch() {
     let mut elector = election();
