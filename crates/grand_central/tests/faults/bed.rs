@@ -297,8 +297,7 @@ impl Arrivals {
 pub struct Decisions {
     by_controller: u64,
     alone: u64,
-    busy: u64,
-    no_session: u64,
+    sent_instead_of_retrying: u64,
 }
 
 impl Decisions {
@@ -314,12 +313,15 @@ impl Decisions {
                     }
                 }
                 Some(("smg_policy_placed_without_controller_total", labels)) => {
-                    if labels.contains("reason=\"busy\"") {
-                        &mut decisions.busy
-                    } else if labels.contains("reason=\"no-session\"") {
-                        &mut decisions.no_session
-                    } else {
-                        continue;
+                    let (reason, _) = labels
+                        .split_once("reason=\"")
+                        .and_then(|(_, value)| value.split_once('"'))
+                        .ok_or_else(|| format!("no reason in {line:?}"))?;
+                    match reason {
+                        "busy" | "no-session" | "late" | "no-credit" | "in-flight" => {
+                            &mut decisions.sent_instead_of_retrying
+                        }
+                        _ => continue,
                     }
                 }
                 _ => continue,
@@ -333,14 +335,14 @@ impl Decisions {
     }
 
     /// Without a copied list a pick can name a worker the gateway has yet to see.
-    /// A busy controller or a missing session gives no pick, so the request must wait.
+    /// A retryable failure gives no pick, so the gateway must keep the request queued.
     pub fn held_until(self, promoted: Self, answer: Self, replication: Replication) -> bool {
         let end = if replication == Replication::Copying {
             answer
         } else {
             promoted
         };
-        end.alone == self.alone && answer.busy == self.busy && answer.no_session == self.no_session
+        end.alone == self.alone && answer.sent_instead_of_retrying == self.sent_instead_of_retrying
     }
 
     pub fn by_controller(self) -> u64 {
@@ -356,8 +358,8 @@ impl Decisions {
         Self {
             by_controller: self.by_controller - earlier.by_controller,
             alone: self.alone - earlier.alone,
-            busy: self.busy - earlier.busy,
-            no_session: self.no_session - earlier.no_session,
+            sent_instead_of_retrying: self.sent_instead_of_retrying
+                - earlier.sent_instead_of_retrying,
         }
     }
 }
@@ -786,7 +788,7 @@ fn lease_read(value: u8) -> LeaseRead {
 }
 
 #[test]
-fn a_gateway_holds_through_its_first_controller_placement_unless_it_gave_up_a_pick() {
+fn a_gateway_holds_retryable_requests_through_its_first_controller_placement() {
     let sample = |controller: u64, local: u64, reason: &str, sent: u64| {
         Decisions::from_metrics(&format!(
             r#"smg_worker_selection_total{{policy="controller",model="m"}} {controller}
@@ -796,13 +798,19 @@ smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
         .expect("a metrics page")
     };
     for replication in [Replication::Copying, Replication::Off, Replication::Refused] {
+        let without_copy = replication != Replication::Copying;
         for (reason, at_promotion, at_answer, held) in [
             ("busy", 0, 1, false),
             ("no-session", 0, 1, false),
+            ("late", 0, 1, false),
+            ("no-credit", 0, 1, false),
+            ("in-flight", 0, 1, false),
             ("busy", 1, 1, false),
             ("no-target-held", 1, 1, false),
-            ("no-target-held", 0, 1, replication != Replication::Copying),
-            ("past-deadline", 0, 1, replication != Replication::Copying),
+            ("no-target-held", 0, 1, without_copy),
+            ("past-deadline", 0, 1, without_copy),
+            ("not-asked", 0, 1, without_copy),
+            ("unsent", 0, 1, without_copy),
             ("no-session", 0, 0, true),
         ] {
             let before = sample(10, 5, reason, 2);
