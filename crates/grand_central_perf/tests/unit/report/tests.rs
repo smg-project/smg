@@ -102,12 +102,12 @@ fn a_numbers_table_is_a_metric_with_a_row_a_cell_and_a_column_a_size() {
         "| plain | 3,000.0 -> 2,700.0 (-10.0 %) | 3,010.0 -> 3,010.0 (+0.0 %) | 3,100.0 -> 3,131.0 (+1.0 %) |",
         // A change under the table's decimals prints as none, with no minus sign.
         "| level | 3,000.0 -> 3,000.0 (+0.0 %) | - | - |",
-        "| turn | 0.00 -> 0.00 (+0.00) |",
+        "| turn | 0.000 -> 0.000 (+0.000) |",
         // The base's 3,000 to 3,003 is the widest spread of a side in that table.
         "Largest spread of one side's repeats in this table: 0.10 %.",
         // A count's change is a difference, a cell of the order stands first, a new
         // cell and one that is gone say so.
-        "| plain | 1.00 -> 2.00 (+1.00) |\n| admitted | 4.00 (new) |\n| gone | 3.00 -> - |",
+        "| plain | 1.000 -> 2.000 (+1.000) |\n| admitted | 4.000 (new) |\n| gone | 3.000 -> - |",
         // A word of a cell read by the clock gets a table by its own name.
         "**turned_per_s** (before -> after)",
         "| clock | 82,000.0 (new) |",
@@ -208,7 +208,15 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
         )],
     );
     let turned = ["admitted".to_string()];
-    let pages = pages(&slow, &["admitted"], &turned, None, None).unwrap();
+    let pages = pages(
+        &slow,
+        &["admitted"],
+        &turned,
+        None,
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
     assert_eq!(pages.code, 1);
     assert!(pages.gate.contains("### Benchmark gate: PASS"));
     assert!(pages.bars.contains("### Speed bar: FAIL"));
@@ -223,7 +231,7 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
         &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
         &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
     );
-    let pages = super::pages(&level, &[], &[], None, None).unwrap();
+    let pages = super::pages(&level, &[], &[], None, None, &FailingMetrics::default()).unwrap();
     assert_eq!(pages.code, 0);
     assert!(!pages.numbers.contains("different line"));
 }
@@ -287,9 +295,9 @@ fn the_summary_puts_the_rows_over_a_gate_first_and_folds_the_rest() {
     let head = "| cell | workers | instructions / decision (valgrind), gate 1 % | allocation calls / decision, gate 1 % | anonymous memory, MB, gate 35 % |";
     assert!(page.contains(head), "{page}");
     assert!(!page.contains("perf stat"), "{page}");
-    let over = "| **turn-fifo** | 64 | 9,100.0 -> 9,500.0 (+4.4 %) **over its gate** | 4.00 -> 5.00 (+1.00) **over its gate** | - |";
+    let over = "| **turn-fifo** | 64 | 9,100.0 -> 9,500.0 (+4.4 %) **over its gate** | 4.000 -> 5.000 (+1.000) **over its gate** | - |";
     let better = "| turn-fifo | 8 | 9,000.0 -> 8,000.0 (-11.1 %) (better) | - | - |";
-    let within = "| plain | 8 | 3,000.0 -> 3,001.0 (+0.0 %) | 1.00 -> 1.00 (+0.00) | 5.00 -> 5.10 (+2.0 %) |";
+    let within = "| plain | 8 | 3,000.0 -> 3,001.0 (+0.0 %) | 1.000 -> 1.000 (+0.000) | 5.00 -> 5.10 (+2.0 %) |";
     let at = |line: &str| {
         page.find(line)
             .unwrap_or_else(|| panic!("no {line:?} in:\n{page}"))
@@ -304,7 +312,15 @@ fn a_summary_with_every_row_within_its_gates_has_only_the_folded_table() {
         &[("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0])],
         &[("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0])],
     );
-    let pages = pages(&level, &["plain"], &[], None, None).unwrap();
+    let pages = pages(
+        &level,
+        &["plain"],
+        &[],
+        None,
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
     assert!(pages
         .summary
         .starts_with("### Grand Central perf: 0 of 1 over their gate"));
@@ -340,7 +356,7 @@ fn a_row_over_a_gated_metric_beyond_the_first_columns_stands_over_its_gate() {
     );
     let heading = "| allocation calls a part adds to its control's decision, gate 1 % |";
     assert!(page.contains(heading), "{page}");
-    assert!(page.contains("| **turn** | 8 | 1.00 -> 2.00 (+1.00) **over its gate** |"));
+    assert!(page.contains("| **turn** | 8 | 1.000 -> 2.000 (+1.000) **over its gate** |"));
 }
 
 /// Instructions counted in the first repeat alone: the gate's page says its medians are
@@ -357,7 +373,15 @@ fn the_gate_page_names_the_metrics_of_fewer_runs_than_the_repeats() {
             ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
         ],
     );
-    let pages = pages(&results, &["plain"], &[], None, None).unwrap();
+    let pages = pages(
+        &results,
+        &["plain"],
+        &[],
+        None,
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
     let said = "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision 1.";
     assert!(pages.gate.contains(said), "{}", pages.gate);
 }
@@ -392,4 +416,108 @@ fn a_column_whose_rows_differ_in_threshold_names_each_beside_its_entry() {
         page.contains("| turn | 8 | 100.0 -> 100.0 (+0.0 %), gate 10 % |"),
         "{page}"
     );
+}
+
+/// Calls over their gate fail a run that names them; instructions, memory and time do not.
+#[test]
+fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
+    let base: &[(&str, &[f64])] = &[
+        (
+            "plain/64/allocation_calls_per_decision",
+            &[0.010, 0.010, 0.010],
+        ),
+        ("plain/64/valgrind_instructions_per_decision", &[3000.0]),
+        ("plain/64/rss_anon_peak_mb", &[5.0, 5.0, 5.0]),
+        ("plain/64/ns_per_decision", &[400.0, 410.0, 420.0]),
+    ];
+    // Instructions, memory and time worse on the head beyond any gate; the calls as given.
+    let head = |calls: &'static [f64]| -> [(&'static str, &'static [f64]); 4] {
+        [
+            ("plain/64/allocation_calls_per_decision", calls),
+            ("plain/64/valgrind_instructions_per_decision", &[3300.0]),
+            ("plain/64/rss_anon_peak_mb", &[8.0, 8.0, 8.0]),
+            ("plain/64/ns_per_decision", &[4000.0, 4000.0, 4000.0]),
+        ]
+    };
+    let judged = |calls: &'static [f64], failing: &FailingMetrics| {
+        let results = results(base, &head(calls));
+        pages(&results, &["plain"], &[], None, None, failing).unwrap()
+    };
+    let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+
+    // A thousandth of a call is the figure's step: the page shows it.
+    let more_calls = judged(&[0.011, 0.011, 0.011], &calls);
+    assert_eq!(more_calls.code, 1);
+    let failures = &more_calls.failures;
+    assert!(
+        failures.starts_with("### Grand Central perf: 1 over a gate that fails the run"),
+        "{failures}"
+    );
+    let named = "- `plain/64/allocation_calls_per_decision`: 0.010 -> 0.011 (+0.001), gate 1 % **over its gate**";
+    assert!(failures.contains(named), "{failures}");
+    assert!(
+        !failures.contains("valgrind") && !failures.contains("rss"),
+        "{failures}"
+    );
+
+    let level_calls = judged(&[0.010, 0.010, 0.010], &calls);
+    assert_eq!(level_calls.code, 0);
+    assert!(level_calls
+        .failures
+        .starts_with("### Grand Central perf: 0 over a gate that fails the run"));
+    // The gate's page still reports the other gates' verdicts, and says they fail nothing.
+    let gate = &level_calls.gate;
+    assert!(gate.contains("### Benchmark gate: FAIL"), "{gate}");
+    let said = "Only the gates of allocation_calls_per_decision fail the run; the verdicts of the others are reported.";
+    assert!(gate.contains(said) && level_calls.failures.contains(said));
+
+    // A run that names none fails on every gated metric, and never on a time.
+    let every = judged(&[0.010, 0.010, 0.010], &FailingMetrics::default());
+    assert_eq!(every.code, 1);
+    assert!(every
+        .failures
+        .starts_with("### Grand Central perf: 2 over a gate that fails the run"));
+    assert!(every.failures.contains("`plain/64/rss_anon_peak_mb`"));
+    assert!(!every.failures.contains("`plain/64/ns_per_decision`"));
+}
+
+/// Such a metric could never fail the run, and naming it silences the unnamed gates.
+#[test]
+fn a_run_refuses_to_fail_on_a_metric_no_gate_judges_in_it() {
+    let results = results(
+        &[
+            ("plain/64/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[3000.0]),
+            ("plain/64/ns_per_decision", &[400.0, 410.0, 420.0]),
+        ],
+        &[
+            ("plain/64/allocation_calls_per_decision", &[2.0, 2.0, 2.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[6000.0]),
+            ("plain/64/ns_per_decision", &[800.0, 800.0, 800.0]),
+            ("plain/64/rss_anon_peak_mb", &[9.0, 9.0, 9.0]),
+        ],
+    );
+    // A time has no gate, a run under valgrind has no count of perf stat's, and memory
+    // the base did not read is new: no gate compared it.
+    for metric in [
+        "ns_per_decision",
+        "user_instructions_per_decision",
+        "rss_anon_peak_mb",
+    ] {
+        let named = vec![
+            "allocation_calls_per_decision".to_string(),
+            metric.to_string(),
+        ];
+        let Err(error) = pages(
+            &results,
+            &["plain"],
+            &[],
+            None,
+            None,
+            &FailingMetrics::new(named),
+        ) else {
+            panic!("a run that fails on {metric} gave a verdict");
+        };
+        assert!(format!("{error:#}").contains(metric), "{error:#}");
+    }
 }
