@@ -248,7 +248,11 @@ const LOST_RUN_BYTES: usize = 4;
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
 /// table reaches the last byte token's id wherever the file put it (past a
-/// gap in the ids, or among the added tokens past the model's size).
+/// gap in the ids, or among the added tokens past the model's size). An
+/// added token's entry is then set from its decode spelling, which is what
+/// every decode reads (`simple_id_to_token`: a normalized token's normalized
+/// text): the probe asks by content, and a normalizer can make a byte token
+/// of a text, ordinary text of a byte token, or another byte of one.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
@@ -278,23 +282,38 @@ fn byte_fallback_values<M: Model>(
             values[index] = Some(byte);
         }
     }
+    let added = tokenizer.get_added_vocabulary();
+    for &id in added.get_added_tokens_decoder().keys() {
+        let Ok(index) = usize::try_from(id) else {
+            continue;
+        };
+        let byte = added
+            .simple_id_to_token(id)
+            .and_then(|spelling| byte_token(&spelling));
+        if values.len() <= index {
+            if byte.is_none() {
+                continue;
+            }
+            values.resize(index + 1, None);
+        }
+        values[index] = byte;
+    }
     values
 }
 
 /// Whether the file marks a byte token special: an id of `values` (see
-/// [`byte_fallback_values`]) that the added vocabulary holds as a special
-/// token. Only in such a file can a stream that skips special tokens skip a
+/// [`byte_fallback_values`]) whose decode spelling the added vocabulary
+/// calls special. Only in such a file can a stream that skips special tokens skip a
 /// byte token, so the streaming step asks its skip test of a byte only
 /// there. Read once at load: every byte behind a lost run would pay it.
 fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &[Option<u8>]) -> bool {
-    tokenizer
-        .get_added_vocabulary()
-        .get_added_tokens_decoder()
-        .iter()
-        .any(|(&id, token)| {
-            token.special
-                && usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
-        })
+    let added = tokenizer.get_added_vocabulary();
+    added.get_added_tokens_decoder().keys().any(|&id| {
+        usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
+            && added
+                .simple_id_to_token(id)
+                .is_some_and(|spelling| added.is_special_token(&spelling))
+    })
 }
 
 pub(crate) const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -1722,9 +1741,9 @@ impl HuggingFaceTokenizer {
     }
 
     /// [`Self::skipped_in_window`] of a vocabulary no table reads. One read
-    /// of the added vocabulary answers for an id it holds (skipped where it
-    /// is special and the stream skips special tokens); only an id it does
-    /// not hold asks whether the model has a token for it.
+    /// of the added vocabulary answers for an id it holds (skipped where the
+    /// stream skips special tokens and its decode spelling is special); only
+    /// an id it does not hold asks whether the model has a token for it.
     #[cold]
     #[inline(never)]
     fn skipped_without_table(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
@@ -1733,7 +1752,7 @@ impl HuggingFaceTokenizer {
         }
         let added = self.core.tokenizer.get_added_vocabulary();
         match added.get_added_tokens_decoder().get(&id) {
-            Some(token) => skip_special_tokens && token.special,
+            Some(_) => skip_special_tokens && self.added_spelling_is_special(id),
             None => self.model_has_no_token(id),
         }
     }
@@ -1813,7 +1832,7 @@ impl HuggingFaceTokenizer {
         // by the token's decode spelling: a normalized special `<0xBD>` that
         // decodes as `<0xbd>` is a byte the render reads.
         let byte = |id| {
-            if skip_special_tokens && self.skipped_at_end(id) {
+            if skip_special_tokens && self.spelled_special(id) {
                 None
             } else {
                 self.byte_fallback_value(id)
@@ -1853,37 +1872,39 @@ impl HuggingFaceTokenizer {
     }
 
     /// Whether an id is a byte token (`<0xHH>`, read from the id-indexed
-    /// table) or, when special tokens are skipped, an added token the file
-    /// marks special: the ids a byte run's window holds besides its text.
+    /// table) or, when special tokens are skipped, a special token: the ids a
+    /// byte run's window holds besides its text.
     fn byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.byte_fallback_value(token_id).is_some()
-            || (skip_special_tokens && self.special_added_token(token_id))
+            || (skip_special_tokens && self.spelled_special(token_id))
     }
 
-    /// Whether the render of a window skips `id` under
-    /// `skip_special_tokens`: the piece table's answer where it reads the
-    /// vocabulary, else the `tokenizers` decode's (the special set, asked of
-    /// the token's decode spelling). Asked once a stream, at its end.
-    fn skipped_at_end(&self, id: TokenIdType) -> bool {
+    /// Whether `id` is a special token as every decode calls one, by its
+    /// decode spelling: the piece table's kind where it reads the
+    /// vocabulary, else the added vocabulary's special set asked of the
+    /// spelling. Never the file's raw flag: a normalized special token whose
+    /// normalized spelling is ordinary text, or an ordinary byte token, is
+    /// kept by the decode.
+    fn spelled_special(&self, id: TokenIdType) -> bool {
         if let Some(table) = &self.pieces {
-            return table.skips(id, true);
+            return table.is_special(id);
         }
-        self.core.pipeline().id_to_token(id).is_some_and(|token| {
-            self.core
-                .tokenizer
-                .get_added_vocabulary()
-                .is_special_token(&token)
-        })
-    }
-
-    /// Whether `id` is an added token the file marks special.
-    fn special_added_token(&self, id: TokenIdType) -> bool {
         self.core
             .tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder()
-            .get(&id)
-            .is_some_and(|token| token.special)
+            .contains_key(&id)
+            && self.added_spelling_is_special(id)
+    }
+
+    /// Whether the decode spelling of `id`, an added token, is special.
+    #[cold]
+    #[inline(never)]
+    fn added_spelling_is_special(&self, id: TokenIdType) -> bool {
+        let added = self.core.tokenizer.get_added_vocabulary();
+        added
+            .simple_id_to_token(id)
+            .is_some_and(|spelling| added.is_special_token(&spelling))
     }
 
     /// Whether the model has no token for `id`, an id the added vocabulary

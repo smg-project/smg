@@ -252,6 +252,12 @@ impl PieceTable {
         }
     }
 
+    /// Whether `id` is a special token (its decode spelling is, a special
+    /// byte token too): what the decode drops under `skip_special_tokens`.
+    pub(crate) fn is_special(&self, id: TokenIdType) -> bool {
+        self.piece(id) == Piece::Special
+    }
+
     /// Whether the text [`Self::render`] gives ends in a replacement
     /// character whenever `id` is the last of the ids: a piece of text (or a
     /// kept special token) whose own text ends in one. A byte token answers
