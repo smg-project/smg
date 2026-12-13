@@ -190,12 +190,7 @@ impl RouterConfig {
     pub(crate) fn policy_document_or_unread(
         &self,
     ) -> Result<Result<PolicySpec, RoutingSettingsError>, SchedulerConfigError> {
-        // Strict only under the scheduler, as the start reads them.
-        let settings = if self.priority_scheduler_enabled {
-            settings_from_config(self)?
-        } else {
-            settings_skipping_unreachable_keys(self)?
-        };
+        let settings = settings_from_config(self)?;
         let document = self.routing_settings();
         let document = document.policy_document_in(&self.stage_table(None));
         Ok(document.map(|document| Self::capped_by(document, &settings)))

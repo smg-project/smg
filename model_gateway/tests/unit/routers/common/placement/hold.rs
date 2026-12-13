@@ -757,6 +757,43 @@ async fn the_key_of_every_other_tenant_bounds_a_request_of_no_tenant() {
     assert_eq!(cuts(&policies), 1, "the cut is counted");
 }
 
+/// A reload between a request's read and its admission. The request is
+/// read under a spec that reads no tenant, so it states none. The spec
+/// that admits it caps its tenant and `"*"` at zero: it counts against
+/// `"*"`, never against no cap. Its `interactive` band is cut to zero
+/// behind the worker's one send, and it takes a ticket.
+#[tokio::test(start_paused = true)]
+async fn a_request_read_before_a_reload_counts_against_the_star() {
+    use crate::{
+        routers::common::place_request::Callers,
+        tenant::{RouteRequestMeta, TenantKey},
+    };
+
+    let config = RouterConfig::default();
+    let old = config.hosted_policy(&holding_spec(60_000, false), &config.stage_table(None));
+    let callers = Callers::default();
+    callers.read_spec(&old.expect("the spec before the reload"));
+    let meta = RouteRequestMeta::new(TenantKey::new(BOUND_TENANT));
+    let stated = callers.states(Stated::nothing(), Some(&meta));
+    assert_eq!(stated, Stated::nothing(), "the old spec reads no tenant");
+
+    let (registry, policies) = single_under(&tenant_bound_spec(60_000, BOUND_TENANT, true));
+    let _first = ask(&registry, &policies, None).expect("the load limit has room");
+    let (hold, headers) = (RequestHold::default(), asking("interactive"));
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        hold: Some(&hold),
+        ..PlacementInputs::default()
+    };
+    let placed = select_single(&registry, &policies, MODEL, POOL, None, inputs, || stated);
+    assert!(
+        placed.is_err(),
+        "the cut band is one that the admission holds"
+    );
+    assert!(hold.waits(), "the request takes a ticket");
+    assert_eq!(cuts(&policies), 1, "the cut to the star's cap is counted");
+}
+
 /// [`ask_as`] for a pair over `pairs`.
 fn ask_pair_as(
     registry: &WorkerRegistry,

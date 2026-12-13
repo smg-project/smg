@@ -251,6 +251,8 @@ An edit keeps what the gateway holds of its work:
 - The record of the prompts sent to each worker stays, unless the edit changes how that record is kept.
 - A profile whose name and text the edit leaves alone keeps its state: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules.
 - A request that waits in an admission's queue waits on.
+- An edit applies to requests read after it.
+- A request read just before an edit counts against the `"*"` entry of the new spec where it caps a tenant that the old spec did not read.
 
 An edit empties the kept decisions, as a restart does.
 

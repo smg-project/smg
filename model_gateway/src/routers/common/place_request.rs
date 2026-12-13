@@ -125,6 +125,10 @@ impl Callers {
     /// reads: it would take the cap of `"*"` where its own tenant's is
     /// lower. A request whose facts were built ahead of this call, and
     /// which is decided behind the put, states what the old spec read.
+    /// The rule: a new spec applies to requests built after it. Where the
+    /// new spec caps a tenant the old one did not read, such a request
+    /// states no tenant and counts against the `"*"` entry, never against
+    /// no cap.
     pub(crate) fn read_spec_too(&self, spec: &AppliedSpec) {
         let (word, _) = Self::word_of(spec);
         self.asked.fetch_or(word, Ordering::AcqRel);
@@ -177,7 +181,9 @@ impl Callers {
 
     /// [`Self::states`] for a route that looks its request's meta up:
     /// `caller` is called only under a spec that reads a caller or
-    /// limits tokens, the specs whose word is not zero.
+    /// limits tokens, the specs whose word is not zero. A request that
+    /// skips the read and meets a later spec that caps tenants counts
+    /// against its `"*"` entry ([`Self::read_spec_too`]).
     #[inline]
     pub(crate) fn states_by<'m>(
         &self,
