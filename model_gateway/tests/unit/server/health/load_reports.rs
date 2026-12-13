@@ -591,3 +591,58 @@ async fn the_late_bound_restarts_when_a_batch_hides_a_lost_worker() {
     assert_eq!(state.readiness_response().status(), StatusCode::OK);
     handle.abort();
 }
+
+/// Churn on one worker restarts only that worker's bound: a worker that never
+/// reports is named late 30 s after it turned ready, however often another
+/// worker leaves readiness and comes back.
+#[tokio::test(start_paused = true)]
+async fn churn_on_one_worker_never_delays_naming_another_late() {
+    let mut document = single("enforce");
+    document.view.max_report_age_ms = Some(600_000);
+    let (policies, engine) = engine_under(&document);
+    let state = probe(&policies);
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let (flaps, silent, steady) = (
+        "http://flaps:8080",
+        "http://silent:8080",
+        "http://steady:8080",
+    );
+    let mut flapping = None;
+    for url in [flaps, silent, steady] {
+        let id = registry
+            .register(http_worker(url, WorkerStatus::Ready))
+            .expect("register");
+        if url == flaps {
+            flapping = Some(id);
+        }
+    }
+    let flapping = flapping.expect("the flapping worker");
+    let (_feed, channel) = watch::channel(reports(&registry, &[flaps, steady]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        regular_config(),
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the silent worker's report is awaited"
+    );
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        registry.transition_status(&flapping, WorkerStatus::NotReady);
+        registry.transition_status(&flapping, WorkerStatus::Ready);
+    }
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::OK,
+        "the silent worker is named late 30 s after it turned ready"
+    );
+    handle.abort();
+}

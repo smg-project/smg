@@ -322,10 +322,12 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
-    /// When workers and tokenizers turned ready; cleared when they stop
-    /// being so, or when a worker event leaves readiness
+    /// When each healthy worker, keyed by its address, entered readiness
+    /// while workers and tokenizers were ready: the bound on its first load
+    /// report. All entries go when workers and tokenizers stop being ready,
+    /// a worker's own entry when it leaves readiness
     /// ([`Self::restart_first_report_bound`]).
-    waiting_since: Mutex<Option<Instant>>,
+    waiting_since: Mutex<HashMap<usize, Instant>>,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -368,7 +370,7 @@ impl ProbeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
-            waiting_since: Mutex::new(None),
+            waiting_since: Mutex::new(HashMap::new()),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
@@ -390,7 +392,7 @@ impl ProbeState {
         else {
             return otherwise_ready;
         };
-        let workers = healthy
+        let workers: Vec<_> = healthy
             .iter()
             .copied()
             .filter(|worker| !RoutingPool::External.matches(worker.as_ref()))
@@ -404,16 +406,29 @@ impl ProbeState {
                     .remove(&Arc::as_ptr(worker).addr())
                     .unwrap_or_default();
                 (worker, models)
-            });
-        let late = {
-            let mut since = self.waiting_since.lock();
-            if !otherwise_ready {
-                *since = None;
+            })
+            .collect();
+        // Each worker has its own bound, so churn on one worker never delays
+        // the naming of another as late.
+        let mut since = self.waiting_since.lock();
+        if otherwise_ready {
+            let now = Instant::now();
+            let present: HashSet<usize> = workers
+                .iter()
+                .map(|(worker, _)| Arc::as_ptr(worker).addr())
+                .collect();
+            since.retain(|addr, _| present.contains(addr));
+            for addr in present {
+                since.entry(addr).or_insert(now);
             }
-            otherwise_ready && since.get_or_insert_with(Instant::now).elapsed() >= FIRST_REPORT_WAIT
-        };
+        } else {
+            since.clear();
+        }
         let mut waiting = HashSet::new();
         engine.missing_load_reports(workers, |worker, models| {
+            let late = since
+                .get(&std::ptr::from_ref(worker).addr())
+                .is_some_and(|entered| entered.elapsed() >= FIRST_REPORT_WAIT);
             if late {
                 warn!(worker = %worker.redacted_url(), "first load report is late");
             } else {
@@ -458,15 +473,23 @@ impl ProbeState {
         self.readiness.load_full()
     }
 
-    /// Re-derive the readiness snapshot from live state.
-    /// Restart the bound on the first load reports. The maintainer calls it
-    /// for a worker event that leaves readiness: it folds a batch of events
-    /// into one recompute, which sees only the batch's end, so a worker that
-    /// left readiness and came back within one batch would keep the old start.
-    fn restart_first_report_bound(&self) {
-        *self.waiting_since.lock() = None;
+    /// Restart the bound on the first load report of the workers a batch of
+    /// events took out of readiness, or of every worker when events were
+    /// lost. The maintainer folds a batch into one recompute, which sees only
+    /// the batch's end, so a worker that left readiness and came back within
+    /// one batch would otherwise keep its old start.
+    fn restart_first_report_bound(&self, left: &LeftReadiness) {
+        let mut since = self.waiting_since.lock();
+        if left.all {
+            since.clear();
+        } else {
+            for addr in &left.workers {
+                since.remove(addr);
+            }
+        }
     }
 
+    /// Re-derive the readiness snapshot from live state.
     ///
     /// This is the exact computation the `/readiness` handler used to run
     /// inline per probe (see `server::readiness` before #1694), relocated
@@ -824,14 +847,15 @@ pub fn spawn_readiness_maintainer(
                 event = rx.recv() => {
                     match event {
                         Ok(event) => {
-                            let left = leaves_readiness(&event);
-                            if drain_pending(&mut rx) || left {
-                                probe_state.restart_first_report_bound();
-                            }
+                            let mut left = LeftReadiness::default();
+                            left.note(&event);
+                            drain_pending(&mut rx, &mut left);
+                            probe_state.restart_first_report_bound(&left);
                         }
                         Err(RecvError::Lagged(n)) => {
                             warn!("readiness maintainer lagged by {n} worker events, recomputing");
-                            probe_state.restart_first_report_bound();
+                            let all = LeftReadiness { workers: Vec::new(), all: true };
+                            probe_state.restart_first_report_bound(&all);
                         }
                         Err(RecvError::Closed) => {
                             debug!("worker broadcast closed, readiness maintainer stopping");
@@ -858,38 +882,54 @@ pub fn spawn_readiness_maintainer(
     })
 }
 
+/// The workers, by address, that a batch of events took out of readiness,
+/// or `all` when events were lost to lag.
+#[derive(Debug, Default)]
+struct LeftReadiness {
+    workers: Vec<usize>,
+    all: bool,
+}
+
+impl LeftReadiness {
+    /// Note the worker the event can take out of readiness: a removed one,
+    /// the old one of a replacement (the new one starts its own life), or
+    /// one whose status changed away from `Ready`.
+    fn note(&mut self, event: &WorkerEvent) {
+        let worker = match event {
+            WorkerEvent::Registered { .. } => return,
+            WorkerEvent::Removed { worker, .. } => worker,
+            WorkerEvent::Replaced { old, .. } => old,
+            WorkerEvent::StatusChanged {
+                worker,
+                old_status,
+                new_status,
+                ..
+            } => {
+                if *old_status != WorkerStatus::Ready || *new_status == WorkerStatus::Ready {
+                    return;
+                }
+                worker
+            }
+        };
+        self.workers.push(Arc::as_ptr(worker).addr());
+    }
+}
+
 /// Drain every event already queued behind the one just received so a burst
 /// collapses into a single recompute. The recompute reads live registry
-/// state, which shows only the burst's end, so the drain reports whether a
-/// drained event left readiness (or events were lost to lag): the bound on
-/// the first load reports then restarts.
-fn drain_pending(rx: &mut Receiver<WorkerEvent>) -> bool {
-    let mut left = false;
+/// state, which shows only the burst's end, so the drain notes each worker a
+/// drained event took out of readiness (or that events were lost to lag):
+/// the bound on those workers' first load reports then restarts.
+fn drain_pending(rx: &mut Receiver<WorkerEvent>, left: &mut LeftReadiness) {
     loop {
         match rx.try_recv() {
-            Ok(event) => left |= leaves_readiness(&event),
+            Ok(event) => left.note(&event),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(n)) => {
                 warn!("readiness maintainer lagged by {n} worker events while draining");
-                left = true;
+                left.all = true;
             }
         }
-    }
-    left
-}
-
-/// Whether the event can take a worker out of readiness: a removal, a
-/// replacement (the new worker starts its own life), or a status change
-/// away from `Ready`.
-fn leaves_readiness(event: &WorkerEvent) -> bool {
-    match event {
-        WorkerEvent::Registered { .. } => false,
-        WorkerEvent::Removed { .. } | WorkerEvent::Replaced { .. } => true,
-        WorkerEvent::StatusChanged {
-            old_status,
-            new_status,
-            ..
-        } => *old_status == WorkerStatus::Ready && *new_status != WorkerStatus::Ready,
     }
 }
 
