@@ -130,7 +130,8 @@ fn asked<'h>(
 }
 
 /// One turn of `--put-out 4`. A request of the band under the queue fills
-/// the load limit, placed through the call that takes the wait: it is
+/// the load limit on the one worker that the run left free
+/// (`admitted::stand`), placed through the call that takes the wait: it is
 /// listed. An arrival of the queue's band finds the load limit full: it
 /// puts that request out, and takes a ticket. The host ends the request
 /// put out and lets its wait go, which hands the room to the ticket: its

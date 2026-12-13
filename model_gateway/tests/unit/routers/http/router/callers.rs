@@ -198,8 +198,8 @@ async fn realtime_router() -> (Router, Said) {
 /// A realtime session's set-up states its caller. The selection is handed
 /// the look-up of the caller's meta and makes it where the engine decides:
 /// the tenant's own profile takes its set-ups, the bands' profile another
-/// tenant's in a band over `default`, and a set-up that holds no meta states
-/// none.
+/// tenant's in a band over `default`. The engine reads the priority header
+/// even when the set-up holds no tenant meta.
 #[tokio::test]
 async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
     let (router, said) = realtime_router().await;
@@ -209,6 +209,7 @@ async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
         (Some("auth:other"), None, "rest"),
         (None, None, "rest"),
         (Some("auth:other"), Some(&interactive), "high"),
+        (None, Some(&interactive), "high"),
     ] {
         let meta = tenant.map(caller);
         let handle = router.select_realtime_worker(MODEL, headers, || meta.as_ref());
@@ -326,12 +327,11 @@ mod under_controller {
     use smg_grand_central::document::PolicySpec;
 
     use super::{
-        super::realtime_under_controller::{gateway, gateway_of, tell, under_a_controller, Served},
+        super::realtime_under_controller::{gateway, tell, under_a_controller, Served},
         *,
     };
     use crate::{
         app_context::worker_follower_tests::{link, until, MODEL},
-        config::types::RouterConfig,
         observability::cache_trace,
     };
 
@@ -477,6 +477,7 @@ mod under_controller {
     /// A spec whose one binding takes the chats of a band over `default`:
     /// a chat of any other band is bound to nothing.
     const BANDS: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "tenants":{"*":{"max_priority":200}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[{"match":{"model":"*","priority":{"min":1}},"profile":"p"}]}"#;
 
@@ -495,11 +496,9 @@ mod under_controller {
 
     /// A chat under a controller is taken by the binding its caller's band
     /// names. The controller's spec binds the bands over `default` alone
-    /// ([`BANDS`]), and the gateway takes that spec. Every tenant's highest
-    /// class is `system` at this gateway, so a chat under the priority
-    /// header `interactive` or `system` is in such a band. The route states
-    /// the band with its ask and the controller finds the binding by it:
-    /// the controller's own answer places such a chat.
+    /// ([`BANDS`]) and caps every tenant at 200. The engine reads
+    /// `interactive` or `system` from the chat's priority header and sends
+    /// its band with the ask. The controller's own answer places such a chat.
     ///
     /// A chat under no priority header or under `bulk` is bound to nothing.
     /// The route answers it the 501 of a model with no plan bound, and no
@@ -519,11 +518,7 @@ mod under_controller {
             let chats = ["/v1/chat/completions"];
             let (url, _hits) = fixed_status_upstream(&chats, StatusCode::OK).await;
             tell(&served, &url, false);
-            let config = RouterConfig {
-                priority_scheduler_default_max_class: "system".to_owned(),
-                ..RouterConfig::default()
-            };
-            let (app, router) = Box::pin(gateway_of(config, served.address, 1)).await;
+            let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
             let in_force = || engine.spec().digest() == Some(pushed);
             until("the controller's spec in force", in_force).await;

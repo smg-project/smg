@@ -735,6 +735,7 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         let admits = |worker: &dyn Worker| !prefills.contains(&worker_id(worker));
         let ruled = PlaceRequest {
             admits: Some(&admits),
+            made: Default::default(),
             ..keyed
         };
         let shed = Unplaced::Shed {
@@ -1399,6 +1400,7 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     let nobody = |_: &dyn Worker| false;
     let ruled = PlaceRequest {
         admits: Some(&nobody),
+        made: Default::default(),
         ..keyed
     };
     assert_eq!(placement.decode_again(&ruled), Err(Unplaced::NoWorkers));

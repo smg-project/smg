@@ -1211,7 +1211,7 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         let stated = || {
             let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
             let callers = app.policy_registry.callers();
-            callers.states(Stated::nothing(), None, Some(&meta)).tenant
+            callers.states(Stated::nothing(), Some(&meta)).tenant
         };
         until("the spec that matches by a tenant", || stated() != 0).await;
         assert_eq!(stated(), fingerprint(b"auth:acme"));
@@ -1810,7 +1810,7 @@ async fn placing(app: &AppContext) -> Placing {
 /// [`placing`] for a request that states `stated`: `None` where nobody
 /// places it.
 async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
-    let (placed, by_controller) = placed_stating(app, stated).await?;
+    let (placed, by_controller) = placed_stating(app, stated, None).await?;
     Some(Placing {
         by_controller,
         tells_end: placed.tells_end(),
@@ -1818,11 +1818,20 @@ async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
     })
 }
 
-/// The placement behind [`placing_stating`], kept, and whether the
-/// controller's answer made it. A placement that is kept keeps its lease.
-async fn placed_stating(app: &AppContext, stated: Stated) -> Option<(placement::Placed, bool)> {
+/// The placement behind [`placing_stating`] under the request's headers,
+/// kept, and whether the controller's answer made it. A kept placement
+/// keeps its lease.
+async fn placed_stating(
+    app: &AppContext,
+    stated: Stated,
+    headers: Option<&HeaderMap>,
+) -> Option<(placement::Placed, bool)> {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
-    let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
+    let pool = RoutingPool::HttpRegular;
+    let inputs = PlacementInputs {
+        headers,
+        ..PlacementInputs::default()
+    };
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let placed = match placement::OwnPlacer(policies.engine()).decider(policies) {
         placement::Decider::Here(own) => metrics::with_local_recorder(&recorder, || {
@@ -3032,12 +3041,8 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
 /// the gateway's own engine places it, and the worker answers it.
 #[tokio::test]
 async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "interactive".to_owned(),
-        ..RouterConfig::default()
-    };
     let spec = tenant_bound_spec(300, FLEET_TENANT, false);
-    let app = gateway_no_controller_answers(settings, spec).await;
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
     let router = Router::new(&app).await.expect("the HTTP router");
@@ -3099,9 +3104,9 @@ async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
     apart.stopped().await;
 }
 
-/// Under a controller a request states its band as it asks it, and the
-/// controller cuts it by its own spec. The controller's spec holds every
-/// band up to zero for a second, and holds one tenant to the band zero
+/// The engine reads the priority header for its ask, and the controller
+/// cuts the requested band by its own spec. It holds every band up to
+/// zero for a second, and holds one tenant to the band zero
 /// ([`tenant_bound_spec`]). The gateway takes that spec. A placement ahead
 /// keeps the worker's one send, so that tenant's request of the class
 /// `interactive` is cut to the band zero and takes a ticket: the
@@ -3118,11 +3123,7 @@ async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
     let apart = Apart::serving(written).await;
     let (url, sent) = counting_worker().await;
     tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "interactive".to_owned(),
-        ..RouterConfig::default()
-    };
-    let app = gateway_of(settings, apart.address, &url).await;
+    let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
     let taken = || engine.spec().digest() == Some(pushed);
     until("the controller's spec in force", taken).await;
@@ -3151,11 +3152,11 @@ async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
 /// hold and its placing. A route makes its hold for every request, ahead
 /// of its first ask: here under a spec with no admission. The push that
 /// turns an admission on comes next, and a placement ahead keeps the
-/// worker's one send. That placement states a band above the ones the
-/// admission holds, so the gateway's own engine makes it whatever answer
-/// its controller gives. The request is then placed with the hold made
-/// ahead of the push: the hold keeps the ticket, and the request waits for
-/// its turn. A ticket that met no hold would be given up at once.
+/// worker's one send. Its priority header asks for a band above the ones
+/// the admission holds, so the gateway's own engine places it whatever
+/// answer its controller gives. The hold made ahead of the push keeps
+/// the ticket, and the request waits for its turn. A ticket that met no
+/// hold would be given up at once.
 #[tokio::test]
 async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
     let plain = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -3169,7 +3170,8 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let hold = placement::RequestHold::default();
     put_as_pushed(&app, &settings, holding_spec(60_000, false));
-    let ahead = placed_stating(&app, Stated::nothing().of_caller(0, 1)).await;
+    let headers = headers_of(&[(PRIORITY_HEADER, "interactive")]);
+    let ahead = placed_stating(&app, Stated::nothing(), Some(&headers)).await;
     let (_ahead, by_controller) = ahead.expect("the load limit has room");
     assert!(!by_controller, "nobody answers the ask");
     let placer = placement::OwnPlacer(policies.engine());
@@ -3197,14 +3199,14 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
 /// lease keeps the request's send at the controller. Asked until the
 /// controller's answer places one, as [`the_controller_places`] asks.
 pub(crate) async fn kept_by_the_controller(app: &AppContext) -> placement::Placed {
-    kept_stating(app, Stated::nothing()).await
+    kept_with_headers(app, None).await
 }
 
-/// [`kept_by_the_controller`] for a request that states `stated`.
-async fn kept_stating(app: &AppContext, stated: Stated) -> placement::Placed {
+/// [`kept_by_the_controller`] for a request carrying `headers`.
+async fn kept_with_headers(app: &AppContext, headers: Option<&HeaderMap>) -> placement::Placed {
     let asked = async {
         loop {
-            if let Some((placed, true)) = placed_stating(app, stated).await {
+            if let Some((placed, true)) = placed_stating(app, Stated::nothing(), headers).await {
                 break placed;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3505,7 +3507,8 @@ async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
     let router = Router::new(&app).await.expect("the HTTP router");
     // One placement of the band -100 fills that band's part of the load
     // limit: one send of the two.
-    let ahead = kept_stating(&app, Stated::nothing().of_caller(0, -100)).await;
+    let headers = headers_of(&[(PRIORITY_HEADER, "bulk")]);
+    let ahead = kept_with_headers(&app, Some(&headers)).await;
     let through = || Box::pin(async { generate_asking(&router, "bulk").await.status() });
     let (_, held) = until_one_waits(through).await;
     let reserved = tokio::time::timeout(WITHIN, generate(&router)).await;
@@ -3563,10 +3566,10 @@ async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
 /// A fleet of four gateways under one controller, each bounded at 256
 /// requests in flight. The controller's spec holds the bands up to zero on
 /// a queue of 512 tickets ([`fleet_spec`]): the fleet's cap, which no
-/// gateway's own bound reads. So each gateway takes that spec and states
-/// its requests' bands, and a request of the band 100 is held by nothing:
-/// its worker answers it while a send ahead keeps the admission's load limit
-/// crossed. Each gateway sends eight, since an ask of that band with no
+/// gateway's own bound reads. Each gateway takes that spec, which lets
+/// every tenant ask for `interactive`. Its worker answers such a request
+/// while a send ahead keeps the admission's load limit crossed. Each
+/// gateway sends eight, since an ask of that band with no
 /// answer in time is the gateway's own engine's and says nothing of the
 /// controller's.
 #[tokio::test]
@@ -3607,7 +3610,6 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
             let settings = RouterConfig {
                 port: 0,
                 max_concurrent_requests: 256,
-                priority_scheduler_default_max_class: "interactive".to_owned(),
                 ..RouterConfig::default()
             };
             fleet.push(gateway_of(settings, address, &url).await);
@@ -3914,7 +3916,6 @@ async fn a_held_request_leaves_the_front_door_a_place_for_a_higher_band() {
         tell(&store, &holder, &url, Role::Single, MODEL);
         let settings = RouterConfig {
             max_concurrent_requests: 2,
-            priority_scheduler_default_max_class: "interactive".to_owned(),
             ..RouterConfig::default()
         };
         let size = settings.max_payload_size;
@@ -4085,7 +4086,6 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
     tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
     let settings = RouterConfig {
         max_concurrent_requests: 2,
-        priority_scheduler_default_max_class: "interactive".to_owned(),
         ..RouterConfig::default()
     };
     let size = settings.max_payload_size;
@@ -5332,7 +5332,7 @@ async fn an_asked_request_states_its_caller(answered: bool) {
         let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
         let states = |caller: &RouteRequestMeta| {
             let callers = app.policy_registry.callers();
-            callers.states(Stated::nothing(), None, Some(caller))
+            callers.states(Stated::nothing(), Some(caller))
         };
         until("the spec that binds the tenant", || {
             states(&acme).tenant != 0
@@ -5903,7 +5903,7 @@ async fn generate_read_as(
 /// Asks `/generate` requests of `caller` ([`generate_read_as`]) until the
 /// gateway's controller refuses one, [`WITHIN`] at most. Answers that
 /// refusal with the message it says, and how many requests were answered
-/// ahead of it.
+/// ahead of it and how many were asked ahead of it, refused here or not.
 ///
 /// The gateway's own engine counts what it decides alone, a request whose
 /// answer came behind the wait, against a budget of its own. That is no
@@ -5912,11 +5912,16 @@ async fn generate_read_as(
 /// moment and asks on, since a request that asks nobody never waits. So the
 /// refusal this answers moved no count of the gateway's own engine: it is
 /// the controller's. A wait that runs out says its counts.
+///
+/// The controller counts such a late ask too, and may have passed it while
+/// this engine refused it. So the controller's budget is spent by the asks
+/// ahead of its refusal, answered or passed over, and not by the answered
+/// ones alone.
 async fn generated_until_refused(
     router: &Router,
     app: &AppContext,
     caller: Option<&RouteRequestMeta>,
-) -> ((Refusal, Option<String>), u64) {
+) -> ((Refusal, Option<String>), Asked) {
     let (mut answered, mut passed_over): (u64, u32) = (0, 0);
     let asked = async {
         loop {
@@ -5940,7 +5945,16 @@ async fn generated_until_refused(
              {passed_over} refused here"
         )
     });
-    (refusal, answered)
+    let asked = answered + u64::from(passed_over);
+    (refusal, Asked { answered, asked })
+}
+
+/// The requests ahead of a controller's refusal ([`generated_until_refused`]).
+struct Asked {
+    /// Those answered, by the controller or by the gateway's own engine.
+    answered: u64,
+    /// Every one asked: the answered ones and those this engine refused.
+    asked: u64,
 }
 
 /// The 429 of a limit's refusal, read for its code and its hint: the
@@ -6123,7 +6137,8 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let _recording = metrics::set_default_local_recorder(&recorder);
         let series = recorder.handle();
 
-        let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
+        let ((refusal, _), Asked { answered, .. }) =
+            generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
         // A controller grant can arrive too late to prevent a local refusal.
@@ -6215,12 +6230,13 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         // every ask of that tenant by then: it passed the tenant's budget
         // and no ask more. The worker was sent the requests that were
         // answered and no other.
-        let ((refusal, _), answered) = generated_until_refused(&router, &app, Some(&acme)).await;
+        let ((refusal, _), Asked { answered, asked }) =
+            generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
         let budget = u64::from(BUDGET);
         assert!(
-            answered >= budget,
-            "the controller passed the tenant's budget: {answered}"
+            asked >= budget,
+            "the controller passed the tenant's budget: {asked} asked, {answered} answered"
         );
         assert_eq!(
             limit_counted(admin, "passed").await,

@@ -56,7 +56,7 @@ These rules hold for the whole spec:
 | `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
 | `sessions` | The sticky rules by name. See [Sessions](#sessions). | Empty |
 | `admissions` | The admissions the bindings name, by name. See [Admissions](#admissions). | Empty |
-| `tenants` | Tenant ids and their optional highest priority bands. See [Tenants](#tenants). | Empty |
+| `tenants` | The tenant ids that bindings can name, each with its optional [priority and cap](#tenants). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
 | `bindings` | The bindings, in order. See [Bindings](#bindings). | Empty |
 | `explain.sample` | Each deciding thread keeps every Nth decision it counts, a pick or a refusal (a shed), for explain. The count can start over: see [Explain](metrics.md#explain). N is 0 to 4294967295. | `0`: keeps none |
@@ -138,6 +138,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | Field | What it holds | Limits | Default |
 |---|---|---|---|
 | `headers` | The request headers a stage may read. | Up to 256 unique lowercase names. | Empty |
+| `priority` | The header that states a request's priority, its values and its default. | A header name as for `headers`, with at most 64 values. | See [Tenants](#tenants) |
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
@@ -451,6 +452,12 @@ One that is on, with its scheduler in `count-only`, runs in an SMG gateway, in t
 The engine judges each request of a held band against the load limits and counts it as `passed` or `would-hold`.
 It places the request at once.
 
+A load limit is read on each worker by itself.
+A worker is *overloaded* once its load reaches its ceiling, the `limit` less its headroom, and *has capacity* again once the load falls to the `reopen_at_percent` mark.
+A request of a held band passes while each pool on its road has a worker with capacity.
+An arriving request takes no turn, so requests that arrive together can pick one worker and stand over its ceiling.
+The word is a load limit's here: the filter `not-overloaded` reads a worker's overload verdict, and no load limit.
+
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
@@ -461,22 +468,22 @@ The standalone service charges a request at the ask it decides, by the size the 
 It counts each limit's whole amount, once for every gateway, and reads no `share`.
 A gateway under it still counts what it decides alone, by its `share`.
 
-Under `count-only` at a `share` of 1 a judged request keeps no part of a load limit booked: its part reaches the load limit at its send.
+Under `count-only` at a `share` of 1 a judged request keeps no booking: its part reaches a worker at its send, not at its pick.
 The same holds under `auto` in a host that states no count of hosts.
-So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
+So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its part booked until its send, as under `enforce`.
-Requests that arrive together are then judged with each other's parts.
+At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
-The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
+The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
 
-A gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.
-A gateway keeps its other requests inside that part, and one request more may pass it where the room holds that request.
-So a request that asks more than one gateway's part still gets its turn.
+With `share` under 1 a gateway keeps to its part of each worker.
+A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
+An example: under a share of a quarter, a worker that can hold 12 takes three of the gateway's requests, and no fourth.
+Where the part is no whole number of requests, the request that reaches it still goes: at 2.25, three go.
 
-Gateways whose shares sum to 1 can still exceed the room, by one request each.
-A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
+So gateways whose shares sum to 1 can still take a worker past its ceiling, by the request that reaches each one's part.
 
 `share: auto` gives a host one part of as many as there are hosts that decide alone under the spec.
 It is the default: a `share` left out reads `auto`.
@@ -485,8 +492,11 @@ Each limit's part follows at the engine's next upkeep, and a counter keeps what 
 
 In a host that states its count, the part is nothing until a first count is stated.
 A rate limit then has room for no request: where it refuses one, the retry hint is one second.
-A load limit then has room for one request at a time, where the room holds it.
-A load limit of `load.max_running` whose counted worker states no window bounds nothing then either.
+The host may pass one request across all its auto load limits if the required workers have capacity.
+
+A missing running window leaves that worker unbounded under `load.max_running`.
+The host still waits for the count before passing a second request.
+The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
@@ -496,8 +506,8 @@ The standalone service takes the word and judges at the whole share, as it does 
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 No gateway case proves that path yet: [What works where](what-works-where.md) has the row.
 
-Under `enforce` the engine holds a request of a held band that finds no room.
-A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
+Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
+A pool on its road has none, or a ticket of its model waits ahead.
 The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
 
 A held request waits on a ticket for its queue's `timeout_ms` at most.
@@ -507,16 +517,16 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
 Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of every load limit free of the bands under the queue.
-Such a band is held at its own ceiling, while a request of the queue's bands is still placed.
+A queue's `reserved_share` keeps that share of each worker's ceiling free of the bands under the queue.
+For such a band a worker is overloaded at the band's own mark, while a request of the queue's bands is still placed.
 
-A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
-No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
+A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
+No reserve holds such a ticket back: it is judged by each worker's whole ceiling.
 
 A queue that ages may also state `order`.
-Under `first-fit` the earliest ticket in the queue that fits goes where the queue's first one does not.
-Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the queue.
-Under `smallest-first` the smallest ticket in the queue that fits goes first.
+Under `first-fit` the earliest ticket in the queue that fits one worker's remaining capacity goes where the queue's first one does not.
+Under `best-fit` the ticket that leaves that worker the least remaining capacity goes, at every turn of the queue.
+Under `smallest-first` the smallest ticket in the queue goes first.
 Under `tenant-fair` a queue's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
@@ -528,9 +538,10 @@ It holds a request for a gateway that says it holds requests, and sheds any othe
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
 It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
 
-A request that passes books its part on the load limits until its send is counted.
-A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no load limit from that decision to its send.
+The pick of a request that passes puts its part on the picked worker until its send is counted.
+A waiting request takes a turn first: one goes for each worker with capacity.
+A retry keeps no booking, and neither does a decision that a placing call makes again behind a pick it gave up.
+Such a request stands on no worker's load from that decision to its send.
 The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a queue is at its own `size` while the scheduler has room.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
@@ -550,7 +561,7 @@ A value shown is the default or an example, and an empty value has no default:
 ```text
 admissions:                          # at most 16
   batch:                             # an example name
-    share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
+    share: auto                      # a host's part of each worker's ceiling and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
       - shared: false                # true gives the admission one budget across all tenants
         requests_per_minute:         # unset = no budget
@@ -584,7 +595,7 @@ admissions:                          # at most 16
         - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
+          reserved_share: 0          # the share of each worker's ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
@@ -598,12 +609,12 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | The load limits by role, at most 4 over all roles. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
-| `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
+| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
 `load_limits` is a map from a role to a list of one load limit or more: `single`, `prefill`, `decode` or `encode`.
-A load limit reads one pool as the filter `has-room` reads one worker:
+A load limit reads each worker of one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |
 |---|---|---|
@@ -611,8 +622,8 @@ A load limit reads one pool as the filter `has-room` reads one worker:
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
 | `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
-| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
-| `reopen_at_percent` | The percent of the ceiling at which a crossed load limit clears: a whole number from 1 to 100. | `90` |
+| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. What is left is the worker's ceiling. | `0` |
+| `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
 
 A limit is a budget for a minute:
 
@@ -670,7 +681,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `reserved_share` | The share of each worker's ceiling that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
@@ -729,18 +740,20 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every queue above the band.
-  A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
+- An example of a reserve: a worker's ceiling is 10, and the queue above a band reserves a share of 0.2.
+  For that band the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
 
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every load limit.
-  Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
+- A band's mark on a worker is the worker's ceiling, less the `reserved_share` of every queue above the band.
+  A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
 
-- A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
-  Under `enforce` it waits for a larger pool, its queue's threshold or its ticket's end, and under `count-only` it counts as `would-hold`.
-  So keep each band's ceiling over its largest request.
+- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every worker's ceiling.
+  Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
 
-- Under a controller a band's ceiling is one number for the fleet.
-  With no controller each gateway takes it inside its `share`, but for one request.
+- An idle worker has capacity for every band.
+  A request may pass on arrival even when its size exceeds its band's mark.
+
+- Under a controller a band's mark is one number for the fleet.
+  With no controller each gateway takes it inside its `share`.
 
 - A pushed spec that changes `queues` puts no ticket out, and each ticket keeps the wait it was told.
   The later queues count the tickets that wait, each by its band.
@@ -748,28 +761,35 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Once the first ticket of a queue's bands has waited the queue's `starvation_threshold_ms`, it is starved.
   Only that ticket is asked its age: a ticket behind it in the queue waits.
-  Where room opens, the starved tickets are tried first, the lowest band's before the others.
+  Where a worker has capacity again, the starved tickets are tried first, the lowest band's before the others.
 
-- A starved ticket that fits takes its turn ahead of every higher band, and ahead of a request that arrives.
-  Where none fits, the order goes on without them.
+- A starved ticket that finds a worker with capacity takes its turn ahead of every higher band, and ahead of a request that arrives.
+  Where none does, the order goes on without them.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket is tried against each load limit's whole ceiling: no `reserved_share` holds it back.
-  So a request larger than its band's ceiling gets its turn once it is starved, where the whole ceiling takes it.
+- A starved ticket uses each worker's whole ceiling.
+  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
+
+- A ticket fits where each pool on its road has a worker with capacity for its band.
+  `fifo`, `smallest-first` and `tenant-fair` ask no more of a ticket.
+
+- `order: first-fit` and `order: best-fit` also set the ticket's part against one worker's remaining capacity, in each pool on its road.
+  The same worker must have room under every load limit of its role.
+  The ticket order checks current loads, including picks awaiting dispatch.
 
 - Under `order: first-fit` a queue's turn reads on where its first ticket does not fit.
   It reads the queue's first 32 tickets at the most, and each one that fits takes its turn.
 
 - Under `order: best-fit` every turn of a queue reads its first 32 tickets again.
-  Of those that fit, the one whose part leaves the least room on the tightest load limit goes.
+  Of those that fit, the one leaving the least room under the tightest load limit goes.
   A tie goes to the earliest.
 
-- The tightest load limit is the one whose room is the smallest share of its band's ceiling.
-  Only a load limit that names a `sent.` metric can be it.
-  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
+- For each limit that names a `sent.` metric, take the worker with the most room for the band.
+  The tightest limit leaves the smallest fraction of that worker's mark.
+  Ties follow role order (`single`, `prefill`, `decode`, `encode`), then list order.
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
@@ -907,9 +927,6 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 An admission that is on is refused as not in this build in these cases:
 
-- Under a host that states no priority band, where the admission has a load limit.
-  The example below shows that refusal.
-
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
 - A scheduler's `mode: enforce`, under a host that does not hold requests.
@@ -959,8 +976,8 @@ Here the spec lists one admission, and no binding names it.
 The admission is off, so it changes no decision.
 Its scheduler leaves `mode` out, so once on it would only judge and count: `count-only` is the default.
 
-A binding that names the admission switches it on, and that needs a host that states each request's priority band.
-The stock stage catalog states none, so it says so:
+A binding that names the admission switches it on under every stage catalog.
+Here the scheduler also asks to hold requests, so the stock catalog refuses its `mode`.
 
 <!-- refused -->
 ```yaml
@@ -981,6 +998,7 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
+      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -993,14 +1011,14 @@ bindings:
 ```
 
 ```text
-admissions.batch: an admission that a binding names, under a host that states no priority band is not in this build
+admissions.batch.scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build
 ```
 
-An SMG gateway states each request's band, so it runs such a spec.
-With no `mode` written the scheduler is `count-only` there: it judges and counts each request, and holds none.
+An SMG gateway runs this spec with its priority scheduler off.
+Omit `mode` to run the scheduler in `count-only`, which judges and counts each request without holding it.
 Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
-The standalone service states bands too.
+The standalone service also runs this admission.
 Its engine's load limits read each publication of its own load monitor, and its metrics page shows the same families.
 
 An admission may state limits alone.
@@ -1035,50 +1053,94 @@ A controller's own load limits are the first part of its sixth.
 
 ## Tenants
 
-`tenants` lists tenant ids and may state each tenant's highest priority band.
-The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
-So a binding's `match.priority`, an admission's queues, its counts and a plugin all read the cut band.
+`tenants` lists the tenant ids that bindings and canaries can name, and may state each tenant's own priority and its cap.
+An entry that states neither only lists its tenant.
+
+A request's priority band is a signed 32-bit number.
+The engine keeps a priority table under a spec that states a priority or reads one.
+A spec states one where an entry of `tenants` writes `priority` or `max_priority`, or where `view.priority` differs from its defaults.
+A spec reads one where a binding uses `match.priority` or names an admission that states a load limit.
+Under any other spec a request keeps the number its host states.
+
+With the table, the engine takes the first number stated in this order.
+
+1. Look up the value of the request header named by `view.priority.header` in `view.priority.values`.
+   Trim the value and ignore ASCII case when comparing it.
+   A missing header or a value outside the table states nothing.
+   A value mapped to 0 states 0.
+
+2. Use `PlaceRequest::priority` if the host sets it to a nonzero number.
+   An SMG gateway leaves it at 0 and hands the engine the request's headers.
+
+3. Use `priority` from the request's own entry in `tenants`.
+   If the entry or its `priority` is missing, use the `priority` of the `"*"` entry.
+   A request with no tenant uses that entry too.
+
+4. Use `view.priority.default`.
+
+The engine then cuts that number to the tenant's cap.
+The cap is the first written of the tenant's own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+Listing a tenant without `max_priority` leaves its cap unchanged.
+A request may lower its priority freely and may raise it only as far as its cap.
+A binding's `match.priority`, an admission's queues and counts, a plugin's view and a gateway's own ticket under a controller all use the cut number.
+
+With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
+The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
+With no `max_priority` anywhere, the table's default caps every request, so the header can only lower a request from that default.
+To allow both `interactive` and `system`, write `tenants: { "*": { max_priority: 200 } }` for all tenants, or give named tenants the caps they need.
+
+At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
+No request can claim those numbers.
+
+A spec can name its own header and values, and a tenant can have a priority of its own.
 
 ```text
+view:
+  priority:
+    header: x-urgency
+    values: { rush: 100, batch: -20 }
+    default: 0
 tenants:
   "auth:team-a":
+    priority: -10
     max_priority: 0
   "*":
     max_priority: 100
 ```
 
+The wildcard cap lets `rush` reach 100 for tenants without a cap of their own.
+For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and `batch` keeps -20.
+
 - List every id a binding names in `match.tenant` or `canary.tenants` under its own key.
   It is found as `match.tenant` finds one: by its fingerprint, and byte for byte where the request states its text.
   An empty id is refused.
-  The section lists 1,024 ids at most.
+  Up to 65,536 ids may stand beside `"*"`.
 
-- `max_priority` is a band: a signed 32-bit integer.
-  A request that states a higher band is decided in that band, and one that states a lower band keeps its own.
-  An entry with no `max_priority` bounds nothing.
-
-- The key `"*"` stands beside the ids, for every request that no id names.
-  A request of no tenant is one of them: a caller lifts no bound by leaving its tenant out.
-  With no such key, the section bounds only the tenants it names.
+- A tenant's `priority` and `max_priority` are signed 32-bit integers.
+  The spec refuses a tenant's written `priority` above its cap.
 
 - The section stands with an admission or with none.
-  An entry that sets `max_priority` needs a host that states each request's tenant and its band.
-  Any other host refuses that bound at `tenants`, and so does a build without the `in-process` feature.
+  A `priority` or a `max_priority` under a named id needs a host that states tenants.
+  Under `"*"` it needs no word from the host, and either needs the `in-process` feature.
+  An entry that states neither asks nothing.
 
-- The standalone service cuts the band of each ask by its own spec, with one table for every gateway.
-  A gateway under it sends the band as its request states it.
-  Where that gateway decides a request alone, its own engine cuts the band by the gateway's spec.
+- A host built on the core engine alone, without the `in-process` feature, holds no priority table.
+  It refuses `match.priority` and a written `view.priority` as not in the build.
+
+- A gateway under a controller sends the number its request asks for, before the cut.
+  The controller applies its own cap and counts the cut at the request's first decision.
+  Where the gateway decides alone, it applies its own spec's cap.
 
 - An SMG gateway holds each id to its two rules for a tenant id, as it holds a canary's `tenants`.
   A refusal names the path `tenants`, the id and the reason.
 
-- The gateway's own bound stays.
-  The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
+- The priority header follows the name rules of `view.headers` and can stand outside that list.
+  Its table holds at most 64 values, each nonempty and unique after trimming and ignoring ASCII case.
 
-- This section alone does not require valid [priority settings](#the-tenant-and-the-priority-band) at startup.
-  When the gateway warns about unreachable `tenant_policies` keys, valid caps and the configured default still apply.
-  If the settings fail to load, the gateway warns and states band 0 before applying this section.
+- With `--policy-spec`, the scheduler's flags set no cap on placement.
+  The same rule holds for [edits to the file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) and for specs pushed by a controller.
 
-The engine counts each request whose stated band stood above its tenant's highest.
+The engine counts a request at its first decision if it lowers the requested priority to the tenant's cap.
 [A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
 
 ## Bindings
@@ -1115,7 +1177,7 @@ A binding's `match` has six fields.
 | `match.uncached_tokens` | The request's estimated uncached tokens, from `min` to `max`. Only a host whose engine takes the estimate takes it. | Unset: every request |
 | `match.header` | The `name` of a header in `view.headers`, and the `values` that match. | Unset: every request |
 | `match.tenant` | One id listed in `tenants`. Only a host that states tenants takes it. | Unset: every request |
-| `match.priority` | The priority band, from `min` to `max`. Only a host that states bands takes it. | Unset: every band |
+| `match.priority` | The [cut priority band](#tenants), from `min` to `max`, under every catalog. It needs the `in-process` feature. | Unset: every band |
 
 Every field in a binding's `match` must hold for the request.
 A single request passes over a binding of `pd-pair` or `epd`.
@@ -1320,31 +1382,26 @@ Every other request uses `shared`.
 ### The tenant and the priority band
 
 A binding can take requests by their tenant or by their priority band.
-Both fields need a host that states that fact of each request.
+Only the tenant match needs a host that states the tenant.
 
 - `match.tenant` is one id listed in `tenants`, compared byte for byte.
   A request with no tenant matches no such binding.
 
 - `match.priority` is a range of priority bands.
   Both bounds are inclusive, and a bound left out is open.
-  A request that states no band is in band 0.
-  Under a spec that writes [`tenants`](#tenants), the band is the one the request states, cut to its tenant's highest.
+  The range reads the request's priority after the [tenant's cap](#tenants).
 
-- The standalone service states both facts, as each client's frame gives them.
+- The standalone service reads the tenant and requested priority from each client's frame.
+  It applies its tenant's cap to the number in the frame.
   It checks no caller: a frame's tenant is what its client's own check resolved.
 
-- A client of that service that states no tenant is of no tenant, and one that states no band is in band 0.
-  A band is the number its client states.
-  The contract names four: 200, 100, 0 and -100.
+- The service accepts a spec with a tenant match even when its clients state no tenant.
+  Their requests pass that match and go to the next binding that takes them.
 
-- So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests.
-  Each goes to the next binding that takes it.
+- A host that embeds the engine declares [`stating_tenants`](extending.md#what-a-host-says-on-its-catalog) for tenant matches.
 
-- A host that embeds the engine says what it states on its stage catalog.
-  [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
-
-An SMG gateway states the tenant and the band, with its priority scheduler on or off.
-A pair's request states both as a single request does, on the HTTP pair routes and on the gRPC pair route.
+An SMG gateway states the tenant and passes the request's headers to the engine.
+It does this for single requests and for pairs over HTTP or gRPC.
 A tenant id is the gateway's own key for the caller, in one of four forms.
 
 | Form | The caller |
@@ -1356,60 +1413,52 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
-A priority band is the request's class, by the numbers the plugin contract names.
-The class is the one the `x-smg-priority` header names, held under the tenant's `max_class` in the priority scheduler's settings.
-Both are read with that scheduler off too.
-So `priority: { min: 100 }` takes the interactive and the system class.
+With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests whose cap is at least 100.
+Write `tenants: { "*": { max_priority: 200 } }` to let requests reach both bands.
 
-| Class | Band |
-|---|---|
-| `bulk` | -100 |
-| `default` | 0 |
-| `interactive` | 100 |
-| `system` | 200 |
-
-The gateway refuses three spec values, at its start and in a spec its controller pushes.
+The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.
 
-- A `match.tenant` in none of the four forms.
+- A `match.tenant` outside the four forms.
+  An id or header value must be 1 to 200 bytes with no surrounding whitespace.
+  Header values allow printable ASCII and tabs.
+  An IP address must use its canonical spelling.
 
 - A `header:` key while `tenant_resolution.trust_tenant_header` is off: `--trust-tenant-header` switches it on.
   No request has that form then.
 
-- A `match.priority` range that holds none of the four bands.
-  The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches.
+Each id of a canary's `tenants` is held to both rules, under the path `canary.tenants`.
 
-Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
+A priority range can match any number the spec gives a request after its cap, including numbers outside the four default bands.
+The [gateway guide](run-in-the-gateway.md#what-your-flags-already-mean) describes the caps a gateway writes when it builds the spec from its flags.
 
 The gateway matches `tenant_policies` in the `--priority-scheduler-config` file by exact tenant key and accepts `header:` keys only with `--trust-tenant-header`.
-The key `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
-With `--priority-scheduler-enabled`, the gateway requires valid settings at startup.
+In that file `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
+Startup with `--priority-scheduler-enabled` and the `--print-policy-spec` command both reject invalid settings, including keys no caller can hold.
 
-Startup and [edits to a watched `--policy-spec` file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) require valid settings if a binding uses `match.priority` or names an admission with load limits.
-This includes admissions under `count-only`.
-A refusal names the field, the setting, the file if any and the reason.
-A rejected edit leaves the previous spec in force.
+When building a spec from flags or starting the scheduler after validation, the gateway warns and skips unreachable keys.
+Valid caps and the default still apply.
+A supplied spec needs no scheduler settings for `match.priority` or an admission with load limits.
 
-When building admission and placement, the gateway warns and skips unreachable keys.
-Valid caps and the default still apply, including under later specs pushed by a controller.
-If placement cannot load the settings, the gateway warns that every request stays in band 0 until restart.
+The gateway checks each spec it puts in force against the serving identities then in use.
+It warns if a queue lies above the highest band any new request can reach under the spec's priority table and caps.
 
-Four limits stand.
+The gateway passes these facts to the engine.
 
 - A tenant is compared by a 64-bit fingerprint of its key.
   The gateway hands the engine no text of it, and a plugin sees the fingerprint alone.
   Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
 
-- The gateway reads a caller only where the spec reads it.
-  A plugin sees a tenant's fingerprint under a `match.tenant`, a canary by `tenants` or the section [`tenants`](#tenants).
-  It sees a band under a `match.priority`, an admission that is on or that section.
-  Under any other spec it sees neither.
+- A plugin sees the tenant's fingerprint when a binding or canary matches by tenant, or an active admission counts or orders by tenant.
+  It sees it too when an entry of [`tenants`](#tenants) under a tenant's id writes `priority` or `max_priority`.
+
+- A plugin's priority is the same cut number that a binding or an admission reads.
 
 - A request of a route that resolves no tenant states no caller, as a deep health probe does.
-  It is of no tenant and in band 0.
+  The priority rules for a request with no tenant apply.
 
 - If the scheduler fails to start, the gateway admits by its plain limit.
-  A request's band is still its header's class under its tenant's `max_class`.
+  The policy spec still sets the request's priority.
 
 ### What a match on the request changes
 
@@ -1452,7 +1501,7 @@ In this build a spec that states one of the five is refused where it also holds 
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
 | Two sides of one `pd-pair` or `epd` binding with `consistent-hash` of two rules, in any other host. | `bindings[N].profile.SIDE`, the later side in the order `decode`, `encode`, `prefill`: a pair's `prefill` |
 | A second profile with `consistent-hash` that no binding names, in a spec where no binding says `override: allowed`. | `profiles.NAME`, the later name |
-| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile`, the later binding |
+| Two `single` profiles that read different holder rows for one model, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile`, the later binding |
 
 Two bindings that one model's requests can take can each name a `consistent-hash` profile of its own rule: heads at two `prefix_tokens`, or heads beside the routing key.
 So can a binding's shadow, and a profile a request names where a binding says `override: allowed`.
@@ -1476,10 +1525,9 @@ A pair's side walks the ring from the place its request states, and an encode si
 On a pair's side a ring by the routing key places the key of the request's own binding.
 A request may name a ring profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
 
-Such a spec holds its profiles that read who holds a prompt by model.
-Bindings of models that share no id can each name one.
-Two bindings that one model's requests can take can each name one too, where both read the same rows.
-The model then keeps one record, and a request of either profile reads it and is written to it.
+Profiles with `prefix-affinity` or `warmup-slice` can share one model's holder table if they read the same rows.
+Profiles that read sent prefixes share the model's record.
+Different models can use different rows.
 
 Two such profiles read the same rows where these match:
 
@@ -1501,12 +1549,12 @@ The rest can differ.
 Every `weight` can, and so can the `threshold` and `spill` of `prefix-affinity` and the `share`, `divert_every` and `miss_share` of `warmup-slice`.
 A `temperature`, a `decay` and the other scorers can differ where both profiles are still named the same rows.
 
-Where the two read rows of their own, a host that asks by the placing calls takes both, and an SMG gateway is one.
-It names each request its holders by the profile that decides it: by that profile's filters, sample, source and warm-up rule.
-Any other host refuses the later binding.
+For `single` bindings, a host that asks by the placing calls, including an SMG gateway, can keep separate tables.
+The deciding profile's filters, sample, source and warm-up rule select the rows.
+Other hosts refuse the later binding if the profiles need different rows.
 A profile that no binding names counts for no model.
 
-Three limits stand for two profiles that read rows of their own:
+Separate tables have three limits.
 
 - What the engine keeps of sent prompts is the model's: one record, and one tree or map its host lends.
   A profile with `source: merged` or `source: predictor` writes its sends there and reads the other's.
@@ -1517,9 +1565,8 @@ Three limits stand for two profiles that read rows of their own:
 
 - The host reads one more table of the model's workers for each such profile, once a second while that profile's requests come.
 
-The engine names a request its holders where a profile that reads them decides it.
-A request that a profile reading none decides is not recorded.
-A profile that reads holders learns of such a prompt from the workers' cache events alone.
+A `single` or prefill profile that reads no holders records no send.
+Other profiles can learn of that prompt from workers' cache events.
 
 A binding of such a spec can name a `canary`.
 [A canary profile](#a-canary-profile) says how its requests are drawn there.
@@ -1545,7 +1592,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
-`match.tenant` and `match.priority` need a host that states the fact, as under `single`.
+As under `single`, a tenant match needs a host that states tenants, and a priority match works under every catalog.
 `match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
@@ -1553,7 +1600,7 @@ apiVersion: smg.policy/v1
 profiles:
   long:
     filter: [healthy, not-overloaded, not-tried]
-    score: [least-load]
+    score: [prefix-affinity]
     pick: best
   short:
     filter: [healthy, not-tried]
@@ -1571,20 +1618,21 @@ bindings:
     profile: { prefill: short, decode: decode }
 ```
 
-Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`.
-Every other `chat-` pair picks its prefill by `short`.
-Both pick their decode by `decode`.
+For `chat-` models, `long` prefers a prefill worker that holds the prompt's prefix when the prompt has at least 4096 tokens.
+For shorter prompts, `short` takes turns among prefill workers without looking up holders or recording a prefill send.
+Both bindings use `decode`, which picks the least loaded worker.
+
+Each `pd-pair` side can use `prefix-affinity` or `warmup-slice`.
+For each model, all profiles that read holders on the same side must read the same rows, even in an SMG gateway.
+Decode profiles that read holders share their table, including when the host asks for another decode after prefill.
 
 - Each of a pair's decisions is made under the first binding that takes its request: the first one, and a decode picked after its prefill.
 
 - So is the decision of a request with encode items under `epd`.
   That binding's `profile.encode` places each item, and its pair is picked under it.
 
-- The bindings that can take one model's requests state the same plan.
-  Under `pd-pair` and `epd` they also state the same `overload` block.
-
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in their canaries.
-  No fact of a request chooses an `overload` block yet.
+- Bindings that can take the same requests must agree on the plan and, for `pd-pair` and `epd`, on `overload`.
+  They can differ in `match`, labels, profiles, `sessions` and canaries.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
   The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
@@ -1626,13 +1674,14 @@ In this build such a spec is refused where it holds one of these:
 
 | What the spec holds | The refusal names |
 |---|---|
-| A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode` |
+| Two profiles that read different holder rows for the same model on the same `pd-pair` side. | The later binding's `bindings[N].profile.prefill` or `bindings[N].profile.decode` |
+| An `epd` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode`, or the same side under `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
-Each refusal of two bindings also names the earlier binding, the one the field differs from.
+A refusal for `plan` or `overload` also names the earlier binding.
 A `pd-pair` or an `epd` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels
@@ -2827,11 +2876,12 @@ It decides over what the binding's own profile is handed, with two exceptions on
 - A canary profile with a plugin stage and no stage that reads cached blocks is taken there.
   It decides without the rows named for the binding's profile.
 
-- The column's count of sent prefixes is filled by the binding's profile's `source`.
-  So a canary profile that reads sent prefixes there is refused unless both profiles read them by one `source`.
+- When both profiles read sent prefixes, they must use the same `source`.
+  On a pair side, both profiles must also use the same `accounting_ttl_ms` under `source: merged`.
 
-- In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a request is named its holders by its binding's own profile.
-  So a canary profile that reads who holds a prompt is refused there behind a profile that reads none.
+- In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a canary may read holders only if the binding's own profile does.
+  This applies to each side, even with `source: index`.
+  A prefill canary that reads no holders skips the lookup and records no prefill send.
 
 **Through the stock controller.**
 The standalone service decides a canary as a host's own process does:
@@ -2955,7 +3005,7 @@ The validator refuses each of these by its own path:
 | `canary.profile.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile` | A profile that reads cached-block rows another way than the binding's profile, as "What a canary profile reads" tells above. |
-| `canary.profile.<side>` | A profile with cached-block rows of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile.<side>` | A `pd-pair` or `epd` canary that needs its own holder column or a different accounting time. |
 | `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profile.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
@@ -3073,9 +3123,9 @@ The binding that takes the request says whether its name counts.
   Where it says `locked`, the name is ignored.
   A name it cannot take declines the request.
 
-- A name can give one model's requests a second profile with `prefix-affinity` or `warmup-slice` that reads rows of its own.
-  A host that asks by the placing calls takes that name.
-  In any other host the binding cannot take it.
+- On a `single` binding, a named profile can read its own holder rows if the host uses the placing calls.
+  Other hosts decline a name that needs different rows.
+  On `pd-pair`, every host declines a name that would give either side a second set of rows.
 
 - Several bindings can take one model's requests there.
   Where one of them says the word, the engine tells its host every profile's needs for that model.
@@ -3117,7 +3167,7 @@ The binding that takes the request says whether its name counts.
 - An SMG gateway answers a declined name with a 400 under the code `unknown_policy_profile`, and sends no `Retry-After`: the same name is declined again.
   It writes no refusal line for it.
 
-- A controller declines one name that a gateway's own engine takes: a name under which one model's requests would read who holds a prompt by rows of two kinds.
+- A controller declines a name that would give two `single` profiles different holder rows for the same model.
   Taking it needs the sum of the placing calls (`asking_by_placing_calls`), which a controller's catalog does not say.
 
 **Who can name a profile today.**
@@ -3140,19 +3190,17 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | An id listed in `tenants`. |
-| `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
-| `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
-| `tenants` | An entry with `max_priority`, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
+| `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

@@ -675,7 +675,7 @@ fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stat
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
     });
-    let bed = pair_bed(granting(kept_policy(1), load_limits, true));
+    let bed = one_each_bed(granting(kept_policy(1), load_limits, true));
     let (store, objects) = (&bed.0, &bed.1);
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);

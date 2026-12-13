@@ -1456,6 +1456,36 @@ fn classic_single(
 /// asks again ([`turn`]).
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
 
+/// The wait of a route's ask: [`CONTROLLER_WAIT`].
+#[cfg(not(test))]
+#[inline]
+const fn controller_wait() -> Duration {
+    CONTROLLER_WAIT
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The wait a case holds its routes' asks to ([`controller_answers_within`]).
+    static CASE_WAIT: Duration;
+}
+
+/// The wait of a route's ask: [`CONTROLLER_WAIT`], or the wait the case
+/// that runs the route holds it to ([`controller_answers_within`]).
+#[cfg(test)]
+fn controller_wait() -> Duration {
+    CASE_WAIT.try_with(|wait| *wait).unwrap_or(CONTROLLER_WAIT)
+}
+
+/// Runs `case` with each ask its own task makes waiting `wait` for the
+/// controller's answer, in place of [`CONTROLLER_WAIT`]. A case that reads
+/// what its controller decides runs under a wait a loaded machine meets:
+/// the controller's round trip, in process, can outlast five milliseconds
+/// there, and the gateway's own engine would decide the request.
+#[cfg(test)]
+pub(crate) async fn controller_answers_within<F: Future>(wait: Duration, case: F) -> F::Output {
+    CASE_WAIT.scope(wait, case).await
+}
+
 /// Who decides a request a route is about to place, a single request or a
 /// pair ([`OwnPlacer::decider`]).
 pub(crate) enum Decider {
@@ -1650,7 +1680,8 @@ fn single_ask<'k, const REALTIME: bool>(
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let asks = |request: &mut PlaceRequest<'_>| {
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
+        let wait = controller_wait();
+        engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
     };
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
@@ -3309,7 +3340,7 @@ impl Asking {
                     objects,
                     request,
                     profile,
-                    CONTROLLER_WAIT,
+                    controller_wait(),
                     Some((since, |start| {
                         Metrics::record_controller_ask("pair", false, start.elapsed());
                     })),
@@ -4565,7 +4596,7 @@ impl Asking {
                 side.decode_asked_with_cancel(
                     &under.objects,
                     request,
-                    CONTROLLER_WAIT,
+                    controller_wait(),
                     Some((since, |start| {
                         Metrics::record_controller_ask("decode", false, start.elapsed());
                     })),

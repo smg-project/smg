@@ -135,6 +135,10 @@ fn told_status(status: i32) -> Option<WorkerStatus> {
     })
 }
 
+fn overloaded(health: u32) -> bool {
+    health & proto::HealthFlag::Overloaded as u32 != 0
+}
+
 /// The store's row of the wire's, the standby's half of `row`: every fact
 /// the wire's row tells, as told, the admission instant `now` less the age
 /// the row crossed with. Of a pairing descriptor the wire's row tells the
@@ -279,6 +283,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         id: WorkerId(told.id),
         facts,
         status,
+        overloaded: overloaded(told.health),
         revision: told.revision,
         admitted_at: now.checked_sub(age).unwrap_or(now),
         maker,
@@ -354,7 +359,16 @@ pub(crate) fn told_change(
             let id = WorkerId(status.worker_id);
             let from = told_status(status.old).ok_or_else(|| unknown("membership.status.old"))?;
             let to = told_status(status.new).ok_or_else(|| unknown("membership.status.new"))?;
-            (MembershipChange::StatusChanged { id, from, to }, None)
+            let overloaded = overloaded(status.health);
+            (
+                MembershipChange::StatusChanged {
+                    id,
+                    from,
+                    to,
+                    overloaded,
+                },
+                None,
+            )
         }
         // The answer of a registration that states several ranks: no watch
         // tells it, and a reader lets the stream go by its name.

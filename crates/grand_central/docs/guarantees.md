@@ -571,7 +571,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
 
-- At that word the controller first drops each ticket that it holds of that gateway, so the room that a release frees goes to a request that waits.
+- At that word the controller first drops each ticket that it holds of that gateway, so the capacity that a release frees goes to a request that waits.
 
 - A session that a newer one replaced drops no ticket and releases nothing more by the word.
   It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.
@@ -902,7 +902,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 
-- The two specs state every other block alike: `view`, `index`, `signals`, `sessions`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
+- The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
 - A binding takes a shadow where its audited profile states something else than its standing one.

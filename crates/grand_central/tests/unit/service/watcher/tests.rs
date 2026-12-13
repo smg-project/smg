@@ -89,9 +89,12 @@ impl Told {
                 worker_wire::replaced(before.expect("the old row"), &self.row(new), false)
             }
             MembershipChange::Removed { .. } => worker_wire::removed(before.expect("the last row")),
-            MembershipChange::StatusChanged { id, from, to } => {
-                worker_wire::status_changed(id, from, to)
-            }
+            MembershipChange::StatusChanged {
+                id,
+                from,
+                to,
+                overloaded,
+            } => worker_wire::status_changed(id, from, to, overloaded),
         };
         worker_wire::event(event, self.seq, MemoryStore::epoch(&self.store), TERM)
     }
@@ -1139,4 +1142,22 @@ async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves
     let keys = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(key);
     assert_eq!(stated(&[first, second]), keys);
     assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watched_overload_veto_reaches_the_table_and_not_the_object() {
+    let (_, mut watcher, _, [id, _]) = lifting(false).await;
+    let ready = proto::WorkerStatus::Ready as i32;
+    let status = Event::Status(proto::StatusChanged {
+        worker_id: id.0,
+        old: ready,
+        new: ready,
+        health: proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32,
+    });
+    let seq = watcher.at().expect("a snapshot").seq + 1;
+    let event = worker_wire::event(status, seq, watcher.store().epoch() + 1, TERM);
+    assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
+    let told = watcher.store().told().health(id);
+    assert_eq!(told, Some((WorkerStatus::Ready, true)));
+    assert!(!object_of(&watcher, id).is_overloaded());
 }
