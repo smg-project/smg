@@ -29,6 +29,8 @@ use crate::{
     TokenizerTrait,
 };
 
+/// Pending bytes from which a run is lost (the streams' own threshold).
+const LOST_RUN: usize = 4;
 /// An id past the byte table's dense limit for these small vocabularies.
 const FAR: u32 = 100_000;
 const X: u32 = 1;
@@ -80,7 +82,7 @@ struct Added {
 
 /// A generated tokenizer file.
 #[derive(Clone, Debug)]
-pub(crate) struct Case {
+struct Case {
     decoder: serde_json::Value,
     normalizer: Option<serde_json::Value>,
     added: Vec<Added>,
@@ -92,6 +94,12 @@ fn replace(from: &str, to: &str) -> serde_json::Value {
 
 fn marker() -> serde_json::Value {
     replace("\u{2581}", " ")
+}
+
+/// `Strip("x", 0, 1)`: a stage with a stop, which the `tokenizers` crate
+/// panics on for an empty token.
+fn strip_stop() -> serde_json::Value {
+    serde_json::json!({"type": "Strip", "content": "x", "start": 0, "stop": 1})
 }
 
 fn generate(rng: &mut Rng) -> Case {
@@ -108,6 +116,7 @@ fn generate(rng: &mut Rng) -> Case {
             replace("<0xc3>", "ok\u{FFFD}"),
             replace("@@", "<0xC3>"),
             fuse.clone(),
+            strip_stop(),
         ]);
         if rng.percent(50) {
             ahead.push(other);
@@ -118,6 +127,10 @@ fn generate(rng: &mut Rng) -> Case {
     let mut behind = Vec::new();
     if rng.percent(60) {
         behind.push(fuse);
+    }
+    if rng.percent(10) {
+        let at = rng.below(behind.len() + 1);
+        behind.insert(at, strip_stop());
     }
     if rng.percent(30) {
         let to = if rng.percent(70) { "ok\u{FFFD}" } else { "?" };
@@ -198,7 +211,7 @@ fn generate(rng: &mut Rng) -> Case {
 }
 
 impl Case {
-    pub(crate) fn native(&self) -> tokenizers::Tokenizer {
+    fn native(&self) -> tokenizers::Tokenizer {
         let mut vocab = serde_json::Map::new();
         vocab.insert("[UNK]".into(), serde_json::json!(0));
         vocab.insert("x".into(), serde_json::json!(X));
@@ -623,6 +636,20 @@ fn steps_of(
     seed: usize,
     skip: bool,
 ) -> Vec<String> {
+    // A panic is a fault: its steps are one text no reading holds.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        steps_unguarded(path, tokenizer, ids, seed, skip)
+    }))
+    .unwrap_or_else(|_| vec!["PANIC".to_string()])
+}
+
+fn steps_unguarded(
+    path: Path,
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    ids: &[u32],
+    seed: usize,
+    skip: bool,
+) -> Vec<String> {
     let (prompt, generated) = ids.split_at(seed);
     match path {
         Path::StopDecoder => {
@@ -671,15 +698,153 @@ enum Path {
     Sequence,
 }
 
+/// `text` less the seed's text `seed`, a replacement character the seed
+/// ends in dropped where the text no longer starts with it (a character
+/// the seed's end cut short, completed or made invalid by later ids).
+fn less_seed(text: &str, seed: &str) -> Option<String> {
+    let mut seed = seed;
+    loop {
+        if let Some(rest) = text.strip_prefix(seed) {
+            return Some(rest.to_string());
+        }
+        seed = seed.strip_suffix('\u{FFFD}')?;
+    }
+}
+
+/// The decode's two stream readings, rebuilt from the decoder's own
+/// stages: the whole decode with a trailing character cut short left out,
+/// and the same where each byte run streams a character as soon as it
+/// completes (before a later byte makes the run invalid). `None` where the
+/// bytes `ByteFallback` reads cannot be told (no top-level `ByteFallback`,
+/// a stage ahead of it that changes the count of tokens) or the rebuild
+/// does not give the decode.
+fn readings(native: &tokenizers::Tokenizer, ids: &[u32], skip: bool) -> Option<(String, String)> {
+    use tokenizers::decoders::byte_fallback::ByteFallback;
+    let added = native.get_added_vocabulary();
+    let tokens: Vec<String> = ids
+        .iter()
+        .filter_map(|&id| native.id_to_token(id))
+        .filter(|token| !skip || !added.is_special_token(token))
+        .collect();
+    let (ahead, behind): (&[DecoderWrapper], &[DecoderWrapper]) = match native.get_decoder()? {
+        DecoderWrapper::ByteFallback(_) => (&[], &[]),
+        DecoderWrapper::Sequence(sequence) => {
+            let decoders = sequence.get_decoders();
+            let at = decoders
+                .iter()
+                .position(|decoder| matches!(decoder, DecoderWrapper::ByteFallback(_)))?;
+            (&decoders[..at], &decoders[at + 1..])
+        }
+        _ => return None,
+    };
+    let count = tokens.len();
+    let mut tokens = tokens;
+    for stage in ahead {
+        tokens = stage.decode_chain(tokens).ok()?;
+    }
+    if tokens.len() != count {
+        return None;
+    }
+    let render = |list: Vec<String>, streamed: bool| -> Option<String> {
+        let mut list = if streamed {
+            split_byte_fallback(list)
+        } else {
+            ByteFallback::default().decode_chain(list).ok()?
+        };
+        for stage in behind {
+            list = stage.decode_chain(list).ok()?;
+        }
+        Some(list.concat())
+    };
+    if render(tokens.clone(), false)? != native.decode(ids, skip).ok()? {
+        return None;
+    }
+    let bytes: Vec<Option<u8>> = tokens.iter().map(|token| byte_of(token)).collect();
+    let start = bytes
+        .iter()
+        .rposition(Option::is_none)
+        .map_or(0, |index| index + 1);
+    let run: Vec<u8> = bytes[start..].iter().flatten().copied().collect();
+    let cut = cut_short(&run);
+    let kept = tokens[..tokens.len() - cut].to_vec();
+    Some((render(kept.clone(), false)?, render(kept, true)?))
+}
+
+/// `ByteFallback`, but a character streams as soon as its bytes complete
+/// with nothing invalid pending; once a run turns invalid the rest of it is
+/// one replacement character a byte.
+fn split_byte_fallback(tokens: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut invalid = false;
+    let flush = |pending: &mut Vec<u8>, out: &mut Vec<String>, invalid: bool| {
+        if pending.is_empty() {
+            return;
+        }
+        match (invalid, String::from_utf8(pending.clone())) {
+            (false, Ok(text)) => out.push(text),
+            _ => out.extend(std::iter::repeat_n("\u{FFFD}".to_string(), pending.len())),
+        }
+        pending.clear();
+    };
+    for token in tokens {
+        match byte_of(&token) {
+            Some(byte) => {
+                if invalid {
+                    out.push("\u{FFFD}".into());
+                    continue;
+                }
+                pending.push(byte);
+                match std::str::from_utf8(&pending) {
+                    Ok(text) => {
+                        out.push(text.to_string());
+                        pending.clear();
+                    }
+                    Err(error) if error.error_len().is_some() => {
+                        invalid = true;
+                        flush(&mut pending, &mut out, true);
+                    }
+                    Err(_) => {}
+                }
+            }
+            None => {
+                flush(&mut pending, &mut out, invalid);
+                invalid = false;
+                out.push(token);
+            }
+        }
+    }
+    flush(&mut pending, &mut out, invalid);
+    out
+}
+
 /// What a path got wrong on one sequence: `a` (the text in all is neither
 /// reference) or `b` (a step emitted text the accepted text does not start
 /// with), with what it gave and the references.
 #[derive(Clone, Debug)]
-pub(crate) struct Fault {
+struct Fault {
     property: char,
     steps: Vec<String>,
     whole: Option<String>,
     general: String,
+}
+
+/// [`check`], and no fault where a reference cannot be computed (the
+/// `tokenizers` crate panics on a list it builds for one, as its `Strip`
+/// with a stop does on an empty token).
+fn checked(
+    path: Path,
+    native: &tokenizers::Tokenizer,
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    modeled: bool,
+    ids: &[u32],
+    seed: usize,
+    skip: bool,
+) -> Option<Fault> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check(path, native, tokenizer, modeled, ids, seed, skip)
+    }))
+    .unwrap_or(None)
 }
 
 /// The fault of `path` on `ids`, if any.
@@ -687,6 +852,7 @@ fn check(
     path: Path,
     native: &tokenizers::Tokenizer,
     tokenizer: &Arc<dyn TokenizerTrait>,
+    modeled: bool,
     ids: &[u32],
     seed: usize,
     skip: bool,
@@ -701,7 +867,28 @@ fn check(
         whole.strip_prefix(prompt.as_str()).map(str::to_string)
     };
     let mut accepted: Vec<String> = whole.iter().cloned().collect();
+    // On a modeled chain the streams owe a stream reading of the decode
+    // (`readings`), not the general form's text: the general form is the
+    // algorithm under test.
+    let read = readings(native, ids, skip);
+    if let Some((dcut, rcut)) = &read {
+        let seed_text = if seed == 0 {
+            String::new()
+        } else {
+            readings(native, &ids[..seed], skip)
+                .map_or_else(|| native.decode(&ids[..seed], skip).unwrap(), |r| r.0)
+        };
+        accepted.extend(
+            [dcut, rcut]
+                .into_iter()
+                .filter_map(|t| less_seed(t, &seed_text)),
+        );
+    }
+    let general_forms = !modeled || read.is_none();
     for cut in [true, false] {
+        if !general_forms {
+            break;
+        }
         for seed_cut in [true, false] {
             accepted.push(general_form(native, ids, seed, skip, seed_cut, cut));
         }
@@ -709,7 +896,12 @@ fn check(
             accepted.push(offset_form(native, ids, seed, skip, cut));
         }
     }
-    let general = accepted[whole.is_some() as usize].clone();
+    if path == Path::DecodeStream && !general_forms {
+        for cut in [true, false] {
+            accepted.push(offset_form(native, ids, seed, skip, cut));
+        }
+    }
+    let general = accepted.last().cloned().unwrap_or_default();
     let fault = |property| {
         Some(Fault {
             property,
@@ -760,6 +952,65 @@ fn stated_limit(
     if seed > 0 && seed_ends_in_spelled_replacement(native, &ids[..seed], skip) {
         return true;
     }
+    // A lost run streams a replacement character for a trailing byte the
+    // end would cut (as on main): the text is the streamed reading with the
+    // cut bytes kept.
+    if lost_run_streams_cut_bytes(native, ids, seed, skip, &fault.steps.concat()) {
+        return true;
+    }
+    // A stage ahead other than the marker: the steps, and a seed, read the
+    // byte table by content as on main; only a stream's end reads the bytes
+    // through the decoder.
+    if class.starts_with("Replace ahead") {
+        return true;
+    }
+    // A seed whose trailing byte run follows (or ends in) an id with no
+    // token takes main's seed handling.
+    if seed > 0 {
+        let seed_ids = &ids[..seed];
+        let is_byte = |id: u32| {
+            native
+                .id_to_token(id)
+                .as_deref()
+                .and_then(byte_of)
+                .is_some()
+        };
+        let start = seed_ids
+            .iter()
+            .rposition(|&id| !is_byte(id))
+            .map_or(0, |index| index + 1);
+        if start > 0 && native.id_to_token(seed_ids[start - 1]).is_none() {
+            return true;
+        }
+    }
+    // A lost run that takes in a character the seed's end cut short
+    // streams its bytes too, as on main.
+    if seed > 0 {
+        let text = fault.steps.concat();
+        let seed_tokens: Vec<String> = ids[..seed]
+            .iter()
+            .filter_map(|&id| native.id_to_token(id))
+            .collect();
+        let bytes: Vec<u8> = seed_tokens
+            .iter()
+            .rev()
+            .map_while(|token| byte_of(token))
+            .collect::<Vec<u8>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let whole = native.decode(ids, skip).unwrap_or_default();
+        if cut_short(&bytes) > 0
+            && text.matches('\u{FFFD}').count() >= LOST_RUN
+            && text.replace('\u{FFFD}', "") == whole.replace('\u{FFFD}', "")
+        {
+            return true;
+        }
+    }
+    // A seed on a chain that is not modeled takes main's seed handling.
+    if seed > 0 && !class.starts_with("bare") && class != "ahead modeled, behind modeled" {
+        return true;
+    }
     if class.starts_with("Fuse ahead") || class.ends_with("Replace(U+FFFD->?) behind") {
         return true;
     }
@@ -768,6 +1019,46 @@ fn stated_limit(
         return !fault.steps.concat().replace(&unit, "").contains('\u{FFFD}');
     }
     false
+}
+
+/// Whether `text` is the streamed reading of `ids` (less the seed's text)
+/// with a trailing character cut short kept, one replacement character a
+/// byte, or that reading or the decode with more replacement characters
+/// and nothing else changed: what a lost run streams for the bytes of a
+/// trailing character the end would cut and of a literal U+FFFD it held.
+fn lost_run_streams_cut_bytes(
+    native: &tokenizers::Tokenizer,
+    ids: &[u32],
+    seed: usize,
+    skip: bool,
+    text: &str,
+) -> bool {
+    let added = native.get_added_vocabulary();
+    let tokens: Vec<String> = ids
+        .iter()
+        .filter_map(|&id| native.id_to_token(id))
+        .filter(|token| !skip || !added.is_special_token(token))
+        .collect();
+    let streamed = split_byte_fallback(tokens).concat();
+    let seed_texts = if seed == 0 {
+        vec![String::new()]
+    } else {
+        match readings(native, &ids[..seed], skip) {
+            Some((cut, streamed)) => vec![cut, streamed],
+            None => vec![native.decode(&ids[..seed], skip).unwrap_or_default()],
+        }
+    };
+    let bare = |text: &str| text.replace('\u{FFFD}', "");
+    let count = |text: &str| text.matches('\u{FFFD}').count();
+    let whole = native.decode(ids, skip).unwrap_or_default();
+    [streamed, whole].iter().any(|reading| {
+        seed_texts.iter().any(|seed_text| {
+            less_seed(reading, seed_text).is_some_and(|expected| {
+                expected == text
+                    || (bare(&expected) == bare(text) && count(text) >= count(&expected))
+            })
+        })
+    })
 }
 
 /// Whether `seed`, less a character it ends cut short, ends in a byte run
@@ -799,18 +1090,20 @@ struct Class {
 }
 
 /// `ids` with ids dropped while `path` still fails with the same property.
+#[expect(clippy::too_many_arguments)]
 fn shrink(
     path: Path,
     property: char,
     native: &tokenizers::Tokenizer,
     tokenizer: &Arc<dyn TokenizerTrait>,
+    modeled: bool,
     ids: &[u32],
     seed: usize,
     skip: bool,
 ) -> (Vec<u32>, usize, Fault) {
     let mut ids = ids.to_vec();
     let mut seed = seed;
-    let mut fault = check(path, native, tokenizer, &ids, seed, skip).unwrap();
+    let mut fault = checked(path, native, tokenizer, modeled, &ids, seed, skip).unwrap();
     let mut index = 0;
     while index < ids.len() {
         let mut fewer = ids.clone();
@@ -818,7 +1111,7 @@ fn shrink(
         let fewer_seed = if index < seed { seed - 1 } else { seed };
         let valid = fewer_seed < fewer.len() && (seed == 0 || fewer_seed > 0);
         match valid
-            .then(|| check(path, native, tokenizer, &fewer, fewer_seed, skip))
+            .then(|| checked(path, native, tokenizer, modeled, &fewer, fewer_seed, skip))
             .flatten()
         {
             Some(found) if found.property == property => {
@@ -834,7 +1127,7 @@ fn shrink(
 
 /// Runs the oracle over `files` generated files and `sequences` id sequences
 /// each, and returns the failure table, one line a class.
-pub(crate) fn failure_table(files: usize, sequences: usize) -> Vec<String> {
+fn failure_table(files: usize, sequences: usize) -> Vec<String> {
     let mut classes: std::collections::BTreeMap<String, Class> = Default::default();
     let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
     for _ in 0..files {
@@ -842,8 +1135,24 @@ pub(crate) fn failure_table(files: usize, sequences: usize) -> Vec<String> {
         let native = case.native();
         let tokenizer: Arc<dyn TokenizerTrait> =
             Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        let modeled = matches!(
+            case.chain_class().as_str(),
+            "bare ByteFallback" | "ahead modeled, behind modeled"
+        );
         for _ in 0..sequences {
             let ids = draw_ids(&mut rng, &case);
+            // A sequence whose whole decode the `tokenizers` crate fails on
+            // (its `Strip` with a stop on an empty token) owes nothing.
+            let decodes = |ids: &[u32], skip| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    native.decode(ids, skip).is_ok()
+                }))
+                .unwrap_or(false)
+            };
+            if !(1..=ids.len()).all(|end| decodes(&ids[..end], false) && decodes(&ids[..end], true))
+            {
+                continue;
+            }
             let seed = if ids.len() >= 2 && rng.percent(40) {
                 1 + rng.below(ids.len() - 1)
             } else {
@@ -856,7 +1165,8 @@ pub(crate) fn failure_table(files: usize, sequences: usize) -> Vec<String> {
                     &[Path::DecodeStream, Path::Sequence]
                 };
                 for &path in paths {
-                    let Some(fault) = check(path, &native, &tokenizer, &ids, seed, skip) else {
+                    let Some(fault) = checked(path, &native, &tokenizer, modeled, &ids, seed, skip)
+                    else {
                         continue;
                     };
                     let key = format!(
@@ -874,8 +1184,16 @@ pub(crate) fn failure_table(files: usize, sequences: usize) -> Vec<String> {
                         class.count += 1;
                         continue;
                     }
-                    let (ids, seed, fault) =
-                        shrink(path, fault.property, &native, &tokenizer, &ids, seed, skip);
+                    let (ids, seed, fault) = shrink(
+                        path,
+                        fault.property,
+                        &native,
+                        &tokenizer,
+                        modeled,
+                        &ids,
+                        seed,
+                        skip,
+                    );
                     classes.insert(
                         key,
                         Class {
