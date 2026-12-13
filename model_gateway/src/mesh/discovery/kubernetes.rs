@@ -216,10 +216,10 @@ impl RouterPods {
             }
             return;
         }
+        // A terminating pod under a new UID is tracked in place of the old
+        // one, so its first sight voids the old pod's probes and its removal
+        // is still seen.
         if pod.metadata.deletion_timestamp.is_some() {
-            if replaced {
-                return;
-            }
             let ending = self
                 .by_name
                 .entry(name.to_owned())
@@ -228,6 +228,10 @@ impl RouterPods {
                     listed: true,
                     terminating: false,
                 });
+            if replaced {
+                ending.uid.clone_from(uid);
+                ending.terminating = false;
+            }
             ending.listed = true;
             if !std::mem::replace(&mut ending.terminating, true) {
                 log_pod_change(name, members.pod_deleted(name));

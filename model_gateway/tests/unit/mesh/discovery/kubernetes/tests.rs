@@ -762,3 +762,57 @@ fn a_terminating_pod_seen_again_keeps_the_peer_probe_report() {
     routers.apply_router_event(&Event::Delete(ending), &config, &table, 7000);
     assert_ne!(report(), terminating, "the removal voids probes again");
 }
+
+/// A relist that finds the pod replaced by a new pod already terminating
+/// voids the old pod's probes at once, and keeps the new pod until its
+/// removal is seen.
+#[test]
+fn a_terminating_replacement_in_a_relist_voids_the_old_pods_probes() {
+    let (config, pod) = router_config_and_pod();
+    let state = ClusterState::default();
+    let own = NodeState {
+        name: "this-gateway".into(),
+        address: "10.0.0.1:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::from([(
+            "probe-peer:r1".to_owned(),
+            [[0].as_slice(), &[0; 16], b"10.1.0.9:7100"].concat(),
+        )]),
+    };
+    state.write().insert(own.name.clone(), own);
+    let report = || state.read()["this-gateway"].metadata["probe-peer:r1"].clone();
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    let mut ending = pod.clone();
+    ending.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+    let mut replacement = ending.clone();
+    replacement.metadata.uid = Some("uid-of-the-replacement".into());
+    assert_ne!(replacement.metadata.uid, pod.metadata.uid);
+
+    routers.apply_router_event(&Event::Apply(pod), &config, &table, 7000);
+    routers.apply_router_event(&Event::Apply(ending), &config, &table, 7000);
+    let old_pod_ending = report();
+    routers.apply_router_event(&Event::Init, &config, &table, 7000);
+    routers.apply_router_event(
+        &Event::InitApply(replacement.clone()),
+        &config,
+        &table,
+        7000,
+    );
+    let replaced = report();
+    assert_ne!(
+        replaced, old_pod_ending,
+        "the replacement voids the old pod's probes"
+    );
+    routers.apply_router_event(&Event::Apply(replacement), &config, &table, 7000);
+    routers.apply_router_event(&Event::InitDone, &config, &table, 7000);
+    assert_eq!(report(), replaced, "a repeated sight voids nothing");
+    routers.apply_router_event(&Event::Init, &config, &table, 7000);
+    routers.apply_router_event(&Event::InitDone, &config, &table, 7000);
+    assert_ne!(
+        report(),
+        replaced,
+        "a list without the replacement confirms it gone"
+    );
+}
