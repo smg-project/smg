@@ -11,6 +11,9 @@ autoexamples = false
 
 # Mirrors the `smg` features the integration tests gate on.
 [features]
+# `smg/default` (and `smg/providers` below) add no code beyond the features
+# beside them: they keep those feature names on `smg` so the rlib built by
+# `gateway-integration` matches `cargo test -p smg --doc --features smg/test-util`.
 default = ["smg/default", "grpc-client", "jemalloc-stats", "providers"]
 gateway-api = ["smg/gateway-api"]
 tokenizers-v1 = ["smg/tokenizers-v1"]
