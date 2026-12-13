@@ -486,7 +486,7 @@ async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequ
     };
     let sent = Sent::Chat(&router, chat);
     let round = second_of_a_round(&sent, &deciders, limiting.control);
-    controller_answers_within(WITHIN, round).await
+    controller_answers_within(WITHIN, Box::pin(round)).await
 }
 
 /// The second answer of a round of `generation`s ([`second_of_a_round`])
@@ -572,7 +572,7 @@ async fn generations_at(
             }
         }
     };
-    controller_answers_within(WITHIN, asked).await
+    controller_answers_within(WITHIN, Box::pin(asked)).await
 }
 
 /// The second request of a round was answered: its controller gave back
