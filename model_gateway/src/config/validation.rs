@@ -2157,6 +2157,13 @@ impl ConfigValidator {
     /// start a controller, which builds only on Linux and macOS. The root file supplied with
     /// `--grand-central-ca-cert-path` verifies the controller's certificate and needs an address.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
+            return Err(ConfigError::invalid_value(
+                "grand_central_answer_wait_ms",
+                config.grand_central_answer_wait_ms,
+                bounds::ANSWER_WAIT_REQUIREMENT,
+            ));
+        }
         let Some(address) = &config.grand_central_address else {
             return match &config.grand_central_ca_cert_path {
                 Some(path) => Err(ConfigError::invalid_value(
@@ -2216,26 +2223,11 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The warning for the settings stated beside a controller's address
-    /// (`--grand-central-address`) that reach no followed worker, each by
-    /// its name in the configuration; `None` with no address, and where
-    /// each of them is as a configuration that states nothing has it. The
-    /// controller probes and polls the workers it tells, so this gateway's
-    /// health, load and overload settings act on none of them, nor do its
-    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
-    /// listed: the stages of a prefill and decode pair read it at each
-    /// request. The breaker's settings are not listed either: a followed
-    /// worker's breaker takes them, the off switch among them. A followed
-    /// worker is dialed with no client certificate of this gateway and is
-    /// sent no key of it. The certificate is listed, and the warning
-    /// says that it reaches no followed worker, never that it does nothing.
-    /// The key (`api_key`) is not listed: it guards this gateway's own
-    /// routes too, so a gateway that keeps its routes behind a key would be
-    /// warned at every start. The warning's last sentence says both facts
-    /// wherever a listed setting is named. A setting that starts to reach a
-    /// followed worker leaves this list. Pure over the configuration so the
-    /// rule is testable; start-up logs it with the configuration's other
-    /// warnings.
+    /// Under a controller, warn about nondefault settings that reach no followed worker.
+    /// The controller probes and polls. The gateway still uses the answer wait, the breaker
+    /// settings (including the off switch) and `worker_wedge_secs` for prefill and decode.
+    /// It sends neither its client certificate nor its key to followed workers. List the
+    /// certificate alone because `api_key` still guards the gateway's own routes.
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
         // The name of each listed field that `$said` holds otherwise than
         // `$stock` does, in the order of the list.

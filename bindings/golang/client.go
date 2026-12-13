@@ -30,6 +30,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +69,25 @@ type ClientConfig struct {
 	// Timeouts configures timeout values for various operations.
 	// If nil, default values will be used.
 	Timeouts *Timeouts
+}
+
+// GatewayConfig holds settings for launching an smg gateway under a controller.
+type GatewayConfig struct {
+	// GrandCentralAnswerWaitMs sets the wait per controller reply from 1 to 50 ms. Leave nil for 5 ms.
+	GrandCentralAnswerWaitMs *int `json:"grand_central_answer_wait_ms,omitempty"`
+}
+
+// Command prepares smg launch under a controller at host:port.
+// Call Run or Start on the returned command.
+func (config GatewayConfig) Command(ctx context.Context, controllerAddress string) (*exec.Cmd, error) {
+	if wait := config.GrandCentralAnswerWaitMs; wait != nil && (*wait < 1 || *wait > 50) {
+		return nil, fmt.Errorf("grand_central_answer_wait_ms must be 1 to 50 milliseconds, got %d", *wait)
+	}
+	args := []string{"launch", "--grand-central", "on", "--grand-central-address", controllerAddress}
+	if wait := config.GrandCentralAnswerWaitMs; wait != nil {
+		args = append(args, "--grand-central-answer-wait-ms", strconv.Itoa(*wait))
+	}
+	return exec.CommandContext(ctx, "smg", args...), nil
 }
 
 // ChannelBufferSizes configures buffer sizes for internal channels.

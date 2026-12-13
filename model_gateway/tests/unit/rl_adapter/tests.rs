@@ -437,6 +437,78 @@ fn grpc_control_client_refreshes_on_tls_reload_and_drains_old_pool() {
     );
 }
 
+#[tokio::test]
+async fn a_keyed_grpc_worker_sends_its_control_bearer_only_over_verified_https() {
+    use std::{fs, net::SocketAddr};
+
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request, StatusCode},
+        routing::post,
+        Router,
+    };
+    use axum_server::{bind_rustls, tls_rustls::RustlsConfig, Handle};
+    use smg_rl::{router, RlConfig};
+    use smg_test_harness::test_certs::TestCertificates;
+    use tokio::task::JoinSet;
+    use tower::ServiceExt;
+
+    use crate::server::install_crypto_provider;
+
+    install_crypto_provider();
+    let certs = TestCertificates::generate().expect("certificates");
+    let ca = fs::read(&certs.ca_cert_path).expect("CA");
+    let tls = RustlsConfig::from_pem_file(&certs.server_cert_path, &certs.server_key_path)
+        .await
+        .expect("server identity");
+    let control = Router::new().route(
+        "/pause_generation",
+        post(|headers: HeaderMap| async move {
+            if headers
+                .get("authorization")
+                .is_some_and(|v| v == "Bearer ts-secret")
+            {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }),
+    );
+    let handle = Handle::new();
+    let server = bind_rustls(SocketAddr::from(([127, 0, 0, 1], 0)), tls).handle(handle.clone());
+    let mut tasks = JoinSet::new();
+    tasks.spawn(server.serve(control.into_make_service()));
+    let address = handle.listening().await.expect("control listener");
+
+    for (scheme, ca_certificates, expected) in [
+        ("http", vec![], StatusCode::UNPROCESSABLE_ENTITY),
+        ("https", vec![], StatusCode::BAD_GATEWAY),
+        ("https", vec![ca], StatusCode::OK),
+    ] {
+        let config = RouterConfig {
+            ca_certificates,
+            ..RouterConfig::default()
+        };
+        let worker = BasicWorkerBuilder::new("grpc://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("ts-secret")
+            .label(CONTROL_URL_LABEL, format!("{scheme}://{address}"))
+            .build();
+        let view = view_with(&config, vec![Arc::new(worker)]);
+        let id = view.list().pop().expect("registered worker").id;
+        let state = RlState::new(Arc::new(view), RlConfig::default());
+        let request = Request::post(format!("/workers/{id}/engine/pause_generation"))
+            .header("authorization", "Bearer caller-token")
+            .body(Body::empty())
+            .expect("pause request");
+        let response = router::<()>(Arc::new(state))
+            .oneshot(request)
+            .await
+            .expect("control response");
+        assert_eq!(response.status(), expected, "{scheme}");
+    }
+}
+
 #[test]
 fn grpc_pool_worker_rl_control_client_fails_closed_when_pool_tls_guard_turns_stale() {
     use std::collections::HashSet;
