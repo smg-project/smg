@@ -3452,25 +3452,43 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
     ) -> Result<()> {
-        if self.byte_runs_modeled && !self.run_spans_a_gap(ids) {
+        // A seed whose decode ends in U+FFFD takes main's handling below on
+        // a modeled chain: main keeps its run as decode context and emits
+        // it, which a caller reads as the whole decode.
+        let prefill = self.window_decode(ids, skip_special_tokens)?;
+        let ends_in_replacement = prefill.ends_with('\u{FFFD}');
+        if self.byte_runs_modeled && !ends_in_replacement && !self.run_spans_a_gap(ids) {
             return self.modeled_seed_window(ids, prefix, prefix_index, skip_special_tokens);
         }
         if !self.byte_spellings_read && self.byte_text_kept {
             // A character the end reads as cut short through the decoder
-            // (see `cut_tail_of_chain`) stays context past the prefix.
+            // (see `cut_tail_of_chain`) stays context past the prefix, where
+            // the part of its run ahead of it is valid: behind an invalid
+            // part, main's handling below keeps the whole run as context.
             let open = self
                 .cut_tail_by_decoder(ids, None, true, skip_special_tokens)
                 .unwrap_or(0);
+            let ahead_valid = open > 0
+                && self
+                    .bytes_by_decoder(&ids[..ids.len() - open], skip_special_tokens)
+                    .is_some_and(|view| {
+                        let start = view
+                            .iter()
+                            .rposition(|entry| matches!(entry, Some(None)))
+                            .map_or(0, |index| index + 1);
+                        let bytes: Vec<u8> =
+                            view[start..].iter().flatten().flatten().copied().collect();
+                        std::str::from_utf8(&bytes).is_ok()
+                    });
             // A seed that is that character alone takes the reading below:
             // its window would start at the character, which a stream's end
             // reads as a window with nothing before it.
-            if open > 0 && open < ids.len() {
+            if ahead_valid && open < ids.len() {
                 *prefix_index = ids.len() - open;
                 *prefix = self.window_decode(&ids[..*prefix_index], skip_special_tokens)?;
                 return Ok(());
             }
         }
-        let prefill = self.window_decode(ids, skip_special_tokens)?;
         let stable_seed_end = ids
             .iter()
             .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
@@ -3626,24 +3644,23 @@ impl HuggingFaceTokenizer {
     }
 
     /// The ids at the end of `held` (the window's ids past the emitted
-    /// text; `before` the window's id ahead of them, if any) that
-    /// are a character the stream's end cut short. By the byte table where
-    /// it reads each id's spelling; elsewhere through the decoder
-    /// ([`Self::bytes_by_decoder`]) where it can tell the bytes and ids that
-    /// render text stand ahead of the run in `held`, else by the table (the
-    /// probe by content): a run that reaches the start of a window with
-    /// nothing before it may continue a run of ids the window never saw (the
-    /// prompt of a `DecodeStream`).
+    /// text, `emitted` the ids ahead of them) that are a character the
+    /// stream's end cut short. By the byte table where it reads each id's
+    /// spelling; elsewhere through the decoder ([`Self::bytes_by_decoder`])
+    /// where it can tell the bytes and the run does not run back past
+    /// `held`, else by the table (the probe by content). A run that reaches the start
+    /// of a window with nothing before it may continue a run of ids the
+    /// window never saw (the prompt of a `DecodeStream`).
     fn cut_tail_of_chain(
         &self,
         held: &[TokenIdType],
-        before: Option<TokenIdType>,
+        emitted: &[TokenIdType],
         skip_special_tokens: bool,
     ) -> usize {
         if self.byte_spellings_read {
             return self.cut_tail(held, skip_special_tokens);
         }
-        self.cut_tail_by_decoder(held, before, false, skip_special_tokens)
+        self.cut_tail_by_decoder(held, emitted.last().copied(), false, skip_special_tokens)
             .unwrap_or_else(|| self.cut_tail(held, skip_special_tokens))
     }
 
@@ -4263,8 +4280,7 @@ impl Decoder for HuggingFaceTokenizer {
             // the window's decode would render the whole byte run around
             // them as replacement characters, rewriting text already sent.
             let held = (*prefix_index).min(ids.len());
-            let before = held.checked_sub(1).map(|index| ids[index]);
-            let cut = self.cut_tail_of_chain(&ids[held..], before, skip_special_tokens);
+            let cut = self.cut_tail_of_chain(&ids[held..], &ids[..held], skip_special_tokens);
             ids.truncate(ids.len() - cut);
         }
         let decoded = self.finish_window_decode(ids, skip_special_tokens)?;
