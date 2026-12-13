@@ -283,13 +283,20 @@ fn byte_fallback_values<M: Model>(
         }
     }
     let added = tokenizer.get_added_vocabulary();
-    for &id in added.get_added_tokens_decoder().keys() {
+    for (&id, token) in added.get_added_tokens_decoder() {
         let Ok(index) = usize::try_from(id) else {
             continue;
         };
-        let byte = added
-            .simple_id_to_token(id)
-            .and_then(|spelling| byte_token(&spelling));
+        // A token that is not normalized is spelled as its content: `tokenizers`
+        // 0.23.2 keeps another spelling only for a normalized token (the
+        // sweep over normalized and plain files holds this in every build).
+        let byte = if token.normalized {
+            added
+                .simple_id_to_token(id)
+                .and_then(|spelling| byte_token(&spelling))
+        } else {
+            byte_token(&token.content)
+        };
         if values.len() <= index {
             if byte.is_none() {
                 continue;
