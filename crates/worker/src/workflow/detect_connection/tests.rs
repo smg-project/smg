@@ -479,6 +479,9 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must name its transport"), "{err}");
+        // A keyed worker cannot register under either gRPC scheme, so the refusal names neither.
+        assert!(!err.to_string().contains("grpc://"), "{err}");
+        assert!(!err.to_string().contains("grpcs://"), "{err}");
         assert!(!<DetectConnectionModeStep as StepExecutor<
             WorkerRegistrationWorkflowData<ProbingHost>,
         >>::is_retryable(&DetectConnectionModeStep, &err));
