@@ -262,7 +262,7 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
         "model 'm'",
         "needs 10 concurrent requests on the widest decode that can serve it",
         "at most 8 concurrent requests",
-        "fewer prompts or samples",
+        "Split it into smaller requests",
     ] {
         assert!(
             message.contains(detail),

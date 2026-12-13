@@ -247,7 +247,7 @@ pub(crate) fn refuse_wider_than_decode_window(
         format!(
             "This request to model '{model_id}' needs {rooms} concurrent requests \
              on the widest decode that can serve it, which holds at most {widest} concurrent requests. \
-             Send fewer prompts or samples per request."
+             Split it into smaller requests."
         ),
     )
 }
