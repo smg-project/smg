@@ -110,6 +110,15 @@ impl Authority {
         })
     }
 
+    /// [`Self::issue`] for a certificate that runs out of date `life` from
+    /// now, to the second: a test of another crate waits for its end.
+    pub fn issue_for(&self, uri: &str, life: std::time::Duration) -> Issued {
+        self.issue_with(|params| {
+            params.subject_alt_names = vec![SanType::URI(uri.try_into().expect("an IA5 string"))];
+            params.not_after = OffsetDateTime::now_utc() + life;
+        })
+    }
+
     /// A certificate of the profile, after `change` had its way with it.
     pub fn issue_with(&self, change: impl FnOnce(&mut CertificateParams)) -> Issued {
         let number = self.issued.fetch_add(1, Ordering::Relaxed) + 1;

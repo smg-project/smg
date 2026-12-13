@@ -448,6 +448,12 @@ async fn a_side_that_changes_its_certificate_retires_the_connections_it_dialled(
     // passes still, and serves it until the old one runs out.
     assert!(retiring.is_retired_for_renewal_alone());
     assert!(!far_live.standing().is_retired_for_renewal_alone());
+    // Until then and no longer. The old certificate is good for an hour:
+    // past its end the peer serves the connection no more, and the answer
+    // says so at that moment, with no check of the connections in between.
+    assert!(retiring.is_retired_for_renewal_alone_at(ahead(Duration::from_secs(50 * 60))));
+    assert!(!retiring.is_retired_for_renewal_alone_at(ahead(Duration::from_secs(61 * 60))));
+    assert!(near_live.is_retired(), "no check moved the connection");
 
     // The next dial presents the new certificate, and is not retired.
     let (dialed, accepted) = handshake(&pair.connector(&[ENGINE]), &pair.acceptor(&[ROUTER])).await;

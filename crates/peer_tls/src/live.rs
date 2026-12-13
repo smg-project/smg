@@ -37,7 +37,7 @@ use tokio::{
 };
 
 use crate::{
-    rule::{Peer, Refusal},
+    rule::{in_date_until, Peer, Refusal},
     verify::Rule,
 };
 
@@ -251,6 +251,9 @@ pub struct Live {
     rule: Arc<Rule>,
     peer: Peer,
     state: watch::Receiver<State>,
+    /// The last moment the certificate this side showed is in date, on a
+    /// connection it dialled.
+    presented_until: Option<UnixTime>,
 }
 
 impl Live {
@@ -295,11 +298,16 @@ impl Live {
                         entry.retire(Retired::Renewed);
                     }
                 }
+                let presented_until = presented
+                    .as_ref()
+                    .and_then(|presented| presented.cert.first())
+                    .and_then(in_date_until);
                 Ok(Self {
                     id,
                     rule,
                     peer,
                     state,
+                    presented_until,
                 })
             }
             Err(refusal) => {
@@ -328,7 +336,10 @@ impl Live {
     /// How the connection stands, for a reader apart from the connection:
     /// holding the answer keeps no connection on the list.
     pub fn standing(&self) -> Standing {
-        Standing(self.state.clone())
+        Standing {
+            state: self.state.clone(),
+            presented_until: self.presented_until,
+        }
     }
 
     /// Resolves when the peer no longer passes, with the reason: a set came
@@ -482,12 +493,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
 /// connection's owner has acted on it yet. The watch's check of the dates
 /// writes it the same way.
 #[derive(Debug, Clone)]
-pub struct Standing(watch::Receiver<State>);
+pub struct Standing {
+    state: watch::Receiver<State>,
+    /// The last moment the certificate this side showed is in date, on a
+    /// connection it dialled.
+    presented_until: Option<UnixTime>,
+}
 
 impl Standing {
     /// The reason the peer no longer passes, once it does not.
     pub fn refusal(&self) -> Option<Refusal> {
-        match *self.0.borrow() {
+        match *self.state.borrow() {
             State::Refused(refusal) => Some(refusal),
             State::Passing | State::Retired(_) => None,
         }
@@ -496,27 +512,40 @@ impl Standing {
     /// Whether the connection is retired, or its peer refused, as
     /// [`Live::is_retired`] says.
     pub fn is_retired(&self) -> bool {
-        *self.0.borrow() != State::Passing
+        *self.state.borrow() != State::Passing
     }
 
     /// Whether the connection is retired for this side's own new
     /// certificate and for nothing else: this side dialled it and holds
-    /// another certificate by now, and its peer passes still, with the
-    /// certificate it showed.
+    /// another certificate by now, its peer passes still, with the
+    /// certificate it showed, and the certificate this side showed on it
+    /// is in date still.
     ///
     /// The peer serves such a connection until the certificate it was
     /// opened with runs out of date. Its owner may keep to it for as long
     /// as a dial under the new certificate fails: a peer that does not
     /// admit the new certificate yet is still served by the one before.
+    /// Past that certificate's end the peer serves the connection no more,
+    /// and the answer is `false` from that moment, with no check of the
+    /// connections in between: the end is read from the certificate once,
+    /// and the clock is asked here.
     pub fn is_retired_for_renewal_alone(&self) -> bool {
-        *self.0.borrow() == State::Retired(Retired::Renewed)
+        self.is_retired_for_renewal_alone_at(UnixTime::now())
+    }
+
+    /// [`Self::is_retired_for_renewal_alone`] at a time of the caller's.
+    pub(crate) fn is_retired_for_renewal_alone_at(&self, now: UnixTime) -> bool {
+        *self.state.borrow() == State::Retired(Retired::Renewed)
+            && self
+                .presented_until
+                .is_none_or(|until| now.as_secs() <= until.as_secs())
     }
 
     /// Resolves when the peer no longer passes, with the reason, as
     /// [`Live::refused`] does. It never resolves for a peer that keeps
     /// passing, nor once the connection is off the list with no refusal.
     pub async fn refused(&self) -> Refusal {
-        let mut state = self.0.clone();
+        let mut state = self.state.clone();
         let seen = state
             .wait_for(|state| matches!(state, State::Refused(_)))
             .await
@@ -531,7 +560,7 @@ impl Standing {
     /// [`Live::retired`] does. It never resolves for a connection that
     /// stays as it was opened, nor once the connection is off the list.
     pub async fn retired(&self) {
-        let mut state = self.0.clone();
+        let mut state = self.state.clone();
         if state
             .wait_for(|state| *state != State::Passing)
             .await

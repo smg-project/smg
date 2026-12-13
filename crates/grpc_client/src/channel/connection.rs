@@ -135,6 +135,7 @@ impl Connection {
     /// certificate and for nothing else
     /// ([`Standing::is_retired_for_renewal_alone`]): its peer passes still,
     /// and serves it until the certificate it was opened with runs out.
+    /// From that moment the answer is `false`.
     pub(super) fn retired_for_renewal_alone(&self) -> bool {
         self.end
             .standing

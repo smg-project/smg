@@ -210,6 +210,32 @@ impl Checks {
     }
 }
 
+/// The last moment `certificate` is in date, as the certificate says it.
+/// `None` for one that does not read as a certificate, or whose dates do
+/// not.
+///
+/// webpki reads a certificate's dates ahead of everything about its issuer,
+/// and names the end it read when asked at a time past it. It hands out no
+/// other reading of the dates. So the question is put at the end of time,
+/// with no trust root and no algorithm: the answer is the dates' alone.
+pub(crate) fn in_date_until(certificate: &CertificateDer<'_>) -> Option<UnixTime> {
+    let end = EndEntityCert::try_from(certificate).ok()?;
+    let end_of_time = UnixTime::since_unix_epoch(Duration::from_secs(u64::MAX));
+    let asked = end.verify_for_usage(
+        &[],
+        &[],
+        &[],
+        end_of_time,
+        KeyUsage::client_auth(),
+        None,
+        None,
+    );
+    match asked {
+        Err(webpki::Error::CertExpired { not_after, .. }) => Some(not_after),
+        _ => None,
+    }
+}
+
 /// The serial numbers of a list file: one a line, in lowercase hexadecimal.
 /// A line is kept as the number it writes ([`without_leading_zeros`]), so
 /// it may hold any count of digits. An empty line is skipped.

@@ -25,7 +25,7 @@ use smg_grpc_client::{
 };
 use smg_peer_tls::{
     refusal_of,
-    testing::{check_dates_ahead, lines, Pair, ENGINE, GATEWAY, ROUTER},
+    testing::{check_dates_ahead, lines, Authority, Pair, ENGINE, GATEWAY, ROUTER},
     Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM, RETIRE_GRACE,
 };
 use tokio::{
@@ -763,6 +763,68 @@ async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the connection of before the renewal stayed on the list");
+}
+
+/// The router's first certificate runs out of date after the router took a
+/// new one, which the engine does not admit yet. An engine closes a
+/// connection once the certificate it was opened with ran out, so the
+/// connection of before serves no more. The channel keeps to it no longer:
+/// each call dials under the new certificate, and fails where its dial
+/// does. Once the engine admits the new certificate, the next call's dial
+/// passes at once, with no pause on the connection of before.
+#[tokio::test]
+async fn a_router_whose_first_certificate_ran_out_keeps_to_no_connection_of_before() {
+    /// How long the router's first certificate is good for.
+    const LIFE: Duration = Duration::from_secs(5);
+
+    let authority = Authority::new();
+    let issued = tokio::time::Instant::now();
+    let first = authority.issue_for(ROUTER, LIFE);
+    let engines = authority.issue(ENGINE);
+    let pair = Pair::of(authority, first, engines);
+    let engine = Engine::start(pair.acceptor(&[ROUTER])).await;
+    let dial = pair.connector(&[ENGINES]);
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+
+    // The router's files hold a new certificate, which no list of the
+    // engine's holds.
+    let renewed = pair.authority.issue(ROUTER);
+    pair.dialer_files.put("key.pem", &renewed.key_pem);
+    pair.dialer_files.put("chain.pem", &renewed.chain_pem);
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+
+    // The first certificate runs out. Its dates are whole seconds, so one
+    // second past its life is past its end.
+    tokio::time::sleep_until(issued + LIFE + Duration::from_millis(1100)).await;
+
+    // The mock engine checks no dates of its own and still serves the
+    // connection of before: a call that kept to it would pass.
+    let lost = reaches_the_worker(&channel).await;
+    assert!(
+        lost.is_err(),
+        "a call kept to the connection of a certificate out of date"
+    );
+    assert_eq!(engine.handshake(1).await, Err(Some(Refusal::NotAllowed)));
+
+    // The engine's allow list takes the new certificate: the next call
+    // dials, with no pause, and is served.
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
+    pair.listener_trust.reload();
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call once the engine admits the new certificate");
+    assert_eq!(engine.handshake(2).await.map(drop), Ok(()));
+    assert_eq!(channel.tls_refusal(), None);
 }
 
 /// An engine's certificate runs out of date under a streamed call, and the

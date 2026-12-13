@@ -708,8 +708,9 @@ impl Shared {
     }
 
     /// The live connection, where this side's own new certificate retired
-    /// it and nothing else did, and it is not gone: the connection a dial
-    /// under the new certificate may fall back on.
+    /// it and nothing else did, the certificate it was opened with is in
+    /// date still, and it is not gone: the connection a dial under the new
+    /// certificate may fall back on.
     fn connection_before_renewal(&self) -> Option<Connection> {
         let mut before = self.live().filter(Connection::retired_for_renewal_alone)?;
         let mut probe = Context::from_waker(Waker::noop());
