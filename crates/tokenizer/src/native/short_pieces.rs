@@ -277,6 +277,12 @@ impl Entry {
     /// Whether the entry is the one of `key`: their bytes and lengths equal,
     /// the stored count left out, by shifting it out of the high half.
     fn holds(&self, key: ShortPieceKey) -> bool {
+        const {
+            assert!(
+                64 < COUNT_SHIFT && LENGTH_SHIFT + 4 <= COUNT_SHIFT,
+                "the count must lie in the high half, above the length, to be shifted out"
+            );
+        }
         debug_assert_eq!(key.0 >> COUNT_SHIFT, 0, "a probe key has no count");
         let differ = self.key ^ key.0;
         (((differ >> 64) as u64) << (128 - COUNT_SHIFT)) | (differ as u64) == 0
