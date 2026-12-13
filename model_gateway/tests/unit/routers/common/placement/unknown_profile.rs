@@ -62,7 +62,7 @@ fn a_single_request_that_names_no_profile_of_its_binding_is_answered_400() {
     let declined = declined_name();
     assert_eq!(
         SingleMiss::of(&declined),
-        SingleMiss::Unnamed(Unnamed::Profile)
+        SingleMiss::unnamed(Unnamed::Profile)
     );
     holds_the_400(single(&declined));
 }

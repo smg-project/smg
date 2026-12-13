@@ -50,6 +50,13 @@ pub trait WorkflowHost: Send + Sync + 'static {
         false
     }
 
+    /// Whether the key this host gives the workers it starts with or discovers is withheld from
+    /// one at a bare address that answers gRPC, which then registers without it. Otherwise that
+    /// worker is refused.
+    fn withholds_its_key_from_grpc(&self) -> bool {
+        false
+    }
+
     /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 
@@ -406,6 +413,7 @@ pub(crate) mod testing {
         settings: RegistrationSettings,
         connector: Arc<ScriptedConnector>,
         pool_backend_tls: Arc<PoolBackendTlsRegistry>,
+        withholds_its_key_from_grpc: bool,
     }
 
     impl ProbingHost {
@@ -435,7 +443,15 @@ pub(crate) mod testing {
                 settings,
                 connector: Arc::new(connector),
                 pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
+                withholds_its_key_from_grpc: false,
             })
+        }
+
+        /// A host, as the gateway is, that withholds its own key from a gRPC worker.
+        pub(crate) fn withholding_its_key(connector: ScriptedConnector) -> Arc<Self> {
+            let mut host = Arc::into_inner(Self::new(false, connector)).expect("a new host");
+            host.withholds_its_key_from_grpc = true;
+            Arc::new(host)
         }
 
         pub(crate) fn pool_backend_tls(&self) -> &Arc<PoolBackendTlsRegistry> {
@@ -467,6 +483,10 @@ pub(crate) mod testing {
         fn engine_connector(&self) -> Arc<dyn EngineConnector> {
             let connector: Arc<ScriptedConnector> = Arc::clone(&self.connector);
             connector
+        }
+
+        fn withholds_its_key_from_grpc(&self) -> bool {
+            self.withholds_its_key_from_grpc
         }
 
         fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {

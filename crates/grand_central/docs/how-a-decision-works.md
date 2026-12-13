@@ -173,7 +173,8 @@ Some workers stay out even then:
 ## In remote mode
 
 Under a standalone service (the controller), the service makes most decisions, by the same steps.
-The gateway asks the service and waits 5 ms for its answer: the wait is fixed, and no flag changes it.
+The gateway waits up to 5 ms by default for the service to answer.
+Set `--grand-central-answer-wait-ms` on the gateway to choose a wait from 1 to 50 ms.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
 
 A held request waits at its gateway with a *ticket* from the service: its place in the queue.

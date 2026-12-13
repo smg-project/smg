@@ -34,6 +34,8 @@ use smg_worker::{
 };
 use tracing_subscriber::Layer;
 
+mod overload_fallback;
+
 use super::*;
 use crate::{
     config::types::{ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig},
@@ -3851,18 +3853,13 @@ fn a_pool_all_over_the_thresholds_keeps_a_routing_key_on_its_owner() {
     }
     let selected = metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
     assert_eq!(selected.url(), owner.url(), "the session went by load");
-    assert_one_overload_fallback(&handle.render());
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
-fn assert_one_overload_fallback(rendered: &str) {
-    assert!(
-        rendered.lines().any(|line| {
-            line.starts_with("smg_worker_overload_fallback_total{")
-                && line.contains("stage=\"selection\"")
-                && line.ends_with(" 1")
-        }),
-        "the placement is not counted as the overload fallback:\n{rendered}"
-    );
+pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_overload_fallback_total{stage="selection"} "#;
+    let count = rendered.lines().find_map(|line| line.strip_prefix(series));
+    count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
 /// No worker is fully available, but one is only over the thresholds,
@@ -3893,7 +3890,7 @@ fn a_keyed_request_takes_a_worker_only_over_the_thresholds() {
         let selected =
             metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
         assert_eq!(selected.url(), over.url());
-        assert_one_overload_fallback(&handle.render());
+        assert_eq!(overload_fallbacks(&handle.render()), 1);
     }
 }
 
@@ -4586,7 +4583,7 @@ fn a_decision_the_engine_refuses_is_written_at_warn() {
         Stated::nothing,
     );
     let miss = placed.expect_err("a refused decision places no worker");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Refused));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Refused));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::DecisionFailed(refusal) => refusal,
@@ -4644,9 +4641,9 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
             side: None,
         })
     };
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
+    let unbound = SingleMiss::unnamed(Unnamed::Unbound);
     assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
-    let profile = SingleMiss::Unnamed(Unnamed::Profile);
+    let profile = SingleMiss::unnamed(Unnamed::Profile);
     assert_eq!(shed(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
     let named = SingleMiss::Shed("a-picker");
     assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
@@ -4658,14 +4655,14 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     let other = SingleMiss::Shed(BINDING);
     assert_eq!(shed(ShedReason::NoEndpoints, BINDING), other);
     // A shed as saturated keeps no name: it is the overload refusal.
-    let saturated = SingleMiss::Unnamed(Unnamed::Saturated);
+    let saturated = SingleMiss::unnamed(Unnamed::Saturated);
     assert_eq!(shed(ShedReason::Saturated, "has-capacity"), saturated);
     assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
     assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
     let refused = Unplaced::Refused(DecisionRefused::PairSide);
     assert_eq!(
         SingleMiss::of(&refused),
-        SingleMiss::Unnamed(Unnamed::Refused)
+        SingleMiss::unnamed(Unnamed::Refused)
     );
 }
 
@@ -4687,11 +4684,11 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     let registry = http_registry(&["http://h:1", "http://h:2"]);
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     let pool = pool.as_slice();
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
-    let refused = SingleMiss::Unnamed(Unnamed::Refused);
+    let unbound = || SingleMiss::unnamed(Unnamed::Unbound);
+    let refused = || SingleMiss::unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound, refused, shed] {
-        let verdict = miss_failure(miss, &[], MODEL, false);
+    for miss in [SingleMiss::UNSAID, unbound(), refused(), shed.clone()] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, false);
         assert!(
             matches!(verdict, PlacementFailure::NoCandidates),
             "{miss:?}: {verdict:?}"
@@ -4702,12 +4699,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
     );
-    let refusal = match miss_failure(unbound, pool, MODEL, false) {
+    let refusal = match miss_failure(unbound(), pool, MODEL, false) {
         PlacementFailure::NoPlanBound(refusal) => refusal,
         other => panic!("{other:?}"),
     };
@@ -4716,7 +4713,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         refusal_reason(&refusal),
         Some("the policy spec in force binds no single-request plan for model 'm'")
     );
-    let verdict = miss_failure(refused, pool, MODEL, false);
+    let verdict = miss_failure(refused(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::DecisionFailed(_)),
         "{verdict:?}"
@@ -4724,12 +4721,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     // The engine's own verdict, whatever the pool's state and the shed's
     // switch.
     let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound, pool, MODEL, shedding);
+        let verdict = miss_failure(unbound(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::NoPlanBound(_)),
             "{state}: {verdict:?}"
         );
-        let verdict = miss_failure(refused, pool, MODEL, shedding);
+        let verdict = miss_failure(refused(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::DecisionFailed(_)),
             "{state}: {verdict:?}"
@@ -4744,7 +4741,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
@@ -4755,7 +4752,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     }
     engines_own("a pool overloaded whole", true);
     for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss, pool, MODEL, true);
+        let verdict = miss_failure(miss.clone(), pool, MODEL, true);
         assert!(
             matches!(verdict, PlacementFailure::AllOverloaded(_)),
             "{miss:?}: {verdict:?}"
@@ -4806,7 +4803,7 @@ fn a_single_request_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_poo
         Stated::nothing,
     );
     let miss = placed.expect_err("no single-request plan binds the model");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Unbound));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Unbound));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::NoPlanBound(refusal) => refusal,
@@ -7598,7 +7595,7 @@ fn a_request_names_its_profile_by_its_header() {
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     for name in ["nobody", "Turns", "turns .", long.as_str()] {
         let miss = placed(&allowed, &naming(name)).expect_err(name);
-        assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Profile), "{name}");
+        assert_eq!(miss, SingleMiss::unnamed(Unnamed::Profile), "{name}");
         let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
             PlacementFailure::Refused(answer) => answer,
             other => panic!("{name}: {other:?}"),
@@ -8597,12 +8594,10 @@ fn the_engines_pair_finds_the_one_decode_its_routes_rule_takes() {
     assert_eq!(refused(), Some((WorkerRole::Decode, false)));
 }
 
-/// The engine steers a pair to the one decode its route's rule takes
-/// where that decode is over the thresholds, as a classic policy does:
-/// an idle decode the rule refuses, here one no prefill pairs with,
-/// keeps the request from no steer. A gateway that sheds an overloaded
-/// pool steers nobody. A rule that takes the idle decode has no pool to
-/// steer: its request waits for no slot of a prefill at its limit.
+/// The engine steers a pair to the one overloaded decode its route's rule takes, counting one
+/// overload fallback. A shedding spec sheds instead. A rule that takes the idle decode, which no
+/// prefill pairs with, has no pool to steer and is refused on the decode side, not held for a
+/// prefill slot. Neither adds to the count.
 #[test]
 fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     let registry = pd_registry(&[
@@ -8612,24 +8607,13 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
         ("grpc://d:2", WorkerType::Decode, Some("MooncakeConnector")),
     ]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let spec = AppliedSpec::validate(&document.expect("the pair presets"));
-    engine_on(&policies, spec.expect("a valid document"));
+    stock_pairs_on(&policies);
     let d1 = registry.get_by_url("grpc://d:1").expect("registered");
     registry.set_worker_overloaded(&d1, true);
-    // A gateway that sheds an overloaded pool says so in its document,
-    // and its engine decides under that word.
     let shedding = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut overload = OverloadSpec::default();
-    overload.shed_when_all_vetoed = true;
-    sheds.bindings[0].overload = Some(overload);
-    engine_on(
-        &shedding,
-        AppliedSpec::validate(&sheds).expect("a valid document"),
-    );
-    // A pair under `policies` for a request whose rule refuses the one
-    // worker at `refused`.
+    shedding_pair_engine_on(&shedding);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
     let pick =
         |policies: &PolicyRegistry, refused: &str, limit: Option<&PrefillSelectionContext<'_>>| {
             let takes = |worker: &dyn Worker| worker.url() != refused;
@@ -8638,26 +8622,22 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
                 ..Default::default()
             };
             let pairs = pairs_of(&registry, policies);
+            let stated = Stated::nothing;
+            let _guard = metrics::set_default_local_recorder(&recorder);
             select_pair(
-                &registry,
-                policies,
-                MODEL,
-                &pairs,
-                None,
-                limit,
-                inputs,
-                Stated::nothing,
-                None,
+                &registry, policies, MODEL, &pairs, None, limit, inputs, stated, None,
             )
         };
     let steered = pick(&policies, "grpc://d:2", None).ok();
     let decode = steered.map(|pair| pair.decode.url().to_owned());
     assert_eq!(decode.as_deref(), Some("grpc://d:1"));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 
     registry.set_overload_shed(true);
     let shed = pick(&shedding, "grpc://d:2", None).err();
     let shed = shed.map(|failure| failure.verdict);
     assert!(matches!(shed, Some(PlacementFailure::AllOverloaded(_))));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
     registry.set_overload_shed(false);
 
     let p1 = registry.get_by_url("grpc://p:1").expect("registered");
@@ -8672,6 +8652,7 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     assert!(runtime.expect("a runtime").block_on(asked).is_err());
     let refused = failure.map(|failure| (failure.role, failure.is_at_capacity()));
     assert_eq!(refused, Some((WorkerRole::Decode, false)));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
 /// A pinned pair asked again under its route's rule is held to both at

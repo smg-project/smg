@@ -211,17 +211,11 @@ const OVERLOAD_APART: &[&str] = &[
     "pair-the-default-weighs-the-partners-load-between-tied-prefills",
 ];
 
-/// A row's differences, less those [`OVERLOAD_APART`] holds: a row it
-/// names keeps its refusals alone. A drawn pick may still match the
-/// recorded one, so such a row may replay as recorded too.
-fn apart_by_overload(name: &str, found: Vec<String>) -> Vec<String> {
-    if !OVERLOAD_APART.contains(&name) {
-        return found;
-    }
-    found
-        .into_iter()
-        .filter(|why| why.starts_with("refused here"))
-        .collect()
+/// Whether [`OVERLOAD_APART`] names the row `name`: its picks may differ
+/// from the recorded ones, but a row recorded as placed must still place,
+/// and a refusal must still be the recorded one.
+fn overload_apart(name: &str) -> bool {
+    OVERLOAD_APART.contains(&name)
 }
 
 /// The owed sheet of a policy, when one is owed.
@@ -315,12 +309,14 @@ fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
     let defects = sheet
         .rows
         .iter()
-        .flat_map(|row| {
-            let found = verdict(row.outcome(), &row.replay()).into_iter().collect();
-            let found = apart_by_overload(row.name(), found);
-            found
-                .into_iter()
-                .map(|why| format!("{source}: {}: {why}", row.name()))
+        .filter_map(|row| {
+            let replayed = row.replay();
+            // Each of these rows places every request: a worker index
+            // cannot record a refusal.
+            if overload_apart(row.name()) && matches!(replayed, Replayed::Ran(_)) {
+                return None;
+            }
+            verdict(row.outcome(), &replayed).map(|why| format!("{source}: {}: {why}", row.name()))
         })
         .collect();
     (sheet.rows.len(), defects)

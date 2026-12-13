@@ -463,20 +463,6 @@ impl RouterConfig {
     /// request name its profile, and under no other. A document's
     /// `override: allowed` is checked over the word.
     ///
-    /// A route of the gateway keeps a request that an admission holds, with
-    /// its connection, until the ticket's turn, and asks the engine again
-    /// with the ticket ([`StageRegistry::holding_requests`]; the
-    /// placement's `Hold`). So a document may write an admission under
-    /// `enforce`. A gateway under a controller (`grand_central_address`)
-    /// says the word too: its route asks the controller again with the
-    /// ticket.
-    ///
-    /// A gateway whose priority scheduler is on does not say that word,
-    /// with or without a controller: the scheduler holds a request for its
-    /// class already. Its judge refuses `enforce` there at its `mode`, at
-    /// the start and in a spec a controller pushes: over the stock table
-    /// and over a host's own, which may say the word itself.
-    ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). A
     /// document's `match.tenant`, a canary's `tenants` and the tenants its
@@ -484,24 +470,9 @@ impl RouterConfig {
     /// no priority: the engine reads a request's priority header through
     /// the document's own table (`view.priority`).
     ///
-    /// One more word makes the crate's validator refuse, ahead of the
-    /// document's own check, a binding that names a caller no request of
-    /// this gateway has, by this gateway's own answers
-    /// ([`StageRegistry::resolving_callers`], `GatewayCallers`). The word
-    /// rides the table, so it is asked at every check over it: a spec a
-    /// controller pushes is refused as a start's is.
-    ///
-    /// The table's judge refuses two things more, and the validator asks it
-    /// ahead of that word: an admission under `enforce` that this gateway
-    /// cannot keep the hold of (`holds_fit`), and a sessions rule whose
-    /// issued id would come back under `x-request-id`
-    /// (`issued_ids_return`). Under a controller's address the first holds
-    /// no cap against this gateway's bound on requests in flight: a pushed
-    /// spec's cap (`scheduler.size`) is the whole fleet's. A judge
-    /// that `own` brought stays and is asked first, and the gateway's
-    /// behind it ([`StageRegistry::judged_also_by`]). Answers of a caller
-    /// that `own` brought do not stay: the gateway's replace them, and a
-    /// host that refuses more says so by its judge.
+    /// The gateway checks holds, issued IDs and refusal headers after the
+    /// host's judge. Its caller resolver replaces the one supplied by `own`.
+    /// The priority scheduler already queues requests, so it rules out policy holds.
     ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps, the one a
@@ -525,12 +496,12 @@ impl RouterConfig {
         } else {
             stages
         };
+        let stages = stages.answering_refusal_blocks();
         let stages = stages.resolving_callers(GatewayCallers { trusted });
         stages.judged_also_by(move |document| {
-            // The scheduler's reason stands with or without a controller,
-            // and whatever word a host's table says.
             Self::holds_fit(document, scheduler, in_flight)?;
-            Self::issued_ids_return(document)
+            Self::issued_ids_return(document)?;
+            Self::check_refusal_headers(document)
         })
     }
 
@@ -581,21 +552,8 @@ impl RouterConfig {
         warnings
     }
 
-    /// Refuses a sessions rule whose issued id would come back under
-    /// `x-request-id`, by the word's path: the table's judge
-    /// ([`Self::stage_table`]), so a spec a controller pushes is refused as
-    /// a start's is. It is refused as not in this build, the kind a host
-    /// that issues no id refuses the word by. The request-id layer states
-    /// this gateway's own id of a request under that header on every
-    /// response (`middleware::request_id`), over the issued one. The client
-    /// would be shown the request's id, and no request would follow the pin
-    /// under the issued one. A rule that reads that header behind the one
-    /// its id comes back under is taken. The validator asks the judge ahead
-    /// of the table's words and of the document's own check, so a document
-    /// that holds a fault of those too is refused for this rule first. Two
-    /// refusals stand ahead of it: one by a judge that the host's own
-    /// table brought, and an admission whose hold this gateway cannot keep
-    /// (`holds_fit`).
+    /// The request-id layer overwrites `x-request-id` on every response.
+    /// A sessions rule may read it as a fallback but cannot return an issued id there.
     fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
         let mut issued = document.issued_session_headers();
         match issued.find(|(_, header)| header == "x-request-id") {
@@ -605,6 +563,47 @@ impl RouterConfig {
             }),
             None => Ok(()),
         }
+    }
+
+    fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
+        use smg_grand_central::document::RefusalSpec;
+
+        use crate::middleware::request_id::REQUEST_ID;
+
+        // Every `x-smg-` name is the gateway's own: the error code, the
+        // preemption mark, the routed worker, the parser and the cache
+        // trace, and any it adds later. A refused request reached no
+        // worker, so a block may not claim one of them.
+        fn reserved(block: &RefusalSpec) -> Option<&str> {
+            block.headers.keys().map(String::as_str).find(|&name| {
+                matches!(name, "x-request-id" | "traceparent" | "tracestate")
+                    || name == REQUEST_ID.as_str()
+                    || name
+                        .get(..6)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
+                    || name.starts_with("access-control-")
+            })
+        }
+        for (name, admission) in &document.admissions {
+            if !document.names_admission(name) {
+                continue;
+            }
+            let conflict = |field: &str, header: &str| SpecError::BadField {
+                path: format!("admissions.{name}.{field}.refusal.headers"),
+                value: header.to_owned(),
+                reason: "a header a refusal may set (the gateway reserves this name)",
+            };
+            for (index, limit) in admission.rate_limits.iter().enumerate() {
+                if let Some(header) = reserved(&limit.refusal) {
+                    return Err(conflict(&format!("rate_limits[{index}]"), header));
+                }
+            }
+            let scheduler = admission.scheduler.as_ref();
+            if let Some(header) = scheduler.and_then(|scheduler| reserved(&scheduler.refusal)) {
+                return Err(conflict("scheduler", header));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses an admission under `enforce` whose hold this gateway cannot
@@ -957,6 +956,10 @@ mod audit_names;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/report_age.rs"]
 mod report_age;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/e2e_cells.rs"]
+mod e2e_cells;
 
 #[cfg(test)]
 mod tests {

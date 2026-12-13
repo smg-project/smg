@@ -356,9 +356,9 @@ fn run(row: &Row) -> Result<Vec<Here>, String> {
 /// Whether an answer of this crate is the recorded one: the pair, or no
 /// pair for the recorded reason and for the recorded role, which is the
 /// side the answer names.
-fn same(recorded: &Answer, here: &Here) -> bool {
+fn same(recorded: &Answer, here: &Here, apart: bool) -> bool {
     match (recorded, here) {
-        (Answer::Pair(pair), Here::Pair(ours)) => pair == ours,
+        (Answer::Pair(pair), Here::Pair(ours)) => apart || pair == ours,
         (Answer::None { role, why }, Here::None(ours, side)) => {
             why == ours && side.is_some_and(|side| side.as_str() == role)
         }
@@ -369,6 +369,7 @@ fn same(recorded: &Answer, here: &Here) -> bool {
 /// What of one row's outcome this crate does not replay: nothing when its
 /// answers are the recorded ones.
 fn replay(row: &Row) -> Vec<String> {
+    let apart = crate::overload_apart(&row.name);
     let here = match run(row) {
         Ok(here) => here,
         Err(refused) => return vec![format!("refused here: {refused}")],
@@ -378,7 +379,7 @@ fn replay(row: &Row) -> Vec<String> {
         return vec![format!("recorded {recorded:?}, replayed {here:?}")];
     }
     (recorded.iter().zip(&here).enumerate())
-        .filter(|(_, (recorded, here))| !same(recorded, here))
+        .filter(|(_, (recorded, here))| !same(recorded, here, apart))
         .map(|(at, (recorded, here))| {
             format!("request {at}: recorded {recorded:?}, replayed {here:?}")
         })
@@ -401,7 +402,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
         .iter()
         .flat_map(|row| {
             let name = &row.name;
-            crate::apart_by_overload(name, replay(row))
+            replay(row)
                 .into_iter()
                 .map(move |why| format!("{source}: {name}: {why}"))
         })

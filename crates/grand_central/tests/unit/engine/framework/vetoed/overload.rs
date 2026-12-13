@@ -74,6 +74,32 @@ fn a_profile_that_refuses_sheds_a_pool_over_on_every_worker() {
     }
 }
 
+/// A document that states no binding takes the word of its one profile.
+#[test]
+fn a_document_with_no_binding_takes_its_profiles_refusal() {
+    let mut pool = [over(0, 3), over(1, 1)];
+    for row in &mut pool {
+        row.has_capacity = true;
+    }
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    spec.bindings.clear();
+    let capacity = HasCapacityParams {
+        refuse_when_all_overloaded: Some(true),
+        ..HasCapacityParams::default()
+    };
+    for profile in spec.profiles.values_mut() {
+        profile.filter = vec![
+            "healthy".into(),
+            FilterStage::HasCapacity(capacity.clone()).into(),
+        ];
+    }
+    let engine = spec.validate().expect("the document builds");
+    assert_eq!(
+        shed_of(&decide(&engine, &facts(1), &pool)),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+}
+
 /// Under the binding's word the same pool is shed as saturated, by the
 /// overload filter's name.
 #[test]

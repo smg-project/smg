@@ -59,11 +59,32 @@ pub(super) fn sheds_all_overloaded(
     profiles: &BTreeMap<String, ProfileSpec>,
 ) -> Result<bool, SpecError> {
     let block = binding.overload.as_ref();
-    let mut word = block
-        .is_some_and(|block| block.shed_when_all_vetoed)
-        .then_some(true);
+    let block = block.is_some_and(|block| block.shed_when_all_vetoed);
     let own = binding.profile.iter().flat_map(ProfileNames::names);
-    for name in own.chain(canary_names(binding)) {
+    word_of(block, own.chain(canary_names(binding)), profiles)
+}
+
+/// [`sheds_all_overloaded`] for the binding of a document that states
+/// none: its one profile decides every request.
+///
+/// # Errors
+///
+/// As [`sheds_all_overloaded`].
+pub(super) fn implicit_binding_sheds(
+    profiles: &BTreeMap<String, ProfileSpec>,
+) -> Result<bool, SpecError> {
+    word_of(false, profiles.keys().map(String::as_str), profiles)
+}
+
+/// The word the profiles `names` and a block that sheds (`block`) say
+/// together; see [`sheds_all_overloaded`].
+fn word_of<'a>(
+    block: bool,
+    names: impl Iterator<Item = &'a str>,
+    profiles: &BTreeMap<String, ProfileSpec>,
+) -> Result<bool, SpecError> {
+    let mut word = block.then_some(true);
+    for name in names {
         let filters = profiles.get(name).map(|profile| &profile.filter);
         for (at, filter) in filters.into_iter().flatten().enumerate() {
             let FilterSpec::Params(stage) = filter else {

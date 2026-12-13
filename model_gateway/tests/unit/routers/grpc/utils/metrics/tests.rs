@@ -24,6 +24,29 @@ fn a_429_counts_as_the_rate_limit_error_the_client_reads() {
     }
 }
 
+#[test]
+fn a_refusal_block_changes_the_status_but_keeps_the_admission_metrics() {
+    use crate::routers::error;
+
+    for (status, code) in [
+        (StatusCode::FORBIDDEN, "policy_rate_limit_exceeded"),
+        (StatusCode::BAD_GATEWAY, "policy_hold_full"),
+        (StatusCode::SERVICE_UNAVAILABLE, "policy_hold_timeout"),
+    ] {
+        let response = error::create_error(status, code, "busy");
+        assert_eq!(
+            error_type_for_response(&response),
+            "rate_limit_error",
+            "{code}"
+        );
+        assert_eq!(
+            error_reason_for_response(&response),
+            "overload_shed",
+            "{code}"
+        );
+    }
+}
+
 /// A worker's report that the engine could not continue the request under
 /// its constraint counts as `constraint_error`, under the code the client
 /// reads; a 422 of another making keeps the status's class.

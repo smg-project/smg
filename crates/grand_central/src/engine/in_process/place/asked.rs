@@ -1698,12 +1698,14 @@ impl<G: Generation> Asked<'_, G> {
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         held.hosted_by(engine);
+        let lifted = held.decision().trace().lifted;
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             let unheld = (true, ByHost::from(*gave_up.insert(GivenUp::NoTargetHeld)));
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
+        request.note_lifted(lifted);
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its
         // pair's send: the controller hears it, and keeps the pair's lease
@@ -1921,10 +1923,8 @@ impl<G: Generation> DecodeAsked<'_, G> {
             return match self.refused {
                 Some(out_of_turn) => Err(refused(out_of_turn)),
                 None => {
-                    // The host's own engine takes the decode. A placement
-                    // that tells its controller each side's end tells this
-                    // decode's under the row of the very object taken: the
-                    // row is read for such a placement and for no other.
+                    // If the host reports each side's end, use the row of
+                    // the decode its own engine actually took.
                     let (decode, key) = placement.decode_taken(request, counted)?;
                     let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));
@@ -1934,9 +1934,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
         };
         let objects = self.objects;
         let (worker, decode, held) = placement.decode_parts();
-        // An answer is its own placement's: its call named the lease this
-        // guard holds. A pick no guard takes, or one of another placement's
-        // call, is released at this value's drop.
+        // Dropping an answer without a matching lease releases its pick.
         let named = self.over.as_ref().map(|(_, lease)| *lease);
         let Some(held) = held.filter(|held| held.lease().map(|own| own.lease.id) == named) else {
             self.answer = Some(answer);
@@ -1955,13 +1953,17 @@ impl<G: Generation> DecodeAsked<'_, G> {
         };
         let link = self.over.as_ref().map(|(link, _)| link);
         let mut taken = None;
+        let first = held.decision().trace().lifted;
         let placed = held.decode_answered(answer, Instant::now(), gave_up, |target| {
             let holds = |lists| decode_holds(objects, link, request, lists, worker, target);
             taken = lists.and_then(holds);
             taken.is_some()
         });
         match (placed.map_err(refused)?, taken) {
-            (true, Some(taken)) => Ok((Arc::clone(decode.insert(taken)), None)),
+            (true, Some(taken)) => {
+                request.note_decode(first, held.decision().trace().lifted);
+                Ok((Arc::clone(decode.insert(taken)), None))
+            }
             _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
         }
     }
