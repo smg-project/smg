@@ -223,3 +223,49 @@ fn the_next_release_can_make_a_ticket_fit_without_crossing_another_mark() {
         drop(stays);
     }
 }
+
+#[test]
+fn a_first_fit_arrival_puts_nobody_out_whose_end_leaves_no_room_for_its_part() {
+    let ids = [7_u32; 8];
+    for (tokens, goes) in [(3, false), (2, true)] {
+        let load_limits = json!({ "single": [{
+            "limit": 10,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 80,
+        }] });
+        let queues = json!([
+            {
+                "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true,
+                "order": "first-fit", "starvation_threshold_ms": 999,
+            },
+            { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+        ]);
+        let document = holding(stock("round_robin"), 1, load_limits, 4);
+        let engine = hosted(&queued(document, queues));
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, tokens: usize| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let request = PlaceRequest {
+                prompt,
+                ..request(priority, 0, None, lists)
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stays = place(-5, 8).0.expect("8 of 10");
+        let (listed, wait) = place(-100, 2);
+        let (listed, wait) = (listed.expect("10 of 10"), wait.expect("listed"));
+        let (arrival, _) = place(-5, tokens);
+        assert!(
+            matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+            "{tokens}: the worker is at its limit"
+        );
+        // Its end brings the worker to its reopen mark of 8 either way.
+        let out = put_out::put_out(&wait).is_some();
+        assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
+        drop((stays, listed, wait));
+    }
+}

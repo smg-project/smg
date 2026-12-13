@@ -127,9 +127,9 @@ impl LoadLimits {
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
         if any {
-            self.latch.fetch_or(WAITS, Relaxed);
+            self.latch.fetch_or(WAITS, SeqCst);
         } else {
-            self.latch.fetch_and(!WAITS, Relaxed);
+            self.latch.fetch_and(!WAITS, SeqCst);
         }
     }
 
@@ -426,11 +426,7 @@ impl LoadLimits {
         if !has_room(load.over.load(SeqCst), level) {
             return false;
         }
-        let left = if pool == 0 && self.sized() {
-            i64::from(Left(part).whole().uncached)
-        } else {
-            0
-        };
+        let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
             if rule.pool != pool || !rule.reads_sends() {
@@ -439,13 +435,24 @@ impl LoadLimits {
             let (held, cap) = stated.read();
             let added = rule.added(load.on.read());
             let marks = rule.marks(&self.hold.entries, level, cap);
-            let asked = rule.added(one(part, left));
+            let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
         })
+    }
+
+    /// What `part` adds on a worker of `pool`: one request, its tokens, and
+    /// on the first pool of sized load limits its tokens left to prefill.
+    pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
+        let left = if pool == 0 && self.sized() {
+            i64::from(Left(part).whole().uncached)
+        } else {
+            0
+        };
+        one(part, left)
     }
 
     /// Only skip tickets that cannot fit on any worker. Keep the largest

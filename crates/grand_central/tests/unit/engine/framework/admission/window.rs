@@ -451,7 +451,7 @@ fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
         .list_placed(&room.load_limits, listed, &target, Carried::default());
     assert!(listed.is_some(), "listed");
     assert_ne!(word(&room, 0) & OVER, 0, "over the first's mark");
-    assert_eq!(room.load_limits.put_out(0), Some(-50));
+    assert_eq!(room.load_limits.put_out(0, None), Some(-50));
     let list = room.load_limits.put_out_list().expect("a right is stated");
     assert_eq!(list.held(), (1, 0));
 }

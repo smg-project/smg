@@ -103,6 +103,25 @@ fn a_restate_inside_a_sends_judgment_is_no_second_count_of_the_send() {
 }
 
 #[test]
+fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    assert!(room.pick(1, 0, Part::default()));
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    // The restate read the mark and kept it, and a clear ran before its exchange.
+    let mark = over_bit(0, 0);
+    member.restated(mark, mark);
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "one request of four"
+    );
+}
+
+#[test]
 fn a_close_after_the_latch_read_keeps_the_last_worker_closed() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
