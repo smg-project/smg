@@ -80,9 +80,10 @@
 //! limit is never at its ceiling and each request reads its room. A request
 //! takes a ticket only where every worker is full, and the profile picks
 //! with no look at room. So ahead of the run every worker of the list but
-//! the last holds one request that is never sent, and is marked overloaded:
-//! the profile's `not-overloaded` filter passes over it, and every pick
-//! takes the last worker, the one that a turn fills and frees ([`stand`]).
+//! one holds one request that is never sent, which is over its share of the
+//! load limit: its verdict is overloaded, the profile's `not-overloaded`
+//! filter passes over it, and every pick takes the worker left, the one
+//! that a turn fills and frees ([`stand`]).
 //! The run of `--put-out 4` and every run below that times one caller's
 //! ticket stand the same way. One caller asks the one call. Under `enforced-issue` a request that the run places once
 //! and never sends keeps the load limit full, and each turn is one request
@@ -1205,11 +1206,12 @@ pub(super) fn asked_of<'h>(
 }
 
 /// Under a run that times one caller's ticket: stands every worker of
-/// `workers`, the host's list, but the last full ahead of the run, and
-/// marks it overloaded. Each such worker takes one request that is never
-/// sent, so its part stays booked to the run's end, while every other
-/// worker is marked overloaded and the profile's `not-overloaded` filter
-/// passes over them. Then only the last worker stays unmarked: every pick
+/// `workers`, the host's list, but one full ahead of the run. Each such
+/// worker takes one request that is never sent, so its part stays booked
+/// to the run's end. One request is over a worker's share of the load
+/// limit, so the worker's verdict is overloaded from then on and the
+/// profile's `not-overloaded` filter passes over it: each request lands on
+/// a worker not filled yet. Then one worker is left with room, every pick
 /// of the run takes it, and the load limit is full wherever a turn fills
 /// it. Nothing under any other run.
 pub(super) fn stand(run: &Run, host: &Host, workers: &[Arc<dyn Worker>]) {
@@ -1220,25 +1222,23 @@ pub(super) fn stand(run: &Run, host: &Host, workers: &[Arc<dyn Worker>]) {
     if !one_caller {
         return;
     }
-    let mark = |free: usize| {
-        for (at, worker) in workers.iter().enumerate() {
-            worker.set_overloaded(at != free);
-        }
-    };
-    let last = workers.len() - 1;
-    for (full, worker) in workers[..last].iter().enumerate() {
-        mark(full);
+    let mut filled: Vec<&Arc<dyn Worker>> = Vec::with_capacity(workers.len());
+    for _ in 1..workers.len() {
         let kept = asked(host, None).expect("a worker of the list has room");
+        let worker = workers
+            .iter()
+            .find(|worker| Arc::ptr_eq(worker, &kept.worker))
+            .expect("the request lands on a worker of the list");
         assert!(
-            Arc::ptr_eq(&kept.worker, worker),
-            "the one worker that is not overloaded takes the request"
+            !filled.iter().any(|full| Arc::ptr_eq(full, worker)),
+            "a filled worker is overloaded, so the request lands on another"
         );
+        filled.push(worker);
         std::mem::forget(kept);
     }
-    mark(last);
 }
 
-/// Keeps `placed` booked to the run's end: the request that fills the last
+/// Keeps `placed` booked to the run's end: the request that fills the one
 /// worker, which [`stand`] left free. Every worker is then full, so a
 /// second request kept is one that should have taken a ticket.
 fn keep(placed: Placement<'_>) {
@@ -1267,7 +1267,7 @@ fn held(host: &Host) -> Ticket {
 /// reports are converted: until then a turn's request is placed and
 /// given up ahead of its send, which frees the load limit. The first request
 /// placed behind that is never sent: its part stays booked to the run's
-/// end on the last worker, the one [`stand`] left free, so every worker is
+/// end on the one worker [`stand`] left free, so every worker is
 /// full, and every turn from there is a ticket's ([`keep`]).
 fn issue(host: &Host) {
     match asked(host, None) {

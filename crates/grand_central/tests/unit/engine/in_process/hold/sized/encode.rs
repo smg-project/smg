@@ -507,7 +507,7 @@ fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_encoder_with_no_room_holds_a_sized_request_with_an_item_and_one_with_none() {
+async fn an_overloaded_encoder_holds_no_sized_request() {
     let lines = json!({
         "prefill": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
         "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
@@ -526,14 +526,7 @@ async fn an_encoder_with_no_room_holds_a_sized_request_with_an_item_and_one_with
         };
         HashMap::from([(encoder.clone(), report)])
     };
-    let (feed, channel) = monitor(&queued(3));
-    engine.set_loads(channel);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the case holds the task's handle and ends the task"
-    )]
-    let task = tokio::spawn(engine.run());
-    settle().await;
+    publish_reports(engine, &queued(3));
     let seen = prompt(0);
     let entry = Entry(&seen);
     let place = |priority: i32, encode, ticket| {
@@ -559,43 +552,19 @@ async fn an_encoder_with_no_room_holds_a_sized_request_with_an_item_and_one_with
         "each books the floor"
     );
 
-    feed.publish(&queued(5));
-    settle().await;
-    let waits = place(-100, Some(item()), None).map(|_| ());
-    let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the encoder has no room: {waits:?}");
-    };
-    let none = place(-100, None, None).map(|_| ());
-    let Err(Unplaced::Held(second)) = none else {
-        panic!("a request with no item reads it: {none:?}");
-    };
-    assert_eq!(counted(engine, AdmissionResult::Held), 2);
-    let (used, booked) = held(engine);
-    assert_eq!(
-        (used[0], booked),
-        (whole + 2.0 * FLOOR, 2),
-        "a held request books none"
-    );
-
-    feed.publish(&queued(1));
-    settle().await;
-    assert_eq!(engine.turn(ticket).await, Turn::Now);
-    assert_eq!(engine.turn(second).await, Turn::Now);
-    assert_eq!(
-        (held(engine).0[0], stood(engine).1),
-        (whole + 2.0 * FLOOR, 4),
-        "two turns are out on the pair's two sides, and neither holds a part"
-    );
-    let placed = place(-100, Some(item()), Some(ticket)).expect("its turn came");
-    assert_eq!(placed.encoders.workers().len(), 1, "the item's encoder");
-    let last = place(-100, None, Some(second)).expect("its turn came");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(5));
+    assert_eq!(held(engine).0[2], 5.0);
+    let placed = place(-100, Some(item()), None).expect("no report wait");
+    assert_eq!(placed.encoders.workers().len(), 1);
+    let last = place(-100, None, None).expect("no item");
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
     assert_eq!(
         (held(engine).0[0], stood(engine).1),
         (whole + 4.0 * FLOOR, 0),
         "each pick puts its request's estimate on its prefill"
     );
     drop((first, with_an_item, bare, placed, last));
-    task.abort();
 }
 
 /// `document` with a binding of the model `other` ahead of its own: the

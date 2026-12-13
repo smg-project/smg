@@ -1,20 +1,120 @@
 //! Each membership tracks its own load, overload marks and remaining room.
 
-use std::sync::{
-    atomic::{
-        AtomicI64, AtomicU32, AtomicU64,
-        Ordering::{Relaxed, SeqCst},
+use std::{
+    sync::{
+        atomic::{
+            AtomicI64, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, SeqCst},
+        },
+        Arc,
     },
-    Arc,
+    time::Instant,
 };
 
+use arc_swap::Guard;
 use tracing::warn;
 
 use super::{
-    fits, has_room, over_bit, reaches, uncounted_bit, under, LoadLimitRule, LoadLimits, OwnLimit,
-    Part, Since, Stated, Tally, SLACK, UNCOUNTED, UNDER_SLACK,
+    fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, Held, Key,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, NOT_READY, SLACK,
+    UNCOUNTED, UNDER_SLACK,
 };
-use crate::engine::WorkerId;
+use crate::{
+    engine::{
+        records::{DecisionClock, WorkerVerdict},
+        view::{Role, WorkerId},
+    },
+    load::{ReportSignals, SignalColumn},
+};
+
+#[derive(Debug)]
+pub(crate) struct Verdicts<'a> {
+    senders: Guard<Arc<Senders>>,
+    limits: &'a Arc<LoadLimits>,
+    level: usize,
+    pools: u8,
+}
+
+impl Admitted {
+    pub(crate) fn verdicts<'a>(
+        &self,
+        limits: &'a Arc<LoadLimits>,
+        band: Option<i32>,
+    ) -> Verdicts<'a> {
+        let pools = if limits.hears_no_report() {
+            limits.local_pools
+        } else {
+            limits.filtered_pools
+        };
+        Verdicts {
+            senders: self.senders.load(),
+            limits,
+            level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
+            pools,
+        }
+    }
+
+    pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) {
+        let at = clock.micros(now);
+        let due = |through| through == 0 || at > through;
+        if due(self.valid_through.load(Acquire)) {
+            let mut kept = self.kept.lock();
+            if due(self.valid_through.load(Relaxed)) {
+                self.restated(&mut kept, None, clock, now, false);
+            }
+        }
+    }
+}
+
+impl Held {
+    pub(super) fn refresh_until(
+        &mut self,
+        key: Key,
+        now: u64,
+        age: u64,
+        columns: &[SignalColumn],
+        changed: bool,
+    ) -> u64 {
+        if !changed && self.valid_through != 0 && now <= self.valid_through {
+            return self.valid_through;
+        }
+        self.restate(key, now, age);
+        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
+        let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
+        let ends = columns.iter().filter_map(|column| {
+            let cell = column.told(signals)?;
+            Some(
+                cell.sampled_at_micros
+                    .saturating_add(column.max_age_micros()?),
+            )
+        });
+        self.valid_through = ends
+            .chain(report)
+            .filter(|&end| end >= now)
+            .min()
+            .unwrap_or(u64::MAX);
+        self.valid_through
+    }
+}
+
+impl WorkerVerdict for Verdicts<'_> {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+        let pool = match role {
+            Role::Single | Role::Prefill => 0,
+            Role::Decode => 1,
+            Role::Encode => LoadLimits::ENCODERS,
+        };
+        if self.pools & (1 << pool) == 0 {
+            return None;
+        }
+        let member = member_among(&self.senders, self.limits, pool, key)?;
+        if member.memberships(key) == 0 {
+            return None;
+        }
+        let word = member.load.over.load(SeqCst) & !NOT_READY;
+        Some(!has_room(word, self.level))
+    }
+}
 
 pub(super) fn one(part: Part, left: i64) -> (i64, i64, i64) {
     (1, i64::from(part.tokens), left)
@@ -183,16 +283,19 @@ impl LoadLimits {
                 count.fetch_add(1, SeqCst);
             }
         };
-        let free = self.pools[pool].free.iter().enumerate();
-        for (level, free) in free.take(self.hold.entries.levels()) {
-            let (had, has) = (has_room(was, level), has_room(is, level));
-            if had != has {
-                free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
+            let free = self.pools[pool].free.iter().enumerate();
+            for (level, free) in free.take(self.hold.entries.levels()) {
+                let free_at = |word| has_room(word & self.queue_rules, level);
+                let (had, has) = (free_at(was), free_at(is));
+                if had != has {
+                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                }
             }
         }
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = uncounted_bit(at);
+                let bit = NOT_READY | uncounted_bit(at);
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }

@@ -288,9 +288,7 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
         engine.place(&request).expect("a placement")
     };
-    let mut first = place();
-    let second = place();
-    let passed = [place(), place()];
+    let mut passed = [place(), place(), place(), place()];
     let mut over = place();
     let also_over = place();
     assert_eq!(
@@ -305,19 +303,29 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
         "each pass is on its worker ahead of its send, and no other request"
     );
     assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
+    let at = passed
+        .iter()
+        .position(|p| Arc::ptr_eq(&p.worker, &over.worker))
+        .expect("one booking on every worker");
+    passed.swap(0, at);
+    let [shared, mut first, second, last] = passed;
     first.sent(Side::Single);
     assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
     over.sent(Side::Single);
     assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
-    // Each worker still holds one request of this host or more: the next
-    // request does not pass until a booking ends.
+    // The extra send keeps its worker full even if a booking there ends.
+    drop(shared);
+    assert_eq!(held(engine), (vec![4.0], 2));
+    assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
     let third_over = place();
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
+    let reopened = Arc::clone(&second.worker);
     drop(second);
-    assert_eq!(held(engine), (vec![4.0], 2), "given up ahead of its send");
+    assert_eq!(held(engine), (vec![3.0], 1), "given up ahead of its send");
     let fits = place();
     assert_eq!(counted(engine, AdmissionResult::Passed), 5);
-    drop(passed);
+    assert!(Arc::ptr_eq(&fits.worker, &reopened));
+    drop(last);
     assert_eq!(held(engine), (vec![3.0], 1));
     drop((first, over, also_over, third_over, fits));
     assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
@@ -909,15 +917,14 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     drop(second);
     assert_eq!(held(engine), (vec![1.0, 2.0], 0), "given up whole");
 
-    // A pair passes while a prefill has room, and its profile's turn then
-    // names its prefill: the round robin puts three of the next four on
-    // the prefill that holds the send, and the other prefill has room
-    // until its second. The pair behind them takes a ticket.
-    let fitted: Vec<_> = (0..4).map(|_| place().expect("room")).collect();
-    assert_eq!(held(engine), (vec![5.0, 6.0], 4));
+    // The first send leaves three prefill slots. Both decodes still have room.
+    let fitted: Vec<_> = (0..3).map(|_| place().expect("room")).collect();
+    assert_eq!(held(engine), (vec![4.0, 5.0], 3));
+    let (mut loads, turns) = stood(engine);
+    loads[1].sort_by(f64::total_cmp);
     assert_eq!(
-        stood(engine),
-        (vec![vec![2.0, 3.0], vec![3.0, 3.0]], 0),
+        (loads, turns),
+        (vec![vec![2.0, 2.0], vec![2.0, 3.0]], 0),
         "each part on the workers its call picked"
     );
     let waits = place().map(|_| ());
@@ -925,9 +932,9 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
         matches!(waits, Err(Unplaced::Held(_))),
         "no prefill has room: {waits:?}"
     );
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
-    assert_eq!(held(engine), (vec![5.0, 6.0], 4), "a held pair books none");
+    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "a held pair books none");
     drop((first, fitted));
 }
 

@@ -141,6 +141,11 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
 
+/// The reason `/readiness` gives while the engine waits for a first count
+/// of gateways.
+pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
+    "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)";
+
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -328,7 +333,7 @@ pub struct ProbeState {
     /// process exits, and the follower's task ends with its context.
     follower: Option<Weak<ListFollower>>,
     /// The policy registry of the gateway's own server, which the pairing
-    /// mode in force is read off ([`Self::pairing_in_force`]). It is held
+    /// mode in force and the wait for a count are read off. It is held
     /// weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
 }
@@ -355,7 +360,7 @@ impl ProbeState {
     /// readiness then waits for the follower's first snapshot
     /// ([`Self::readiness_response`]). And over the policy registry the
     /// gateway's routes read, for the pairing mode in force
-    /// ([`Self::pairing_in_force`]). With neither it is [`Self::new`].
+    /// and the wait for a count. With neither it is [`Self::new`].
     pub(crate) fn following(
         inflight_tracker: Arc<InFlightRequestTracker>,
         follower: Option<&Arc<ListFollower>>,
@@ -367,6 +372,12 @@ impl ProbeState {
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
         })
+    }
+
+    fn awaits_hosts(&self) -> bool {
+        let policies = self.policies.as_ref().and_then(Weak::upgrade);
+        let engine = policies.and_then(|policies| policies.engine());
+        engine.is_some_and(|engine| engine.awaits_hosts())
     }
 
     /// The pairing mode in force, which a prepared-input pipeline is judged
@@ -603,7 +614,8 @@ impl ProbeState {
     /// A gateway under a controller reports not-ready, behind the drain's
     /// answer, until its follower has taken a first snapshot of the
     /// controller's worker list (`NO_LIST_FROM_THE_CONTROLLER`): one more
-    /// flag read, and none under no controller. The follower lays a snapshot's
+    /// flag read, and none under no controller; so does a wait for a count
+    /// of gateways (`NO_COUNT_OF_GATEWAYS`). The follower lays a snapshot's
     /// workers into the registry one after another, so the cached state can
     /// read ready over a part of the first list. The follower's word comes
     /// behind the whole of it.
@@ -620,13 +632,18 @@ impl ProbeState {
                     .into_response(),
             );
         }
-        if self.waits_for_the_controllers_list() {
+        let waits = if self.waits_for_the_controllers_list() {
+            Some(NO_LIST_FROM_THE_CONTROLLER)
+        } else {
+            self.awaits_hosts().then_some(NO_COUNT_OF_GATEWAYS)
+        };
+        if let Some(reason) = waits {
             return mark_probe(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({
                         "status": "not ready",
-                        "reason": NO_LIST_FROM_THE_CONTROLLER
+                        "reason": reason
                     })),
                 )
                     .into_response(),
