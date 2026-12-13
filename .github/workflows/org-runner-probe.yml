@@ -1,0 +1,18 @@
+# Temporary. Proves that a job of this repository can run on an organization-level runner set.
+# It runs only for a push to its own branch and is never merged.
+name: Org runner probe
+on:
+  push:
+    branches: [ci/org-runner-probe]
+permissions: {}
+jobs:
+  probe:
+    name: probe (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [smg-org-runner-cpu]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - run: echo "ran on ${{ matrix.runner }}" && nproc
