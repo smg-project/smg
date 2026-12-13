@@ -123,6 +123,9 @@ impl RgbSplitter {
             (SHORT_RUN..WHOLE_RUN).contains(&run),
             "a run of {run} pixels: the in-place steps cover eight to fifteen"
         );
+        debug_assert!(r.len().is_multiple_of(run));
+        debug_assert_eq!(r.len(), g.len());
+        debug_assert_eq!(r.len(), b.len());
         #[cfg(test)]
         SHORT_CALLS.set(SHORT_CALLS.get() + 1);
         #[cfg(target_arch = "x86_64")]
