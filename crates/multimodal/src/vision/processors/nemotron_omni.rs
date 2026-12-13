@@ -405,11 +405,26 @@ impl WireRuns<'_> {
             );
             self.next = (place + 1) % PATCH_BLOCKS;
         }
+        // `NemotronOmniProcessor::patches` hands `c * PATCH_SIZE + dy` for
+        // `c < 3` and `dy < PATCH_SIZE`, consts no input sets.
+        debug_assert!(
+            place < PATCH_BLOCKS,
+            "a block at place {place} of a patch of {PATCH_BLOCKS}: it would be dropped"
+        );
         if let Some(block) = self.patch.get_mut(place) {
             *block = *values;
         }
         if place == PATCH_BLOCKS - 1 {
-            if let Some(run) = self.runs.next() {
+            // The wire holds a run for each patch of the plan's grids, and
+            // the walk resizes each image on weights `patch_weights` sized
+            // to its grid, so it hands over no more patches than the runs.
+            let run = self.runs.next();
+            debug_assert!(
+                run.is_some(),
+                "a patch past the wire's runs: the walk strayed from the planned grids, and the \
+                 patch would be dropped"
+            );
+            if let Some(run) = run {
                 write_floats(run, self.patch.as_flattened(), self.dtype);
             }
         }
