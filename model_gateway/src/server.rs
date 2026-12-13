@@ -2842,7 +2842,7 @@ pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    let (policy, _) = AppContextBuilder::spec_checked(
+    let (policy, _, _) = AppContextBuilder::spec_checked(
         &config.router_config,
         stages_of_the_count(config, extensions.policy_stages),
     )?;

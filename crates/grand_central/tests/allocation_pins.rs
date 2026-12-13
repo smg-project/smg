@@ -656,6 +656,7 @@ fn row_of(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -684,6 +685,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             id,
             from: WorkerStatus::Pending,
             to: WorkerStatus::Ready,
+            overloaded: false,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
         let landed = MemoryStore::epoch(&store);
