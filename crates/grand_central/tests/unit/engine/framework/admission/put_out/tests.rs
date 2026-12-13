@@ -2,27 +2,10 @@
 //! listed, who is put out, and what the list holds of the requests that
 //! left it.
 
-use std::{
-    cell::Cell,
-    sync::{atomic::AtomicBool, Weak},
-    task::Wake,
-};
+use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
-
-impl LoadLimits {
-    pub(crate) fn preemption_sums(&self) -> [(f64, f64); RULES] {
-        let list = self.put_out_list().expect("a right is stated");
-        let lacks = self.lacks(list, Part::default(), 0);
-        lacks.map(|lack| {
-            (
-                lack.reported + weighted(lack.counts, lack.weights),
-                lack.whole,
-            )
-        })
-    }
-}
 
 /// One entry, of the bands `lowest` to `highest`.
 fn entry(lowest: i32, highest: i32) -> BandTerms {
@@ -43,7 +26,7 @@ fn list_reaching(reach: QueuePreemptible) -> Box<List> {
         (true, reach),
         (false, reach),
     ]);
-    List::of(&entries, "model", &Weak::new()).expect("an entry states the right")
+    List::of(&entries, "model").expect("an entry states the right")
 }
 
 /// [`list_reaching`] ahead of the first byte: a request leaves the list
@@ -58,6 +41,20 @@ const PART: Part = Part {
     uncached: 0,
 };
 
+impl List {
+    /// Lists a request that stands on no member: the list's own rules
+    /// read none.
+    fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
+        self.list_as(
+            (part, pools, band),
+            [None, None],
+            Mark::new(),
+            Some(carried),
+            |_| {},
+        )
+    }
+}
+
 /// A waker that says whether it was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
@@ -71,10 +68,10 @@ impl Wake for Woken {
 #[test]
 fn entries_that_state_no_right_keep_no_list() {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99)]);
-    assert!(List::of(&entries, "model", &Weak::new()).is_none());
+    assert!(List::of(&entries, "model").is_none());
     let reach = QueuePreemptible::BeforeFirstByte;
     let entries = entries.putting_out([(false, reach), (false, reach)]);
-    assert!(List::of(&entries, "model", &Weak::new()).is_none());
+    assert!(List::of(&entries, "model").is_none());
 }
 
 /// A queue's own word says how far a put-out reaches into its requests.
@@ -262,7 +259,7 @@ fn a_request_whose_part_does_not_serve_stays() {
     let large = list.list(large, 1, 50, Carried::default()).expect("listed");
     // No request of the lowest class serves: the walk goes on to the next.
     let out = list
-        .put_out(100, 0, |listed| listed.part().tokens >= 20)
+        .put_out(100, 0, |listed| listed.part_on(0).tokens >= 20)
         .expect("put out");
     assert!(Arc::ptr_eq(&out, &large));
     assert!(!list.ended(&small), "the small one was never put out");
@@ -412,7 +409,13 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
         sent.set(true);
     };
     let listed = list
-        .list_named(PART, 1, -50, waker, before)
+        .list_as(
+            (PART, 1, -50),
+            [None, None],
+            Mark::waking(waker),
+            None,
+            before,
+        )
         .expect("listed");
     assert!(sent.get());
     let refused = list.put_out_held(100, 120, |_| true, |_| false);

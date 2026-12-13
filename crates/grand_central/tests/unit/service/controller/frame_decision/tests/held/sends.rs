@@ -247,29 +247,25 @@ fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
     (own, theirs)
 }
 
-/// A process that starts again under its gateway's name holds no request,
-/// so no ticket of that gateway stands ahead of another's. Its `Hello`
-/// says that it holds nothing: the controller drops the gateway's two
-/// tickets, and then releases its two sends. The room they leave goes to
-/// the other gateway's held request, which is answered a worker at the
-/// upkeep behind that `Hello`. With the two tickets left on file the room
-/// would go to them: the other request would wait a lease's dispatch
-/// deadline and one upkeep more, behind two turns that nobody takes up.
 #[test]
 fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
     let bed = holding();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (_, theirs) = behind_two_held(&bed, &hand);
+    let turns = put_out::session_of(store, OTHER);
 
     release_held(store, &hand, || false);
     assert_eq!(store.live(GATEWAY), 0, "no lease of the gateway stands");
-    assert_eq!(swept(store), (vec![1.0], 0), "one turn: the other's");
-    let turned = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert_eq!(swept(store), (vec![0.0], 0), "a turn adds no load");
     assert!(
-        turned.pick().is_some(),
-        "it waits behind the tickets of a process that is gone: {turned:?}"
+        put_out::turned(store, GATEWAY).is_empty(),
+        "both of the gateway's tickets left"
     );
+    assert_eq!(turns.take(), [theirs], "the other gateway gets its turn");
+    let placed = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "one part on the pick");
 }
 
 /// A session that a newer one replaced lets nothing go, whatever its

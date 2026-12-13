@@ -805,8 +805,9 @@ fn a_terminating_replacement_in_a_relist_voids_the_old_pods_probes() {
         replaced, old_pod_ending,
         "the replacement voids the old pod's probes"
     );
-    routers.apply_router_event(&Event::Apply(replacement), &config, &table, 7000);
     routers.apply_router_event(&Event::InitDone, &config, &table, 7000);
+    assert_eq!(report(), replaced, "the relist keeps the replacement");
+    routers.apply_router_event(&Event::Apply(replacement), &config, &table, 7000);
     assert_eq!(report(), replaced, "a repeated sight voids nothing");
     routers.apply_router_event(&Event::Init, &config, &table, 7000);
     routers.apply_router_event(&Event::InitDone, &config, &table, 7000);

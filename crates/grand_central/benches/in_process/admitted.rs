@@ -74,10 +74,17 @@
 //! pays for its send. A single request's cell takes the word.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
-//! admission holds band 0 under `enforce` by one load limit that a single
-//! request fills: its ceiling is a request and a half, so the load limit is
-//! never at its ceiling and each request reads its room. One caller asks
-//! the one call. Under `enforced-issue` a request that the run places once
+//! admission holds band 0 under `enforce` by one load limit that judges
+//! each worker by itself, and that a single request fills on its worker:
+//! its ceiling is a request and a half over the list's workers, so the load
+//! limit is never at its ceiling and each request reads its room. A request
+//! takes a ticket only where every worker is full, and the profile picks
+//! with no look at room. So ahead of the run every worker of the list but
+//! the last holds one request that is never sent, and is marked overloaded:
+//! the profile's `not-overloaded` filter passes over it, and every pick
+//! takes the last worker, the one that a turn fills and frees ([`stand`]).
+//! The run of `--put-out 4` and every run below that times one caller's
+//! ticket stand the same way. One caller asks the one call. Under `enforced-issue` a request that the run places once
 //! and never sends keeps the load limit full, and each turn is one request
 //! that takes a ticket and gives it up ([`issue`]). Under `enforced-turn`
 //! each turn fills the load limit, has two requests take tickets behind it,
@@ -316,7 +323,10 @@ use std::{
     cell::Cell,
     hint::black_box,
     num::NonZeroU32,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -329,6 +339,7 @@ use smg_grand_central::{
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
 };
+use smg_worker::identity::basic::Worker;
 
 use super::{place, Host, Run, Shadowed, MODEL};
 
@@ -1193,6 +1204,53 @@ pub(super) fn asked_of<'h>(
     host.engine.place(&request)
 }
 
+/// Under a run that times one caller's ticket: stands every worker of
+/// `workers`, the host's list, but the last full ahead of the run, and
+/// marks it overloaded. Each such worker takes one request that is never
+/// sent, so its part stays booked to the run's end, while every other
+/// worker is marked overloaded and the profile's `not-overloaded` filter
+/// passes over them. Then only the last worker stays unmarked: every pick
+/// of the run takes it, and the load limit is full wherever a turn fills
+/// it. Nothing under any other run.
+pub(super) fn stand(run: &Run, host: &Host, workers: &[Arc<dyn Worker>]) {
+    let one_caller = matches!(
+        run.ticketed,
+        Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped | Ticketed::Reach | Ticketed::Full
+    );
+    if !one_caller {
+        return;
+    }
+    let mark = |free: usize| {
+        for (at, worker) in workers.iter().enumerate() {
+            worker.set_overloaded(at != free);
+        }
+    };
+    let last = workers.len() - 1;
+    for (full, worker) in workers[..last].iter().enumerate() {
+        mark(full);
+        let kept = asked(host, None).expect("a worker of the list has room");
+        assert!(
+            Arc::ptr_eq(&kept.worker, worker),
+            "the one worker that is not overloaded takes the request"
+        );
+        std::mem::forget(kept);
+    }
+    mark(last);
+}
+
+/// Keeps `placed` booked to the run's end: the request that fills the last
+/// worker, which [`stand`] left free. Every worker is then full, so a
+/// second request kept is one that should have taken a ticket.
+fn keep(placed: Placement<'_>) {
+    /// Whether the run kept its request.
+    static KEPT: AtomicBool = AtomicBool::new(false);
+    assert!(
+        !KEPT.swap(true, Ordering::Relaxed),
+        "every worker is full, so a request takes a ticket"
+    );
+    std::mem::forget(placed);
+}
+
 /// The ticket a request takes where the load limit is full.
 fn held(host: &Host) -> Ticket {
     match asked(host, None) {
@@ -1209,12 +1267,13 @@ fn held(host: &Host) -> Ticket {
 /// reports are converted: until then a turn's request is placed and
 /// given up ahead of its send, which frees the load limit. The first request
 /// placed behind that is never sent: its part stays booked to the run's
-/// end, so the load limit stays full, and every turn from there is a ticket's.
+/// end on the last worker, the one [`stand`] left free, so every worker is
+/// full, and every turn from there is a ticket's ([`keep`]).
 fn issue(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => host.engine.give_up(ticket, ReleaseReason::ClientGone),
         Ok(placed) if host.conversions() == 0 => drop(placed),
-        Ok(kept) => std::mem::forget(kept),
+        Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
 }
@@ -1246,7 +1305,7 @@ fn issue_lending(host: &Host) {
             host.engine.give_up(ticket, ReleaseReason::ClientGone);
         }
         Ok(placed) if host.conversions() == 0 => drop(placed),
-        Ok(kept) => std::mem::forget(kept),
+        Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
 }
@@ -1264,7 +1323,7 @@ fn full(host: &Host) {
         // A ticket of the queue's own stands: nobody gives it up.
         Err(Unplaced::Held(_) | Unplaced::Shed { .. }) => {}
         Ok(placed) if host.conversions() == 0 => drop(placed),
-        Ok(kept) => std::mem::forget(kept),
+        Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
 }
@@ -1281,13 +1340,13 @@ fn full_lending(host: &Host) {
             black_box(block.expect("a full queue's refusal reads the scheduler's block"));
         }
         Ok(placed) if host.conversions() == 0 => drop(placed),
-        Ok(kept) => std::mem::forget(kept),
+        Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
     }
 }
 
-/// One turn of `enforced-turn`. A request fills the load limit, and two more
-/// take tickets behind it. The first is given up ahead of its send, which
+/// One turn of `enforced-turn`. A request fills the load limit on the one
+/// worker that [`stand`] left free, and two more take tickets behind it. The first is given up ahead of its send, which
 /// frees the load limit, and the last ticket is given up, which wakes the
 /// order: the first ticket's turn comes, and its request is placed again
 /// with it. That placement is given up ahead of its send too, so the next
@@ -1335,7 +1394,7 @@ fn reach(host: &Host) {
             }
         }
         Ok(placed) if host.conversions() == 0 => drop(placed),
-        Ok(kept) => std::mem::forget(kept),
+        Ok(kept) => keep(kept),
         Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
     }
 }
