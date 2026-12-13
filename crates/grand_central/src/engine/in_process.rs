@@ -3568,7 +3568,7 @@ impl Loaded<'_, '_> {
     /// that call made is not plain either: on the call's first ask `late`
     /// says what it states, and its one pick is among the workers its
     /// route's rule takes, off the workers it tried ([`Made::retried`],
-    /// [`single::alone_retried`]), where the document allows it
+    /// [`PoolMembers::pick_retry`]), where the document allows it
     /// ([`InForce::picks_retries`]).
     ///
     /// A request whose caller asked its pick ahead may be lent the place
@@ -3748,19 +3748,19 @@ impl Loaded<'_, '_> {
                         let pick = single::alone_among(self, model, plain, members, places);
                         pick.map(|pick| (pick, members, plain))
                     }
-                    // A retry the engine's own call made, on that call's first
-                    // ask ([`Made::retried`]): one pick among the workers its
-                    // rule takes, off the workers tried, answers it with no
-                    // request made. The document's word says it keeps no
-                    // sample and takes no word on a lease.
+                    // The document keeps no sample and takes no word on a lease.
                     _ if self.document.picks_retries => {
                         match late.and_then(|made| Some((made, made.retried()?))) {
                             Some((made, (plain, retried))) if plain.phase == Phase::Single => {
                                 let members = self.members_of(lent);
                                 asked = Some((lent.cell, members));
-                                let model = maker.model();
-                                let pick = single::alone_retried(
-                                    self, model, made, retried, plain, members,
+                                let pick = members.pick_retry(
+                                    &self.document.spec,
+                                    &self.clock,
+                                    maker.model(),
+                                    plain,
+                                    retried,
+                                    |rule, worker| made.asked_at_a_pick(rule, worker),
                                 );
                                 // A rule that panicked at the pick is asked
                                 // no more, and the pass ends here: the call

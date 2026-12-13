@@ -937,6 +937,31 @@ impl<'a> PlaceRequest<'a> {
     pub(super) const fn asks_decode_again(&self) -> bool {
         self.decode_again && matches!(self.lists, WorkerLists::Pair(_) | WorkerLists::Encode(_))
     }
+
+    #[inline]
+    fn plain_facts(&self) -> Plain {
+        Plain {
+            phase: self.phase(),
+            wires: WireModes::NONE,
+            prompt_tokens: prompt_tokens_of(self.prompt.tokens),
+        }
+    }
+
+    /// What a retry without an encode item or another decode states for one pick.
+    #[inline]
+    pub(super) fn retry_facts(&self) -> Option<(Plain, Retried<'a>)> {
+        if self.encode.is_some() || self.asks_decode_again() {
+            return None;
+        }
+        Some((
+            self.plain_facts(),
+            Retried {
+                tried: self.tried,
+                demands: self.demands,
+                admits: self.admits,
+            },
+        ))
+    }
 }
 
 /// Writes in `kept` that a rate limit under `count-only` had no room for
@@ -1036,50 +1061,10 @@ pub(super) fn plain_of(
     let first = first && places.is_none();
     let again = request.asks_decode_again();
     let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
-    (first && !asks_more).then(|| Plain {
-        phase: request.phase(),
-        wires: WireModes::NONE,
-        prompt_tokens: prompt_tokens_of(request.prompt.tokens),
-    })
+    (first && !asks_more).then(|| request.plain_facts())
 }
 
-/// What `request` states where one ask of its call finds it a retry that
-/// is plain but for its attempt, the workers it tried, what it demands and
-/// its route's rule: [`plain_of`] would find it plain as a first attempt
-/// that names nothing tried and demands nothing. `missed` and `places` are
-/// that test's. The ask has missed no target and is held to no place of
-/// its list, so a call's first ask alone answers. `None` for a first
-/// attempt, and for a retry that carries an encode item or asks its decode
-/// again.
-///
-/// The request made answers by it behind [`plain_of`]'s no
-/// ([`Made::retried`]), where the engine's pass asks whether one pick
-/// decides such a retry's place.
-///
-/// [`Made::retried`]: super::made::Made::retried
-#[inline]
-pub(super) fn retried_of(
-    request: &PlaceRequest<'_>,
-    missed: &[WorkerId],
-    places: Option<&[u32]>,
-) -> Option<Plain> {
-    // A first attempt leaves on this test: one that is not plain pays it
-    // and no other, under a document that picks a retry's place.
-    if !request.is_retry() {
-        return None;
-    }
-    let first_ask = missed.is_empty() && places.is_none();
-    let asks_more = request.encode.is_some() || request.asks_decode_again();
-    (first_ask && !asks_more).then(|| Plain {
-        phase: request.phase(),
-        wires: WireModes::NONE,
-        prompt_tokens: prompt_tokens_of(request.prompt.tokens),
-    })
-}
-
-/// What a retry states beside a plain request's own word
-/// ([`retried_of`]): what its one pick is held by
-/// (`single::alone_retried`).
+/// What holds a retry's one pick beside the plain request facts ([`PlaceRequest::retry_facts`]).
 #[derive(Clone, Copy)]
 pub(super) struct Retried<'a> {
     /// The workers the retry's failed attempts were sent to

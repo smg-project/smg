@@ -1,5 +1,5 @@
 //! The cases of a retry's place picked on its call's first ask, ahead of
-//! the request's making (`alone_retried`): that a retry which is plain but
+//! the request's making (`PoolMembers::pick_retry`): that a retry which is plain but
 //! for its attempt, the workers it tried, its route's rule and a demand
 //! every worker of its list meets is picked with no request made, off
 //! those workers and among the ones its rule takes, and that its places

@@ -6090,7 +6090,7 @@ impl Engine {
     /// asked on of the list in its order. A retry's one pick asks it too,
     /// where the retry states a rule and names a worker it tried: that
     /// walk leaves no worker out, so such a pick keeps each worker tried
-    /// ahead of it (`in_process::single::alone_retried`).
+    /// ahead of it (`PoolMembers::pick_retry`).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn picks_in_order(&self, position: u16) -> bool {

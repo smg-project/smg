@@ -115,7 +115,7 @@ pub(in crate::engine) struct InForce {
     /// charged ahead of its pick is asked behind its `None` ([`FirstAsk::charges_labelled`]).
     pub(super) picks_labelled: bool,
     /// Whether one pick may decide a retry's place for a request the engine's call states
-    /// ([`single::alone_retried`](super::single::alone_retried)): a profile answers a retry by one
+    /// ([`super::PoolMembers::pick_retry`]): a profile answers a retry by one
     /// pick ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)), and the document
     /// takes no word on a lease and keeps no sample. A single request that is not plain and is held
     /// to no place pays one test of this word, a retry or not.

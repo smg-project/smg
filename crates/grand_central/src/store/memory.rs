@@ -85,6 +85,7 @@ pub struct MemoryStore {
     loads: Mutex<Loads>,
     /// The lease files, one per decider, each behind its turn ([`turn`]).
     files: turn::Files,
+    notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
     /// The leading term's counter blocks, each block's file, and the tables
     /// kept for terms that led ([`blocks`]): how a lease id names its file.
     blocks: Blocks,
@@ -163,12 +164,12 @@ impl MemoryStore {
         let origin = now.checked_sub(history).unwrap_or(now);
         let writer = Writer::new(origin);
         let world = ArcSwap::new(writer.world());
-        let leases = Leases::empty(0, origin);
         Self {
             workers: Mutex::default(),
             health: Mutex::default(),
             loads: Mutex::new(Loads { writer }),
-            files: turn::Files::one(leases),
+            files: turn::Files::one(Leases::empty(0, origin)),
+            notifier: OnceLock::new(),
             blocks: Blocks::default(),
             world,
             counted: OnceLock::new(),
@@ -3914,8 +3915,7 @@ impl MemoryStore {
         let empty = self.files.iter().all(|file| file.take().records.is_empty());
         assert!(empty, "a store's files are laid before a lease is filed");
         let term = self.files[0].take().term;
-        let files = turn::Files::of(deciders, &self.files, || Leases::empty(term, self.origin));
-        self.files = files;
+        self.files = turn::Files::of(deciders, &self.files, || Leases::empty(term, self.origin));
         self
     }
 
