@@ -122,4 +122,15 @@ runs:
           if [ -z "${RUST_TEST_THREADS:-}" ]; then
             echo "RUST_TEST_THREADS=$cap" >> "$GITHUB_ENV"
           fi
+          # Drop test-profile DWARF line-table metadata on <= 20 GiB pods:
+          # compiling smg's lib(test) with debug="line-tables-only" peaks above
+          # 16 GiB RSS during LLVM codegen, while debug=0 drops peak RSS by
+          # ~3 GiB without changing RUSTFLAGS, panic file:line locations, or
+          # non-test profiles.
+          if [ -z "${CARGO_PROFILE_TEST_DEBUG:-}" ]; then
+            echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
+          fi
+          if [ -z "${CARGO_PROFILE_TEST_SPLIT_DEBUGINFO:-}" ]; then
+            echo "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=off" >> "$GITHUB_ENV"
+          fi
         fi

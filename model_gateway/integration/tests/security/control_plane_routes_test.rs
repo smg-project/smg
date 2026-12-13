@@ -56,11 +56,11 @@ async fn every_listed_route_sits_behind_the_control_plane_authentication_and_ans
 }
 
 /// The server source the route groups are read from.
-const SERVER_SOURCE: &str = include_str!("../../src/server.rs");
+const SERVER_SOURCE: &str = include_str!("../../../src/server.rs");
 
 /// The RL crate's source: the gateway nests its router under `/v1/rl`,
 /// behind the control-plane authentication and outside the groups above.
-const RL_SOURCE: &str = include_str!("../../../crates/rl/src/lib.rs");
+const RL_SOURCE: &str = include_str!("../../../../crates/rl/src/lib.rs");
 
 /// The region of a source from one marker to the next, the first one
 /// included. A missing marker is a test bug; the panic names it.

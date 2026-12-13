@@ -51,9 +51,10 @@ const OUTPUT: &str = concat!(
 );
 
 const COMPILED: &str =
-    include_str!("../../../crates/response_template/tests/fixtures/compiled/templates.jsonl");
-const CHAT: &str =
-    include_str!("../../../crates/response_template/tests/fixtures/chat_templates/templates.jsonl");
+    include_str!("../../../../crates/response_template/tests/fixtures/compiled/templates.jsonl");
+const CHAT: &str = include_str!(
+    "../../../../crates/response_template/tests/fixtures/chat_templates/templates.jsonl"
+);
 
 #[expect(clippy::expect_used, reason = "test fixture")]
 fn fixture(rows: &str, id: &str) -> Value {
