@@ -143,6 +143,15 @@ impl ContextRequirements {
                 .is_none_or(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
     }
 
+    /// Whether a window known here holds this demand. An unknown window is
+    /// not known to hold it, even where the demand binds nobody: what the
+    /// known windows of a pool leave of a demand ([`Self::left_by`]) binds
+    /// nobody where no window is known.
+    pub(crate) fn known_to_admit(self, worker: &dyn Worker, model_id: &str) -> bool {
+        bound_window(worker, model_id)
+            .is_some_and(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
+    }
+
     /// Whether every worker of the list `floor` was read from admits this
     /// demand: the narrowest window of each class answers for its class.
     fn held_by_all(self, floor: WindowFloor) -> bool {

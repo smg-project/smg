@@ -205,14 +205,23 @@ async fn a_later_decode_too_narrow_for_the_request_gets_no_lease() {
     assert_eq!(served.tell(first(&[]).as_ref()), first_row);
     let narrow = worker("grpc://127.0.0.1:8486", WorkerType::Decode, salt, 4);
     let narrow_row = served.tell(narrow.as_ref());
+    joined(&app, 3).await;
+    // The bounds a pair's selection states; an encode selection states none.
     routing.context_requirements = ContextRequirements::of_demand(6, false, None);
 
     let asking = asking(&stage);
     let ledger = AttemptLedger::default();
     let request = request_again(&routing, &ledger, wire_of(&workers));
     let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+    let before = served.page().await;
     let wait = stage.ask_decode(&asking, &request, chosen);
     let asked = wait.expect("the decode is due after prefill").await;
+    let after = served.page().await;
+    assert_eq!(
+        decisions(&after) - decisions(&before),
+        1,
+        "the controller answered"
+    );
     assert_eq!(served.counted_on(narrow_row), 0);
     guards.map_decode(|ahead| {
         let (moved, guard) = stage.decode_placed(&asking, &request, chosen, ahead, asked);
@@ -435,6 +444,45 @@ async fn a_prefill_can_take_the_image_and_leave_a_stripped_side_to_the_decode() 
     assert_eq!(needs_refs().await, Err(missing));
     assert_eq!(gridded().await, Err(too_long));
     assert_eq!(turned(&stage, image(None)).await, Ok(false));
+}
+
+/// The cards the gateway holds state no window; the controller's rows do.
+/// A vision decode too narrow for the request leaves the reference request
+/// to a wider decode that takes the prefill's media identity.
+#[tokio::test]
+async fn a_vision_decode_too_narrow_leaves_a_reference_request_to_a_stripped_decode() {
+    let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let refs = &[
+        ("mm_processor", "inprocess"),
+        ("mm_media_ref_schemes", "https"),
+    ];
+    let workers = [
+        ("grpc://127.0.0.1:8511", WorkerType::Prefill, &refs[..], 9),
+        (
+            "grpc://127.0.0.1:8512",
+            WorkerType::Decode,
+            &[("supports_vision", "false")][..],
+            8,
+        ),
+        ("grpc://127.0.0.1:8513", WorkerType::Decode, &refs[..], 4),
+    ];
+    for (url, role, labels, window) in workers {
+        let worker = windowed_worker_on(
+            url,
+            MODEL,
+            role,
+            labels,
+            Some("NixlConnector"),
+            Some(window),
+        );
+        served.tell(worker.as_ref());
+    }
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 3, mode).await;
+    placed_by_controller(&stage, || reference_request(&app, 6)).await;
+    served.stopped().await;
 }
 
 #[tokio::test]

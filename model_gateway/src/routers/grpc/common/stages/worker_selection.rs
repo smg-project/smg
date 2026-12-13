@@ -1803,6 +1803,13 @@ impl WorkerSelectionStage {
         // an answer borrows its asking.
         let mut decider = self.pair_decider();
         let mut ran = placement::Runs::default();
+        let demand = match decider {
+            Some(placement::Decider::Controller(_)) => PairDemands {
+                windows: Windows::Known,
+                ..demand
+            },
+            _ => demand,
+        };
         let asked = if let Some(placement::Decider::Controller(asking)) = &mut decider {
             let stated = demand.stated(restated);
             let inputs = inputs().at_ask(&ran);
@@ -2311,6 +2318,8 @@ struct PairDemands {
     /// The cache partition fields the request carries, which both sides
     /// must give to their engines.
     partition: CachePartitionDemand,
+    /// How a vision decode whose window is unknown here is judged.
+    windows: Windows,
 }
 
 impl PairDemands {
@@ -2338,6 +2347,7 @@ impl PairDemands {
             hints: false,
             detail: false,
             partition: CachePartitionDemand::default(),
+            windows: Windows::UnknownHolds,
         }
     }
 
@@ -2413,6 +2423,8 @@ impl PairDemands {
 
     /// A ready pair that can use the prefill's media identity need not wait
     /// for a vision decode. Otherwise membership decides the preference.
+    /// A vision decode whose window is unknown here is judged by
+    /// [`Self::windows`].
     fn decode_vision(
         self,
         model_id: &str,
@@ -2443,10 +2455,14 @@ impl PairDemands {
             && pair_admitted_by(pairs, wire, &|worker| {
                 fallback_side(worker) && self.admits(worker, caller) && ready(worker)
             });
+        let fits = |worker: &dyn Worker| match self.windows {
+            Windows::UnknownHolds => ready(worker),
+            Windows::Known => ready(worker) && self.context.known_to_admit(worker, model_id),
+        };
         let preferred = |worker: &dyn Worker| {
             self.vision_met_by(worker)
                 && self.admits(worker, caller)
-                && (!fallback_ready || ready(worker))
+                && (!fallback_ready || fits(worker))
         };
         DecodeVision {
             required: self.decode && pair_admitted_by(pairs, wire, &preferred),
@@ -2458,6 +2474,21 @@ impl PairDemands {
 struct DecodeVision {
     required: bool,
     fallback_paired: bool,
+}
+
+/// How [`PairDemands::decode_vision`] judges a vision decode whose window is
+/// unknown here, beside a ready pair that takes the prefill's media identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Windows {
+    /// The gateway's own placement: an unknown window holds the request, as
+    /// it does in every other test of the window.
+    #[default]
+    UnknownHolds,
+    /// A pair a controller decides, which reads windows the gateway may not
+    /// hold: only a window known to hold the request makes a vision decode
+    /// required, so the controller may answer a stripped pair that fits, and
+    /// the gateway places that answer.
+    Known,
 }
 
 /// The predicate of a request whose prefill side needs a vision encoder, on
@@ -18045,6 +18076,7 @@ mod tests {
                 hints: false,
                 detail: false,
                 partition: CachePartitionDemand::default(),
+                windows: Windows::UnknownHolds,
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -18060,6 +18092,7 @@ mod tests {
                 hints: false,
                 detail: false,
                 partition: CachePartitionDemand::default(),
+                windows: Windows::UnknownHolds,
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );

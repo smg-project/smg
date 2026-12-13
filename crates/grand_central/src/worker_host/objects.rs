@@ -1793,24 +1793,21 @@ impl Objects<Members> {
         self.unstated.load(Relaxed)
     }
 
-    /// What `row` states for a request's hard demands, as a lent list
-    /// carries it. A controller's holder states its own number for the
-    /// runtime of a row that states none ([`Self::numbering_wires`]). A row whose block states
-    /// nothing (an empty one) is read for references by its labels, as a gateway reads the worker.
+    /// What `row` states for a request's hard demands, as a lent list carries it. A controller's
+    /// holder numbers the runtime of a row that states none ([`Self::numbering_wires`]). A row
+    /// whose block states nothing is read for references and pipeline by its labels.
     fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
         let stated = row.demand_facts;
-        let runtime = if self.numbers_wires && stated.runtime == 0 {
-            wire_number(&row.engine_kind, row.wire_modes)
-        } else {
-            stated.runtime
+        let runtime = match stated.runtime {
+            0 if self.numbers_wires => wire_number(&row.engine_kind, row.wire_modes),
+            runtime => runtime,
         };
-        let unstated = stated == DemandFacts::default();
+        let blank = stated == DemandFacts::default();
         let (cache_salt, extra_key) = labels::cache_partition_support(worker);
         DemandFacts {
             runtime,
-            references: stated.references || (unstated && labels::accepts_media_refs(worker)),
-            host_pipeline: stated.host_pipeline
-                || (unstated && labels::runs_gateway_pipeline(worker)),
+            references: stated.references || (blank && labels::accepts_media_refs(worker)),
+            host_pipeline: stated.host_pipeline || (blank && labels::runs_gateway_pipeline(worker)),
             window: stated.window,
             decoding: stated.decoding,
             realtime: worker.is_realtime_capable(),
