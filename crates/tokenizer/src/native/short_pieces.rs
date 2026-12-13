@@ -1152,10 +1152,12 @@ mod tests {
         assert_eq!(ShortPieceKey::in_window(&text, 5, 4), None);
     }
 
-    /// The folded read answers as [`ShortPieceKey::at`] does for every
-    /// range of texts of 0 to 40 bytes: ranges that end before they start,
-    /// that are empty, too long or past the text, and pieces near the end
-    /// of the text read on their own, one to three bytes and more.
+    /// The folded read answers as [`ShortPieceKey::at`] does on texts of 0
+    /// to 40 bytes, for every range whose ends lie at most two bytes past
+    /// the text (ranges that end before they start, empty, too long or past
+    /// the text, and pieces near the end of the text read on their own, one
+    /// to three bytes and more) and for six ranges that wrap around or end
+    /// far past it.
     #[test]
     fn the_folded_read_answers_as_the_read_of_the_other_walks() {
         let edges = [
@@ -1190,8 +1192,9 @@ mod tests {
     }
 
     /// An entry is the one of a key whatever count it stores, and of no key
-    /// that differs from its own in the length's highest bit or in the top
-    /// byte of a fifteen-byte piece, the bits nearest the count.
+    /// that differs from its own only in the length's highest bit or only
+    /// in the highest bit of a fifteen-byte piece, the bits nearest the
+    /// count.
     #[test]
     fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
         let long = key(&[0xFF; 15]);
