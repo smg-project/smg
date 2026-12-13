@@ -268,13 +268,7 @@ fn fresh_rank_load(
     max_age: Duration,
 ) -> Option<FreshRankLoad> {
     if report.loads.is_empty() {
-        return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
-            running_reqs: 0,
-            waiting_reqs: 0,
-            queued_tokens: 0,
-            local_at_sample,
-            all_fresh: report.dp_rank_count == 0,
-        });
+        return None;
     }
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
@@ -325,7 +319,13 @@ fn fresh_rank_load(
         waiting_reqs,
         queued_tokens,
         local_at_sample,
-        all_fresh: fresh_count == report.loads.len() && report.lists_every_rank(),
+        // Multi-worker `/loads` rollups from a nested gateway (`!ranks_are_dp_ranks`)
+        // omit downstream workers lacking snapshots while setting `dp_rank_count =
+        // loads.len()`, so only single-engine DP reports can prove completeness for
+        // the pool mean and `min_backlog` floor.
+        all_fresh: report.ranks_are_dp_ranks()
+            && fresh_count == report.loads.len()
+            && report.lists_every_rank(),
     })
 }
 
@@ -347,6 +347,30 @@ fn fresh_rank_load_for(
         sampled_at,
         SPILL_REPORT_MAX_AGE,
     )
+}
+
+/// Complete fresh DP-rank load summary for `worker` within
+/// [`SPILL_REPORT_MAX_AGE`], rejecting multi-worker rollups and partial
+/// reports before scanning rows or allocating per-worker maps.
+#[inline]
+fn complete_fresh_rank_load_for(
+    loads: Option<&LoadSnapshot>,
+    worker: &Arc<dyn Worker>,
+    now: Option<Instant>,
+) -> Option<FreshRankLoad> {
+    let now = now?;
+    let (report, sampled_at, local_at_sample) = loads?.report_for_worker(worker)?;
+    if !report.ranks_are_dp_ranks() || !report.lists_every_rank() {
+        return None;
+    }
+    fresh_rank_load(
+        report,
+        local_at_sample,
+        now,
+        sampled_at,
+        SPILL_REPORT_MAX_AGE,
+    )
+    .filter(|fresh| fresh.all_fresh)
 }
 
 /// Backend-reported concurrency (`running + waiting`) from a fresh rank summary.
@@ -1841,9 +1865,7 @@ impl CacheAwarePolicy {
                 if eligible {
                     healthy_indices.push(idx);
                     local_sum += state.load;
-                    if let Some(fresh) =
-                        fresh_rank_load_for(loads_ref, worker, now).filter(|fresh| fresh.all_fresh)
-                    {
+                    if let Some(fresh) = complete_fresh_rank_load_for(loads_ref, worker, now) {
                         reported_sum += effective_load(state.load, Some(fresh));
                         min_backlog = min_backlog.min(worker_backlog(state.load, fresh));
                         reported_count += 1;
@@ -1990,8 +2012,7 @@ impl CacheAwarePolicy {
                     sample[sampled] = idx;
                     sampled += 1;
                     local_sum += state.load;
-                    if let Some(fresh) = fresh_rank_load_for(loads_ref, &workers[idx], now)
-                        .filter(|fresh| fresh.all_fresh)
+                    if let Some(fresh) = complete_fresh_rank_load_for(loads_ref, &workers[idx], now)
                     {
                         reported_sum += effective_load(state.load, Some(fresh));
                         min_backlog = min_backlog.min(worker_backlog(state.load, fresh));
@@ -2479,12 +2500,12 @@ impl CacheAwarePolicy {
         held_tokens: f64,
         price_held: bool,
     ) -> bool {
+        if !cache_trace::enabled() {
+            return self.over_spill_gate(workers, selected, spill, held_tokens, price_held);
+        }
         let worker = &workers[selected];
         let local = worker.load();
         let priced_held = if price_held { held_tokens } else { 0.0 };
-        if spill.loads.is_none() && !cache_trace::enabled() {
-            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
-        }
         let report = fresh_rank_load_for(spill.loads, worker, spill.now);
         let reported = report.map_or(0, reported_requests);
         let eff = effective_load_for_candidate(local, report, held_tokens);
@@ -2496,23 +2517,21 @@ impl CacheAwarePolicy {
             .min_backlog
             .is_some_and(|min_backlog| over_queue_gate(queued, min_backlog, held_tokens));
         let requires_spill = count_spill || queue_spill;
-        if cache_trace::enabled() {
-            let trace_avg = report
-                .and_then(|fresh| adjusted_avg_reported_load(spill, selected, local, fresh, eff))
-                .unwrap_or(spill.avg_local_load);
-            cache_trace::gate(serde_json::json!({
-                "worker": workers[selected].redacted_url(), "load": load, "local_load": local,
-                "reported_requests": reported,
-                "average_load": trace_avg, "average_local_load": spill.avg_local_load,
-                "relative_threshold": self.config.balance_rel_threshold,
-                "absolute_threshold": self.config.balance_abs_threshold,
-                "held_tokens": held_tokens,
-                "prefix_margin_tokens": self.config.balance_prefix_margin_tokens,
-                "absolute_margin": self.absolute_margin(trace_avg, priced_held),
-                "queued_tokens": queued, "min_backlog": spill.min_backlog,
-                "count_spill": count_spill, "queue_spill": queue_spill, "spill": requires_spill,
-            }));
-        }
+        let trace_avg = report
+            .and_then(|fresh| adjusted_avg_reported_load(spill, selected, local, fresh, eff))
+            .unwrap_or(spill.avg_local_load);
+        cache_trace::gate(serde_json::json!({
+            "worker": workers[selected].redacted_url(), "load": load, "local_load": local,
+            "reported_requests": reported,
+            "average_load": trace_avg, "average_local_load": spill.avg_local_load,
+            "relative_threshold": self.config.balance_rel_threshold,
+            "absolute_threshold": self.config.balance_abs_threshold,
+            "held_tokens": held_tokens,
+            "prefix_margin_tokens": self.config.balance_prefix_margin_tokens,
+            "absolute_margin": self.absolute_margin(trace_avg, priced_held),
+            "queued_tokens": queued, "min_backlog": spill.min_backlog,
+            "count_spill": count_spill, "queue_spill": queue_spill, "spill": requires_spill,
+        }));
         requires_spill
     }
 

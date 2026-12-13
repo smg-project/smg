@@ -7962,3 +7962,63 @@ fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean()
         "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
     );
 }
+
+#[test]
+fn nested_gateway_rollup_stays_lower_bound_and_never_sets_pool_min_backlog() {
+    let workers = vec![
+        worker_of("http://holder:8000", WorkerType::Prefill),
+        worker_of("http://nested-gw:8000", WorkerType::Prefill),
+    ];
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let prompt: Vec<u32> = (0..1_024).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    workers[1].increment_load();
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    // Downstream gateway rollup omits idle-unknown workers while reporting one
+    // idle downstream worker (`dp_rank_count: 1`). It must have `all_fresh: false`
+    // so it neither pulls `min_backlog` to 0 nor lowers `avg_reported_load`.
+    let partial_idle_rollup = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            worker: Some("http://downstream-0:8000".to_string()),
+            dp_rank: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let empty_rollup = WorkerLoadResponse::default();
+    assert_eq!(
+        fresh_rank_load(&empty_rollup, None, now, now, SPILL_REPORT_MAX_AGE),
+        None,
+        "empty report must not fabricate an all_fresh zero-backlog floor"
+    );
+    assert!(
+        !fresh_rank_load(&partial_idle_rollup, None, now, now, SPILL_REPORT_MAX_AGE)
+            .expect("rollup still contributes lower-bound stats")
+            .all_fresh,
+        "multi-worker fleet rollup cannot confirm all downstream workers reported"
+    );
+
+    feed.publish(&HashMap::from([
+        (
+            workers[0].url().to_string(),
+            backend_queue_load(0, 5, 5_000),
+        ),
+        (workers[1].url().to_string(), partial_idle_rollup),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "partial idle nested-gateway rollup must not set min_backlog=0 and force a spill"
+    );
+}

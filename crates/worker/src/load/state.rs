@@ -107,11 +107,11 @@ impl LoadEntry {
         publication: u64,
     ) -> Self {
         Self {
+            load,
+            publication,
             sampled_at,
             local_at_sample,
-            load,
             source,
-            publication,
         }
     }
 

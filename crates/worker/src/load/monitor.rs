@@ -581,7 +581,7 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
         // vLLM's discovered `dp_size` label is cluster-wide
         // (`parallel_config.data_parallel_size`), whereas a multi-frontend
         // vLLM deployment only pushes records for ranks managed by that
-        // frontend (`vllm/servicer.py:managed_ranks`). Use only the worker's
+        // frontend (`vllm/scheduler_loads.py:managed_ranks`). Use only the worker's
         // verified `spec.dp_size` when present; otherwise deliberately keep the
         // floor at 1 so a multi-frontend worker serving a subset of cluster
         // ranks is not excluded forever while its pushes suppress polling.
@@ -8377,6 +8377,69 @@ mod native_loads_tests {
             Some(0),
             "first pushed report must reconcile its 0 baseline so post-push bursts count as growth"
         );
+    }
+
+    #[tokio::test]
+    async fn partial_fallback_poll_on_vllm_grpc_preserves_managed_ranks_and_incomplete_status() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-fallback-width.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        grouped.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grouped)).unwrap();
+
+        let t0 = Instant::now();
+        for rank in 0..4 {
+            monitor.apply_pushed_load(&grouped, rank, &PushedRecord::requests(0, 0), t0);
+        }
+        monitor.flush_pushed();
+
+        // Python's `GetLoads` (`scheduler_loads.py`) now reports `dp_rank_count`
+        // as `len(managed_ranks)` (= 4) even when only 1 rank has usable stats.
+        let one_of_four_fallback = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut engine = vec![(Arc::clone(&grouped), Some(one_of_four_fallback.clone()))];
+        let _ = monitor.reconcile_engine(&mut engine, t0 + Duration::from_secs(10));
+        let reconciled = engine[0].1.as_ref().expect("fallback poll response kept");
+        assert_eq!(reconciled.loads.len(), 1);
+        assert_eq!(reconciled.dp_rank_count, 4);
+        assert!(
+            !reconciled.lists_every_rank(),
+            "partial vLLM fallback poll must stay incomplete so it never sets spill baseline to 0"
+        );
+
+        let _ = monitor.apply_polled_load(
+            grouped.url(),
+            &one_of_four_fallback,
+            t0 + Duration::from_secs(11),
+        );
+        monitor.apply_pushed_load(
+            &grouped,
+            0,
+            &PushedRecord::requests(0, 0),
+            t0 + Duration::from_secs(12),
+        );
+        monitor.flush_pushed();
+        let after_push = monitor
+            .load_state
+            .snapshot()
+            .get(grouped.url())
+            .expect("published report after partial vLLM fallback poll")
+            .clone();
+        assert_eq!(after_push.loads.len(), 4);
+        assert_eq!(after_push.dp_rank_count, 4);
+        assert!(after_push.lists_every_rank());
     }
 }
 

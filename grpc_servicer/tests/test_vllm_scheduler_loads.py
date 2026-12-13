@@ -91,6 +91,8 @@ def test_aggregate_disabled_loggers_preserve_nonzero_global_ranks():
 
     result = loads.build_loads_response(e, pb.GetLoadsRequest())
     assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(4, 7)]
+    assert result.dp_rank_count == 2
+    assert loads.build_loads_response(e, pb.GetLoadsRequest(dp_rank=4)).dp_rank_count == 1
     assert not loads.build_loads_response(e, pb.GetLoadsRequest(dp_rank=5)).loads
 
 
@@ -116,7 +118,14 @@ def test_scalar_snapshot_only_for_single_nonaggregate_rank():
 
 
 def test_missing_logger_is_not_reported_as_idle(dp4):
-    """Disabled stats yield no idle rank."""
+    """Disabled stats yield no idle rank, while known managed ranks keep their count."""
+    dp4.logger_manager.stat_loggers = []
+    whole = loads.build_loads_response(dp4, pb.GetLoadsRequest())
+    assert not whole.loads
+    assert whole.dp_rank_count == 4
+    single = loads.build_loads_response(dp4, pb.GetLoadsRequest(dp_rank=0))
+    assert not single.loads
+    assert single.dp_rank_count == 0
     dp4.logger_manager = None
     assert not loads.build_loads_response(dp4, pb.GetLoadsRequest()).loads
 
