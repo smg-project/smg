@@ -807,7 +807,7 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
 
     // When the deepest holder spills over the gate, the runner-up beats the cold worker
     // instead of tying at 0.5.
-    let mut spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
+    let spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
     let spill_scored = scores(&stage, &facts(16), &spill_pool);
     assert_eq!(spill_scored, vec![0.0, 0.9, 0.5]);
 
@@ -850,21 +850,110 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
     assert_eq!(front, ScoreFront::Unsaid);
     assert_eq!(drawn_out, spill_scored);
 
-    // Runner-up respects its own prefix-priced spill margin when priced.
+    // Runner-up respects its own prefix-priced spill margin when priced:
+    // Loads [32, 18, 0, 0, 0] have mean=10, rel=15, abs=17 (unpriced).
+    // At in_flight=18 the runner-up exceeds both unpriced bounds (scores 0.0),
+    // but with 8 blocks * 16 tokens / 8 = 16 margin, abs rises to 33 (scores 0.9).
+    let unpriced_pool = [
+        candidate(0, 32, 10),
+        candidate(1, 18, 8),
+        candidate(2, 0, 0),
+        candidate(3, 0, 0),
+        candidate(4, 0, 0),
+    ];
+    let unpriced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 0,
+            ..Gates::default()
+        },
+    );
+    let unpriced_scored = scores(&unpriced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        unpriced_scored[1], 0.0,
+        "runner-up over unpriced gate must spill: {unpriced_scored:?}"
+    );
     let priced_stage = PrefixAffinity::new(
         &PrefixAffinityParams {
             proportional: Some(true),
             ..PrefixAffinityParams::default()
         },
         Gates {
-            prefix_margin_tokens: 64,
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 8,
             ..Gates::default()
         },
     );
-    spill_pool[1].0.in_flight = 14;
-    let priced_scored = scores(&priced_stage, &facts(16), &spill_pool);
-    assert!(
-        priced_scored[1] == 0.9 && priced_scored[2] == 0.5,
-        "runner-up kept under its own prefix-priced margin: {priced_scored:?}"
+    let priced_scored = scores(&priced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        priced_scored[1], 0.9,
+        "runner-up under its own prefix-priced margin must score 0.9: {priced_scored:?}"
     );
+    assert_eq!(priced_scored[2], 0.5);
+}
+
+#[test]
+fn proportional_preserves_exclusive_ceiling_under_temperature_and_works_under_decay() {
+    // Temperature: when draw selects a shallower holder, no unselected deeper holder
+    // may tie the drawn holder at 1.0.
+    let tempered = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            temperature: Some(2.0),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    let pool = [candidate(0, 0, 10), candidate(1, 0, 5), candidate(2, 0, 0)];
+    let mut saw_shallower_draw = false;
+    for seed in 0..64u64 {
+        let req = RequestFacts { seed, ..facts(16) };
+        let scored = scores(&tempered, &req, &pool);
+        let ones = scored.iter().filter(|&&s| s == 1.0).count();
+        assert_eq!(
+            ones, 1,
+            "seed {seed}: exactly one depth must hold 1.0, got {scored:?}"
+        );
+        if scored[1] == 1.0 {
+            saw_shallower_draw = true;
+            assert!(
+                scored[0] > 0.5 && scored[0] < 1.0,
+                "unselected deeper holder must score strictly in (0.5, 1.0): {scored:?}"
+            );
+            assert_eq!(scored[2], 0.5);
+        }
+    }
+    assert!(saw_shallower_draw, "expected at least one shallower draw");
+
+    // Decay: when the leading holder spills over the gate, an eligible runner-up
+    // still scores proportionally above cold workers instead of tying at 0.5.
+    let decayed = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            decay: Some(1.0),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 8,
+            ..Gates::default()
+        },
+    );
+    let decay_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
+    let decay_scored = scores(&decayed, &facts(16), &decay_pool);
+    assert_eq!(
+        decay_scored[0], 0.0,
+        "leader should spill: {decay_scored:?}"
+    );
+    assert!(
+        (decay_scored[1] - 0.9).abs() < 1e-6,
+        "decayed runner-up should score 0.9, got {decay_scored:?}"
+    );
+    assert_eq!(decay_scored[2], 0.5);
 }
