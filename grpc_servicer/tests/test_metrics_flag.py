@@ -403,6 +403,81 @@ def test_serve_with_a_binding_from_before_the_tls_keyword(monkeypatch, tmp_path,
         assert built == ["127.0.0.1:50051"]
 
 
+@pytest.mark.parametrize(
+    ("refusal", "said"),
+    [
+        (
+            "invalid servicer config: kv_events_endpoint must be ipc://<path> or a loopback "
+            "tcp:// address when the servicer serves under TLS",
+            "--kv-events-config endpoint: invalid servicer config: kv_events_endpoint must be",
+        ),
+        (
+            "invalid servicer config: kv_events_replay_endpoint must be ipc://<path>",
+            "--kv-events-config replay_endpoint: invalid servicer config: kv_events_replay_endpoint",
+        ),
+        (
+            "invalid servicer config: tls.callers: 'spiffe://example/router': 'Generate' is no "
+            "full method name (/package.Service/Method)",
+            "SMG_SERVICER_TLS_CALLERS: invalid servicer config: tls.callers: ",
+        ),
+        (
+            "invalid servicer config: a language-only worker cannot serve under TLS",
+            "invalid servicer config: a language-only worker cannot serve under TLS",
+        ),
+    ],
+    ids=["kv-endpoint", "kv-replay-endpoint", "callers", "no-field"],
+)
+def test_serve_answers_a_setting_the_rust_server_refuses_as_a_configuration_error(
+    monkeypatch, tmp_path, refusal, said
+):
+    """The Rust server refuses a setting as it is built, with a
+    ``ValueError`` that names its own field. The launch ends as it does for
+    any other knob: a :class:`ServicerConfigError`, which the entry points
+    answer with one line and exit code 2. The line leads with the flag or the
+    variable the operator set, where the server's name is another."""
+
+    def refuses(**kwargs):
+        raise ValueError(refusal)
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=refuses,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(_Launcher().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert str(refused.value).startswith(said), str(refused.value)
+    assert isinstance(refused.value.__cause__, ValueError)
+
+
+def test_serve_leaves_a_configuration_error_of_the_launchers_own_as_it_is(monkeypatch, tmp_path):
+    """A hook of the launcher that refuses a knob says so in its own words:
+    they are not read as the Rust server's."""
+
+    class Refusing(_Launcher):
+        def server_extras(self, args, tokenizer_dir):
+            raise rust_lifecycle.ServicerConfigError("X_KNOB=7: kv_events_endpoint is not for it")
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=lambda **kwargs: None,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(Refusing().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert str(refused.value) == "X_KNOB=7: kv_events_endpoint is not for it"
+
+
 def test_serve_refuses_a_part_of_the_listeners_tls_before_the_server_is_built(
     monkeypatch, tmp_path
 ):
