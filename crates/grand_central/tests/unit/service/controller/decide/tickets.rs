@@ -1,17 +1,27 @@
 //! A held answer's ticket: at a send the fence stops, and in the queue as its stream ends.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
-/// The bed's document from here on: every band under zero is held, under
-/// one line whose whole limit is under a request's part. The first
-/// request of such a band takes the idle line whole ([`filled`]), and
-/// each one behind it takes a ticket.
-fn holds_every_request(bed: &Bed) {
+/// The requests that fill the bed: one for each of its three workers.
+const FILLERS: [u8; 3] = [7, 8, 9];
+
+/// A bed whose document holds every band under zero, under one load limit
+/// that a single request fills on its worker. A request on each of the
+/// three workers takes every worker's room ([`filled`]), and each one
+/// behind them takes a ticket. The decider's clock stands still for the
+/// fillers' reads and then runs `step`.
+async fn holds_every_request(step: Step) -> Bed {
+    // Each filler's two reads of the clock, then the hold.
+    let fill = [Duration::ZERO; 2 * FILLERS.len()].map(Step::At);
+    let bed = bed_with((1, 8), None, fill.into_iter().chain([step])).await;
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.generation = 2;
     let lines = serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests", "multiplier": 8 }] }] });
     let spec = holding_with(document, lines, StageRegistry::builtin());
     bed.store.apply(spec).expect("above the bed's generation");
+    bed
 }
 
 /// The frame of request `id` in a held band, which states `ticket`.
@@ -23,21 +33,32 @@ fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// One request of a held band takes the bed's idle line whole, through
-/// the bed's decider, which reads the clock twice for it. The lease its
-/// pick is filed keeps the booking for the case.
+/// One request of a held band goes to each of the bed's workers, through
+/// the bed's decider, which reads the clock twice for each. Round robin
+/// gives each a worker of its own, and the lease that its pick is filed
+/// keeps its part on that worker for the case.
 async fn filled(bed: &Bed) {
-    let (sender, mut answers) = mpsc::channel(1);
-    let job = Job {
-        request: Checked::new(held_frame(9, None)).expect("a frame the record holds"),
-        gateway: told(NAME).gateway(),
-        received: bed.now(),
-        answers: sender,
-    };
-    assert!(bed.shared.deciders.submit(job).is_none());
-    let filler = timeout(PATIENCE, answers.recv()).await;
-    let leased = matches!(filler, Ok(Some(Decided::Decision { lease: Some(_), .. })));
-    assert!(leased, "the idle line's room: {filler:?}");
+    let mut workers = BTreeSet::new();
+    for id in FILLERS {
+        let (sender, mut answers) = mpsc::channel(1);
+        let frame = held_frame(id, None);
+        let job = Job {
+            request: Checked::new(frame).expect("a frame the record holds"),
+            gateway: told(NAME).gateway(),
+            received: bed.now(),
+            answers: sender,
+        };
+        assert!(bed.shared.deciders.submit(job).is_none());
+        let filler = timeout(PATIENCE, answers.recv()).await;
+        let Ok(Some(Decided::Decision {
+            lease: Some(leased),
+            ..
+        })) = filler
+        else {
+            panic!("a filler's lease: {filler:?}");
+        };
+        assert!(workers.insert(leased.lease.booked), "one filler per worker");
+    }
 }
 
 /// The ticket request `id` is answered where the bed's decider is asked
@@ -68,10 +89,7 @@ async fn asked_with(bed: &Bed, id: u8, ticket: u64) -> u64 {
 #[tokio::test]
 async fn a_held_answer_stopped_for_the_fence_gives_its_ticket_up_at_the_send() {
     let (step, at_read, release) = hold();
-    // The filler's two reads of the clock, then the hold.
-    let filler = [Duration::ZERO, Duration::ZERO].map(Step::At);
-    let bed = bed_with((1, 8), None, filler.into_iter().chain([step])).await;
-    holds_every_request(&bed);
+    let bed = holds_every_request(step).await;
     let seat = bed.welcomed(NAME, 1);
     seat.said(TAKES_TICKETS, "");
     filled(&bed).await;
@@ -106,10 +124,7 @@ async fn a_held_answer_stopped_for_the_fence_gives_its_ticket_up_at_the_send() {
 #[tokio::test]
 async fn a_stream_that_ends_gives_up_the_tickets_of_the_answers_in_its_queue() {
     let (step, at_read, release) = hold();
-    // The filler's two reads of the clock, then the hold.
-    let filler = [Duration::ZERO, Duration::ZERO].map(Step::At);
-    let bed = bed_with((1, 8), None, filler.into_iter().chain([step])).await;
-    holds_every_request(&bed);
+    let bed = holds_every_request(step).await;
     let seat = bed.welcomed(NAME, 1);
     seat.said(TAKES_TICKETS, "");
     filled(&bed).await;

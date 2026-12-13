@@ -147,8 +147,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
-        OwnPicker, Picker, Place, PoolWord, ShadowRows,
+        admission::FirstPass, release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing,
+        ModelTakers, NotAlone, OwnPicker, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -156,6 +156,8 @@ use super::{
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
+#[cfg(feature = "follower")]
+use crate::document::spec::Digest;
 // `Lifecycle` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::stages::Lifecycle;
@@ -231,6 +233,18 @@ pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 /// ([`InProcess::named_profile`]).
 pub(crate) const MAX_NAMED_PROFILE: usize = 256;
 
+/// The digest of the document an engine has in force, kept current by the engine.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct DigestInForce(Mutex<Option<Digest>>);
+
+#[cfg(feature = "follower")]
+impl DigestInForce {
+    pub(crate) fn get(&self) -> Option<Digest> {
+        *self.0.lock()
+    }
+}
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -302,12 +316,9 @@ pub struct InProcess {
     /// telling's lock, behind the telling of the document in force. The
     /// engine's own, for its life: the word is never taken back.
     asks: AtomicBool,
-    /// How many hosts decide alone under one spec, as the engine's host
-    /// stated it last ([`Self::set_hosts`]): zero until it states one.
-    /// The engine's own, and no document's: each document put in force
-    /// stands at it from its first request on ([`Self::apply`]), and the
-    /// upkeep follows a count that moved. No request reads it.
+    /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    first: FirstPass,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -347,6 +358,9 @@ pub struct InProcess {
     /// The requests placed in the controller's stead, for the engine's life.
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
+    /// The digest of the document in force, for a link that states it in each hello.
+    #[cfg(feature = "follower")]
+    digest: Arc<DigestInForce>,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -1236,10 +1250,17 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
+        let tickets = tickets::Tickets::under(&document);
+        let first = tickets.first_pass();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&first);
+        }
+        #[cfg(feature = "follower")]
+        let digest = Arc::new(DigestInForce(Mutex::new(document.spec.digest())));
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
-            tickets: tickets::Tickets::under(&document),
+            tickets,
             listings: put_out::Listings::default(),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
@@ -1250,6 +1271,7 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            first,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -1258,6 +1280,8 @@ impl InProcess {
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            digest,
             sheds: sheds::Sheds::new(),
         }
     }
@@ -1576,6 +1600,7 @@ impl InProcess {
         };
         if taken {
             self.told_held(document, held, said);
+            self.wake_owed(document);
         }
     }
 
@@ -1792,6 +1817,12 @@ impl InProcess {
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
+    }
+
+    /// The digest of the document in force, kept current by each [`Self::apply`].
+    #[cfg(feature = "follower")]
+    pub(crate) fn digest_in_force(&self) -> Arc<DigestInForce> {
+        Arc::clone(&self.digest)
     }
 
     /// The pairing of the document in force, its `plans.pd-pair.pairing`
@@ -4153,18 +4184,8 @@ impl DecisionEngine for InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        // A word of a decision made under an earlier document goes to the
-        // stages that stood when its lease was issued, and to no stage
-        // built since but by the part of one that hears on for what
-        // outlived a stage that stood. Its dispatch is counted by every
-        // count of sends in force: a send is a fact of its worker,
-        // whatever document decided it.
-        // A document that states a limit of tokens tells no lease in
-        // line: each word of one goes by the door out of line, where a
-        // lease's end is trued up ([`InForce::tells_own`]). A document
-        // that holds requests tells its leases here, as any other does:
-        // the engine itself hears where a booking ends
-        // ([`Issuing::BOOKS`]).
+        // Older leases still tell the issuing stages. Each dispatch also
+        // reaches the current counts. A token limit settles out of line.
         let document = self.in_force();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
@@ -4172,8 +4193,7 @@ impl DecisionEngine for InProcess {
             Side::Single => document.takes(kind),
             _ => document.hears_leases(),
         } {
-            let sends = document.spec.engine();
-            self.told_of(sends, sends, held, said);
+            self.told_in_line(&document, held, said);
         }
     }
 

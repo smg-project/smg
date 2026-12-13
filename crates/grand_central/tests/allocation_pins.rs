@@ -330,6 +330,7 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
     {
         let mut view = fleet(n);
         for (step, row) in (0u32..).zip(view.iter_mut().step_by(8)) {
+            row.role = smg_grand_central::engine::Role::Prefill;
             row.in_flight = 0;
             if let Some(load) = row.load.as_mut() {
                 load.running = 1;

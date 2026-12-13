@@ -82,11 +82,6 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// A load limit sums a signal metric times its multiplier beside the fields of
-/// a report. With a signal as its limit, it holds for each worker what
-/// that worker states, less the headroom. A report restates its own
-/// worker's part in both. A load limit that its workers' values cross clears at
-/// its reopen mark by the values that land, as any load limit does.
 #[test]
 fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
     // The sum alone, the limit alone with 25 percent headroom, and
@@ -109,7 +104,7 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::WouldHold),
-        "the third line is crossed"
+        "no worker has room under the third load limit"
     );
     // One worker's report restates its own part: its value and its room.
     let later = start + Duration::from_secs(1);
@@ -119,8 +114,8 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
         told(&room),
         [(32.0, 200.0, 2), (2.0, 15.0, 2), (32.0, 15.0, 2)]
     );
-    // The values fall to the third load limit's reopen mark, half of its
-    // ceiling.
+    // The first worker's values stand under its reopen mark of the third
+    // load limit, half of its limit.
     let last = later + Duration::from_secs(1);
     let fallen = [(0, values(4.0, 16.0)), (1, values(6.0, 4.0))];
     room.admitted
@@ -132,7 +127,7 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed),
-        "the values that landed clear it"
+        "the first worker has room again by the values that landed"
     );
 }
 
@@ -337,10 +332,8 @@ fn a_signal_limit_under_the_least_reads_as_the_least() {
     assert_eq!(told(&room), [(1.0, 1e-12, 1)]);
 }
 
-/// Two signal limits far apart restated to 3u and u: the ceiling is 4u, and a rule charging u
-/// a request holds the fifth.
 #[test]
-fn two_far_apart_limits_restated_small_sum_to_their_own_ceiling() {
+fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     let u = 2f64.powi(-39);
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let [_, _, room_column] = columns();
@@ -366,11 +359,11 @@ fn two_far_apart_limits_restated_small_sum_to_their_own_ceiling() {
     let next = stating(&room, &[(1, vec![stated("room", u)])], at);
     room.admitted.reported(&next, &room.clock, at);
     assert_eq!(told(&room), [(0.0, 4.0 * u, 2)]);
-    for _ in 0..4 {
+    let judged = || judge(&room.load_limits, &request(-100));
+    for _ in 0..3 {
         room.send(&tally, 0, 1, at);
     }
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold)
-    );
+    assert_eq!(judged(), Some(Judged::Passed), "the second has room");
+    room.send(&tally, 1, 1, at);
+    assert_eq!(judged(), Some(Judged::WouldHold), "each at its own");
 }
