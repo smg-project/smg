@@ -1392,10 +1392,8 @@ impl VisionPreProcessor for NemotronOmniProcessor {
     /// Packed, in `bfloat16` or `float32`: the batch written once into the
     /// wire. `None` for `uint8` (the processor emits floats), for the
     /// reference layout, whose tensors take the float path, and for
-    /// `float16`: its rounding, inlined into the resize kernel with the walk,
-    /// takes more instructions a value than the float tensor's write, and
-    /// kept out of line it makes the kernel's passes dearer in proportion to
-    /// the source's pixels.
+    /// `float16`, which is written from the float tensor: its rounding
+    /// inside the resize walk costs more than the second pass it saves.
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -2216,8 +2214,9 @@ mod tests {
     }
 
     /// Writes `batch` once through `preprocess_wire` and once through
-    /// `preprocess` and the float tensor's write, in every float dtype, and
-    /// holds the two to the same bytes and the same outputs around them.
+    /// `preprocess` and the float tensor's write, in `bfloat16` and `float32`,
+    /// the dtypes written in one pass, and holds the two to the same bytes and
+    /// the same outputs around them.
     fn assert_the_one_pass_wire_is_the_written_tensor(batch: &[&DynamicImage], case: &str) {
         let processor = NemotronOmniProcessor::new();
         for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
@@ -2271,7 +2270,7 @@ mod tests {
     /// one source patch, an odd size, a wide and a tall image, a gray and a
     /// translucent image, and a batch of three sizes.
     #[test]
-    fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+    fn the_one_pass_wire_is_the_float_tensor_written_in_bfloat16_and_float32() {
         use crate::test_support::{lcg_bytes, lcg_rgb_image};
         let gray = DynamicImage::ImageLuma8(
             image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
@@ -2304,20 +2303,30 @@ mod tests {
         }
     }
 
-    /// The one-pass wire refuses what the float path refuses (an empty batch,
-    /// a strip too thin for a patch grid), answers `None` for `uint8` and
-    /// `float16`, and leaves the reference layout and the packed layout's
-    /// video on the float path.
+    /// The one-pass wire refuses an empty batch and a strip too thin for a
+    /// patch grid with the error the float path refuses them with, answers
+    /// `None` for `uint8` and `float16`, and leaves the reference layout and
+    /// the packed layout's video on the float path.
     #[test]
-    fn the_one_pass_wire_serves_packed_images_in_float_dtypes_alone() {
+    fn the_one_pass_wire_serves_packed_images_in_bfloat16_and_float32_alone() {
         let packed = NemotronOmniProcessor::new();
-        assert!(matches!(
-            packed.preprocess_wire(&[], EncoderDtype::Float32),
-            Some(Err(TransformError::EmptyBatch))
-        ));
         let thin = DynamicImage::ImageRgb8(image::RgbImage::new(1, 300_000));
         assert_eq!(packed.plan_grid(1, 300_000), None);
-        assert!(packed.preprocess(&[&thin]).is_err());
+        assert!(matches!(
+            packed.preprocess(&[]),
+            Err(TransformError::EmptyBatch)
+        ));
+        for (case, batch) in [("empty", vec![]), ("1x300000", vec![&thin])] {
+            let float = packed.preprocess(&batch).map(drop).unwrap_err();
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let wire = packed
+                    .preprocess_wire(&batch, dtype)
+                    .expect("the dtype is written in one pass")
+                    .map(drop)
+                    .unwrap_err();
+                assert_eq!(wire.to_string(), float.to_string(), "{case} {dtype}");
+            }
+        }
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(64, 48));
         for dtype in [EncoderDtype::Uint8, EncoderDtype::Float16] {
             assert!(
@@ -2330,12 +2339,6 @@ mod tests {
             EncoderDtype::Float16,
             EncoderDtype::Float32,
         ] {
-            if dtype != EncoderDtype::Float16 {
-                assert!(
-                    matches!(packed.preprocess_wire(&[&thin], dtype), Some(Err(_))),
-                    "{dtype}"
-                );
-            }
             for kind in ["v2", "omni"] {
                 let reference = NemotronOmniProcessor::reference(
                     NemotronGeometry::from_model_config(&config(kind)).unwrap(),
