@@ -16,10 +16,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
-    registry::{
-        event::{Standing, WorkerEvent},
-        Generation, WorkerId as ObjectId, WorkerRegistry,
-    },
+    registry::{event::WorkerEvent, Generation, WorkerId as ObjectId, WorkerRegistry},
     test_support::{no_health_check, ready_worker},
     worker::WorkerStatus,
 };
@@ -207,7 +204,6 @@ fn removed(object: &ObjectId, worker: &Arc<dyn Worker>) -> WorkerEvent {
     WorkerEvent::Removed {
         worker_id: object.clone(),
         worker: Arc::clone(worker),
-        before: Standing::of(worker.as_ref()),
     }
 }
 
@@ -217,7 +213,6 @@ fn replaced(object: &ObjectId, old: &Arc<dyn Worker>, new: &Arc<dyn Worker>) -> 
         worker_id: object.clone(),
         old: Arc::clone(old),
         new: Arc::clone(new),
-        before: Standing::of(old.as_ref()),
     }
 }
 

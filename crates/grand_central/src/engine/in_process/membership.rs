@@ -705,7 +705,6 @@ impl InProcess {
                 worker_id,
                 old,
                 new,
-                ..
             }) => {
                 // A replacement of another object than the one held is
                 // older than a read that found a later one, or its worker's
@@ -733,9 +732,7 @@ impl InProcess {
                     self.owes(follow, &new);
                 }
             }
-            Ok(WorkerEvent::Removed {
-                worker_id, worker, ..
-            }) => {
+            Ok(WorkerEvent::Removed { worker_id, worker }) => {
                 self.gone(follow, &worker_id, Some(&worker));
                 self.owes(follow, &worker);
             }
