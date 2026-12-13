@@ -437,6 +437,38 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     }
 }
 
+/// At a bare address with a path and a query, the keyed request goes to the route the keyless
+/// request found an HTTP server at: `/health` joined to the path, the query after it.
+#[tokio::test]
+async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
+    let (sent, received) = mpsc::channel();
+    let answer = move |uri: http::Uri, headers: HeaderMap| {
+        let _ = sent.send((
+            uri.path_and_query().map(ToString::to_string),
+            headers.contains_key(AUTHORIZATION),
+        ));
+        async { StatusCode::OK }
+    };
+    let base = serve(axum::Router::new().fallback(answer)).await;
+    let addr = base.trim_start_matches("http://");
+    let mut spec = WorkerSpec::new(format!("{addr}/prefix?token=v"));
+    spec.api_key = Some("host-key".to_owned());
+    spec.health.timeout_secs = Some(1);
+    let mut ctx = local_context(host(false), spec);
+
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+
+    assert_eq!(result.expect("registers"), StepResult::Success);
+    let requests: Vec<_> = received.try_iter().collect();
+    assert_eq!(
+        requests,
+        [
+            (Some("/prefix/health".to_owned()), false),
+            (Some("/prefix/health?token=v".to_owned()), true),
+        ]
+    );
+}
+
 /// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
 /// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
 /// goes over HTTP/2 too.

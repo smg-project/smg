@@ -91,8 +91,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
 /// before this check gets an id nothing matches, and its write is refused.
 ///
 /// An update fails here when any found worker is already replaced or gone, before any is
-/// rebuilt: the ranks of one address take a new key all together or not at all. A refresh
-/// takes the empty id and skips that worker alone.
+/// rebuilt. That is all it promises: the ranks are written back one at a time later, so a rank
+/// replaced after this check is refused on its own, after earlier ranks took the new key. A
+/// refresh takes the empty id and skips that worker alone.
 pub(crate) fn write_guards(
     registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],

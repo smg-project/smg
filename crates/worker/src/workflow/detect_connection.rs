@@ -17,7 +17,7 @@ use super::{
         check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
         require_host, WorkflowHost,
     },
-    reach::{answers_http, http_reachable_with, try_grpc_reachable_guarded},
+    reach::{http_reachable_where_answered, http_reachable_with, try_grpc_reachable_guarded},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
@@ -85,10 +85,12 @@ async fn reach_http(
     key: Option<&str>,
     key_to: KeyTo,
 ) -> Result<(), String> {
-    if key.is_some() && matches!(key_to, KeyTo::HttpAnswerer) {
-        answers_http(url, timeout, client).await?;
+    match (key, key_to) {
+        (Some(key), KeyTo::HttpAnswerer) => {
+            http_reachable_where_answered(url, timeout, client, key).await
+        }
+        _ => http_reachable_with(url, timeout, client, key).await,
     }
-    http_reachable_with(url, timeout, client, key).await
 }
 
 async fn probe_http<H: WorkflowHost>(
