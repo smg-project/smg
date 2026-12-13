@@ -629,10 +629,16 @@ cmd_notes() {
       original=${line%% *}
       case "$picked$seen" in *" $original "*) continue ;; esac
       seen="$seen$original "
-      if [ "$line" != "$original" ]; then subjects+=("${line#* }")
-      elif has_ref "$original" && pick_subject=$(git log -1 --format=%s "$original" -- 2>/dev/null) \
-        && [[ $pick_subject = *[![:space:]]* ]]; then subjects+=("$pick_subject")
-      else unknown=1; fi
+      if [ "$line" != "$original" ]; then
+        subjects+=("${line#* }")
+      elif ! has_ref "$original"; then
+        unknown=1
+      elif pick_subject=$(git log -1 --format=%s "$original" --) && [[ $pick_subject = *[![:space:]]* ]]; then
+        subjects+=("$pick_subject")
+      else
+        note "notes: no usable subject for $original, using the subject of $full"
+        unknown=1
+      fi
     done
     if [ ${#lines[@]} = 0 ] || [ "$unknown" = 1 ]; then subjects+=("$subject"); fi
     for subject in ${subjects[@]+"${subjects[@]}"}; do

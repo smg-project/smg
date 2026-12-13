@@ -7,47 +7,71 @@ from test_release_tools import CANDIDATE_DISPATCHES, Sandbox, ship_lines
 
 
 @pytest.mark.parametrize(
-    ("record", "expected"),
+    ("record", "lookup", "expected", "warn"),
     [
-        ("readable", "recorded"),
-        ("unreadable", "original"),
-        ("unreadable and original absent", "landed"),
-        ("blank", "original"),
-        ("blank and original unreadable", "landed"),
+        ("readable", "readable", "recorded (#124)", False),
+        ("readable", "unreadable", "recorded (#124)", False),
+        ("unreadable", "readable", "original (#123)", False),
+        ("unreadable", "absent", "landed (#126)", False),
+        ("blank", "readable", "original (#123)", False),
+        ("blank", "unreadable", "landed (#126)", True),
+        ("trailer", "readable", "original (#123)", False),
+        ("trailer", "absent", "landed (#126)", False),
+        ("trailer", "unreadable", "landed (#126)", True),
+        ("trailer", "blank", "landed (#126)", True),
     ],
 )
 def test_notes_use_the_first_readable_pick_subject(
-    tmp_path: Path, record: str, expected: str
+    tmp_path: Path, record: str, lookup: str, expected: str, warn: bool
 ) -> None:
     repo = Sandbox(tmp_path)
     repo.cut()
     original = repo.commit_main("fix(router): pick original (#123)", "original.txt", "change\n")
-    if record == "unreadable and original absent":
+    if lookup == "absent":
         original = "a" * 40
     path = f"scripts/release/picks/{original}"
     repo.git("switch", "--quiet", "--detach", "origin/release/1.14")
-    repo.put(path, " \t\n" if record.startswith("blank") else "fix(router): pick recorded (#124)\n")
-    repo.put(f"scripts/release/picks/{'b' * 40}", "fix(router): another recorded pick (#125)\n")
-    repo.git("add", "scripts/release/picks")
-    repo.git("commit", "--quiet", "-m", "fix(router): pick landed (#126)")
+    message = "fix(router): pick landed (#126)"
+    if record == "trailer":
+        repo.put("original.txt", "change\n")
+        message += f"\n\n(cherry picked from commit {original})"
+    else:
+        repo.put(path, " \t\n" if record == "blank" else "fix(router): pick recorded (#124)\n")
+        repo.put(f"scripts/release/picks/{'b' * 40}", "fix(router): another recorded pick (#125)\n")
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", message)
     repo.land_on_release()
 
-    failure = ""
-    if record.startswith("unreadable"):
-        failure = f"show *:{path}"
-    elif record == "blank and original unreadable":
-        failure = f"log -1 --format=%s {original}*"
     git = repo.bin / "git"
-    git.write_text('#!/bin/bash\n[[ "$*" != $FAIL_GIT ]] || exit 2\nexec /usr/bin/git "$@"\n')
+    git.write_text(
+        "#!/bin/bash\n"
+        f'if [[ $RECORD == unreadable && "$*" == "show "*":{path}" ]]; then exit 2; fi\n'
+        f'if [[ "$*" == "log -1 --format=%s {original}"* ]]; then\n'
+        '  case "$LOOKUP" in\n'
+        "    unreadable)\n"
+        '      echo "fix(router): pick partial (#127)"\n'
+        '      echo "fatal: cannot read commit" >&2\n'
+        "      exit 2 ;;\n"
+        '    blank) printf " \\t\\n"; exit 0 ;;\n'
+        "  esac\n"
+        "fi\n"
+        'exec /usr/bin/git "$@"\n'
+    )
     git.chmod(0o755)
 
-    notes = repo.tool("notes", "1.14.0-rc.1", FAIL_GIT=failure).stdout
-    changed = notes.split("## What's Changed", 1)[1]
-    subjects = [
-        line.split()[3] for line in changed.splitlines() if line.startswith("- fix(router): pick ")
-    ]
-    assert subjects == [expected]
-    assert "- fix(router): another recorded pick (#125)\n" in changed
+    done = repo.tool("notes", "1.14.0-rc.1", RECORD=record, LOOKUP=lookup)
+    changed = done.stdout.split("## What's Changed", 1)[1]
+    subjects = [line for line in changed.splitlines() if line.startswith("- fix(router): pick ")]
+    assert subjects == [f"- fix(router): pick {expected}"]
+    if record != "trailer":
+        assert "- fix(router): another recorded pick (#125)\n" in changed
+    if warn:
+        assert f"no usable subject for {original}" in done.stderr
+    else:
+        assert original not in done.stderr
+    assert ("fatal: cannot read commit" in done.stderr) == (warn and lookup == "unreadable")
+    assert original not in done.stdout
+    assert "fatal: cannot read commit" not in done.stdout
 
 
 @pytest.mark.parametrize(
