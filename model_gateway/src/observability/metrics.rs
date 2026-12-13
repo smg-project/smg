@@ -947,10 +947,8 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_worker_overload_fallback_total",
-        "Requests placed although every worker they could use is overloaded and shedding is \
-         off, by stage: routed to the least-loaded worker, or, for a cache-aware prefill pool \
-         of a prefill/decode pair or a regular request that consistent_hashing places by \
-         its routing key, placed by that policy"
+        "Requests placed when every eligible worker in a pool is overloaded and shedding \
+         is off, by stage. A prefill/decode pair counts once"
     );
     describe_counter!(
         "smg_worker_liveness_fallback_total",
@@ -2515,11 +2513,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a request placed although every worker it could use is
-    /// overloaded and shedding is off: steered to the least-loaded worker,
-    /// or, for a cache-aware prefill pool of a prefill/decode pair or a
-    /// regular request that consistent_hashing places by its routing key,
-    /// placed by that policy (which counts the pick as a selection too).
+    /// Count a request placed after lifting a pool's overload veto.
     pub fn record_worker_overload_fallback(stage: &'static str) {
         counter!(
             "smg_worker_overload_fallback_total",

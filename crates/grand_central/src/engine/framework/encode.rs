@@ -35,9 +35,9 @@ use super::{
 use crate::{
     engine::{
         decision::{
-            Decision, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING, DECODE_VISION,
-            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE, ENCODE_VISION,
-            PLACES, TARGET_WORKER,
+            Decision, LiftedVeto, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING,
+            DECODE_VISION, EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE,
+            ENCODE_VISION, PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
         sticky_sessions::SessionVerdict,
@@ -1265,11 +1265,19 @@ impl Engine {
         // The pair's decision is written into the caller's room and its pick read there; the room
         // holds the pass's answer from here on, but for a key that is turned away below.
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
-        let Decision::Pick(pick) = &*room else {
+        let Decision::Pick(pick) = room else {
             return;
         };
         if !needs {
             return;
+        }
+        // The encoders' overload lift marks a pick the pair left unmarked. A pair placed by its
+        // liveness lift keeps that mark, as the pair's own overload lift keeps it.
+        if key_cx.overload_lifted
+            && !encode_cx.overload_lifted
+            && pick.trace.lifted == LiftedVeto::None
+        {
+            pick.trace.lifted = LiftedVeto::Overload;
         }
         // The alternates of a pair keep its prefill, so the first target's
         // class is every target's.

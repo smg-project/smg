@@ -523,6 +523,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: Arc::new(self.discovered_labels),
         };
 
+        let engine_connector = if metadata.spec.check_key().is_ok() {
+            self.engine_connector.or_else(D::default_connector)
+        } else {
+            self.engine_connection = None;
+            self.shared_engine_connection = None;
+            None
+        };
+
         // OnceCell for lock-free client access after initialization; ArcSwap so
         // the ZMQ health probe can evict a dead client (see BasicWorker docs).
         let engine_connection = if let Some(slot) = self.shared_engine_connection {
@@ -584,7 +592,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             metadata,
             engine_connection,
-            engine_connector: self.engine_connector.or_else(D::default_connector),
+            engine_connector,
             load_source: Arc::new(OnceCell::new()),
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
@@ -652,6 +660,28 @@ mod tests {
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
+
+    #[tokio::test]
+    async fn a_keyed_grpc_worker_cannot_reuse_an_unverified_connection() {
+        use crate::test_support::{CountingConnector, NoEngine};
+
+        let builder =
+            || BasicWorkerBuilder::new("grpc://worker:50051").connection_mode(ConnectionMode::Grpc);
+        let plain = builder().engine_connection(NoEngine).build();
+        assert!(plain.engine_connection_if_initialized().is_some());
+        let connector = Arc::new(CountingConnector::default());
+        let keyed = builder()
+            .api_key("worker-key")
+            .engine_connection(NoEngine)
+            .engine_connector(connector.clone())
+            .build();
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        assert!(keyed.inherit_shared_state_from(&plain));
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        let error = keyed.engine_connection().await.err().expect("refused");
+        assert!(error.to_string().contains("authenticated TLS"), "{error}");
+        assert_eq!(connector.connects(), 0);
+    }
 
     /// `new(url)` is `from_spec` of the default spec for `url`: the two constructors give the same
     /// worker, every default written once.

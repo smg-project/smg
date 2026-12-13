@@ -290,12 +290,12 @@ async fn second_generation_by_admission(
             let admin = limiting.admin;
             let url = engine.started().await;
             let round = generations_at(limiting, &url, generation, Askers::TwoTenants);
-            let round = Box::pin(round).await;
+            let second = Box::pin(round).await?;
             engine.answered_at(&url);
-            (round, counted_naming(admin, kind).await)
+            Some((second, counted_naming(admin, kind).await))
         });
-        if let (Some(second), counted) = Box::pin(round).await {
-            return (second, counted);
+        if let Some(answer) = Box::pin(round).await {
+            return answer;
         }
     }
     panic!(

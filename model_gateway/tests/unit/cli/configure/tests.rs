@@ -157,6 +157,10 @@ fn the_controllers_address_reaches_the_router_configuration() {
         Some("controller:30100")
     );
     assert!(config.enable_igw);
+    let wait = ["--grand-central-answer-wait-ms", "50"];
+    let launch = [&["launch"][..], &under, &wait].concat();
+    let config = router_config(&line(&launch)).expect("a gateway under a controller");
+    assert_eq!(config.grand_central_answer_wait_ms, 50);
     let config = router_config(&line(&under[..2])).expect("the binary takes the line");
     assert_eq!(config.grand_central_address, None);
     assert!(!config.enable_igw);
@@ -172,6 +176,34 @@ fn the_controllers_address_reaches_the_router_configuration() {
         listed.contains("grand_central_address") && listed.contains("--worker-urls"),
         "{listed}"
     );
+}
+
+#[test]
+fn the_controller_answer_wait_reaches_both_configurations() {
+    let flag = "--grand-central-answer-wait-ms";
+    for (line, expected) in [
+        (vec!["smg"], 5),
+        (vec!["smg", flag, "1"], 1),
+        (vec!["smg", "launch", flag, "50"], 50),
+    ] {
+        let argv: Vec<_> = line.into_iter().map(str::to_owned).collect();
+        let (args, prefill, encode) = parsed(&argv).expect("a valid wait");
+        let routing = args.routing_config(vec![], vec![]).expect("routing");
+        let server = args.configure(prefill, encode).expect("a valid start");
+        assert_eq!(routing.grand_central_answer_wait_ms, expected);
+        assert_eq!(server.router_config.grand_central_answer_wait_ms, expected);
+    }
+}
+
+#[test]
+fn the_controller_answer_wait_refusal_names_the_range() {
+    let flag = "--grand-central-answer-wait-ms";
+    for value in ["-1", "0", "51", "1.5", "1_0", "18446744073709551615"] {
+        let argv = ["smg", flag, value].map(str::to_owned);
+        let refusal = router_config(&argv).expect_err("the wait is out of range");
+        assert!(refusal.contains(flag), "{refusal}");
+        assert!(refusal.contains("1 to 50"), "{refusal}");
+    }
 }
 
 /// `--grand-central-ca-cert-path` reaches the router configuration as it
@@ -657,6 +689,12 @@ const ROUTING_FLAGS: &[Row] = &[
         "grand-central-address",
         &["--grand-central", "on"],
         &["controller:30100"],
+    ),
+    kept(
+        "grand-central-answer-wait-ms",
+        &[],
+        &["50"],
+        "the gateway sets the wait for an answer independently of the policy",
     ),
     kept(
         "grand-central-ca-cert-path",
