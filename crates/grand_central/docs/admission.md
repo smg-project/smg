@@ -14,7 +14,6 @@ What the table still lists is not built.
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
-| The same section, on its answers | A full queue and a wait that ran out answer 429 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
 | [Count-only](#count-only) | A scheduler that is written holds requests. Rate limits keep their own `mode`. |
@@ -1738,19 +1737,19 @@ Under `--grand-central on`, a spec that holds meets them so:
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
   The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
 
-**The HTTP answer.**
+**The default HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
 The admission holds that request's band, so the refusal is a limit.
 The gateway's own queues answer 503 at a timeout, so this is a decision.
 
 **The scheduler's block.**
-A scheduler may state how its refusal is answered, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
-The engine hands the block to the request's host with the refusal of a full queue.
-It hands it with the ticket of a held request too, for the refusal that the wait may end in.
-A scheduler that writes none hands 429 and no header.
-A request that a queue with `can_preempt` puts out reads no block, and neither does one that is shed behind a close.
-The host reads the block with `PlaceRequest::refusal_block`, and says `answering_refusal_blocks` on its catalog.
-The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block, and its answer stays the 429 above.
+A scheduler's `refusal` block can set a `status` from 400 to 599 and add `headers`.
+The engine supplies the block when a queue is full and when it issues a ticket.
+The SMG gateway saves the block with the ticket in case the wait times out.
+
+The gateway uses the scheduler's status and headers and keeps `Retry-After`.
+A full queue returns `policy_hold_full` and a timeout returns `policy_hold_timeout`.
+Preemption and shutdown ignore the block.
 
 **At a shutdown.**
 Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`.
@@ -1801,11 +1800,11 @@ A flag passes three steps, each in a release of its own:
 - **Each clock has its answer.**
   Past the first: 503 `admission_queue_timeout`.
   Past the second: 503 `selection_queue_timeout`, which the gateway does not retry.
-  Past its queue's `timeout_ms`: 429 `policy_hold_timeout`.
+  A wait past the queue's `timeout_ms` returns `policy_hold_timeout` with status 429 by default.
   Each carries `Retry-After`.
 
 - **A take-over changes answers.**
-  The priority scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
+  On timeout the priority scheduler returns 503 and the hold defaults to 429 under decision 14.
   The release that takes a row's first step says so.
 
 ## Count-only
