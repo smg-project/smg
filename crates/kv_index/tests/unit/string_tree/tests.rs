@@ -3584,3 +3584,51 @@ fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
         );
     }
 }
+
+#[test]
+fn match_and_insert_with_hash_filtered_applies_filter_before_cap() {
+    let tree = Tree::new();
+    let text = "shared-pd-prefix";
+    let hash = crate::hash_node_path(text);
+
+    for idx in 0..24 {
+        tree.insert_text_with_hash(text, &format!("http://p{idx}:8000"), hash);
+    }
+    tree.insert_text_with_hash(text, "http://d0:8000", hash);
+
+    let mut seen_matched = Vec::new();
+    let result = tree.match_and_insert_with_hash_filtered(
+        text,
+        Some(hash),
+        |url| url == "http://d0:8000" || url == "http://d1:8000",
+        |matched| {
+            seen_matched = matched
+                .matched_tenants
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            Some("http://d0:8000")
+        },
+    );
+    assert_eq!(result.matched_char_count, text.len());
+    assert_eq!(
+        seen_matched,
+        vec!["http://d0:8000".to_string()],
+        "eligible tenant must not be crowded out by >8 ineligible holders"
+    );
+
+    for idx in 1..=12 {
+        tree.insert_text_with_hash(text, &format!("http://d{idx}:8000"), hash);
+    }
+    let capped = tree.match_and_insert_with_hash_filtered(
+        text,
+        Some(hash),
+        |url| url.starts_with("http://d"),
+        |_| None,
+    );
+    assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    assert!(capped
+        .matched_tenants
+        .iter()
+        .all(|t| t.starts_with("http://d")));
+}

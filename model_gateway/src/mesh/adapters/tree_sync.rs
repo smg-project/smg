@@ -1279,11 +1279,13 @@ impl TreeSyncAdapter {
 
     /// Scan `outstanding_repairs` for sessions older than
     /// `retry_timeout` and reissue them (up to `max_retries`).
-    /// Reissued requests get a fresh `session_id` and carry the
-    /// last contiguous-applied cursor. Sessions exceeding the
-    /// retry budget are removed from `outstanding_repairs` with
-    /// an `error!` log; the next unknown-hash delta restarts
-    /// from scratch.
+    /// Reissued requests get a fresh `session_id`; retries to the
+    /// same responder carry the last contiguous-applied cursor,
+    /// while failover to a different peer clears the cursor to
+    /// `None` so the new peer restarts from entry `0`. Sessions
+    /// exceeding the retry budget are removed from
+    /// `outstanding_repairs` with an `error!` log; the next
+    /// unknown-hash delta restarts from scratch.
     ///
     /// Called periodically by the spawned retry task; tests
     /// invoke it directly with synthetic timestamps.

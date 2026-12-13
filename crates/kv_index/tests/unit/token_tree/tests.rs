@@ -3580,3 +3580,105 @@ fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
         );
     }
 }
+
+#[test]
+fn match_and_insert_with_hash_filtered_applies_filter_before_cap() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(10, 2);
+    let hash = crate::hash_token_path(&tokens);
+
+    // Populate well over MATCHED_TENANTS_CAP (8) ineligible tenants alongside
+    // one eligible tenant on the same node.
+    for idx in 0..24 {
+        tree.insert_tokens_with_hash(&tokens, &format!("http://p{idx}:8000"), hash);
+    }
+    tree.insert_tokens_with_hash(&tokens, "http://d0:8000", hash);
+
+    let mut seen_matched = Vec::new();
+    let result = tree.match_and_insert_with_hash_filtered(
+        &tokens,
+        Some(hash),
+        |url| url == "http://d0:8000" || url == "http://d1:8000",
+        |matched| {
+            seen_matched = matched
+                .matched_tenants
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            Some("http://d0:8000")
+        },
+    );
+    assert_eq!(result.matched_token_count, tokens.len());
+    assert_eq!(
+        seen_matched,
+        vec!["http://d0:8000".to_string()],
+        "eligible tenant must not be crowded out by >8 ineligible holders"
+    );
+
+    // When >MATCHED_TENANTS_CAP eligible tenants hold the node, the cap still applies.
+    for idx in 1..=12 {
+        tree.insert_tokens_with_hash(&tokens, &format!("http://d{idx}:8000"), hash);
+    }
+    let capped = tree.match_and_insert_with_hash_filtered(
+        &tokens,
+        Some(hash),
+        |url| url.starts_with("http://d"),
+        |_| None,
+    );
+    assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    assert!(capped
+        .matched_tenants
+        .iter()
+        .all(|t| t.starts_with("http://d")));
+}
+
+#[test]
+fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_eviction() {
+    let tree = TokenTree::with_config(32, EvictionPolicy::Lru);
+    let tokens_48: Vec<TokenId> = (1..=48).collect();
+    let aligned_32 = &tokens_48[..32];
+    let hash_32 = crate::hash_token_path(aligned_32);
+    let hash_48 = crate::hash_token_path(&tokens_48);
+
+    tree.insert_tokens_with_hash_unless_named_and_alias(aligned_32, "w0", hash_32, Some(hash_48));
+
+    // Exact-path lookup stays strictly keyed by the locally aligned 32-token hash.
+    assert!(
+        tree.entry_by_hash(hash_48).is_none(),
+        "alias hash must not answer exact-path entry_by_hash with truncated 32-token prefix"
+    );
+    let (exact_tokens, exact_tenants) = tree
+        .entry_by_hash(hash_32)
+        .expect("canonical 32-token hash");
+    assert_eq!(exact_tokens, aligned_32);
+    assert_eq!(exact_tenants.len(), 1);
+    assert_eq!(exact_tenants[0].0.as_ref(), "w0");
+
+    // Subsequent deltas carrying the 48-token hash hit the alias map and attach
+    // to the 32-token node without overwriting the canonical 32-token hash.
+    assert!(tree.insert_tenant_by_hash(hash_48, "w1"));
+    assert!(tree.insert_tenant_by_hash(hash_32, "w2"));
+    assert!(tree.entry_by_hash(hash_48).is_none());
+    let (_, updated_tenants) = tree
+        .entry_by_hash(hash_32)
+        .expect("canonical hash preserved");
+    let names: Vec<&str> = updated_tenants.iter().map(|(t, _)| t.as_ref()).collect();
+    assert_eq!(names, vec!["w0", "w1", "w2"]);
+
+    // Evicting the node invalidates and sweeps the alias entry.
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.insert_tenant_by_hash(hash_48, "w3"));
+    assert!(tree.remote_hashed.is_empty());
+
+    // `remove_tenant_all` and `clear` also invalidate and clean up aliases.
+    tree.insert_tokens_with_hash_unless_named_and_alias(aligned_32, "w0", hash_32, Some(hash_48));
+    assert!(tree.insert_tenant_by_hash(hash_48, "w0"));
+    tree.remove_tenant_all(&intern_tenant("w0"));
+    assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
+    assert!(tree.remote_hashed.is_empty());
+
+    tree.insert_tokens_with_hash_unless_named_and_alias(aligned_32, "w0", hash_32, Some(hash_48));
+    tree.clear();
+    assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
+    assert!(tree.remote_hashed.is_empty());
+}

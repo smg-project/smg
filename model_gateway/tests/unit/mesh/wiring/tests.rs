@@ -1290,3 +1290,213 @@ async fn bridge_open_repair_stream_skips_empty_prefill_tree_to_serve_decode() {
     };
     assert_ne!(prefill_only_root_id, 0);
 }
+
+#[tokio::test]
+async fn decode_selection_finds_cached_worker_past_eight_prefill_deltas() {
+    use kv_index::{hash_node_path, hash_token_path};
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+
+    // Seed both policies with a shared token prefix and string prefix owned by
+    // the cached decode worker, then fan out 24 prefill worker deltas (> 8 cap)
+    // through the bridge so both trees accumulate all 24 prefill URLs.
+    let shared_tokens: Vec<u32> = (100..132).collect();
+    let token_hash = hash_token_path(&shared_tokens);
+    let shared_text = "shared-pd-prompt-prefix-for-decode-selection";
+    let text_hash = hash_node_path(shared_text);
+    let cached_url = "http://d-cached:8000";
+
+    assert_eq!(
+        handle.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: shared_tokens.clone(),
+                tenants: vec![(Arc::from(cached_url), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+    assert_eq!(
+        handle.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![RepairEntry::String {
+                path: shared_text.into(),
+                tenants: vec![(Arc::from(cached_url), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+
+    for idx in 0..24 {
+        let prefill_url = format!("http://p{idx}:8000");
+        assert!(handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            token_hash,
+            &prefill_url,
+        ));
+        assert!(handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::String,
+            text_hash,
+            &prefill_url,
+        ));
+    }
+
+    // Small pool (<= 32 healthy decode workers): cold decode worker is first so
+    // any missed cache lookup falls back to index 0 instead of `cached_url`.
+    let make_decode_worker = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Decode)
+                .model(openai_protocol::model_card::ModelCard::new("glm-5"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let small_workers = vec![
+        make_decode_worker("http://d-cold:8000"),
+        make_decode_worker(cached_url),
+    ];
+    let picked_tok = decode
+        .select_worker(
+            &small_workers,
+            &SelectWorkerInfo {
+                tokens: Some(&shared_tokens),
+                ..Default::default()
+            },
+        )
+        .expect("token decode selection");
+    assert_eq!(
+        small_workers[picked_tok].url(),
+        cached_url,
+        "decode token selection must pick cached decode worker despite 24 prefill deltas"
+    );
+    let picked_text = decode
+        .select_worker(
+            &small_workers,
+            &SelectWorkerInfo {
+                request_text: Some(shared_text),
+                ..Default::default()
+            },
+        )
+        .expect("string decode selection");
+    assert_eq!(
+        small_workers[picked_text].url(),
+        cached_url,
+        "decode string selection must pick cached decode worker despite 24 prefill deltas"
+    );
+
+    // Large pool (> 32 healthy decode workers) exercises the HashSet eligibility path.
+    let mut large_workers: Vec<Arc<dyn Worker>> = (0..35)
+        .map(|i| make_decode_worker(&format!("http://d-cold-{i}:8000")))
+        .collect();
+    large_workers.push(make_decode_worker(cached_url));
+    let picked_large = decode
+        .select_worker(
+            &large_workers,
+            &SelectWorkerInfo {
+                tokens: Some(&shared_tokens),
+                ..Default::default()
+            },
+        )
+        .expect("large-pool token decode selection");
+    assert_eq!(
+        large_workers[picked_large].url(),
+        cached_url,
+        "large-pool decode selection must also find cached decode worker past 24 prefill deltas"
+    );
+}
+
+#[tokio::test]
+async fn heterogeneous_block_size_peer_applies_subsequent_deltas_without_repeated_repair() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    // Peer with only a 32-token-block policy receives a 48-token repair entry
+    // produced by a 16-token-block peer.
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let policy_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    policy_registry.set_prefill_policy(policy_32.clone());
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+
+    let tokens_48: Vec<u32> = (1..=48).collect();
+    let hash_48 = hash_token_path(&tokens_48);
+    let hash_32 = hash_token_path(&tokens_48[..32]);
+
+    assert_eq!(
+        handle.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: tokens_48.clone(),
+                tenants: vec![(Arc::from("http://w0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+
+    // Subsequent deltas carrying the 48-token hash must hit locally instead of
+    // returning false and re-triggering a full tree repair.
+    assert!(
+        handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://w1:8000"),
+        "32-token policy must accept subsequent 48-token deltas via eviction-aware alias"
+    );
+    // Exact-path lookup stays strictly keyed by the aligned 32-token hash.
+    assert!(
+        handle
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+            .is_none(),
+        "32-token policy must not serve a truncated 32-token entry for a 48-token lookup"
+    );
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_32)
+        .expect("32-token canonical entry still resolves with both repaired and delta tenants")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, tokens_48[..32]);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(urls, vec!["http://w0:8000", "http://w1:8000"]);
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+
+    // Evicting the aligned 32-token node invalidates the 48-token alias too.
+    policy_32.evict_cache(0);
+    assert!(
+        !handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://w2:8000"),
+        "evicting the aligned node must invalidate its remote hash alias"
+    );
+}

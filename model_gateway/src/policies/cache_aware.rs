@@ -1177,20 +1177,26 @@ impl TreeHandle for CacheAwarePolicy {
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
-                            // Hash only the prefix aligned to this policy's
-                            // `block_size`: `TokenTree` truncates `tokens` to
-                            // that aligned prefix before storing the hash, so
-                            // hashing unaligned extra tokens would bind a
-                            // longer path's hash to a shorter node.
+                            // Hash the locally aligned prefix for the node's
+                            // canonical lookup key so exact-path repair lookups
+                            // never return a truncated path for a longer hash.
+                            // When a peer with a smaller `block_size` sent an
+                            // unaligned longer path, also retain an eviction-
+                            // aware delta alias from the received hash to this
+                            // aligned node so subsequent deltas don't keep
+                            // triggering full repairs.
                             let aligned = tree.aligned_len(tokens.len());
                             if aligned > 0 {
                                 let aligned_tokens = &tokens[..aligned];
                                 let path_hash = kv_index::hash_token_path(aligned_tokens);
+                                let alias_hash = (aligned < tokens.len())
+                                    .then(|| kv_index::hash_token_path(tokens));
                                 for (tenant, _epoch) in tenants {
-                                    tree.insert_tokens_with_hash_unless_named(
+                                    tree.insert_tokens_with_hash_unless_named_and_alias(
                                         aligned_tokens,
                                         tenant,
                                         path_hash,
+                                        alias_hash,
                                     );
                                 }
                             }
@@ -3664,40 +3670,48 @@ impl CacheAwarePolicy {
 
         // One fused descent: match first, choose and credit the final worker
         // from the affinity/spill candidate set in one LeastLoad call, then
-        // insert only that worker before the closure returns.
+        // insert only that worker before the closure returns. Filter matched
+        // tenants to eligible healthy workers before the cap so cross-role or
+        // unhealthy holders on the same node cannot crowd out cached workers.
+        let mut eligible = EligibleWorkers::new(workers, healthy_indices);
         let mut selected_idx: Option<usize> = None;
-        let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
-            let matched = result.matched_token_count.saturating_sub(marker_len);
-            let input = result.input_token_count.saturating_sub(marker_len);
-            let match_rate = if input == 0 {
-                0.0
-            } else {
-                matched as f32 / input as f32
-            };
-            let request = self.tree_request(tokens.len(), avg_load);
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
-                    workers,
-                    healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Tokens,
-                    info,
-                )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Tokens,
-                    avg_load,
-                    info,
-                )
-            };
-            selected_idx.map(|idx| workers[idx].url())
-        });
+        let result = tree.match_and_insert_with_hash_filtered(
+            keyed,
+            path_hash,
+            |url| eligible.contains(url),
+            |result| {
+                let matched = result.matched_token_count.saturating_sub(marker_len);
+                let input = result.input_token_count.saturating_sub(marker_len);
+                let match_rate = if input == 0 {
+                    0.0
+                } else {
+                    matched as f32 / input as f32
+                };
+                let request = self.tree_request(tokens.len(), avg_load);
+                selected_idx = if match_rate > self.config.cache_threshold {
+                    self.select_matched_candidate(
+                        workers,
+                        healthy_indices,
+                        &result.matched_tenants,
+                        matched,
+                        &request,
+                        PrefixUnit::Tokens,
+                        info,
+                    )
+                } else {
+                    self.resolve_selection(
+                        workers,
+                        healthy_indices,
+                        &[],
+                        &request,
+                        PrefixUnit::Tokens,
+                        avg_load,
+                        info,
+                    )
+                };
+                selected_idx.map(|idx| workers[idx].url())
+            },
+        );
 
         self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
@@ -3750,50 +3764,56 @@ impl CacheAwarePolicy {
         let body = if marker_len == 0 { keyed } else { text };
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
+        let mut eligible = EligibleWorkers::new(workers, healthy_indices);
         let mut selected_idx: Option<usize> = None;
-        let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
-            let matched_chars = result.matched_char_count.saturating_sub(marker_len);
-            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
-            let matched = if matched_chars == 0 {
-                0
-            } else if result.matched_char_count == result.input_char_count {
-                input_bytes
-            } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
-                matched_chars
-            } else {
-                body.chars().take(matched_chars).map(char::len_utf8).sum()
-            };
-            matched_bytes_out = matched;
-            let input = input_bytes;
-            let match_rate = if input == 0 {
-                0.0
-            } else {
-                matched as f32 / input as f32
-            };
-            let request = self.tree_request(input, avg_load);
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
-                    workers,
-                    healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Bytes,
-                    info,
-                )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Bytes,
-                    avg_load,
-                    info,
-                )
-            };
-            selected_idx.map(|idx| workers[idx].url())
-        });
+        let result = tree.match_and_insert_with_hash_filtered(
+            keyed,
+            path_hash,
+            |url| eligible.contains(url),
+            |result| {
+                let matched_chars = result.matched_char_count.saturating_sub(marker_len);
+                // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
+                let matched = if matched_chars == 0 {
+                    0
+                } else if result.matched_char_count == result.input_char_count {
+                    input_bytes
+                } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
+                    matched_chars
+                } else {
+                    body.chars().take(matched_chars).map(char::len_utf8).sum()
+                };
+                matched_bytes_out = matched;
+                let input = input_bytes;
+                let match_rate = if input == 0 {
+                    0.0
+                } else {
+                    matched as f32 / input as f32
+                };
+                let request = self.tree_request(input, avg_load);
+                selected_idx = if match_rate > self.config.cache_threshold {
+                    self.select_matched_candidate(
+                        workers,
+                        healthy_indices,
+                        &result.matched_tenants,
+                        matched,
+                        &request,
+                        PrefixUnit::Bytes,
+                        info,
+                    )
+                } else {
+                    self.resolve_selection(
+                        workers,
+                        healthy_indices,
+                        &[],
+                        &request,
+                        PrefixUnit::Bytes,
+                        avg_load,
+                        info,
+                    )
+                };
+                selected_idx.map(|idx| workers[idx].url())
+            },
+        );
 
         self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
@@ -3817,6 +3837,44 @@ impl CacheAwarePolicy {
             );
         }
         Some(idx)
+    }
+}
+
+/// Eligibility lookup over `healthy_indices` for filtering radix-tree tenant
+/// candidates before `MATCHED_TENANTS_CAP` is applied. Linear-scans small pools
+/// without allocating and lazily builds a `HashSet` for larger pools.
+struct EligibleWorkers<'a> {
+    workers: &'a [Arc<dyn Worker>],
+    healthy_indices: &'a [usize],
+    url_set: Option<HashSet<&'a str>>,
+}
+
+impl<'a> EligibleWorkers<'a> {
+    const LINEAR_SCAN_LIMIT: usize = 32;
+
+    fn new(workers: &'a [Arc<dyn Worker>], healthy_indices: &'a [usize]) -> Self {
+        Self {
+            workers,
+            healthy_indices,
+            url_set: None,
+        }
+    }
+
+    fn contains(&mut self, url: &str) -> bool {
+        if self.healthy_indices.len() <= Self::LINEAR_SCAN_LIMIT {
+            self.healthy_indices
+                .iter()
+                .any(|&idx| self.workers[idx].url() == url)
+        } else {
+            self.url_set
+                .get_or_insert_with(|| {
+                    self.healthy_indices
+                        .iter()
+                        .map(|&idx| self.workers[idx].url())
+                        .collect()
+                })
+                .contains(url)
+        }
     }
 }
 

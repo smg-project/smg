@@ -356,6 +356,18 @@ impl Node {
             .collect()
     }
 
+    /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node satisfying `allow`,
+    /// filtered before applying the cap so ineligible holders (for example
+    /// cross-role or unhealthy workers) cannot crowd out eligible ones.
+    fn matched_tenants_matching(&self, allow: &mut dyn FnMut(&str) -> bool) -> Vec<TenantId> {
+        self.tenant_last_access_time
+            .iter()
+            .filter(|entry| allow(entry.key().as_ref()))
+            .take(MATCHED_TENANTS_CAP)
+            .map(|entry| Arc::clone(entry.key()))
+            .collect()
+    }
+
     /// Attach `tenant` with `timestamp` unless already present. Returns true
     /// when this call newly attached the tenant — the atomic winner under
     /// concurrency, so char accounting tied to it is exact.
@@ -1148,6 +1160,7 @@ impl Tree {
             took_slow_path,
             matched_chars,
             input_char_count,
+            None,
         )
     }
 
@@ -1208,7 +1221,7 @@ impl Tree {
         // `select` runs exactly once; the Option carries the FnOnce through
         // the FnMut interface of the non-generic walk below.
         let mut select = Some(select);
-        self.match_and_insert_dyn(text, None, &mut |result| {
+        self.match_and_insert_dyn(text, None, None, &mut |result| {
             select.take().and_then(|select| select(result))
         })
     }
@@ -1228,7 +1241,28 @@ impl Tree {
         F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
     {
         let mut select = Some(select);
-        self.match_and_insert_dyn(text, path_hash, &mut |result| {
+        self.match_and_insert_dyn(text, path_hash, None, &mut |result| {
+            select.take().and_then(|select| select(result))
+        })
+    }
+
+    /// [`Self::match_and_insert_with_hash`], filtering `matched_tenants` with
+    /// `allow_tenant` before applying `MATCHED_TENANTS_CAP` so ineligible
+    /// holders on the same node cannot crowd out eligible candidates.
+    #[inline]
+    pub fn match_and_insert_with_hash_filtered<'t, P, F>(
+        &self,
+        text: &str,
+        path_hash: Option<u64>,
+        mut allow_tenant: P,
+        select: F,
+    ) -> PrefixMatchResult
+    where
+        P: FnMut(&str) -> bool,
+        F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
+    {
+        let mut select = Some(select);
+        self.match_and_insert_dyn(text, path_hash, Some(&mut allow_tenant), &mut |result| {
             select.take().and_then(|select| select(result))
         })
     }
@@ -1241,6 +1275,7 @@ impl Tree {
         &self,
         text: &str,
         path_hash: Option<u64>,
+        allow_tenant: Option<&mut dyn FnMut(&str) -> bool>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
         // ---- Phase 1: MATCH descent (mirrors match_prefix_with_counts) ----
@@ -1324,6 +1359,7 @@ impl Tree {
             match_slow,
             matched_chars,
             input_char_count,
+            allow_tenant,
         );
 
         // ---- Decide the insert tenant from the match result ----
@@ -1453,6 +1489,7 @@ impl Tree {
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
+        allow_tenant: Option<&mut dyn FnMut(&str) -> bool>,
     ) -> PrefixMatchResult {
         // On the slow path the original resolution populates the cache.
         if took_slow_path {
@@ -1475,7 +1512,10 @@ impl Tree {
             matched_char_count: matched_chars,
             input_char_count,
             matched_tenants: if matched_chars > 0 {
-                match_node.matched_tenants()
+                match allow_tenant {
+                    Some(allow) => match_node.matched_tenants_matching(allow),
+                    None => match_node.matched_tenants(),
+                }
             } else {
                 Vec::new()
             },
