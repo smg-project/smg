@@ -980,7 +980,7 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// said where the host's requests state the places of the profile that
 /// decides them: one request has one list.
 struct UnderAPlan {
-    holders: &'static str,
+    holders: Option<&'static str>,
     ring: &'static str,
     ring_rule: &'static str,
     shadow_holders: &'static str,
@@ -990,7 +990,7 @@ struct UnderAPlan {
 
 impl UnderAPlan {
     const PD_PAIR: Self = Self {
-        holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
+        holders: None,
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
         shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
@@ -998,7 +998,7 @@ impl UnderAPlan {
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
-        holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
+        holders: Some("a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request"),
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
         shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
@@ -1083,16 +1083,9 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// that reads holders by the profile (`BesideAPair::rows_apart`). Such a
 /// shadow is owed rows named for itself, which no caller builds.
 ///
-/// A binding of a plan of several sides is decided there, by the request's
-/// own binding: a pair's at each of its decisions, and an encode request's
-/// at its pass, which decides its pair inside. Two things stand refused
-/// on it under either plan, each in words that name the plan
-/// ([`UnderAPlan`]). A side whose profile reads who holds a prompt
-/// (`holders` of the context), the encode side among them: a host asks a
-/// pair's holders of its model alone. And, on a binding that names a
-/// canary, a side whose profile reads a hash ring (`ring` of the
-/// context), the binding's own and its canary's: no case of this build
-/// holds a ring side on such a binding. On a binding that names no canary
+/// Only `pd-pair` sides may read holders, with one set of rows per model and side.
+/// Both plans refuse rings on a binding with a canary and on the canary itself.
+/// On a binding that names no canary
 /// such a side is taken, beside another binding's canary too: what
 /// answers for the model's place on a lent ring names the model's first
 /// such profile on a side too ([`Engine::ring_profiles`]), and the side
@@ -1129,7 +1122,7 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// request's pair asks as a pair's own request does. Two stay refused
 /// there, each by the side's own path under the shadow and in words that
 /// name the binding's plan. One is a side's shadow whose profile reads who
-/// holds a prompt: a host asks a pair's holders of its model alone. The
+/// holds a prompt. The host builds no separate rows for that shadow. The
 /// other is a side's shadow whose profile reads a hash ring: what answers
 /// for the model's place on a lent ring names no side's shadow.
 ///
@@ -1205,12 +1198,10 @@ fn note_beside_request_match(
         };
         let apart = cx.states_deciding_places && ahead.is_some_and(ruled);
         ahead = ahead.or_else(|| read.map(|read| (profile, read)));
-        let lacks = if holds(profile) {
-            Some(under.holders)
-        } else if canary && read.is_some() {
-            Some(under.ring)
-        } else {
-            apart.then_some(under.ring_rule)
+        let lacks = match under.holders {
+            Some(what) if holds(profile) => Some(what),
+            _ if canary && read.is_some() => Some(under.ring),
+            _ => apart.then_some(under.ring_rule),
         };
         if let Some(what) = lacks {
             deferred.note(at.sub("profile").field(side), what);
@@ -1388,28 +1379,22 @@ fn second_ring_of(
     beside.second_ring(rings, &counted, &canary)
 }
 
-/// Holds the bindings one request can be taken by to name one profile that
-/// reads who holds a prompt, or profiles that are named alike
-/// ([`BesideAPair::second_holders`]). A host keeps one table of a list's
-/// holders, read by one profile's cap, record, ruling and test of a row.
-/// Where two read rows of their own, the later binding is refused by the
-/// field the document names its profile in (`profile`). A host that reads
-/// holders by the profile is not held to it: the validator asks which
-/// profiles read rows of their own instead (`BesideAPair::rows_apart`).
-/// `holders` are the words of each such profile by its place.
-///
-/// The validator asks it ahead of what a model's pair bindings are held
-/// to ([`check_pairs_alike`]): a document that states both faults is
-/// refused as not in this build.
+/// A pair keeps one table per side even on hosts with a table per `single` profile.
 fn check_holders_alike(
+    bindings: &[BindingSpec],
     beside: &BesideAPair<'_>,
     holders: &[Option<HoldersNamed>],
+    by_profile: bool,
 ) -> Result<(), SpecError> {
-    let Some(at) = beside.second_holders(holders) else {
+    let Some((at, phase)) = beside.second_holders(holders, by_profile) else {
         return Ok(());
     };
+    let path = match bindings[at].plan.unwrap_or_default() {
+        PlanName::Single => format!("bindings[{at}].profile"),
+        PlanName::PdPair | PlanName::Epd => format!("bindings[{at}].profile.{}", phase.name()),
+    };
     Err(SpecError::NotInBuild {
-        path: format!("bindings[{at}].profile"),
+        path,
         what: SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH,
     })
 }
@@ -2833,11 +2818,8 @@ impl PolicySpec {
             // that no request can be decided or asked by counts for no
             // model. So a second profile that reads a ring is refused
             // here, where it or one ahead of it in the names' order is
-            // such a profile. A profile that reads who holds a prompt is
-            // kept there with the words the engine names its rows by, the
-            // two it is told behind its build among them: a pair's side
-            // names none, and the bindings one request can be taken by
-            // name one, or several that are named alike.
+            // such a profile. Keep each holder profile's accounting time
+            // and key rule for the comparison between bindings.
             let reads = built.needs();
             let read = (matches_requests && reads.ring).then(|| RingRead::of(&built));
             if read.is_some() {
@@ -2994,11 +2976,6 @@ impl PolicySpec {
         }
         // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
-        // Each asks which two bindings one request can be taken by: the
-        // profiles that read a hash ring first, then those that read who
-        // holds a prompt. A host that reads holders by the profile keeps a
-        // table for each set of rows: no second such profile is refused,
-        // and the engine is told each profile's set behind its build.
         let mut apart = Vec::new();
         // Whether a fact of the request chooses a pair's decode profile:
         // the engine is told behind its build, and asks a pair's request
@@ -3051,10 +3028,10 @@ impl PolicySpec {
             if !by_request {
                 check_rings_alike(self, &positions, &beside, &rings)?;
             }
-            if catalog.reads_holders_by_profile() {
+            let by_profile = catalog.reads_holders_by_profile();
+            check_holders_alike(&self.bindings, &beside, &holders, by_profile)?;
+            if by_profile {
                 apart = beside.rows_apart(&holders);
-            } else {
-                check_holders_alike(&beside, &holders)?;
             }
             check_pairs_alike(&self.bindings, &beside)?;
             // A host that keys by the request's binding can read different
