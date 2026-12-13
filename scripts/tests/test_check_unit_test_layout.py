@@ -307,26 +307,65 @@ def test_a_test_file_that_nothing_names_is_a_fault(tmp_path):
     assert faults(tmp_path / "gate", ungated) == [lost]
 
 
+COMPILES_NOTHING = (
+    "no target that `cargo test` builds with cfg(test) loads this source file, "
+    "so its pointer compiles nothing"
+)
+
+
 def test_a_source_file_that_no_module_names_compiles_no_pointer(tmp_path):
     files = dict(VIEW)
     files["src/lib.rs"] = "// `mod view;` was taken out\n"
     found = faults(tmp_path, files)
-    assert found[0].startswith(
-        "src/view.rs:5: no `mod` line of the package names this source file"
-    ), found
+    assert found[0].startswith(f"src/view.rs:5: {COMPILES_NOTHING}"), found
     assert found[1].startswith("tests/unit/view/tests.rs: no pointer under src"), found
 
 
-@pytest.mark.parametrize("kind", ["test", "bench", "example"])
-def test_a_pointer_compiles_where_any_target_loads_its_source_file(tmp_path, kind):
+# The manifest's words for the one target that loads a pointer's source file,
+# and whether `cargo test` builds that target with cfg(test).
+POINTER_TARGETS = [
+    pytest.param('\n[[test]]\nname = "suite"\npath = "src/suite.rs"\n', True, id="a test program"),
+    pytest.param('\n[[bench]]\nname = "suite"\npath = "src/suite.rs"\n', False, id="a bench"),
+    pytest.param(
+        '\n[[bench]]\nname = "suite"\npath = "src/suite.rs"\ntest = true\n',
+        True,
+        id="a bench whose test key is on",
+    ),
+    pytest.param('\n[[example]]\nname = "suite"\npath = "src/suite.rs"\n', False, id="an example"),
+    pytest.param(
+        '\n[[example]]\nname = "suite"\npath = "src/suite.rs"\ntest = true\n',
+        True,
+        id="an example whose test key is on",
+    ),
+    pytest.param(
+        '\n[[bin]]\nname = "suite"\npath = "src/suite.rs"\ntest = false\n',
+        False,
+        id="a binary whose test key is off",
+    ),
+    pytest.param(
+        '\n[lib]\npath = "src/suite.rs"\ntest = false\n',
+        False,
+        id="a library whose test key is off",
+    ),
+    pytest.param('build = "src/suite.rs"\n', False, id="the build script"),
+]
+
+
+@pytest.mark.parametrize(("target", "compiled"), POINTER_TARGETS)
+def test_a_pointer_compiles_where_cargo_test_builds_its_source_file_with_cfg_test(
+    tmp_path, target, compiled
+):
     files = {
-        "Cargo.toml": f'[package]\nname = "pkg"\n\n[[{kind}]]\nname = "suite"\n'
-        'path = "src/suite.rs"\n',
+        "Cargo.toml": f'[package]\nname = "pkg"\n{target}',
         "src/lib.rs": "",
         "src/suite.rs": pointer("../tests/unit/suite/tests.rs"),
         "tests/unit/suite/tests.rs": "",
     }
-    assert faults(tmp_path, files) == []
+    lost = [
+        f"src/suite.rs:1: {COMPILES_NOTHING}: the cases of tests/unit/suite/tests.rs run nowhere",
+        f"tests/unit/suite/tests.rs: {UNNAMED}",
+    ]
+    assert faults(tmp_path, files) == ([] if compiled else lost)
 
 
 def test_the_walk_follows_a_child_to_the_place_where_the_compiler_looks(tmp_path):
@@ -646,6 +685,15 @@ LOADS = [
     ),
     pytest.param(
         {
+            "tests/suite/main.rs": '#[cfg_attr(path = "lost.rs", allow(dead_code))]\nmod live;\n',
+            "tests/suite/live.rs": "",
+            "tests/suite/lost.rs": "",
+        },
+        ["tests/suite/lost.rs"],
+        id="a cfg_attr's predicate names no path",
+    ),
+    pytest.param(
+        {
             "Cargo.toml": '[package]\nname = "pkg"\n\n[[test]]\nname = "runner"\n'
             'path = "../runner.rs"\n',
             "../runner.rs": '#[path = "pkg/tests/shared/cases.rs"]\nmod cases;\n',
@@ -676,6 +724,27 @@ def test_a_string_literal_is_read_as_the_compiler_reads_it(written, value):
     assert layout.string_at(written, 0) == value
 
 
+# Each attribute of a `mod` line, the paths it may give the module, and
+# whether it gives one under every cfg.
+ATTRIBUTES = [
+    ('#[path = "a.rs"]', ["a.rs"], True),
+    ('#[path = /* why */ r"a.rs"]', ["a.rs"], True),
+    ('#[cfg_attr(unix, path = "a.rs")]', ["a.rs"], False),
+    ('#[cfg_attr(unix, allow(dead_code), path = "a.rs",)]', ["a.rs"], False),
+    ('#[cfg_attr(unix, cfg_attr(test, path = "a.rs"))]', ["a.rs"], False),
+    ('#[cfg_attr(path = "lost.rs", allow(dead_code))]', [], False),
+    ('#[cfg_attr(all(unix, path = "lost.rs"), path = "a.rs")]', ["a.rs"], False),
+    ('#[cfg_attr(unix, generated(path = "lost.rs"))]', [], False),
+    ('#[generated(path = "lost.rs")]', [], False),
+    ('#[doc = "path = \\"lost.rs\\""]', [], False),
+]
+
+
+@pytest.mark.parametrize(("attribute", "paths", "always"), ATTRIBUTES)
+def test_a_module_takes_a_path_from_a_path_attribute_alone(attribute, paths, always):
+    assert layout.paths_of([attribute]) == (paths, always)
+
+
 @pytest.mark.parametrize(("files", "unbuilt"), LOADS)
 def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, files, unbuilt):
     assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
@@ -700,6 +769,17 @@ def test_only_a_package_nested_under_tests_holds_its_own_files(tmp_path, manifes
     # Without a package nothing builds either file, and each is a fault once.
     unbuilt = [] if package else ["beside.rs", "tests/program.rs"]
     assert faults(tmp_path, files) == [f"{inner}/{path}: {UNBUILT}" for path in unbuilt]
+
+
+def test_the_check_reads_no_folder_that_the_walk_for_packages_passes_by(tmp_path):
+    files = {
+        "tests/.fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
+        "tests/.fixtures/inner/src/lib.rs": "",
+        "tests/.old/lost.rs": "",
+        "tests/fixtures/target/debug/build/out/generated.rs": "",
+        "tests/fixtures/lost.rs": "",
+    }
+    assert faults(tmp_path, files) == [f"tests/fixtures/lost.rs: {UNBUILT}"]
 
 
 def test_a_manifest_that_does_not_parse_stops_the_check_with_its_path(tmp_path):
@@ -939,14 +1019,38 @@ def package_of(root, manifest, files):
     return package
 
 
-def targets(package):
-    """The paths of the package's targets as the check reads them, sorted."""
-    return sorted(root for roots in layout.roots_of(package) for root in roots)
+# Each package: its manifest, its files, and the paths of the targets that
+# `cargo test` builds with cfg(test).
+TESTED = [
+    pytest.param(
+        EDITION,
+        ["src/lib.rs", "src/main.rs", "tests/t.rs", "benches/b.rs", "examples/e.rs", "build.rs"],
+        ["src/lib.rs", "src/main.rs", "tests/t.rs"],
+        id="each-kind-by-default",
+    ),
+    pytest.param(
+        EDITION + '\n[lib]\ntest = false\n\n[[bin]]\nname = "pkg"\ntest = false\n\n'
+        '[[test]]\nname = "t"\ntest = false\n\n[[bench]]\nname = "b"\ntest = true\n\n'
+        '[[example]]\nname = "e"\ntest = true\n',
+        ["src/lib.rs", "src/main.rs", "tests/t.rs", "benches/b.rs", "examples/e.rs"],
+        ["benches/b.rs", "examples/e.rs"],
+        id="each-test-key-turned",
+    ),
+]
 
 
-def targets_by_cargo(package):
+def targets(package, tested=False):
+    """The paths of the package's targets as the check reads them, sorted;
+    where `tested`, only those that `cargo test` builds with cfg(test)."""
+    return sorted(
+        target.path for target in layout.targets_of(package) if target.tested or not tested
+    )
+
+
+def targets_by_cargo(package, tested=False):
     """The paths of the targets of each package that `cargo metadata` reads from
-    this one's manifest, by each one's folder, sorted; None where it cannot."""
+    this one's manifest, by each one's folder, sorted; None where it cannot.
+    Where `tested`, only those that `cargo test` builds with cfg(test)."""
     manifest = str(package / "Cargo.toml")
     command = [CARGO, "metadata", "--no-deps", "--offline", "--format-version", "1"]
     run = subprocess.run(
@@ -960,6 +1064,7 @@ def targets_by_cargo(package):
         found[folder] = sorted(
             os.path.relpath(os.path.realpath(target["src_path"]), folder)
             for target in member["targets"]
+            if target["test"] or not tested
         )
     return found
 
@@ -974,6 +1079,22 @@ def test_the_check_finds_each_target_where_cargo_does(tmp_path, manifest, files,
 def test_cargo_finds_each_target_where_the_table_says(tmp_path, manifest, files, expected):
     package = package_of(tmp_path, manifest, files)
     assert targets_by_cargo(package)[os.path.realpath(package)] == expected
+
+
+@pytest.mark.parametrize(("manifest", "files", "expected"), TESTED)
+def test_the_check_knows_which_targets_cargo_test_builds_with_cfg_test(
+    tmp_path, manifest, files, expected
+):
+    assert targets(package_of(tmp_path, manifest, files), tested=True) == expected
+
+
+@needs_cargo
+@pytest.mark.parametrize(("manifest", "files", "expected"), TESTED)
+def test_cargo_test_builds_with_cfg_test_the_targets_the_table_says(
+    tmp_path, manifest, files, expected
+):
+    package = package_of(tmp_path, manifest, files)
+    assert targets_by_cargo(package, tested=True)[os.path.realpath(package)] == expected
 
 
 def test_a_file_dropped_from_the_document_programs_mod_list_is_a_fault(tmp_path):
@@ -1074,7 +1195,8 @@ def standing_alone(package, folder):
 
 
 @needs_cargo
-def test_the_check_finds_the_targets_cargo_does_in_every_package_of_the_tree(tmp_path):
+@pytest.mark.parametrize("tested", [False, True])
+def test_the_check_finds_the_targets_cargo_does_in_every_package_of_the_tree(tmp_path, tested):
     read = {}
     ours = {}
     theirs = {}
@@ -1082,12 +1204,12 @@ def test_the_check_finds_the_targets_cargo_does_in_every_package_of_the_tree(tmp
         label = package.relative_to(ROOT).as_posix()
         folder = os.path.realpath(package)
         if folder not in read:
-            found = targets_by_cargo(package)
+            found = targets_by_cargo(package, tested)
             if found is None:
                 copy = standing_alone(package, tmp_path / label)
-                found = {folder: targets_by_cargo(copy)[os.path.realpath(copy)]}
+                found = {folder: targets_by_cargo(copy, tested)[os.path.realpath(copy)]}
             read.update(found)
-        ours[label] = targets(package)
+        ours[label] = targets(package, tested)
         theirs[label] = read[folder]
     assert ours == theirs
 
