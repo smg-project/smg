@@ -5905,7 +5905,8 @@ impl StridedTaps {
                     weights: *weights,
                 });
             }
-            // The entry that broke a run of two or more can start the next.
+            // The last entry of a run of two or more can start the next (a
+            // change of stride shares it); a lone entry is passed over.
             start = if end - start > 1 { end - 1 } else { end };
         }
         longest
