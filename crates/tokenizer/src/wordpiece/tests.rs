@@ -1641,21 +1641,27 @@ fn the_lists_of_known_are_what_the_library_makes() {
     );
 }
 
-/// The comparison of the lists reads lines: `known.rs` with CRLF endings
-/// holds them, with or without a blank line after the marker; with one
-/// entry changed, or without its marker, it does not. The file is read
-/// with LF endings whichever this checkout has, so that the CRLF text made
-/// of it here is one.
+/// The comparison of the lists reads lines: `known.rs` holds them with LF
+/// and with CRLF endings, and with no blank line, one or two between the
+/// marker and the lists (each layout is made here, whichever the file
+/// has); with one entry changed, or without its marker, it does not. The
+/// file is read with LF endings whichever this checkout has, so that the
+/// CRLF text made of it here is one.
 #[test]
 fn the_lists_of_known_compare_line_for_line() {
     let file = include_str!("known.rs").replace("\r\n", "\n");
     let lists = known_lists();
-    let crlf = file.replace('\n', "\r\n");
-    assert!(holds_the_lists(&crlf, &lists));
-    let marker_line = format!("{KNOWN_MARKER}\n");
-    let tight = file.replace(&format!("{marker_line}\n"), &marker_line);
-    assert_ne!(tight, file, "known.rs has a blank line after its marker");
-    assert!(holds_the_lists(&tight, &lists));
+    let marker_line = format!("\n{KNOWN_MARKER}\n");
+    let (head, below) = file
+        .split_once(&marker_line)
+        .expect("known.rs has its marker line");
+    let below = below.trim_start_matches('\n');
+    for blank_lines in ["", "\n", "\n\n"] {
+        let laid_out = format!("{head}{marker_line}{blank_lines}{below}");
+        assert!(holds_the_lists(&laid_out, &lists), "LF, {blank_lines:?}");
+        let crlf = laid_out.replace('\n', "\r\n");
+        assert!(holds_the_lists(&crlf, &lists), "CRLF, {blank_lines:?}");
+    }
     let changed = file.replacen("(0x0410, 0x0430)", "(0x0410, 0x0431)", 1);
     assert_ne!(changed, file, "known.rs maps U+0410 to U+0430");
     assert!(!holds_the_lists(&changed, &lists));
