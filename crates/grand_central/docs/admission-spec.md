@@ -11,7 +11,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | Here, as main has it | In the target design |
 |---|---|
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
-| `share: auto` in a gateway's own spec: the gateway states no count of gateways, and `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
 | [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 

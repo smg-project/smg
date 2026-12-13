@@ -2335,7 +2335,9 @@ class RouterArgs:
             action="extend",
             default=None,
             help=(
-                "Label selector for router pod discovery in HA mesh mode (format: key1=value1 key2=value2)"
+                "Label selector for router pod discovery in HA mesh mode and, with Kubernetes"
+                " discovery, for the count of gateways that divides an admission of `share: auto`"
+                " (format: key1=value1 key2=value2)"
             ),
         )
         k8s_group.add_argument(

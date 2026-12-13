@@ -43,6 +43,7 @@ use super::{
 };
 use crate::{
     app_context::effective_max_concurrent_requests,
+    mesh::discovery::MeshDiscoveryConfig,
     middleware::scheduler::{
         settings_from_config,
         state::{settings_for_runtime, settings_skipping_unreachable_keys},
@@ -577,6 +578,14 @@ impl RouterConfig {
             Self::holds_fit(document, scheduler, in_flight)?;
             Self::issued_ids_return(document)
         })
+    }
+
+    /// The watch of router pods that the router settings name: Kubernetes
+    /// discovery with a router selector. None under a controller's address,
+    /// which runs no discovery.
+    pub(crate) fn router_watch(&self) -> Option<MeshDiscoveryConfig> {
+        let named = self.discovery.as_ref();
+        named.and_then(MeshDiscoveryConfig::from_discovery)
     }
 
     /// Validates the document over `stages`, with the gateway's own
