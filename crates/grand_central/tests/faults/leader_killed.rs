@@ -4,6 +4,7 @@
 
 use std::{
     io::Write,
+    ops::RangeInclusive,
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
@@ -17,24 +18,20 @@ use crate::{
 };
 
 /// A standby times the lease from its own first sight of the dead leader's
-/// last renewal, at a look once a renew period: it leads within the
-/// duration and one look of the kill, or three looks where it copies
-/// nothing, and no sooner than the duration less the longest that renewal
-/// can have stood at the kill (#11743).
+/// last renewal. It checks once per renew period (#11743).
 fn leads_between(
     lease: ElectionSettings,
     copies: bool,
     renewal_age: Duration,
-) -> (Duration, Duration) {
+) -> Option<RangeInclusive<Duration>> {
     let periods = if copies {
         1
     } else {
         1 + UNSYNCED_EXTRA_PERIODS
     };
-    (
-        lease.duration - renewal_age,
-        lease.duration + lease.renew_period * periods,
-    )
+    let remaining = lease.duration.checked_sub(renewal_age)?;
+    let latest = lease.duration + lease.renew_period * periods;
+    (!remaining.is_zero()).then_some(remaining..=latest)
 }
 
 /// A standby out of sync at its first sight of the lease may wait two
@@ -209,7 +206,9 @@ async fn killed_under_load(copies: bool, at: KillAt) {
 
         let before = decisions(&gateways).await;
         let (killed, renewal_age) = controllers.kill_leader(at).await.expect("the kill");
-        let (earliest, latest) = leads_between(controllers.election(), copies, renewal_age);
+        let bounds = leads_between(controllers.election(), copies, renewal_age)
+            .expect("the lease was still current at the kill");
+        let latest = *bounds.end();
         let killed_wall = SystemTime::now() - killed.elapsed();
         let led_after = controllers
             .promoted(latest + ROOM)
@@ -311,8 +310,8 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         .expect("stdout");
 
         assert!(
-            (earliest..=latest).contains(&led_after),
-            "the standby leads {earliest:?} to {latest:?} after the kill: {led_after:?}"
+            bounds.contains(&led_after),
+            "the standby must lead within {bounds:?} after the kill, saw {led_after:?}"
         );
         for answered in answered_after.iter().flatten() {
             assert!(
@@ -395,16 +394,22 @@ fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
     let rows = [
         (ms(1), ms(2_800), false),
         (ms(1), ms(2_999), true),
+        (ms(20), ms(2_979), false),
+        (ms(20), ms(2_980), true),
         (ms(200), ms(2_800), true),
         (ms(200), ms(2_799), false),
         (ms(951), ms(2_049), true),
         (ms(951), ms(2_000), false),
+        (ms(970), ms(2_029), false),
+        (ms(970), ms(2_030), true),
+        (ms(3_000), ms(0), false),
+        (ms(3_500), ms(2_200), false),
     ];
     for copies in [true, false] {
         for (renewal_age, led, in_bounds) in rows {
-            let (earliest, latest) = leads_between(lease, copies, renewal_age);
+            let allowed = leads_between(lease, copies, renewal_age);
             assert_eq!(
-                (earliest..=latest).contains(&led),
+                allowed.is_some_and(|bounds| bounds.contains(&led)),
                 in_bounds,
                 "renewed {renewal_age:?} before the kill, led {led:?} after, copies={copies}"
             );
@@ -417,9 +422,9 @@ fn at_default_lease_settings_a_synced_standby_leads_within_4_s_an_unsynced_one_w
     let lease = ElectionSettings::default();
     for renewal_age in [Duration::ZERO, lease.renew_period] {
         for (copies, within) in [(true, 4), (false, 6)] {
-            let (_, latest) = leads_between(lease, copies, renewal_age);
+            let bounds = leads_between(lease, copies, renewal_age).expect("a current renewal");
             assert_eq!(
-                latest,
+                *bounds.end(),
                 Duration::from_secs(within),
                 "renewed {renewal_age:?} before the kill, copies={copies}"
             );

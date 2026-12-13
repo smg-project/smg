@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    task::JoinSet,
+    task::{JoinError, JoinSet},
 };
 
 use crate::{bed::PACE, replicas::ROOM};
@@ -31,6 +31,15 @@ pub struct Outcome {
     status: Result<u16, String>,
     /// The worker the gateway named in its answer.
     worker: Option<String>,
+}
+
+impl Outcome {
+    fn from_task(result: Result<Self, JoinError>) -> Self {
+        result.unwrap_or_else(|error| Self {
+            status: Err(format!("request task failed: {error}")),
+            worker: None,
+        })
+    }
 }
 
 /// One chat request every `1 / rate` seconds, sent to the gateways in
@@ -53,13 +62,12 @@ impl Load {
         driver.spawn(async move {
             let mut sends = JoinSet::new();
             let mut next = tokio::time::Instant::now();
-            for gateway in gateways.iter().cycle() {
+            for &gateway in gateways.iter().cycle() {
                 next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
                 tokio::time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                let (gateway, kept) = (*gateway, Arc::clone(&kept));
                 sends.spawn(async move {
                     let answer = tokio::time::timeout(REQUEST_WAIT, chat(gateway))
                         .await
@@ -68,11 +76,15 @@ impl Load {
                         Ok((status, worker)) => (Ok(status), worker),
                         Err(error) => (Err(error), None),
                     };
-                    kept.lock().push(Outcome { status, worker });
+                    Outcome { status, worker }
                 });
-                while sends.try_join_next().is_some() {}
+                while let Some(sent) = sends.try_join_next() {
+                    kept.lock().push(Outcome::from_task(sent));
+                }
             }
-            while sends.join_next().await.is_some() {}
+            while let Some(sent) = sends.join_next().await {
+                kept.lock().push(Outcome::from_task(sent));
+            }
         });
         Self {
             outcomes,
@@ -110,7 +122,9 @@ impl Load {
     /// request's outcome.
     pub async fn stop(mut self) -> Outcomes {
         self.stop.store(true, Ordering::Relaxed);
-        while self.driver.join_next().await.is_some() {}
+        while let Some(result) = self.driver.join_next().await {
+            result.expect("the load driver completed");
+        }
         Outcomes(std::mem::take(&mut *self.outcomes.lock()))
     }
 }
@@ -240,10 +254,11 @@ fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
         let chunk = rest
-            .get(at..at + size)
+            .get(at..)
+            .and_then(|remaining| remaining.get(..size))
             .ok_or("a chunked body cut inside a chunk")?;
         body.extend_from_slice(chunk);
-        at += size;
+        at += chunk.len();
         if rest.get(at..at + 2) != Some(&b"\r\n"[..]) {
             return Err("a chunk with no line end after its data".to_owned());
         }
@@ -264,7 +279,7 @@ fn only_a_whole_chat_answer_is_a_success() {
     const CHAT: &str = r#"{"id":"c","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
     const TEXT: &str = r#"{"id":"c","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
-    let rows: [(String, Option<u16>); 9] = [
+    let rows = [
         (
             format!("{HEAD}content-length: {}\r\n\r\n{CHAT}", CHAT.len()),
             Some(200),
@@ -280,6 +295,17 @@ fn only_a_whole_chat_answer_is_a_success() {
         (
             format!("{HEAD}transfer-encoding: chunked\r\n\r\n{chunked}"),
             Some(200),
+        ),
+        (
+            format!(
+                "{HEAD}transfer-encoding: chunked\r\n\r\n{:x}\r\n",
+                usize::MAX
+            ),
+            None,
+        ),
+        (
+            format!("{HEAD}transfer-encoding: chunked\r\n\r\n4\r\nabc"),
+            None,
         ),
         (
             format!(
@@ -316,4 +342,21 @@ fn only_a_whole_chat_answer_is_a_success() {
             .map(|(status, _)| status);
         assert_eq!(counted, expected, "{response:?}");
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_request_counts_as_a_failure() {
+    let mut sends = JoinSet::new();
+    sends.spawn(std::future::pending()).abort();
+    let sent = sends.join_next().await.expect("one request");
+    let outcomes = Outcomes(vec![Outcome::from_task(sent)]);
+    assert_eq!(outcomes.failed().len(), 1);
+}
+
+#[tokio::test]
+#[should_panic(expected = "the load driver")]
+async fn a_cancelled_load_driver_fails_the_case() {
+    let mut load = Load::start(Vec::new(), 1);
+    load.driver.abort_all();
+    load.stop().await;
 }
