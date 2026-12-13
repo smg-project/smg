@@ -174,6 +174,45 @@ async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body(
     }
 }
 
+/// An all-overloaded shed the streamed route carried back is the answer only
+/// to a body that names the model it was decided under: that chat is shed and
+/// counted once at selection, and is not placed again. A chat of another
+/// model is answered by its own model, with no shed counted.
+#[tokio::test]
+async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
+    let (first, first_taken, first_go) = holding_worker().await;
+    let (second, second_taken, second_go) = holding_worker().await;
+    first_go.notify_one();
+    second_go.notify_one();
+    let workers = vec![worker_of(&first, "m"), worker_of(&second, "m")];
+    // Every worker is free: only the carried shed refuses a chat of `m`.
+    let router = under_spec(workers, true, &health_only()).await;
+    let taken = [first_taken, second_taken];
+    let family = "smg_worker_overload_shed_total{";
+    for model in ["m", "other"] {
+        let mut chat = asking("hello", false);
+        chat.model = model.to_owned();
+        let mut request = streamed(&chat);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        request.extensions_mut().insert(caller);
+        HandedBackRefusal::carry(&mut request, "m", StreamedRefusal::AllOverloaded);
+        let send = cache_trace::scope(true, async {
+            let answer = buffered_chat(&router, request).await;
+            (answer, cache_trace::captured_selections())
+        });
+        let ((answer, decisions), rows) = with_rows(family, send).await;
+        assert!(decisions.is_empty(), "{model}: not placed again");
+        if model == "m" {
+            assert_eq!(told(&answer), SHED);
+            assert_eq!(rows_of(&rows, family), [SELECTION_SHED]);
+        } else {
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+            assert!(rows.is_empty(), "no shed counted: {rows:?}");
+        }
+    }
+    assert_eq!(at_workers(&taken), 0);
+}
+
 #[tokio::test]
 async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
     let document = RouterConfig::builder()
