@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use super::*;
 use crate::{
     engine::framework::limits::{judge, TENANTS},
@@ -888,6 +890,70 @@ fn an_ack_of_a_place_sent_before_a_restore_still_meets_a_hand_off() {
 }
 
 #[test]
+fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let mut feed = leader.feed(Position { seq: 2, term: 1 }, RING);
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let at = cut.at;
+    drop(cut);
+    assert!(at.seq >= 3);
+    // A pointer at 1 sent before the restore; its replacement at 3 never landed.
+    feed.owe(1, 3);
+    assert!(
+        batch(feed.part(parts, leader.at))
+            .snapshot
+            .expect("one part")
+            .last
+    );
+    feed.ack(2);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        0,
+        "the pointer is still owed"
+    );
+    feed.ack(at.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn a_standby_restored_again_and_again_unacknowledged_holds_one_debt() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let place = Position { seq: 2, term: 1 };
+    let (mut feed, mut at) = restored(&leader, place, true);
+    let (first, _) = feed.owed[0];
+    // Writes go on and each restore ends unacknowledged.
+    for _ in 0..10 {
+        let _id = leader.writes(1);
+        let (parts, cut) = feed
+            .source
+            .restore(leader.term, leader.at, false)
+            .expect("the leader's cut")
+            .expect("room for a restore");
+        at = cut.at;
+        drop(cut);
+        assert!(
+            batch(feed.part(parts, leader.at))
+                .snapshot
+                .expect("one part")
+                .last
+        );
+    }
+    assert_eq!(feed.owed, vec![(first, at.seq)]);
+    // The acknowledgement before them all still meets a hand-off.
+    feed.ack(place.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
+    feed.ack(at.seq);
+    assert!(feed.owed.is_empty());
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
 fn a_place_the_log_never_held_lands_only_with_the_restore() {
     let leader = Leader::leading();
     let _id = leader.writes(3);
@@ -918,14 +984,36 @@ fn a_long_chain_of_pointers_holds_one_debt() {
 }
 
 #[test]
-fn a_cut_that_saw_the_last_limit_dropped_reads_the_policy_again() {
-    let event = proto::GenerationEvent::default();
-    // The limits were read, then an apply dropped them and the document
-    // was read as none: the policy read again has no limit.
-    assert!(!limited_at_send(true, None, || false));
-    assert!(limited_at_send(true, None, || true));
-    assert!(limited_at_send(true, Some(&event), || false));
-    assert!(!limited_at_send(false, None, || true));
+fn a_restore_reads_its_limits_and_document_under_one_policy() {
+    // A rate-limited policy stands in the store with no document; an
+    // apply of a policy with no limit lands between the two reads. The
+    // reads are made again under the new policy: no limit, and its document.
+    let generation = Cell::new(1_u64);
+    let mut reads = 0;
+    let read = || {
+        reads += 1;
+        if reads == 1 {
+            let limited = true;
+            generation.set(2);
+            (limited, None)
+        } else {
+            (false, Some(proto::GenerationEvent::default()))
+        }
+    };
+    let (limited, document) = one_policy(|| generation.get(), read).expect("one policy");
+    assert!(!limited);
+    assert!(document.is_some());
+    // A policy that moves under every read refuses the restore.
+    let moving = Cell::new(0_u64);
+    let refused = one_policy(
+        || {
+            moving.set(moving.get() + 1);
+            moving.get()
+        },
+        || (),
+    )
+    .expect_err("no read under one policy");
+    assert_eq!(refused.code(), Code::Unavailable);
 }
 
 #[test]

@@ -478,22 +478,26 @@ impl Replication {
         // leaves its room where it is dropped.
         let published = copies.then(|| self.samples.lock());
         let cut = self.cut(term)?;
-        // The limits are read before the document: an apply holds the
-        // door's lock across the store's entry and the swap, so limits
-        // seen here mean the document read below waits for that swap.
-        let limits = || {
-            copies
-                && rate_limits::limits(self.store.snapshot().spec())
-                    .next()
-                    .is_some()
-        };
-        let limited = limits();
-        let generation = self
-            .documents
-            .as_ref()
-            .filter(|_| copies)
-            .and_then(|door| door.standing_sent());
-        let limited = limited_at_send(limited, generation.as_ref(), limits);
+        // The limits and the document are read under one policy: an apply
+        // between the two reads them both again. The limits are read
+        // before the document, as an apply holds the door's lock across
+        // the store's entry and the swap: limits seen here mean the
+        // document read below waits for that swap.
+        let (limited, generation) = one_policy(
+            || self.store.snapshot().spec().generation(),
+            || {
+                let limited = copies
+                    && rate_limits::limits(self.store.snapshot().spec())
+                        .next()
+                        .is_some();
+                let generation = self
+                    .documents
+                    .as_ref()
+                    .filter(|_| copies)
+                    .and_then(|door| door.standing_sent());
+                (limited, generation)
+            },
+        )?;
         let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
         let Some(pages) = Pages::new(generation, samples, limited)? else {
             return Ok(None);
@@ -964,18 +968,29 @@ fn no_longer_leads(term: u64) -> Status {
     Status::aborted(format!("this replica no longer leads term {term}"))
 }
 
-/// Whether the policy a cut's document goes with has a limit, from
-/// `limited` read before the document and `limits` read again. A document
-/// read as none after limits were seen means an apply that dropped every
-/// limit landed between the reads: the policy is read again, and it is the
-/// new one, so a stream is not refused for the old one's limits.
-fn limited_at_send(
-    limited: bool,
-    generation: Option<&proto::GenerationEvent>,
-    limits: impl FnOnce() -> bool,
-) -> bool {
-    limited && (generation.is_some() || limits())
+/// Reads in `read` made under one policy: the store's generation stands
+/// the same before and after them. Policy applies are an operator's, so a
+/// few tries meet one; a store that moves under each of them refuses the
+/// restore, which its standby asks for again.
+fn one_policy<T>(
+    mut generation: impl FnMut() -> u64,
+    mut read: impl FnMut() -> T,
+) -> Result<T, Status> {
+    for _ in 0..POLICY_READS {
+        let before = generation();
+        let value = read();
+        if generation() == before {
+            return Ok(value);
+        }
+    }
+    Err(Status::unavailable(format!(
+        "the policy changed under each of {POLICY_READS} reads of the restore's limits"
+    )))
 }
+
+/// How many times a restore reads its limits and document before it
+/// gives up on a policy that keeps changing ([`one_policy`]).
+const POLICY_READS: usize = 4;
 
 /// Why a standby starts again from a snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1078,7 +1093,8 @@ struct Feed {
     /// the debt moves on where that replacement is itself a pointer: one
     /// debt per replacement, from the earliest place that waits for it. A
     /// join behind the set's last copy owes from 1; a restore owes from
-    /// the place after the last one sent before it. A debt lands with an
+    /// the place after the last one sent before it, or the earliest place
+    /// of a debt its cut covers, which it takes in. A debt lands with an
     /// acknowledgement of its own `through` or later, never with an older
     /// one; the mark stops before the lowest `from` still owed.
     owed: Vec<(u64, u64)>,
@@ -1284,7 +1300,17 @@ impl Feed {
             // at the cut, land with the standby's acknowledgement of the
             // restore. A place sent before it still lands with its own,
             // under the debts it had: a hand-off waiting for it is met.
-            let from = if self.vouched { self.place.seq + 1 } else { 1 };
+            // Debts the cut's place covers fold into the restore's own: a
+            // standby that takes snapshot after snapshot unacknowledged
+            // holds one debt, however many restores it took.
+            let mut from = if self.vouched { self.place.seq + 1 } else { 1 };
+            self.owed.retain(|&(start, through)| {
+                let covered = through <= at.seq;
+                if covered {
+                    from = from.min(start);
+                }
+                !covered
+            });
             self.owed.push((from, at.seq));
             self.place = at;
             self.acked = at.seq;
