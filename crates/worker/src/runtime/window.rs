@@ -210,6 +210,13 @@ impl WorkerRuntime {
         }
     }
 
+    /// A count that a later rank can still correct, as a multi-rank engine's
+    /// first answer leaves it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn report_provisional_window_for_test(&self, count: NonZeroU32) {
+        self.set_window(RunningWindow::Provisional(count));
+    }
+
     pub(crate) fn replace_worker(&self, next: &Self) {
         let window = next.running_window();
         #[cfg(not(feature = "workflow"))]
@@ -391,7 +398,10 @@ impl WorkerRuntime {
         let Some(read) = reader.as_mut() else {
             return false;
         };
-        if self.revision() != revision || read.complete(self.running_window()) {
+        // A failed read can settle the window from an earlier load
+        // (`record_window_shape`). It still ends the probe and warns:
+        // a probe left `Reading` would hold back later load reports.
+        if self.revision() != revision {
             return false;
         }
         read.probe = Probe::Idle;

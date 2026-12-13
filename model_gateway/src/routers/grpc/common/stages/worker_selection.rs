@@ -246,7 +246,8 @@ impl WorkerSelectionStage {
     /// on that decode's runtime (`rooms_on`), when every one of those decodes
     /// is narrower than its runtime's count: the request can never be held.
     /// Of equally wide decodes, the one whose runtime needs fewer rooms.
-    /// `None` where one of them holds it or reports no window, where no pair
+    /// `None` where one of them holds it, reports no window or a window a
+    /// later rank can still correct (it may grow), where no pair
     /// exists, and where another router may take the model's requests: an
     /// HTTP pair or a regular worker, whose routers claim no rooms.
     /// Membership decides, not health.
@@ -281,7 +282,8 @@ impl WorkerSelectionStage {
                 WireConstraint::admits(pin, decode.as_ref())
                     && decode.metadata().spec.runtime_type == runtime
             }) {
-                let window = usize::from(pd_admission::admission_window(decode.as_ref())?);
+                let window =
+                    usize::from(pd_admission::confirmed_admission_window(decode.as_ref())?);
                 if rooms <= window {
                     return None;
                 }

@@ -1,7 +1,7 @@
 //! PD admission against mock gRPC workers. Discovery reports the decode
 //! window through `max_num_seqs`. A missing label leaves admission to the engine.
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use common::{
     grpc_harness::{
@@ -470,5 +470,28 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
         }
         let case = format!("{selected} 4, {other:?}, LoRA {lora}, {prompts} prompts, n={n}");
         assert_admission(router.as_ref(), request, expected, rooms, window, &case).await;
+    }
+}
+
+/// A window a later rank can still correct may grow, so a plan wider than it
+/// is a 503 with a retry hint until the count settles, never a 400. Once the
+/// count is confirmed, the same plan is the 400.
+#[tokio::test]
+async fn a_plan_wider_than_a_provisional_window_waits_for_the_count_to_settle() {
+    for (provisional, expected) in [
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+        (false, StatusCode::BAD_REQUEST),
+    ] {
+        let workers = grpc_pair(RuntimeType::TokenSpeed, Some(4)).await;
+        if provisional {
+            workers[1]
+                .runtime_state()
+                .expect("runtime")
+                .report_provisional_window_for_test(NonZeroU32::new(4).expect("positive"));
+        }
+        let router = pd_router(workers.to_vec()).await;
+        let request = completion_request(vec!["Hello"; 5], 1);
+        let case = format!("provisional {provisional}");
+        assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
     }
 }

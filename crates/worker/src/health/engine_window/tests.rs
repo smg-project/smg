@@ -1197,6 +1197,55 @@ fn a_failed_load_read_restates_an_earlier_load_in_the_width_it_learns() {
     assert_eq!(worker.max_running_requests(), Some(8));
 }
 
+/// A failed load read that settles the window from an earlier load still
+/// ends the probe: it warns, and a later load that moves the window
+/// notifies the controller rather than waiting on a probe that is over.
+#[test]
+fn a_failed_load_read_that_settles_the_window_still_ends_the_probe() {
+    let registry = WorkerRegistry::new();
+    let mut signals = registry.take_connect_signal_receiver().expect("receiver");
+    let worker: Arc<dyn Worker> = Arc::new(worker(ScriptedAnswers::reporting(Ok(&[]))));
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    let revision = worker.revision();
+    let report = |window| WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [(0, window), (1, window)]
+            .map(|(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests,
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    on_load_report(&registry, &worker, &state, &report(8), Report::Poll);
+    while signals.try_recv().is_ok() {}
+    state.window_signal_taken();
+    let previous = state.begin_window_read(revision).expect("a read");
+    let reply = server_window(
+        worker.as_ref(),
+        previous,
+        Some(labels_of(&[("attn_dp_size", "2")])),
+    )
+    .expect("server info")
+    .with_loads(worker.as_ref(), Err(Code::Unavailable));
+    state.record_window_shape(revision, reply.ranks, reply.labels);
+    assert_eq!(worker.max_running_requests(), Some(16));
+    assert!(!state.awaiting_window(), "the earlier load settles it");
+    assert!(
+        state.retry_engine_window(revision),
+        "the failed read still warns"
+    );
+    on_load_report(&registry, &worker, &state, &report(4), Report::Poll);
+    assert_eq!(worker.max_running_requests(), Some(8));
+    assert!(
+        matches!(signals.try_recv(), Ok(WorkerSignal::WindowChanged(_))),
+        "a later load notifies the controller"
+    );
+}
+
 #[tokio::test]
 async fn a_partial_server_response_keeps_the_units_of_the_previous_window() {
     use tokio::sync::OnceCell;

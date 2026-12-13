@@ -39,12 +39,12 @@
 //! nobody waiting still claims at once.
 //!
 //! With `--disable-pd-admission` the decode engine owns admission.
-//! Nothing here runs when the engine does not report a window: admission is
-//! not the gateway's to decide then, and dispatch behaves exactly as it did
-//! before this module existed. That is said once, loudly, when such a decode
-//! worker registers (`announce_decode_window`), and the window itself is
-//! published per worker, so a gate that is off is a value an operator can
-//! read rather than an absence of series.
+//! A decode that reports no window has no bound here: its dispatches never
+//! wait or shed, but their rooms are still claimed, so a window published
+//! later counts the dispatches already out. That such a decode has no bound
+//! is said once, loudly, when it registers (`announce_decode_window`), and
+//! the window itself is published per worker (zero for none), so a missing
+//! bound is a value an operator can read rather than an absence of series.
 
 use std::{
     sync::{
@@ -55,7 +55,7 @@ use std::{
 };
 
 use axum::response::Response;
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::identity::basic::{RunningWindow, Worker, WorkerType};
 use tokio::{sync::Notify, time::Instant};
 use tracing::{debug, warn};
 
@@ -98,6 +98,16 @@ pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
         None
     } else {
         worker.running_window().slots()
+    }
+}
+
+/// The window a refusal may rest on: only a confirmed one. A count that a
+/// later rank can still correct may grow, so a plan wider than it waits for
+/// the count to settle (a shed with a retry hint), never a 400.
+pub(crate) fn confirmed_admission_window(worker: &dyn Worker) -> Option<u16> {
+    match worker.running_window() {
+        RunningWindow::Reported(_) => admission_window(worker),
+        RunningWindow::Provisional(_) | RunningWindow::Unreported => None,
     }
 }
 
