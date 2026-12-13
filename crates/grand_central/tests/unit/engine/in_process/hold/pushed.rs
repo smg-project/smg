@@ -27,7 +27,8 @@ fn stating(runs: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 /// The cases' load limit: what each worker reports as running, and what
 /// this host sent it since. Two requests a worker.
 fn running_and_sent() -> Value {
-    json!([{ "used": { "sent.requests": 1, "load.running": 1 }, "capacity_per_worker": 2 }])
+    let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
+    json!({ "single": [{ "limit": 2, "metrics": metrics }] })
 }
 
 /// `document` whose reports stay fresh for a minute.

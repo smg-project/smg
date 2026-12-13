@@ -10,11 +10,9 @@ use std::{
 use super::*;
 use crate::document::operator::reader::read_yaml;
 
-/// What an apply of a YAML file may hold beside the file, for each
-/// byte of the size bound: the most the search finds, with room for
-/// a type that grows (354 when the bytes were first counted). The
-/// bytes are counted ([`Counted`]), so one file reads the same in
-/// every run. Every file of the search is held to it.
+/// What an apply of a YAML file may hold beside the file, per byte of the size
+/// bound: the most the search finds, with room for a type that grows. The bytes
+/// are counted ([`Counted`]), so one file reads the same in every run.
 const HELD_A_BYTE: usize = 448;
 
 /// The budget of one apply, which sets the size bound: what a
@@ -69,7 +67,6 @@ fn beside_bindings(head: String, len: usize) -> Vec<u8> {
     filled(&format!("{head}bindings: ["), "{},", "]\n", len)
 }
 
-/// One file of the search.
 struct Shape {
     name: String,
     /// Whether an alias is in it: a file that writes its values out
@@ -186,7 +183,6 @@ fn mixed(seed: u64, aliases: usize, len: usize) -> Vec<u8> {
     blanked(text, len)
 }
 
-/// The files that write their values out.
 fn written_out(len: usize) -> Vec<Shape> {
     let nest = |depth: usize| format!("{}{},", "[".repeat(depth), "]".repeat(depth));
     let line = |opens: &str| format!("{}a\n", opens.repeat(100));
@@ -450,14 +446,12 @@ fn aliased(len: usize) -> Vec<Shape> {
     shapes
 }
 
-/// The allocator of this test program: the system's, with a count for
-/// each thread of the bytes the thread has asked for and not given
-/// back. What an apply holds is read from that count, the same number
-/// in every run and on every host. A process's resident peak is not
-/// that number: it also reads the freed blocks the C library's
-/// allocator keeps, the pages of the program's own text that the apply
-/// is the first to run, and counters the kernel keeps a processor at a
-/// time.
+/// The allocator of this test program: the system's, counting per thread the
+/// bytes the thread has asked for and not given back. What an apply holds is
+/// read from that count, the same in every run and on every host. A process's
+/// resident peak is not: it also reads the freed blocks the C library's
+/// allocator keeps, the pages of the program's own text that the apply is first
+/// to run, and counters the kernel keeps a processor at a time.
 struct Counted;
 
 thread_local! {
@@ -572,13 +566,10 @@ pub(super) fn heaviest_file() -> (Vec<u8>, usize) {
     (file(count), count)
 }
 
-/// The budget holds in every run: one of the heaviest files the
-/// search finds (bindings of nothing to the size bound, beside one
-/// profile of a thousand scorers under the most names the bounds
-/// admit), applied in a process of its own, holds no more than one
-/// apply's budget, by the count of its bytes. A larger size bound, or
-/// a type that grows past the room between that count and the budget,
-/// is told here.
+/// One of the heaviest files the search finds (`heaviest_file`), applied in a
+/// process of its own, holds no more than one apply's budget by the count of
+/// its bytes, in every run. A larger size bound, or a type that grows past the
+/// room between that count and the budget, is told here.
 #[test]
 fn the_heaviest_file_found_holds_no_more_than_an_applys_budget() {
     let (file, count) = heaviest_file();
@@ -611,16 +602,11 @@ fn a_document_of_the_size_bound_holds_no_more_than_an_applys_budget() {
     );
 }
 
-/// The search: files in the shapes that build the most (values
-/// written out, nests, values of no text, long texts, a typed
-/// document of nothing, aliases at the most the bounds admit and one
-/// past, that typed document beside what an alias shares, a document
-/// that runs under aliases, values by draw), of the size bound's
-/// bytes but for the small files their aliases take to the bounds,
-/// each applied in a process of its own, which counts the most bytes
-/// its apply holds at once.
-/// Every file is held to [`HELD_A_BYTE`], and a file that writes its
-/// values out is refused by no bound of the read.
+/// The search: files in the shapes that build the most (see `written_out` and
+/// `aliased`), of the size bound's bytes but for the small files their aliases
+/// take to the bounds. Each is applied in a process of its own, which counts
+/// the most bytes its apply holds at once, and held to [`HELD_A_BYTE`]. A file
+/// that writes its values out is refused by no bound of the read.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn what_a_file_at_the_bound_holds() {

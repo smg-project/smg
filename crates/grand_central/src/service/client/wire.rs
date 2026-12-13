@@ -164,21 +164,33 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
     } = demands;
+    let wire = |references| match references {
+        References::None => proto::demands::References::None,
+        References::Any => proto::demands::References::Any,
+        References::Caller => proto::demands::References::Caller,
+        References::Worker => proto::demands::References::Worker,
+    };
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
         vision,
-        references: match references {
-            References::None => proto::demands::References::None,
-            References::Any => proto::demands::References::Any,
-            References::Caller => proto::demands::References::Caller,
-            References::Worker => proto::demands::References::Worker,
-        }
-        .into(),
+        references: wire(references).into(),
         input_window,
         output_window,
         decoding: u32::from(decoding),
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped: wire(references_unless_stripped).into(),
+        media_hints,
+        media_detail,
     })
 }
 
@@ -317,7 +329,8 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
         UnmetDemand::Runtime => Some(UnmetDemand::Vision),
         UnmetDemand::Vision => Some(UnmetDemand::References),
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
-        UnmetDemand::Pipeline => Some(UnmetDemand::Window),
+        UnmetDemand::Pipeline => Some(UnmetDemand::CachePartition),
+        UnmetDemand::CachePartition => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
         UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
         UnmetDemand::Realtime => None,
@@ -615,6 +628,7 @@ pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
         Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
         Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
         Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::InputTokens) => Some(LimitAmount::InputTokens),
         Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }

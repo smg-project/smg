@@ -1,9 +1,6 @@
-//! A handle of a pair: what it keeps of its two sides, and the words it
-//! says of each. The engine is the one of a gateway's own process, over
-//! its host's two lists. A door stands in front of it: it lends its host's
-//! lists to each request and each decode call a handle passes it, and
-//! keeps each word a handle says, with the index and the chosen side the
-//! handle lent beside it.
+//! A pair's handle: what it keeps of its two sides and the reports it says of each, over the
+//! in-process engine. A door in front of the engine lends its host's lists to each request and
+//! decode call, and keeps each report with the index and chosen side the handle lent beside it.
 
 use std::{
     mem,
@@ -44,29 +41,22 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// The gateway every case decides for: another than the one of a gateway's
-/// own process, so a handle that names that one in the place of its own
-/// shows.
+/// Not the local gateway's id, so a handle that names that one in place of its own shows.
 const GATEWAY: GatewayId = GatewayId(11);
 
-/// What the door keeps in a word's place where the word or the call names
-/// another gateway than [`GATEWAY`].
 const STRANGER: &str = "another gateway";
 
-/// What a handle lent with a word or a decode call: the word, the index of
-/// the target taken, and whether the decode side it lent stood chosen.
+/// What a handle lent with a report or a decode call: its name, the index of the target taken,
+/// and whether the decode side it lent stood chosen.
 type Lent = Vec<(&'static str, u8, bool)>;
 
-/// The engine with a door in front. The door lends each request and each
-/// decode call its host's lists, so a request stated ahead is decided over
-/// them as one its host makes is. An encode pair's request is passed on
-/// with no list. It keeps each word a handle says, and the index and the
-/// chosen side the handle lent with each word and each decode call.
+/// The engine with a door in front. The door lends each request and each decode call its host's
+/// lists, so a request stated ahead is decided over them as one its host makes is. It keeps each
+/// report a handle says, and the index and chosen side the handle lent with each report and call.
 ///
-/// A call under another gateway than [`GATEWAY`] is answered a fault and
-/// asks no engine. A word under one is kept as [`STRANGER`] and told to
-/// no engine. So a case that reads the handle, its words or what it lent
-/// fails at its own line, and nothing fails inside a handle's drop.
+/// A call under another gateway than [`GATEWAY`] is answered a fault and asks no engine. A report
+/// under one is kept as [`STRANGER`] and told to no engine. So a case fails at its own line, and
+/// nothing fails inside a handle's drop.
 struct Door<'a> {
     engine: &'a InProcess,
     lists: WorkerLists<'a>,
@@ -84,19 +74,14 @@ impl<'a> Door<'a> {
         }
     }
 
-    /// The words said since the last read.
     fn words(&self) -> Vec<Said> {
         mem::take(&mut *self.said.lock())
     }
 
-    /// What was lent since the last read.
     fn lent(&self) -> Lent {
         mem::take(&mut *self.lent.lock())
     }
 
-    /// Whether `gateway` is the one the handle was decided for, which a
-    /// handle names with every call and every word. Another one is kept in
-    /// the word's place, with what the handle lent.
     fn hears(&self, gateway: GatewayId, held: Option<&HeldDecision<'_>>) -> bool {
         if gateway != GATEWAY {
             let lent = held.map_or((0, false), |held| (held.index, held.decode.chosen));
@@ -106,7 +91,6 @@ impl<'a> Door<'a> {
     }
 }
 
-/// A request's maker with its host's lists beside it.
 struct Listed<'a, M>(&'a M, WorkerLists<'a>);
 
 impl<M: RequestMaker> RequestMaker for Listed<'_, M> {
@@ -213,10 +197,8 @@ impl DecisionEngine for Door<'_> {
     }
 }
 
-/// A scorer that scores every worker alike and takes every word of a
-/// lease. A pair's first pick is leased under a document that holds it,
-/// whatever its request states. Under a document that takes no word of a
-/// lease, a pair whose decode is booked with its prefill holds none.
+/// A scorer that scores every worker alike and takes lease events, so a pair's first pick is leased
+/// under a document that holds it, even for a pair booked whole.
 #[derive(Debug)]
 struct Takes;
 
@@ -237,8 +219,6 @@ impl Scorer for Takes {
     }
 }
 
-/// The engine of `document`, validated over the stock stages and
-/// [`Takes`].
 fn engine(document: &PolicySpec) -> InProcess {
     let mut stages = StageRegistry::builtin();
     let added = stages.scorer("takes", || Box::new(Takes));
@@ -247,8 +227,7 @@ fn engine(document: &PolicySpec) -> InProcess {
     InProcess::new(spec.expect("a valid document"))
 }
 
-/// Workers of one side of a pair, `count` of them. Each is built with no
-/// health checker, and so stands ready.
+/// `count` workers of one side of a pair, built with no health checker and so ready.
 fn workers(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
         let spec = WorkerSpec {
@@ -261,7 +240,6 @@ fn workers(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Wo
     (0..count).map(ready).collect()
 }
 
-/// A host whose admission is open on both sides.
 #[derive(Debug)]
 struct Open;
 
@@ -275,10 +253,9 @@ impl PairAdmission for Open {
     }
 }
 
-/// A host's two lists of ready workers, every prefill a partner of every
-/// decode, under the stock pair document with round robin on both sides
-/// and [`Takes`] among its decode side's scorers, so that every pair is
-/// leased. Or under a document of the case's own.
+/// A host's two lists of ready workers, every prefill a partner of every decode. `of` uses the
+/// stock pair document with round robin on both sides and [`Takes`] on the decode side, so every
+/// pair is leased; `under` takes the case's own document.
 struct PairHost {
     engine: InProcess,
     prefills: Arc<[Arc<dyn Worker>]>,
@@ -297,7 +274,6 @@ impl PairHost {
         Self::under(&document, prefills, decodes)
     }
 
-    /// [`Self::of`], under `document`.
     fn under(document: &PolicySpec, prefills: usize, decodes: usize) -> Self {
         let engine = engine(document);
         let prefills = workers("prefill", WorkerType::Prefill, prefills);
@@ -318,7 +294,6 @@ impl PairHost {
         }
     }
 
-    /// The host's two lists, as it lends them for one request.
     fn lists(&self) -> PairLists<'_> {
         let [prefill, decode] = &self.members;
         PairLists {
@@ -335,12 +310,10 @@ impl PairHost {
         }
     }
 
-    /// The engine behind a door that lends this host's two lists.
     fn door(&self) -> Door<'_> {
         Door::new(&self.engine, WorkerLists::Pair(self.lists()))
     }
 
-    /// The id of a prefill of the list other than `taken`.
     fn another_prefill(&self, taken: WorkerId) -> WorkerId {
         let ids = self
             .prefills
@@ -350,8 +323,6 @@ impl PairHost {
         others.next().expect("another prefill")
     }
 
-    /// The decode `target` names stops being ready. Answers the ids of the
-    /// list's other decodes, which still stand ready.
     fn unready(&self, target: &Target) -> Vec<WorkerId> {
         let place = target.pair.expect("a pair's target").decode_position;
         self.decodes[place as usize].set_status(WorkerStatus::NotReady);
@@ -360,10 +331,8 @@ impl PairHost {
     }
 }
 
-/// A host's one list of three ready workers that serve [`MODEL`], under
-/// the `least_load` preset. That document counts each send, so it takes a
-/// lease's dispatch, and a single request is issued a lease: under a
-/// document that takes no word of a lease a single's handle holds none.
+/// A host's one list of three ready workers that serve [`MODEL`], under `least_load`. That document
+/// counts each send, so it takes dispatch events and a single request is leased.
 struct ListHost {
     engine: InProcess,
     members: PublishedList,
@@ -379,13 +348,11 @@ impl ListHost {
         Self { engine, members }
     }
 
-    /// The engine behind a door that lends this host's list.
     fn door(&self) -> Door<'_> {
         Door::new(&self.engine, WorkerLists::Single(self.members.lent()))
     }
 }
 
-/// A request for [`MODEL`] under `phase`.
 fn stated(phase: Phase) -> Request<'static> {
     Request {
         id: b"request",
@@ -399,31 +366,24 @@ fn stated(phase: Phase) -> Request<'static> {
     }
 }
 
-/// A pair's request, both sides decided at once.
 fn pair_request() -> Request<'static> {
     stated(Phase::Prefill)
 }
 
-/// A pair's request whose decode is sent later.
 fn later_request() -> Request<'static> {
     let mut asked = pair_request();
     asked.constraints.decode_later = true;
     asked
 }
 
-/// One decision of `door` for the pair's request, both sides decided at
-/// once, held.
 fn paired<'d>(door: &'d Door<'d>, now: Instant) -> DecisionGuard<&'d Door<'d>> {
     DecisionGuard::decide(door, GATEWAY, &pair_request(), now).expect("a pair's handle")
 }
 
-/// One decision of `door` for the pair's request with its decode sent
-/// later, held.
 fn chosen<'d>(door: &'d Door<'d>, now: Instant) -> DecisionGuard<&'d Door<'d>> {
     DecisionGuard::decide(door, GATEWAY, &later_request(), now).expect("a pair's handle")
 }
 
-/// An outcome of `class` on `served` under `side`, as a host reads one.
 fn outcome(side: Side, served: WorkerId, class: TransportClass) -> Outcome {
     Outcome {
         side,
@@ -438,8 +398,6 @@ fn outcome(side: Side, served: WorkerId, class: TransportClass) -> Outcome {
     }
 }
 
-/// The dispatch of `side` to the target at `index`, said at `at`, `since`
-/// microseconds behind the decision.
 fn sent(side: Side, index: u8, since: u32, at: Instant) -> Said {
     let dispatch = Dispatch {
         target_index: index,
@@ -449,15 +407,12 @@ fn sent(side: Side, index: u8, since: u32, at: Instant) -> Said {
     Said::Dispatched(dispatch, at)
 }
 
-/// The decode worker a pair's target names.
 fn decode_of(target: &Target) -> WorkerId {
     target.pair.expect("a pair's target").decode_id
 }
 
-/// Each side of a pair is dispatched by its own word and ended by its own.
-/// A decode's end said with no dispatch says the dispatch first, and a
-/// prefill's end its host names as a single's is said under the prefill's
-/// side. A side's dispatch and its end said twice are told once.
+/// A decode's end said with no dispatch says the dispatch first. A prefill's end its host names
+/// as a single's is said under the prefill side. A dispatch or an end said twice is told once.
 #[test]
 fn each_side_of_a_pair_is_dispatched_and_ended_by_its_own_word() {
     for explicit in [true, false] {
@@ -501,12 +456,8 @@ fn each_side_of_a_pair_is_dispatched_and_ended_by_its_own_word() {
     }
 }
 
-/// A pair decided under a document that takes no word of a lease, its
-/// decode booked with its prefill, holds no lease: its handle names the
-/// pair and owes its door nothing. A word said through it reaches no door,
-/// its decode call is refused as a lease that is gone, and its drop says
-/// nothing. A pair whose decode is sent later keeps its lease under the
-/// same document. Before, every pair's first pick was leased.
+/// Under a document that takes no lease events a pair booked whole holds no lease: no report
+/// reaches the door and its decode call is refused as a lease that is gone. A later decode has one.
 #[test]
 fn a_pairs_handle_holds_no_lease_where_nothing_is_owed_of_it() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -530,14 +481,8 @@ fn a_pairs_handle_holds_no_lease_where_nothing_is_owed_of_it() {
     assert!(later.lease().is_some() && later.decode_chosen());
 }
 
-/// A decode sent later takes a call once its prefill went out: a call
-/// ahead of that is refused by name, asks no door and leaves the side
-/// chosen. Behind the prefill's dispatch the call's pick replaces the held
-/// targets, takes its first and issues the side, under the prefill's
-/// lease. The decode the handle held stopped being ready here, so the
-/// call's pick names the list's two other decodes, and the handle moves to
-/// its first. A side a call picked takes no second call, and its host may
-/// still take another target's decode.
+/// A decode call before the prefill went out is refused by name and asks no door. After it, the
+/// pick replaces the targets and issues the side under the prefill's lease; a second is refused.
 #[test]
 fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
     let host = PairHost::of(1, 3);
@@ -571,7 +516,6 @@ fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
     let [new, second] = picked.as_slice() else {
         panic!("the two decodes that stand ready: {picked:?}");
     };
-    // The host's list says which two are expected, each once.
     let named = [decode_of(new), decode_of(second)];
     assert!(named.iter().all(|decode| ready.contains(decode)));
     assert_ne!(named[0], named[1], "each of the two once: {ready:?}");
@@ -595,8 +539,6 @@ fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
         door.words(),
         [
             sent(Side::Prefill, 1, 100, sent_at),
-            // The span since the first decision: the side's lease is dated
-            // by that decision's issue.
             sent(Side::Decode, 1, 210, decode_at),
             Said::Completed(decoded),
             Said::Completed(prefilled),
@@ -615,9 +557,8 @@ fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
     );
 }
 
-/// A decode call the door sheds leaves the handle as it stood: its first
-/// pick, the target its host took, and the side chosen. The side's
-/// dispatch then goes to the decode of that target.
+/// A decode call the door sheds leaves the handle as it stood: its first pick, the target its host
+/// took, and the side chosen. The side's dispatch then goes to that target's decode.
 #[test]
 fn a_handle_keeps_its_first_pick_when_the_decode_call_sheds() {
     let host = PairHost::of(1, 2);
@@ -650,13 +591,10 @@ fn a_handle_keeps_its_first_pick_when_the_decode_call_sheds() {
     );
 }
 
-/// A host that makes a pair's request: with a later decode, or with both
-/// sides at once.
 struct Made {
     later: bool,
 }
 
-/// The host whose request sends its decode later.
 const LATER: Made = Made { later: true };
 
 impl RequestMaker for Made {
@@ -673,8 +611,6 @@ impl RequestMaker for Made {
     }
 }
 
-/// A handle asks its decode again for a request its host makes, as for
-/// one it stated: the call's pick issues the side.
 #[test]
 fn a_handle_asks_its_decode_again_for_a_request_its_host_makes() {
     let host = PairHost::of(1, 1);
@@ -687,16 +623,12 @@ fn a_handle_asks_its_decode_again_for_a_request_its_host_makes() {
     let decided = handle.decide_decode_under(&LATER, now);
     assert!(decided.is_ok_and(|decision| decision.pick().is_some()));
     assert!(!handle.decode_chosen(), "the call's pick issued the side");
-    // An issued side takes no second call.
     let stands = DecisionRefused::Decode(DecodeRefused::DecodeStands);
     assert_eq!(handle.decide_decode_under(&LATER, now).err(), Some(stands));
 }
 
-/// A handle decided for a request its host makes holds the decode as the
-/// made request said. Sent later it stands chosen and is owed no word: the
-/// drop says the prefill's release alone. Decided at once it stands
-/// issued, takes no decode call, and the drop gives both sides up in one
-/// word.
+/// The made request's flag decides whether the decode stands chosen: the drop then releases the
+/// prefill alone, and where the decode is issued with its prefill, both sides in one report.
 #[test]
 fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
     for later in [true, false] {
@@ -706,8 +638,8 @@ fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
         let mut handle =
             DecisionGuard::decide_under(&door, GATEWAY, &made, now).expect("a pair's handle");
         assert_eq!(handle.decode_chosen(), later);
-        // A decode call ahead of the prefill's dispatch is refused by name:
-        // a decode issued with its prefill never stood chosen.
+        // Ahead of the prefill's dispatch a call is refused by name; a decode issued with its
+        // prefill never stood chosen.
         let refused = if later {
             DecodeRefused::PrefillNotHeld
         } else {
@@ -723,13 +655,11 @@ fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
     }
 }
 
-/// The decode a call issued is dated by its own dispatch. The side's
-/// lease keeps the first decision's issue instant, and the handle counts
-/// the dispatch's span from that decision: a stage that dates a credit by
-/// the two keeps it past a report sampled while the prefill ran. The
-/// handle's lease shows the call's deadline, the lease's one.
+/// A decode a call issued keeps the first decision's issue instant and spans its dispatch from that
+/// decision, so a credit dated by both survives a report sampled while the prefill ran.
 #[test]
 fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
+    // The lease shows the call's deadline, and still the first decision's issue instant.
     let host = PairHost::of(1, 1);
     let door = host.door();
     let now = Instant::now();
@@ -741,7 +671,6 @@ fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
         .lease
         .issued_micros;
     handle.dispatched(now + Duration::from_micros(100));
-    // The prefill ran for eight seconds.
     let call = now + Duration::from_secs(8);
     let decided = handle.decide_decode(&asked, call);
     assert!(decided.is_ok_and(|decision| decision.pick().is_some()));
@@ -759,20 +688,15 @@ fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
     assert_eq!(decode, Some((8_000_060, sent_at)));
 }
 
-/// What a handle lends its engine is read before the word moves the
-/// handle. An engine with no file of its leases tells its stages from it:
-/// the index names the target taken at an end too, where the word carries
-/// none, and a decode that stood chosen is known at its dispatch, which is
-/// its issue. A handle lends its decode side with every word: a single's
-/// lends no session and a side that never stood chosen.
+/// The state a handle lends is read before the report moves it: an end carries the target index
+/// taken, a decode's dispatch whether it stood chosen. A single lends no session, no chosen side.
 #[test]
 fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
     let host = PairHost::of(1, 2);
     let door = host.door();
     let now = Instant::now();
     let asked = later_request();
-    // No decode call: the first pick's decode goes out, a side that stood
-    // chosen until its dispatch.
+    // No decode call: the first pick's decode goes out, a side that stood chosen until its send.
     let mut handle = chosen(&door, now);
     let taken = handle.take(1).expect("the alternate target");
     handle.dispatched(now);
@@ -791,9 +715,8 @@ fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
             ("ended", 1, false),
         ]
     );
-    // A decode call's pick issues the side and takes the call's first
-    // target: the side's dispatch is lent a side that stands issued. The
-    // handle is dropped with both sides sent, and each ends.
+    // A call's pick issues the side and takes the call's first target: its dispatch is lent index 0
+    // and a side that stands issued.
     let mut handle = chosen(&door, now);
     handle.take(1).expect("the alternate target");
     handle.dispatched(now);
@@ -811,8 +734,6 @@ fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
             ("decode ended", 0, false),
         ]
     );
-    // A single's handle lends no session and a side that never stood
-    // chosen: its words carry nothing of a pair's.
     let single = ListHost::new();
     let door = single.door();
     let asked = stated(Phase::default());
@@ -824,10 +745,8 @@ fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
     assert_eq!(door.lent(), [("sent", 0, false), ("ended", 0, false)]);
 }
 
-/// A decode side given up while it stood chosen takes no call. The handle
-/// owed no report of it, so a file of leases would still hold it chosen:
-/// the handle refuses the call by name and asks no door. Nothing is issued
-/// or said.
+/// A decode given up while chosen owes no report, so the store still holds it chosen: the handle
+/// refuses the call by name and asks no door.
 #[test]
 fn a_decode_given_up_while_chosen_takes_no_call() {
     let host = PairHost::of(1, 1);
@@ -841,7 +760,6 @@ fn a_decode_given_up_while_chosen_takes_no_call() {
     assert_eq!(handle.decide_decode(&asked, now).err(), Some(stands));
     assert_eq!(door.words(), [sent(Side::Prefill, 0, 0, now)]);
     assert_eq!(door.lent(), [("sent", 0, true)], "no door was asked");
-    // A single's handle answers by name too: its lease has no decode side.
     let single = ListHost::new();
     let door = single.door();
     let asked = stated(Phase::default());
@@ -851,9 +769,6 @@ fn a_decode_given_up_while_chosen_takes_no_call() {
     assert_eq!(door.lent(), [], "no door was asked");
 }
 
-/// A decode that left with its prefill is a lease that is gone. The
-/// prefill's end took the chosen side with it, so the handle owes neither
-/// side a word: it refuses the call by name and asks no door.
 #[test]
 fn a_decode_that_left_with_its_prefill_is_a_lease_that_is_gone() {
     let host = PairHost::of(1, 1);
@@ -873,9 +788,8 @@ fn a_decode_that_left_with_its_prefill_is_a_lease_that_is_gone() {
     assert_eq!(door.lent(), [], "no door was asked, and no word said");
 }
 
-/// A handle that never asks sends the decode its first pick named. The
-/// side's target is taken behind the prefill's dispatch alone, and its own
-/// dispatch is its issue, said once.
+/// A handle that never asks sends the decode its first pick named. The side's target is taken only
+/// behind the prefill's dispatch, and its own dispatch, its issue, is said once.
 #[test]
 fn a_handle_that_never_asks_sends_the_first_picks_decode() {
     let host = PairHost::of(1, 1);
@@ -898,11 +812,8 @@ fn a_handle_that_never_asks_sends_the_first_picks_decode() {
     );
 }
 
-/// A decode that still stands chosen is owed no word. A handle dropped
-/// with it says the prefill's end alone: its release where nothing was
-/// sent, and a cancelled completion behind its dispatch. A release the
-/// host names for the chosen side says nothing, and the side takes no
-/// target after it or after the prefill's end.
+/// A chosen decode is owed no report: a drop says the prefill's end alone, and a release the host
+/// names for it says nothing. The side takes no target after that release or the prefill's end.
 #[test]
 fn a_handle_dropped_with_its_decode_still_chosen_says_nothing_of_it() {
     for was_sent in [false, true] {
@@ -938,12 +849,11 @@ fn a_handle_dropped_with_its_decode_still_chosen_says_nothing_of_it() {
     let prefill = handle.take(0).expect("the first target").id;
     handle.dispatched(now);
     let _ = door.words();
-    // A named release would be visible while the prefill is still held.
+    // A named release would show here, while the prefill is still held.
     handle.released_decode(ReleaseReason::ClientGone, now);
     assert_eq!(door.words(), []);
     assert_eq!(handle.take_decode(0), None);
     drop(handle);
-    // The prefill's end alone, as a sent side's: a cancelled completion.
     let ended = door.words();
     let [Said::Completed(cancelled)] = ended.as_slice() else {
         panic!("the prefill's end alone: {ended:?}");
@@ -968,10 +878,6 @@ fn a_handle_dropped_with_its_decode_still_chosen_says_nothing_of_it() {
     assert_eq!(door.words(), [], "the drop says nothing more");
 }
 
-/// Behind the prefill's dispatch a take moves the decode alone: to a
-/// target of the same prefill, and to none past the pick's end. A take
-/// says nothing, and the side's dispatch names the target taken and goes
-/// to its decode: the handle's end of the side names that worker.
 #[test]
 fn a_decode_taken_after_the_prefill_went_out_moves_the_decode_alone() {
     let host = PairHost::of(2, 2);
@@ -1012,8 +918,6 @@ fn a_decode_taken_after_the_prefill_went_out_moves_the_decode_alone() {
     handle.dispatched_decode(now);
     assert_eq!(handle.take_decode(0), None);
     assert_eq!(door.words(), [sent(Side::Decode, 1, 0, now)]);
-    // Each side ends where it was sent: the prefill on the first target's
-    // worker, the decode on the worker of the target taken.
     drop(handle);
     let ended = door.words().into_iter().map(|said| match said {
         Said::Completed(cancelled) => (cancelled.side, cancelled.served),
@@ -1027,8 +931,6 @@ fn a_decode_taken_after_the_prefill_went_out_moves_the_decode_alone() {
     assert_eq!(ended, sent_to);
 }
 
-/// A pair decided whole issues both sides, and given up before any send
-/// it ends both in one word.
 #[test]
 fn a_pair_given_up_before_any_send_ends_both_sides_in_one_word() {
     let host = PairHost::of(1, 1);
@@ -1043,10 +945,8 @@ fn a_pair_given_up_before_any_send_ends_both_sides_in_one_word() {
     assert_eq!(door.words(), [Said::Released(None, reason)]);
 }
 
-/// A pair dropped with one side sent completes that side as cancelled and
-/// gives the other up. A decode its host releases by name ends alone,
-/// once: as a cancelled completion behind its dispatch and as a release
-/// ahead of it, and the prefill is given up at the drop.
+/// A decode its host releases by name ends alone, once: as a cancelled completion behind its
+/// dispatch, as a release ahead of it. The prefill is given up at the drop.
 #[test]
 fn a_pair_dropped_with_one_side_sent_completes_it_and_gives_the_other_up() {
     for went in [Side::Prefill, Side::Decode] {
@@ -1113,9 +1013,7 @@ fn a_pair_dropped_with_one_side_sent_completes_it_and_gives_the_other_up() {
     }
 }
 
-/// A pair's lease holds no encode side: an encode outcome ends no side
-/// and is said to nobody. The handle still owes both of its own: the
-/// prefill ends at its own word, and the decode is given up at the drop.
+/// A pair's lease holds no encode side: an encode outcome ends neither side and is said to nobody.
 #[test]
 fn an_encode_outcome_on_a_pairs_handle_ends_neither_side() {
     let host = PairHost::of(1, 1);
@@ -1141,15 +1039,8 @@ fn an_encode_outcome_on_a_pairs_handle_ends_neither_side() {
     );
 }
 
-/// A handle of an encode request's decision holds its pair's two sides,
-/// under the prefill's lease, and nothing of an encoder. The decision is
-/// the engine's over its host's three lists
-/// ([`InProcess::decide_encode_at`]), held as an answer its host asked
-/// itself ([`DecisionGuard::holding`]). Its first target is the pair's,
-/// both sides are issued, and the item's encoder is placed beside it. Each
-/// word the handle says is of the prefill or of the decode: dropped with
-/// its decode sent, it gives the prefill up and completes the decode as
-/// cancelled.
+/// An encode decision held by `holding` keeps the pair's two sides under the prefill's lease and
+/// nothing of the encoder. A drop with its decode sent gives the prefill up and cancels the decode.
 #[test]
 fn a_handle_of_an_encode_pair_holds_the_pairs_two_sides() {
     let preset = "round_robin";
@@ -1206,8 +1097,6 @@ fn a_handle_of_an_encode_pair_holds_the_pairs_two_sides() {
     );
 }
 
-/// A decode already sent names its prefill: a take behind it keeps the
-/// prefill the decode was sent for.
 #[test]
 fn a_prefill_taken_behind_a_sent_decode_stays_on_its_prefill() {
     let host = PairHost::of(2, 2);
@@ -1233,11 +1122,8 @@ fn a_prefill_taken_behind_a_sent_decode_stays_on_its_prefill() {
     assert_eq!(handle.take(1), Some(alternate), "the same prefill");
 }
 
-/// A guard has nothing to hold of a place. Behind a door that lends a
-/// single list, the engine may answer a plain request a place alone where
-/// the document takes no word of a lease: here it does. The guard refuses
-/// that answer as a fault, for a request stated ahead and for one its
-/// host makes, and no word is said.
+/// A guard has nothing to hold of a place. The `round_robin` document takes no lease events, so the
+/// engine answers a plain request a place alone; the guard refuses it as a fault and says no word.
 #[test]
 fn a_guard_refuses_a_place_answered_alone_as_a_fault() {
     let document = PolicySpec::preset("round_robin");

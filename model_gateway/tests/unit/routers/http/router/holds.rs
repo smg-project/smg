@@ -10,15 +10,18 @@
 //! worker's ceiling in tokens. This router states each chat's text, and its
 //! engine sizes a chat at that text's bytes, four a token: no worker holds
 //! a prompt here, so a chat counts whole. A small chat passes beside a
-//! large one, a second large chat is held while the tokens stand over the
-//! limit, and it passes where the first one ends.
+//! large one, a second large chat is held while the worker's tokens stand
+//! at the limit, and it passes where the first one ends.
 //!
 //! Two more run those steps under the stock `cache_aware` preset's
 //! profile, which names the workers that hold a prompt by the trees of the
 //! prompts this router sent. The second chat begins with three quarters of
-//! the first one's text, which its worker holds. So it counts a quarter of
-//! its prompt, and it passes where its whole prompt would stand over the
-//! limit.
+//! the first one's text, which its worker holds. So its send counts a
+//! quarter of its prompt, and the load limit reads as much.
+//!
+//! No load limit sizes a request in those four cases: a worker under its
+//! limit takes the next chat whatever its size. A limit that names a
+//! request's own measure holds a chat by the chat's own tokens.
 //!
 //! The cases' worker holds each answer until its case lets one go. Every
 //! wait is for a step of another task ([`until`]), on the runtime's own
@@ -78,7 +81,7 @@ const DONE: &str = "data: [DONE]\n\n";
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+pub(super) async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     let (taken, let_go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
     let (seen, gate) = (Arc::clone(&taken), Arc::clone(&let_go));
     let answer = move |body: Bytes| {
@@ -114,7 +117,7 @@ async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
 
 /// A chat of one user message, `content`, which asks for a stream where
 /// `streamed` says so.
-fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
+pub(super) fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
     let written = json!({
         "model": "m",
         "stream": streamed,
@@ -132,7 +135,7 @@ async fn sent(router: &Router, request: ChatCompletionRequest) -> Response {
 
 /// One chat through `router`, which asks for a stream where `streamed`
 /// says so: the route's answer, with its body unread.
-async fn chat(router: &Router, streamed: bool) -> Response {
+pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
     sent(router, asking("hello", streamed)).await
 }
 
@@ -250,7 +253,7 @@ async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
 }
 
 /// A chat whose body streams unread, as a router with no retries takes it.
-fn streamed_chat() -> Request {
+pub(super) fn streamed_chat() -> Request {
     streamed(&asking("hello", false))
 }
 
@@ -304,9 +307,9 @@ fn limited(router: &Router) -> (u64, u64) {
     )
 }
 
-/// `work`, polled under a recorder of its own: its output, and the rows of
-/// the router's series it counted.
-async fn with_router_rows<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+/// `work`, polled under a recorder of its own: its output, and the rows it
+/// counted that begin with `series`.
+pub(super) async fn with_rows<T>(series: &str, work: impl Future<Output = T>) -> (T, Vec<String>) {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let mut work = std::pin::pin!(work);
     let polled = std::future::poll_fn(|context| {
@@ -315,7 +318,7 @@ async fn with_router_rows<T>(work: impl Future<Output = T>) -> (T, Vec<String>) 
     });
     let output = polled.await;
     let page = recorder.handle().render();
-    let rows = page.lines().filter(|line| line.starts_with("smg_router_"));
+    let rows = page.lines().filter(|line| line.starts_with(series));
     (output, rows.map(str::to_owned).collect())
 }
 
@@ -333,12 +336,49 @@ async fn told(answer: Response) -> ((StatusCode, String, Bytes), u64) {
     )
 }
 
+/// The rows of `rows` that begin with `family`.
+pub(super) fn rows_of(rows: &[String], family: &str) -> Vec<String> {
+    let counted = rows.iter().filter(|row| row.starts_with(family));
+    counted.cloned().collect()
+}
+
+/// Holds that a chat refused on the streamed path counted in the router's
+/// series as the same chat refused on the buffered path, handed the model
+/// `buffered_model`: one request and one error each, under the model each
+/// path knows, and on the streamed path its body's path and no upstream
+/// response.
+pub(super) fn counted_alike(on_streamed: &[String], on_buffered: &[String], buffered_model: &str) {
+    let (unread, named) = (r#"model="unknown""#, format!(r#"model="{buffered_model}""#));
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let (streamed, buffered) = (rows_of(on_streamed, family), rows_of(on_buffered, family));
+        assert!(
+            streamed.len() == 1 && streamed[0].ends_with(" 1") && streamed[0].contains(unread),
+            "{streamed:?}"
+        );
+        assert!(
+            buffered.len() == 1 && buffered[0].contains(&named),
+            "{buffered:?}"
+        );
+        assert_eq!(streamed[0].replace(unread, &named), buffered[0], "{family}");
+    }
+    let body_path =
+        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#;
+    assert_eq!(
+        rows_of(on_streamed, "smg_router_request_body_path_total{"),
+        [body_path]
+    );
+    let router_rows = rows_of(on_streamed, "smg_router_");
+    assert_eq!(router_rows.len(), 3, "no other router row: {router_rows:?}");
+}
+
 /// One chat refused on the streamed path, then the same chat refused on
 /// the buffered path. `decided` reads the engine's two counts of a
-/// refusal, which each chat must add one to. The streamed refusal is
-/// counted in the router's series as the buffered one is, beside its body's
-/// path and with no upstream response, and is answered alike. Returns the
-/// streamed refusal's router rows.
+/// refusal, which each chat must add one to. Both are counted alike
+/// ([`counted_alike`]) and answered alike. Returns the streamed refusal's
+/// router rows.
 async fn refused_alike_on_both_paths(
     router: &Router,
     decided: fn(&Router) -> (u64, u64),
@@ -355,11 +395,11 @@ async fn refused_alike_on_both_paths(
             Err(_) => (chat(router, false).await, true),
         }
     };
-    let ((streamed, handed_back), on_streamed) = with_router_rows(streamed).await;
+    let ((streamed, handed_back), on_streamed) = with_rows("smg_router_", streamed).await;
     let once = (before.0 + 1, before.1 + 1);
     assert_eq!(decided(router), once, "one refused chat");
     assert!(!handed_back, "the engine is asked once");
-    let (buffered, on_buffered) = with_router_rows(chat(router, false)).await;
+    let (buffered, on_buffered) = with_rows("smg_router_", chat(router, false)).await;
     let twice = (before.0 + 2, before.1 + 2);
     assert_eq!(decided(router), twice, "a buffered chat is decided once");
 
@@ -375,30 +415,7 @@ async fn refused_alike_on_both_paths(
         0 < second_hint && second_hint <= first_hint,
         "{first_hint}, {second_hint}"
     );
-    let rows_of = |rows: &[String], family: &str| -> Vec<String> {
-        rows.iter()
-            .filter(|row| row.starts_with(family))
-            .cloned()
-            .collect()
-    };
-    for family in [
-        "smg_router_requests_total{",
-        "smg_router_request_errors_total{",
-    ] {
-        let counted = rows_of(&on_streamed, family);
-        assert_eq!(counted, rows_of(&on_buffered, family), "{family}");
-        assert!(
-            counted.len() == 1 && counted[0].ends_with(" 1"),
-            "{counted:?}"
-        );
-    }
-    let body_path =
-        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#;
-    assert_eq!(
-        rows_of(&on_streamed, "smg_router_request_body_path_total{"),
-        [body_path]
-    );
-    assert_eq!(on_streamed.len(), 3, "no other router row: {on_streamed:?}");
+    counted_alike(&on_streamed, &on_buffered, UNKNOWN_MODEL_ID);
     on_streamed
 }
 
@@ -452,18 +469,13 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     // The worker answers the one chat the budget takes at once.
     let_go.notify_one();
     let served = router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
-    let (served, on_served) = with_router_rows(served).await;
+    let (served, on_served) = with_rows("smg_router_", served).await;
     assert_eq!(served.expect("a streamed answer").status(), StatusCode::OK);
     let refused =
         refused_alike_on_both_paths(&router, limited, placement::POLICY_RATE_LIMIT_CODE).await;
     // A served and a refused streamed chat count under one model label.
-    let requests = |rows: &[String]| -> Vec<String> {
-        let rows = rows
-            .iter()
-            .filter(|row| row.starts_with("smg_router_requests_total{"));
-        rows.cloned().collect()
-    };
-    assert_eq!(requests(&refused), requests(&on_served));
+    let requests = "smg_router_requests_total{";
+    assert_eq!(rows_of(&refused, requests), rows_of(&on_served, requests));
 }
 
 /// How long a ticket waits at the longest in the cases of a second model.
@@ -504,7 +516,7 @@ async fn handed_back_by_a_second_model(
         let other = worker_of(other_url, "other");
         router.worker_registry.register_or_replace(Arc::new(other));
     };
-    let ((handed_back, rows), ()) = tokio::join!(with_router_rows(waiting), registered);
+    let ((handed_back, rows), ()) = tokio::join!(with_rows("smg_router_", waiting), registered);
     let handed_back = handed_back.expect_err("the chat goes back to be read");
     let body_path =
         r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
@@ -534,7 +546,7 @@ async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
     let started = tokio::time::Instant::now();
     let model = chat.model.clone();
     let typed = router.route_chat(None, &caller, Arc::new(chat), &model);
-    let (answer, rows) = with_router_rows(typed).await;
+    let (answer, rows) = with_rows("smg_router_", typed).await;
     assert_eq!(counted(&router), (1, 1), "the chat takes one ticket");
     assert!(
         started.elapsed() < Duration::from_millis(WAIT_MS.into()),
@@ -586,7 +598,7 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
 }
 
 /// A worker of `model` at `url`.
-fn worker_of(url: &str, model: &str) -> BasicWorker {
+pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
     let worker = worker.health_config(no_health_check());
     worker.models(vec![ModelCard::new(model)]).build()
@@ -626,10 +638,12 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "load_limits": [{
-            "used": { "sent.uncached_tokens": 1 },
-            "capacity_per_worker": capacity,
-        }],
+        "load_limits": {
+            "single": [{
+                "limit": capacity,
+                "metrics": [{ "name": "sent.uncached_tokens" }],
+            }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
@@ -675,14 +689,14 @@ struct Chats {
 
 impl Chats {
     /// Three chats nobody holds a part of: a large one, a small one and a
-    /// second large one, under a limit of one large chat and a half.
+    /// second large one, under a limit that the first two fill.
     fn unheld() -> Self {
         let texts = [("a", 8_000), ("b", 400), ("c", 8_000)];
         Self {
             texts: texts.map(|(letter, bytes)| letter.repeat(bytes)),
             whole: [2_000, 100, 2_000],
             counted: [2_000, 100, 2_000],
-            capacity: 3_000,
+            capacity: 2_100,
             holders: false,
         }
     }
@@ -690,8 +704,8 @@ impl Chats {
     /// Three chats under a profile that names holders. The second begins
     /// with the first three quarters of the first one's text, which its
     /// worker holds by then: its send counts the quarter left. Nobody
-    /// holds a part of the first or of the third. The limit stands under
-    /// the first two chats' whole prompts.
+    /// holds a part of the first or of the third. The first two sends
+    /// fill the limit, which stands under the two chats' whole prompts.
     fn held() -> Self {
         let head = "a".repeat(24_000);
         let ends = ["a".repeat(8_000), "b".repeat(8_000)];
@@ -700,38 +714,22 @@ impl Chats {
             texts: [first, second, "c".repeat(20_000)],
             whole: [8_000, 8_000, 5_000],
             counted: [8_000, 2_000, 5_000],
-            capacity: 12_000,
+            capacity: 10_000,
             holders: true,
         }
     }
 }
 
-/// A load limit that reads the tokens left to prefill holds a chat while they
-/// stand over its ceiling, and lets it go where they fall. The first chat
-/// is sent, and the load limit reads its tokens: the bytes of the text this
-/// router states for it, four a token. The second chat passes beside it
-/// at once: the load limit counts tokens, and no sends. The third chat takes a
-/// ticket and reaches no worker, for the three stand over the limit. The
-/// worker then ends the first chat, and this router tells the engine that
-/// end. The held chat's turn comes at the engine's next upkeep behind it,
-/// and it reaches the worker: the load limit reads the second chat and the
-/// third. With every answer read to its end the load limit reads no token.
-///
-/// The wait for the held chat at its worker is the case's proof. An
-/// engine whose load limits take no such term refuses the case's spec, and the
-/// case ends at its start there.
-///
-/// Under a profile that names holders ([`Chats::held`]) the second chat's
-/// pass is a proof too. Its whole prompt beside the first one's stands
-/// over the limit, so it has room by the part its worker holds alone.
+/// Two sends fill the worker after crediting any prefix it holds.
 async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, chats: Chats) {
     let [first, second, third] = chats.counted;
     let (whole, capacity) = (chats.whole, chats.capacity);
     let [opening, passing, waiting] = chats.texts.map(|text| asking(&text, streamed));
     let sized = [size(&opening), size(&passing), size(&waiting)];
     assert_eq!(sized, whole, "four bytes a token");
-    let fits_whole = whole[0] + whole[1] <= capacity;
-    assert_ne!(fits_whole, chats.holders, "a held part alone makes room");
+    assert_eq!(first + second, capacity, "the two sends fill the limit");
+    let counts_whole = whole[0] + whole[1] == capacity;
+    assert_ne!(counts_whole, chats.holders, "a held part counts less");
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
     let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
@@ -755,7 +753,7 @@ async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, 
         assert_eq!(line(&router), reads(first), "the first chat's tokens");
         stage.set(1);
         until("the second chat at the worker", || at_worker() == 2).await;
-        assert_eq!(line(&router), reads(first + second), "it has room there");
+        assert_eq!(line(&router), reads(first + second), "the two fill it");
         assert_eq!(counted(&router), (2, 0), "the second chat passes at once");
         stage.set(2);
         until("the third chat's ticket", || counted(&router) == (2, 1)).await;

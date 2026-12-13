@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import tempfile
@@ -13,11 +14,15 @@ from smg_grpc_servicer.rust_lifecycle import (
     default_socket_dir,
     env_float,
     prepare_socket_dir,
+    read_warmup_setting,
 )
 
 from .epd_plugin import EVENTS_ENV, ROLE_ENV
 from .mm_defaults import encoder_dtype, fetch_options
 from .rust import DRAIN_SECS_ENV
+from .warmup import WARMUP_ENV
+
+logger = logging.getLogger(__name__)
 
 PROCESSOR_CONTRACT = "smg-image-grid-v1"
 MAX_CONTEXT_BYTES = 48 * 1024**3
@@ -196,6 +201,7 @@ def complete(args, role):
         if not (1 <= args.port <= 65525):
             raise ValueError("managed encoder --port must be in 1..=65525 (control uses port + 10)")
         max_active, max_receivers = resolve_max_active(args), 8
+        read_warmup_setting(WARMUP_ENV)
         mm_item_limits = sglang_item_limits(args)
         engine_item_limits = {
             modality: int(count)
@@ -351,12 +357,14 @@ async def serve(config, args):
 
     from smg_grpc_servicer.sglang.model_artifacts import encoder_artifact_dirs
 
-    from .epd_encoder import launch_runtime, native_host_cache_bytes, serve_native
+    from .epd_encoder import launch_runtime, native_host_cache_bytes, serve_native, warmup_encoder
 
+    warmup_setting = read_warmup_setting(WARMUP_ENV)
     config["processor_options"].update(fetch_options(overrides=config["processor_options"]))
     model_dir, tokenizer_dir = encoder_artifact_dirs(args)
     backend = launch_runtime(args, config["max_active"])
     server = native_task = shutdown_deadline = None
+    pending_warmup = set()
     stopped = asyncio.Event()
     previous = {}
     loop = asyncio.get_running_loop()
@@ -405,9 +413,6 @@ async def serve(config, args):
             stop_task = None
             try:
                 backend.start()
-                native_task = asyncio.create_task(
-                    serve_native(config, backend, server.reserve_cpu_bytes)
-                )
                 previous = {
                     sig: signal.signal(
                         sig,
@@ -418,11 +423,30 @@ async def serve(config, args):
                     for sig in (signal.SIGTERM, signal.SIGINT)
                 }
                 stop_task = asyncio.create_task(wait_encoder_shutdown(server, stopped))
-                done, _ = await asyncio.wait(
-                    (stop_task, native_task), return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    await task
+                if warmup_setting.enabled:
+                    warmup_task = asyncio.create_task(
+                        warmup_encoder(backend, server, warmup_setting, pending_warmup)
+                    )
+                    done, _ = await asyncio.wait(
+                        (stop_task, warmup_task), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if stop_task in done:
+                        warmup_task.cancel()
+                        await asyncio.gather(warmup_task, return_exceptions=True)
+                        await stop_task
+                    else:
+                        await warmup_task
+                else:
+                    logger.info("Planned warm-up off (%s=off)", WARMUP_ENV)
+                if not stopped.is_set() and not stop_task.done():
+                    native_task = asyncio.create_task(
+                        serve_native(config, backend, server.reserve_cpu_bytes)
+                    )
+                    done, _ = await asyncio.wait(
+                        (stop_task, native_task), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in done:
+                        await task
             finally:
                 if stop_task is not None:
                     stop_task.cancel()
@@ -453,6 +477,13 @@ async def serve(config, args):
                     asyncio.gather(native_task, return_exceptions=True), timeout=remaining()
                 )
             await asyncio.wait_for(backend.stop(), timeout=remaining())
+            if pending_warmup:
+                tasks = list(pending_warmup)
+                for task in tasks:
+                    task.cancel()
+                _, still_pending = await asyncio.wait(tasks, timeout=remaining())
+                if still_pending:
+                    raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
             await stop_followers(backend)
             os._exit(1)

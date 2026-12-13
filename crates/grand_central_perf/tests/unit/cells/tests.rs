@@ -28,7 +28,11 @@ fn one_decision_costs_the_difference_of_two_runs_over_the_difference_of_their_le
         allocations: Some([1.5, 1.2]),
         nanos: Some(392.3),
         memory: [memory(5_120, 9), memory(6_144, 30)],
-        instructions: Some([78_234_658.0, 198_734_658.0]),
+        instructions: Some(Executed {
+            counter: Counter::Perf,
+            counts: [20_000, 60_000],
+            instructions: [78_234_658.0, 198_734_658.0],
+        }),
     };
     let values = per_decision(&counted);
     assert_eq!(values["user_instructions_per_decision"], 3_012.5);
@@ -40,6 +44,27 @@ fn one_decision_costs_the_difference_of_two_runs_over_the_difference_of_their_le
     // 1,024 kB more for 40,000 more decisions.
     assert_eq!(values["rss_anon_kb_per_10k_decisions"], 256.0);
     assert_eq!(values.len(), 7);
+}
+
+/// Counted runs by lengths of their own, under valgrind: the instructions are their
+/// difference over those lengths, under valgrind's id, and the calls stay the plain
+/// runs'.
+#[test]
+fn counted_runs_by_lengths_of_their_own_give_the_instructions_by_those() {
+    let counted = Counted {
+        counts: [20_000, 60_000],
+        allocations: Some([1.5, 1.2]),
+        instructions: Some(Executed {
+            counter: Counter::Valgrind,
+            counts: [2_000, 6_000],
+            instructions: [16_000_000.0, 28_050_000.0],
+        }),
+        ..Counted::default()
+    };
+    let values = per_decision(&counted);
+    assert_eq!(values["valgrind_instructions_per_decision"], 3_012.5);
+    assert_eq!(values["allocation_calls_per_decision"], 1.05);
+    assert!(!values.contains_key("user_instructions_per_decision"));
 }
 
 #[test]
@@ -68,7 +93,11 @@ fn two_runs_of_no_longer_a_second_give_no_difference() {
             allocations: Some([1.0, 2.0]),
             nanos: Some(7.5),
             memory: [memory(5_120, 2), memory(6_144, 2)],
-            instructions: Some([10.0, 11.0]),
+            instructions: Some(Executed {
+                counter: Counter::Perf,
+                counts,
+                instructions: [10.0, 11.0],
+            }),
         };
         let values = per_decision(&counted);
         let named: Vec<&str> = values.keys().map(String::as_str).collect();
@@ -170,9 +199,12 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
         cells: Vec::new(),
         sizes: Vec::new(),
         repeats: 2,
-        counters: false,
+        counters: None,
         counters_note: "instructions not counted, by request".to_string(),
         counts: None,
+        counted_counts: None,
+        counted_repeats: None,
+        counted_jobs: None,
         cores: None,
     }
 }
@@ -347,6 +379,26 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     let error = refused(settings(&out, whole, head));
     assert!(error.contains("another run writes this folder"), "{error}");
     drop(held);
+}
+
+/// The commit lives in the build the side's folder names, not at the folder's top.
+#[test]
+fn a_runs_setup_names_the_commit_of_each_sides_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let cells = cell("plain", "", "");
+    let base_dir = dir.path().join("base");
+    let build = base_dir.join(".builds/1");
+    side("base", &build, &cells, &stand_in("1.0000"));
+    fs::write(build.join("commit"), "0123abc\n").unwrap();
+    fs::write(build.join("held.lock"), "").unwrap();
+    fs::write(base_dir.join("current.build"), ".builds/1\n").unwrap();
+    let base = Side::open("base", &base_dir).unwrap();
+    let head = side("pr", &dir.path().join("head"), &cells, &stand_in("1.0000"));
+    let setup = settings(&dir.path().join("out"), base, head).setup_text();
+    assert!(
+        setup.starts_with("base 0123abc, head no commit named, "),
+        "{setup}"
+    );
 }
 
 #[test]
@@ -559,4 +611,289 @@ fn a_control_that_the_head_replaced_is_read_by_neither_side() {
         !gate.contains("| old/") && !gate.contains("missing"),
         "{gate}"
     );
+}
+
+/// Both sides run a cell by the lengths of one cell, the head's: a side's own cell never
+/// decides them. `--counted-counts` stands in for the plain lengths where the cell states
+/// none of its own.
+#[test]
+fn the_lengths_both_sides_run_by_are_the_deciding_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let cells = [
+        cell("plain", "", ""),
+        cell("keyed", "", "counts = [500, 700]"),
+    ]
+    .concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &cells, &program);
+    let head = side("pr", &dir.path().join("head"), &cells, &program);
+    let run = settings(&dir.path().join("out"), base, head);
+    // (cell, --counts, --counted-counts) -> (plain, counted); the table's are [100, 300].
+    let table = [
+        ("plain", None, None, [100, 300], [100, 300]),
+        ("plain", Some([20, 40]), None, [20, 40], [20, 40]),
+        ("plain", None, Some([2, 6]), [100, 300], [2, 6]),
+        ("plain", Some([20, 40]), Some([2, 6]), [20, 40], [2, 6]),
+        ("keyed", None, None, [500, 700], [500, 700]),
+        ("keyed", None, Some([2, 6]), [500, 700], [500, 700]),
+        (
+            "keyed",
+            Some([20, 40]),
+            Some([2, 6]),
+            [500, 700],
+            [500, 700],
+        ),
+    ];
+    let deciding = &run.head.table;
+    for (name, counts, counted_counts, plain, counted) in table {
+        let asked = Settings {
+            counts,
+            counted_counts,
+            ..run.clone()
+        };
+        let found = lengths_of(deciding, deciding.cell(name).unwrap(), &asked);
+        let case = (name, counts, counted_counts);
+        assert_eq!(found, Lengths { plain, counted }, "{case:?}");
+    }
+}
+
+/// A base whose own cell states no lengths counts by the head cell's, and only in the
+/// repeats `--counted-repeats` names.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn the_base_counts_by_the_head_cells_lengths_in_the_counted_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let base = side(
+        "base",
+        &dir.path().join("base"),
+        &cell("keyed", "", ""),
+        &program,
+    );
+    let own = cell("keyed", "", "counts = [500, 700]");
+    let head = side("pr", &dir.path().join("head"), &own, &program);
+    let asked = Settings {
+        counters: Some(Counter::Valgrind),
+        counted_counts: Some([20, 40]),
+        counted_repeats: Some(1),
+        counted_jobs: Some(1),
+        ..settings(&dir.path().join("out"), base, head)
+    };
+    let lengths = lengths_of(&asked.head.table, &asked.head.table.cells[0], &asked);
+    let base_cell = &asked.base.table.cells[0];
+    let (_, count) = measure(&asked, &asked.base, base_cell, lengths, 4, 1).unwrap();
+    assert_eq!(count.map(|count| count.lengths), Some([500, 700]));
+    let (_, count) = measure(&asked, &asked.base, base_cell, lengths, 4, 2).unwrap();
+    assert!(count.is_none());
+}
+
+fn owed_count(lengths: [u64; 2]) -> Count {
+    Count {
+        name: "base/plain/4/r1".to_string(),
+        counter: Counter::Valgrind,
+        exe: PathBuf::from("engine"),
+        lines: [Vec::new(), Vec::new()],
+        lengths,
+        counted: "decisions".to_string(),
+    }
+}
+
+#[test]
+fn each_count_joins_the_record_it_was_owed_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = |owed: &Count, folder: &Path| {
+        let [short, long] = owed.lengths;
+        assert!(folder.ends_with(format!("counted-{short}")), "{folder:?}");
+        let executed = Executed {
+            counter: owed.counter,
+            counts: owed.lengths,
+            instructions: [short as f64, long as f64],
+        };
+        Ok((executed, 1.0))
+    };
+    let (sent, mut taken) = count_beside(3, dir.path(), count, |owed| {
+        for index in 0..20 {
+            owed.send(index, owed_count([index as u64, index as u64 + 1]))?;
+        }
+        Ok(20)
+    })
+    .unwrap();
+    taken.sort_by_key(|(index, _, _)| *index);
+    assert_eq!(taken.len(), sent);
+    for (index, executed, _) in taken {
+        let short = index as u64;
+        assert_eq!(executed.counts, [short, short + 1]);
+        assert_eq!(executed.instructions, [short as f64, short as f64 + 1.0]);
+    }
+}
+
+/// The plain runs stop at their next cell once a counted run failed, and the run gives
+/// back the counted run's error, not theirs.
+#[test]
+fn a_failed_count_stops_the_plain_runs_by_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("the counter broke") };
+    let error = count_beside(1, dir.path(), broken, |owed| {
+        owed.send(0, owed_count([1, 2]))?;
+        while owed.going().is_ok() {
+            thread::yield_now();
+        }
+        owed.send(1, owed_count([1, 2]))
+    })
+    .unwrap_err();
+    assert_eq!(format!("{error:#}"), "the counter broke");
+}
+
+/// A bar reads every repeat of the head, so a run that counts instructions in fewer
+/// refuses a bar on them before its first process.
+#[test]
+fn a_run_refuses_an_instruction_bar_it_counts_in_fewer_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let base = side(
+        "base",
+        &dir.path().join("base"),
+        &cell("plain", "", ""),
+        &program,
+    );
+    let head = side(
+        "pr",
+        &dir.path().join("head"),
+        &cell("plain", "", ""),
+        &program,
+    );
+    let bars = dir.path().join("bars.toml");
+    let bar = "[[bar]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nunder = 9000\n";
+    fs::write(&bars, bar).unwrap();
+    let out = dir.path().join("out");
+    let asked = Settings {
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        ..settings(&out, base, head)
+    };
+    let error = run_cells(&asked, None, Some(&bars)).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("bar plain/valgrind_instructions_per_decision reads every repeat, and --counted-repeats 1"),
+        "{error}"
+    );
+    assert!(!out.exists());
+}
+
+/// A bar judges only a cell the head runs, so a bar on a cell this run leaves out
+/// refuses nothing.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_bar_on_a_cell_the_run_leaves_out_refuses_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let cells = format!("{}{}", cell("plain", "", ""), cell("turn", " --turn", ""));
+    let base = side("base", &dir.path().join("base"), &cells, &program);
+    let head = side("pr", &dir.path().join("head"), &cells, &program);
+    let bars = dir.path().join("bars.toml");
+    let bar =
+        "[[bar]]\ncell = \"turn\"\nmetric = \"valgrind_instructions_per_decision\"\nunder = 9000\n";
+    fs::write(&bars, bar).unwrap();
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        counted_repeats: Some(1),
+        ..settings(&dir.path().join("out"), base, head)
+    };
+    assert_eq!(run_cells(&asked, None, Some(&bars)).unwrap(), 0);
+}
+
+/// A counted run beside the plain runs names its cell in its error, as one in its
+/// cell's turn does.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_counted_runs_error_beside_the_plain_runs_names_its_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    // Asked 999 decisions, the program makes 7.
+    let program = stand_in("1.0000").replace(
+        "sleep 0.1\n",
+        "sleep 0.1\n[ \"$count\" = 999 ] && count=7\n",
+    );
+    let cells = cell("plain", "", "");
+    let base = side("base", &dir.path().join("base"), &cells, &program);
+    let head = side("pr", &dir.path().join("head"), &cells, &program);
+    let asked = Settings {
+        counters: Some(Counter::Valgrind),
+        counted_counts: Some([999, 1500]),
+        counted_jobs: Some(1),
+        ..settings(&dir.path().join("out"), base, head)
+    };
+    let error = format!("{:#}", run_cells(&asked, None, None).unwrap_err());
+    assert!(error.contains("/plain/4/r1"), "{error}");
+}
+
+#[test]
+fn a_counted_run_of_another_length_fails_naming_its_cell() {
+    let made_seven = |_: &[String]| -> Result<(f64, Ran)> {
+        let ran = Ran {
+            words: [("decisions".to_string(), "7".to_string())].into(),
+            memory: Memory::default(),
+            seconds: 0.0,
+        };
+        Ok((1.0, ran))
+    };
+    let error = owed_count([999, 1500]).run_by(made_seven).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "cell base/plain/4/r1: the run says `decisions=7`, asked 999"
+    );
+}
+
+/// A run refuses a bar only where the bar reads instructions of a cell the head runs,
+/// counted in fewer repeats than the run's.
+#[test]
+fn a_bar_is_counted_short_only_on_instructions_of_a_cell_the_head_runs() {
+    let bar = |cell: &str, metric: &str| Bar {
+        cell: cell.to_string(),
+        metric: metric.to_string(),
+        under: 9000.0,
+        note: String::new(),
+    };
+    let counted = "valgrind_instructions_per_decision";
+    // (bar, cells the head runs, --counted-repeats, repeats, refused)
+    let table = [
+        (bar("plain", counted), vec!["plain"], Some(1), 3, true),
+        (
+            bar("plain", "user_instructions_added_per_decision"),
+            vec!["plain"],
+            Some(2),
+            3,
+            true,
+        ),
+        (bar("turn", counted), vec!["plain"], Some(1), 3, false),
+        (
+            bar("plain", "ns_per_decision"),
+            vec!["plain"],
+            Some(1),
+            3,
+            false,
+        ),
+        (bar("plain", counted), vec!["plain"], Some(3), 3, false),
+        (bar("plain", counted), vec!["plain"], None, 3, false),
+        (bar("plain", counted), Vec::new(), Some(1), 3, false),
+    ];
+    for (bar, ran, first, repeats, refused) in table {
+        let bars = Bars {
+            bars: vec![bar.clone()],
+        };
+        let short = bar_counted_short(&bars, &ran, first, repeats);
+        assert_eq!(
+            short.is_some(),
+            refused,
+            "{bar:?} on {ran:?}, {first:?} of {repeats}"
+        );
+    }
 }

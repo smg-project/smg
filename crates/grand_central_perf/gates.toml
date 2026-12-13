@@ -9,15 +9,18 @@
 #
 # The thresholds, and what each follows:
 #
-#   metric                           identical build              threshold
-#   user_instructions_per_decision   0.01 %, at most 0.30 %       1 %
-#   allocation_calls_per_decision    0.00 %, at most 0.10 %       1 %
-#   rss_anon_peak_mb                 0.38 %, at most 10.9 %       25 %
+#   metric                               pinned               unpinned, shared     threshold
+#   user_instructions_per_decision       0.01 %, at most 0.30 %   0.01 %, at most 0.76 %   1 %
+#   valgrind_instructions_per_decision   -                        -                        1 %
+#   allocation_calls_per_decision        0.00 %, at most 0.10 %   0.00 %, at most 0.10 %   1 %
+#   rss_anon_peak_mb                     0.38 %, at most 10.9 %   2.1 %, at most 26.3 %    35 %
 #
 # "Identical build" is the method's own noise: one program on both sides, every cell at
-# its three sizes, three interleaved repeats a side, pinned to a fixed set of cores. Each
-# of the 102 samples is the spread of one side's three repeats of one id, (highest -
-# lowest) / middle: the table says the middle sample and the largest.
+# its three sizes, three interleaved repeats a side. Each sample is the spread of one
+# side's three repeats of one id, (highest - lowest) / middle: the table says the middle
+# sample and the largest. "Pinned": 102 samples on a fixed set of cores. "Unpinned,
+# shared": 204 samples of two runs on a 128-core machine that other builds shared, as a
+# runner is (2026-12-11).
 #
 # The 1 % of the two counts is the project's bar for a decision's road: a change that
 # makes a cell 1 percent slower is looked at before it merges. It stands over the
@@ -27,9 +30,15 @@
 # good to a thousandth of a call a decision, which is the 0.10 %, and a change under
 # that is not seen.
 #
+# valgrind's count was read on one identical build by the workflow's switches: one count
+# a side (`--counted-repeats 1`), 51 ids, on a 128-core machine that other builds shared
+# (2026-12-11). The two sides differed by at most 0.19 % (`plain` at 8 workers).
+# `sessions-first`, whose sessions age by the clock, differed by at most 0.006 %.
+#
 # The anonymous set of a bench process is 1 to 16 MB, and up to 0.27 MB of it moves from
-# run to run with the allocator's caches. A quarter of the smallest set bounds that, and
-# stands over twice the largest spread read. The time, the file-backed part, the
+# run to run with the allocator's caches. Unpinned on a shared machine, a set near 1 MB
+# read from 0.89 to 1.08 MB, and the middles of two sides of one source differed by at most
+# 17.4 %. The threshold is twice that. The time, the file-backed part, the
 # high-water mark, the growth and every difference beside a control are reported and not
 # gated.
 
@@ -42,11 +51,16 @@ threshold = 0.01
 note = "the project's bar: 1 percent of a cell; present where perf stat counts instructions"
 
 [[gate]]
+pattern = "/valgrind_instructions_per_decision$"
+threshold = 0.01
+note = "the project's bar: 1 percent of a cell; counted under valgrind where the machine has no counter"
+
+[[gate]]
 pattern = "/allocation_calls_per_decision$"
 threshold = 0.01
 note = "the bench's own count to a thousandth of a call, by the difference of two run lengths"
 
 [[gate]]
 pattern = "/rss_anon_peak_mb$"
-threshold = 0.25
-note = "a quarter of the set: over twice the largest identical-build spread; the whole set and the file part are report only"
+threshold = 0.35
+note = "twice the largest identical-build change on a shared machine; the whole set and the file part are report only"

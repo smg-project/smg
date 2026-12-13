@@ -917,7 +917,7 @@ script:
   - send: {{ as: queued, count: 2, open: true, held: true }}
 {next}
 expect:
-  - metric: {{ name: smg_policy_admission_held, is: 2 }}
+  - metric: {{ name: smg_policy_admission_requests_total, is: 2 }}
 "
         )
     };
@@ -976,7 +976,7 @@ script:
   - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
 {later}
 expect:
-  - metric: {{ name: smg_policy_admission_held, is: 1 }}
+  - metric: {{ name: smg_policy_admission_requests_total, is: 1 }}
 "
         )
     };
@@ -1004,5 +1004,108 @@ expect:
              the held requests of step 1 may arrive at any time"
         ),
         "{refused}"
+    );
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_only_what_a_decision_counts() {
+    // Three shapes in which a wait does not order the read at the end.
+    let text = |steps: &str, read: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 8 }} }}
+{steps}
+expect:
+  - metric: {read}
+"
+        )
+    };
+    let streamed =
+        "  - until: { metric: { name: smg_router_request_body_path_total, labels: { path: \
+                    streamed }, is: 1 } }";
+    let tenth = "  - until: { metric: { name: smg_router_request_body_path_total, is: 1 } }\n  - \
+                 send: { as: tenth, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 9 } }";
+    for (steps, read, name) in [
+        (
+            "",
+            "{ name: smg_policy_admission_held, is: 0 }",
+            "smg_policy_admission_held",
+        ),
+        (
+            streamed,
+            "{ name: smg_router_request_body_path_total, labels: { path: buffered }, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+        (
+            tenth,
+            "{ name: smg_router_request_body_path_total, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+    ] {
+        let refused = refusal(&text(steps, read));
+        let said = format!(
+            "entry 1 of the expected answers: `{name}` can move when a held request of step 1 is \
+             placed, after the script's end: read it in an `until`"
+        );
+        assert!(refused.contains(&said), "{read}: {refused}");
+    }
+    parse(&text(
+        "",
+        "{ name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_cell_with_no_held_send_reads_a_placed_total_at_the_end() {
+    parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, is: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
+    // A gauge can fall with no request: a budget refills, a report ages.
+    for name in [
+        "smg_policy_admission_rate_limit_counters",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        let refused = refusal(&format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+expect:
+  - metric: {{ name: {name}, is: 1 }}
+"
+        ));
+        assert!(
+            refused.contains(&format!("`{name}` can move")),
+            "{name}: {refused}"
+        );
+    }
+    let gauges = COUNTED_AT_DECISION
+        .iter()
+        .filter(|name| !name.ends_with("_total"));
+    assert_eq!(
+        gauges.collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "only counters"
     );
 }
