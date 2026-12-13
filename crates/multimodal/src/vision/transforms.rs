@@ -5990,9 +5990,25 @@ fn torch_cubic_width_dots(
 // values of the span and the last entry's taps ending it. Each walks the
 // span with no index of its own to check.
 
+/// The length every form relies on: the span of `dots.len()` entries at
+/// `stride` ends with the last entry's four taps. A shorter span would leave
+/// the last entries unwritten, holding the dots of an earlier row, and a
+/// longer one would shift their taps.
+#[inline(always)]
+fn debug_assert_strided_span(span: &[f32], stride: usize, dots: &[f32]) {
+    debug_assert!(
+        !dots.is_empty() && span.len() == (dots.len() - 1) * stride + 4,
+        "a span of {} values for {} entries at stride {stride}: an entry would read another \
+         entry's taps or be left with the dots of an earlier row",
+        span.len(),
+        dots.len()
+    );
+}
+
 /// The strided run's form at a stride of 1: an entry's taps are a window.
 #[inline(always)]
 fn torch_cubic_dots_at_one(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 1, dots);
     for (window, dot) in span.windows(4).zip(dots) {
         if let &[a, b, c, d] = window {
             *dot = torch_cubic_dot([a, b, c, d], weights);
@@ -6003,6 +6019,7 @@ fn torch_cubic_dots_at_one(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
 /// The strided run's form at a stride of 2: an entry's taps are two pairs.
 #[inline(always)]
 fn torch_cubic_dots_at_two(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 2, dots);
     for (pairs, dot) in span.as_chunks::<2>().0.windows(2).zip(dots) {
         if let &[[a, b], [c, d]] = pairs {
             *dot = torch_cubic_dot([a, b, c, d], weights);
@@ -6015,6 +6032,7 @@ fn torch_cubic_dots_at_two(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
 /// triple.
 #[inline(always)]
 fn torch_cubic_dots_at_three(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 3, dots);
     let Some((last, others)) = dots.split_last_mut() else {
         return;
     };
@@ -6047,6 +6065,7 @@ fn torch_cubic_strided_dots<const STRIDE: usize>(
     weights: [f32; 4],
     dots: &mut [f32],
 ) {
+    debug_assert_strided_span(span, STRIDE, dots);
     let Some((last, others)) = dots.split_last_mut() else {
         return;
     };
@@ -6064,6 +6083,7 @@ fn torch_cubic_strided_dots<const STRIDE: usize>(
 /// a slice of `stride` values.
 #[inline(always)]
 fn torch_cubic_dots_at(stride: usize, span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, stride, dots);
     for (chunk, dot) in span.chunks(stride).zip(dots) {
         if let &[a, b, c, d, ..] = chunk {
             *dot = torch_cubic_dot([a, b, c, d], weights);
