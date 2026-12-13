@@ -39,7 +39,7 @@ use tonic::{
 };
 use tracing::warn;
 
-use super::client::PushReader;
+use super::{client::PushReader, with_sources};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{view::fingerprint, InProcess},
@@ -211,10 +211,8 @@ impl ClientIdentity {
     }
 }
 
-/// Why a dial of the controller failed, or why a keeper's session ended.
 #[derive(Debug, thiserror::Error)]
 enum DialError {
-    /// A TLS file could not be read.
     #[error("reading {setting} {path:?}")]
     File {
         setting: &'static str,
@@ -222,28 +220,13 @@ enum DialError {
         #[source]
         source: io::Error,
     },
-    /// The address or the TLS settings make no endpoint.
     #[error(transparent)]
     Endpoint(#[from] tonic::transport::Error),
-    /// The client's own error: the dial, the session or the watch.
     #[error(transparent)]
     Client(#[from] Error),
     /// Why a keeper's session ended, as its link kept it ([`Link::ended`]).
     #[error(transparent)]
     Session(Arc<Error>),
-}
-
-/// `error` and each of its sources on one line, a colon between them: the
-/// form the retry's warning shows.
-fn with_sources(error: &dyn std::error::Error) -> String {
-    let mut line = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        line.push_str(": ");
-        line.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    line
 }
 
 async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {

@@ -1483,7 +1483,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
             })
         });
         added.expect("a free name");
-        // The registration built one scorer, to ask its name.
         scored.lock().clear();
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
