@@ -32,10 +32,7 @@ use crate::{
         types::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode},
         RouterConfig,
     },
-    middleware::{
-        scheduler::{Class, StaticTenantPolicyResolver},
-        TenantRequestMeta,
-    },
+    middleware::TenantRequestMeta,
     policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
@@ -60,8 +57,8 @@ const MODEL: &str = "test-model";
 ///
 /// The spec is checked as a gateway checks the one it hosts
 /// (`RouterConfig::hosted_policy`), over the table of a gateway in the
-/// encode mode whose scheduler is on (`RouterConfig::stage_table`). Every
-/// tenant's highest class is `system`.
+/// encode mode whose scheduler is on (`RouterConfig::stage_table`). The
+/// spec caps every tenant at 200.
 fn stage_under(
     says: &[&'static str],
     turns: &[&str],
@@ -105,6 +102,7 @@ fn stage_over(
     let profiles = profiles.join(",");
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{fields}
+            "tenants":{{"*":{{"max_priority":200}}}},
             "profiles":{{{profiles}}},
             "bindings":[{bindings}]}}"#
     );
@@ -137,8 +135,6 @@ fn stage_over(
         PolicyConfig::RoundRobin,
         RoutingKeyOverrideConfig::default(),
     );
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    policies.callers().set_classes(classes);
     engine_on(&policies, spec);
     let stage = WorkerSelectionStage::new(
         Arc::clone(&registry),
@@ -222,8 +218,8 @@ fn encoders_of(ctx: &RequestContext) -> usize {
 /// input, with an image and with none: the tenant's own profile takes the
 /// requests of its tenant and no other's, and the bands' profile another
 /// tenant's request in a band over `default`. A request whose input holds
-/// no meta states no caller. A request that carries an image is placed an
-/// encoder, and one that carries none is not.
+/// no tenant meta still matches by its priority header. A request that
+/// carries an image gets an encoder.
 #[tokio::test]
 async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = encode_stage();
@@ -233,7 +229,8 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
             (Some(OWN_TENANT), Some("interactive"), "own"),
             (Some("auth:other"), None, "rest"),
             (Some("auth:other"), Some("interactive"), "high"),
-            (None, Some("interactive"), "rest"),
+            (None, Some("interactive"), "high"),
+            (None, None, "rest"),
         ] {
             let mut ctx = encode_ctx(&registry, tenant, class, pictured);
             stage.execute(&mut ctx).await.expect("a placement");
@@ -245,7 +242,7 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
 }
 
 /// An encode request's retry selects its pair alone, and holds the request
-/// no more. It states the caller again off the meta the build kept, so the
+/// no more. Its retained meta and headers reach the engine, so the
 /// binding its caller names decides each retry as it decided the first
 /// attempt. The caller is read where the retry is made, as a pair's retry
 /// reads it: a retry whose meta names another tenant goes by that tenant's

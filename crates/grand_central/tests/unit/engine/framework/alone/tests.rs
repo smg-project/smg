@@ -1098,7 +1098,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
@@ -1125,16 +1125,12 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
 }
 
 /// The crate's own stages as a host states them that takes each document
-/// of these two cases: it holds a request to its binding's labels, keys
-/// a request by the binding that takes it, and states each request's
-/// priority band.
+/// of these two cases: it holds a request to its binding's labels, and
+/// keys a request by the binding that takes it.
 #[cfg(feature = "in-process")]
 fn taking() -> crate::stages::StageRegistry {
     let stages = crate::stages::StageRegistry::builtin();
-    stages
-        .holding_labels()
-        .keying_by_binding()
-        .stating_priorities()
+    stages.holding_labels().keying_by_binding()
 }
 
 /// A document a binding of which states a fact of the request in its

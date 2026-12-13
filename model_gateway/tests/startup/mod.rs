@@ -4,6 +4,8 @@ mod admin_listener_startup_test;
 mod allocator_artifact_test;
 mod connection_limit_startup_test;
 mod control_plane_key_file_startup_test;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod controller_routers_startup_test;
 mod dp_aware_startup_test;
 mod health_check_knobs_startup_test;
 mod listener_ports_startup_test;

@@ -1510,10 +1510,8 @@ impl BasicWorker {
     /// it ([`Self::bound_model_names`]). A replacement that serves other
     /// models dials its own, which is bound to its own.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        // A transport or runtime change means a different wire protocol, a
-        // base address change another engine, and a replacement that arrived
-        // with its own client keeps it.
-        if self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
+        if self.metadata.spec.check_key().is_err()
+            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
             || self.engine_connection.load_full().get().is_some()
@@ -2285,6 +2283,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                if let Err(reason) = self.metadata.spec.check_key() {
+                    return Err(WorkerError::ConnectionFailed {
+                        url: self.metadata.spec.url.clone(),
+                        reason: reason.to_owned(),
+                    });
+                }
                 let stale_err = || WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),
                     reason: STALE_POOL_TLS_POLICY.to_string(),

@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openai_protocol::worker::{ProviderType, WorkerSpec};
+use openai_protocol::worker::{ConnectionMode, ProviderType, WorkerSpec};
 use reqwest::Client;
 use smg_worker::{
     identity::{basic::RuntimeType, endpoint::Endpoint, url_door::ONLY_GRPCS_WORKERS},
@@ -77,8 +77,9 @@ async fn probe_models_owned_by(
 
 /// The kind a spec states with no probe: an explicit runtime says it, a
 /// discovery-owned `InferencePool` worker is always a cluster-local backend,
-/// a spec that names no runtime at a known provider's URL is external, and
-/// a `grpcs://` worker is local.
+/// a gRPC or bare address with a key is local (it must skip the HTTP
+/// fallback to `/v1/models`), a spec that names no runtime at a known
+/// provider's URL is external, and a `grpcs://` worker is local.
 /// `None` for a spec the probes classify: it ends local whatever they answer.
 fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     if config.runtime_type.is_specified() {
@@ -88,7 +89,10 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
             WorkerKind::Local
         });
     }
-    if is_inference_pool_spec(config) {
+    if is_inference_pool_spec(config)
+        || config.check_key().is_err()
+        || (config.api_key.is_some() && ConnectionMode::from_url(&config.url).is_none())
+    {
         return Some(WorkerKind::Local);
     }
     if ProviderType::from_url(&config.url).is_some() {

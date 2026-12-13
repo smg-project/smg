@@ -15,15 +15,14 @@ use llm_multimodal::{
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints};
-// The `mm_processor` value of a worker that runs the gateway's own media
-// pipeline, which the worker crate states beside the rule that reads it. A
-// spec's opt-in for the engine's prompt updates (`worker_expandable`) does not
-// bind such a worker. The path it had here is kept: the selection names it.
-pub(crate) use smg_worker::labels::GATEWAY_PIPELINE_PROCESSOR;
 // The label that rule reads (`GetServerInfo.mm_processor`). Here only the
 // cases name it.
 #[cfg(test)]
 pub(crate) use smg_worker::labels::MM_PROCESSOR_LABEL;
+pub(crate) use smg_worker::labels::{
+    worker_applies_detail, worker_applies_hints, worker_takes_item_detail,
+    GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL,
+};
 use smg_worker::{
     identity::basic::{RuntimeType, Worker, WorkerType},
     labels::{self, SUPPORTS_VISION_LABEL},
@@ -57,13 +56,6 @@ use crate::{
 
 /// Worker label carrying accepted URL schemes (`GetServerInfo.mm_media_ref_schemes`).
 pub(crate) const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
-/// Worker label saying the worker applies a media reference's per-item hints
-/// (`max_long_side_pixel`, `fps`) itself (`GetServerInfo.mm_item_hints`).
-pub(crate) const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
-/// Worker label saying the worker applies a media reference's per-item
-/// `detail` hint itself (`GetServerInfo.mm_item_detail`).
-pub(crate) const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
-
 /// Where one request's media is fetched and preprocessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MmProcessing {
@@ -356,52 +348,6 @@ pub(crate) fn pipeline_admits(pin: PipelinePin, worker: &dyn Worker) -> bool {
         PipelinePin::Only => worker_runs_gateway_pipeline(worker),
         PipelinePin::Never => !worker_runs_gateway_pipeline(worker),
     }
-}
-
-/// Whether `worker` applies a media reference's per-item hints itself
-/// ([`MM_ITEM_HINTS_LABEL`] `"true"`). A vLLM worker alone: the SGLang wire
-/// carries a reference's URL and nothing else, so an SGLang worker never
-/// applies them, whatever it advertises. A hinted reference goes only to a
-/// worker that applies hints: by the fleet verdict in preparation
-/// ([`resolve_mm_processing_for`]), by the candidates of every selection and by
-/// the check after it ([`ensure_selection_supports_media_refs`]).
-pub(crate) fn worker_applies_hints(worker: &dyn Worker) -> bool {
-    let spec = &worker.metadata().spec;
-    spec.runtime_type == RuntimeType::Vllm
-        && spec
-            .labels
-            .get(MM_ITEM_HINTS_LABEL)
-            .is_some_and(|value| value == "true")
-}
-
-/// Whether `worker` applies a `vllm::MediaRef`'s per-item `detail` hint itself
-/// ([`MM_ITEM_DETAIL_LABEL`] `"true"`). A vLLM worker alone: the SGLang
-/// scheduler wire carries no detail field on direct references, so an SGLang
-/// regular/PD worker never applies `MediaRef.detail`, whatever it advertises.
-pub(crate) fn worker_applies_detail(worker: &dyn Worker) -> bool {
-    let spec = &worker.metadata().spec;
-    spec.runtime_type == RuntimeType::Vllm
-        && spec
-            .labels
-            .get(MM_ITEM_DETAIL_LABEL)
-            .is_some_and(|value| value == "true")
-}
-
-/// Whether `worker` is an encode worker using the prepared-input wire (SGLang
-/// Managed EPD), which carries image and video `detail` natively in
-/// `sglang_encoder.proto` (`ImageOption.detail`) rather than via vLLM's
-/// `MediaRef.detail`.
-fn worker_handles_detail_via_prepared_input(worker: &dyn Worker) -> bool {
-    *worker.worker_type() == WorkerType::Encode
-        && PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-            == Some(EncodeHandoff::PreparedInput)
-}
-
-/// Whether `worker` can honor a forwarded plan's per-item `detail` override:
-/// a vLLM worker advertising [`MM_ITEM_DETAIL_LABEL`] `"true"`, or an encode
-/// worker on the prepared-input wire (`ImageOption.detail`).
-pub(crate) fn worker_takes_item_detail(worker: &dyn Worker) -> bool {
-    worker_applies_detail(worker) || worker_handles_detail_via_prepared_input(worker)
 }
 
 /// Whether the model's workers that process media references all apply the

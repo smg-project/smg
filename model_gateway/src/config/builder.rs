@@ -105,10 +105,14 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Put the gateway under the Grand Central controller whose gateway
-    /// listener stands at this address, as `host:port`.
+    /// Set the controller's gateway listeners as comma-separated `host:port` addresses.
     pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
         self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
+    pub fn grand_central_answer_wait_ms(mut self, ms: i64) -> Self {
+        self.config.grand_central_answer_wait_ms = ms;
         self
     }
 

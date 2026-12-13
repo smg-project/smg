@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
+use smg_worker::identity::basic::Worker;
+
 use super::{
     super::{
         counted, in_order_spec,
@@ -187,6 +189,7 @@ fn refused(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u16, Opti
     let kept = Cell::new(None);
     let request = PlaceRequest {
         refusal_amount_kept: Some(&kept),
+        made: Default::default(),
         ..*request
     };
     let unplaced = engine.place(&request).map(drop).expect_err("no placement");
@@ -358,10 +361,7 @@ fn a_request_kept_out_until_a_first_count_takes_its_estimate() {
             document = limiting(document, limits);
         }
         document.generation = number;
-        let catalog = StageRegistry::builtin()
-            .stating_priorities()
-            .holding_requests()
-            .stating_hosts();
+        let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         applied.expect("the document validates")
     };
@@ -407,7 +407,8 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
         "cached_tokens_per_minute": 1_000,
         "mode": "enforce"
     }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let engine = lent(&limited_by(document, &limits));
     let list = pool(2);
@@ -426,23 +427,25 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
     assert_eq!(held(engine).1, 0, "nothing booked");
 }
 
-/// The engine behind a request that took a ticket under a full load limit, with
-/// the ticket and the two requests that fill the load limit. One request of a
-/// band that is not held was sent its prompt and has ended, so its worker
-/// holds the prompt. The held request of that prompt was charged where it
-/// took its ticket, inside its first decision and by its estimate: its
-/// whole body as cached.
-fn held_under_a_full_load_limit<'a>(
-    members: &'a PublishedList,
-    entry: &'a Entry<'a>,
-) -> (&'static InProcess, Ticket, Vec<Placement<'a>>) {
-    // Two workers of a send and a half each: the load limit's ceiling is three.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+/// The engine behind a request that took a ticket while each worker stood
+/// over its mark, with the ticket and the three requests that keep the
+/// workers there. One request of a band that is not held was sent its
+/// prompt and has ended, so its worker holds the prompt. The held request
+/// of that prompt was charged where it took its ticket, inside its first
+/// decision and by its estimate: its whole body as cached.
+fn held_under_a_full_load_limit(
+    members: &PublishedList,
+    entry: &Entry<'_>,
+) -> (&'static InProcess, Ticket, Vec<Placement<'static>>) {
+    // Each worker has room at one send and closes at two.
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let engine = lent(&limited_by(document, &by_kind(12_000)));
     let whole = f64::from(PROMPT);
     let warm = engine.place(&stating(0, None, members, entry));
     let mut warm = warm.expect("a placement");
+    let holder = Arc::clone(&warm.worker);
     warm.sent(Side::Single);
     warm.ended(Side::Single, good(0));
     drop(warm);
@@ -452,9 +455,23 @@ fn held_under_a_full_load_limit<'a>(
         "its send stands on the load limit"
     );
     stand(engine, whole, 0.0);
-    // Two requests of no body fill the load limit.
-    let bare = || engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
-    let fitted: Vec<_> = (0..2).map(|_| bare().expect("room")).collect();
+    // One bodyless pick beside the warm send and two on the other worker
+    // bring each to two, past its mark of 1.5.
+    let mut fitted = Vec::new();
+    for worker in members.workers().iter() {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let bare = PlaceRequest {
+            admits: Some(&admits),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+        let sent = usize::from(Arc::ptr_eq(worker, &holder));
+        for _ in sent..2 {
+            let placed = engine.place(&bare).expect("room on the requested worker");
+            assert!(Arc::ptr_eq(&placed.worker, worker));
+            fitted.push(placed.kept());
+        }
+    }
+    assert_eq!(held(engine), (vec![4.0], 3), "one send and three picks");
     let waits = engine
         .place(&stating(-100, None, members, entry))
         .map(|_| ());
@@ -462,7 +479,8 @@ fn held_under_a_full_load_limit<'a>(
         panic!("the load limit is full: {waits:?}");
     };
     stand(engine, whole, whole);
-    assert_eq!(charged(engine), 4, "charged where it took its ticket");
+    // One warm request, three bodyless requests and the ticket's request.
+    assert_eq!(charged(engine), 5, "charged where it took its ticket");
     (engine, ticket, fitted)
 }
 
@@ -486,7 +504,9 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
     let mut placed = placed.expect("its turn came");
-    assert_eq!(charged(engine), 4, "a ticket's turn charges nothing");
+    // The five charges include the ticket. The warm send cost 4,096
+    // uncached tokens and the ticket cost 4,096 cached tokens.
+    assert_eq!(charged(engine), 5, "a ticket's turn charges nothing");
     stand(engine, whole, whole);
     assert_eq!(words(engine), 1, "the word made again");
     placed.sent(Side::Single);
@@ -517,7 +537,8 @@ async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_tic
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
 
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("round_robin"), 1, load_limits, 8);
     let mut next = limited_by(document, &by_kind(12_000));
     next.generation = 2;
@@ -549,15 +570,16 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
     let whole = f64::from(PROMPT);
 
-    assert_eq!(words(engine), 2, "of the two that fill the load limit");
+    assert_eq!(words(engine), 3, "one for each bodyless pick");
     engine.give_up(ticket, ReleaseReason::ClientGone);
     stand(engine, whole, whole);
-    assert_eq!(words(engine), 2, "a ticket leaves no word");
+    assert_eq!(words(engine), 3, "a ticket leaves no word");
     drop(fitted);
     engine.sweep(Instant::now());
     let again = engine.place(&stating(-100, None, &members, &entry));
     let again = again.expect("room on the load limit");
-    assert_eq!(charged(engine), 5, "a new arrival");
+    // The sixth charge adds 4,096 to the ticket's 4,096 cached tokens.
+    assert_eq!(charged(engine), 6, "a new arrival");
     stand(engine, whole, 2.0 * whole);
     drop(again);
 }
@@ -573,7 +595,8 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
 /// call makes three.
 #[test]
 fn a_calls_later_ask_settles_against_a_whole_body_behind_an_estimate() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let spec = in_order_spec(limited_by(document, &by_kind(12_000)));
     let engine: &'static InProcess = Box::leak(Box::new(lending(spec).0));
@@ -780,9 +803,9 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
 #[tokio::test]
 async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
     for runs_again in [false, true] {
-        // Two workers of a send and a half each: the load limit's ceiling
-        // is three.
-        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+        // Each worker closes at two requests.
+        let load_limits =
+            json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
         let document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
         let engine = lent(&limited_by(document, &by_kind(12_000)));
         let list = pool(2);
@@ -795,25 +818,32 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         // load limit.
         let warm = engine.place(&stating(0, None, &members, &entry));
         let mut warm = warm.expect("a placement");
+        let holder = Arc::clone(&warm.worker);
         warm.sent(Side::Single);
         warm.ended(Side::Single, good(0));
         drop(warm);
         stand(engine, whole, 0.0);
 
-        // A request of no body, and the request of the prompt, fill the
-        // load limit. The second is sent, and an arrival with the right
-        // puts it out: it was placed last.
+        // Fill the other worker and leave one place beside the warm send.
+        let other = |worker: &dyn Worker| worker.url() != holder.url();
         let bare = |priority: i32, ticket: Option<Ticket>| {
-            let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+            let request = PlaceRequest {
+                admits: if priority == -100 { Some(&other) } else { None },
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            };
             engine.preemptible(|| engine.place(&request))
         };
         let stating = |ticket: Option<Ticket>| {
             let request = stating(-100, ticket, &members, &entry);
             engine.preemptible(|| engine.place(&request))
         };
-        let (stays, stays_wait) = bare(-100, None);
+        let stays = [0, 1].map(|_| {
+            let (placed, wait) = bare(-100, None);
+            (placed.expect("room on the other worker"), wait)
+        });
         let (out, out_wait) = stating(None);
         let mut out = out.expect("room");
+        assert!(Arc::ptr_eq(&out.worker, &holder));
         let out_wait = out_wait.expect("a band under the queue is listed");
         stand(engine, whole, whole);
         out.sent(Side::Single);
@@ -846,6 +876,6 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         again.sent(Side::Single);
         again.ended(Side::Single, good(PROMPT));
         stand(engine, whole, whole);
-        drop((stays, stays_wait, out));
+        drop((stays, out));
     }
 }

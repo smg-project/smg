@@ -2873,6 +2873,10 @@ fn test_validate_grpc_with_model_path() {
 
     let result = ConfigValidator::validate(&config);
     assert!(result.is_ok());
+    // The gateway's own key guards its routes; no gRPC worker is handed it.
+    config.api_key = Some("gateway-key".to_string());
+    ConfigValidator::validate(&config).expect("a gRPC gateway with a key starts");
+    assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
 }
 
 /// A gRPC worker over TLS passes the start-up validation of a

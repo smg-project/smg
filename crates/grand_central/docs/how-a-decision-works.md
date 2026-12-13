@@ -29,7 +29,7 @@ The rest of the page names each step and its rules.
 
 A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
-A binding can match on the model, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A binding can match on the model, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority after the tenant's cap.
 A single request passes over a binding of `pd-pair` or `epd`.
 
 A request that no binding takes is refused.
@@ -46,8 +46,8 @@ A request over an enforced limit is refused at once, with a retry hint.
 
 A hold queues low-priority requests while the workers are too busy.
 The admission's `load_limits` measure how busy they are.
-Each request has a *priority band*, a number for how urgent it is, and the admission's queues list the bands that may wait.
-A request that states no priority is in band 0: it is held only where a queue takes that band.
+Each request has a *priority band*, a number for how urgent it is.
+A queue may hold the request if its range includes the [band after the tenant's cap](policy-spec.md#tenants).
 A held request waits for its turn, then goes on to step 4 like any other.
 
 The hold acts only where a binding names the admission and its scheduler's mode is `enforce`; in `count-only` mode it only counts.
@@ -171,7 +171,8 @@ Some workers stay out even then:
 ## In remote mode
 
 Under a standalone service (the controller), the service makes most decisions, by the same steps.
-The gateway asks the service and waits 5 ms for its answer: the wait is fixed, and no flag changes it.
+The gateway waits up to 5 ms by default for the service to answer.
+Set `--grand-central-answer-wait-ms` on the gateway to choose a wait from 1 to 50 ms.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
 
 A held request waits at its gateway with a *ticket* from the service: its place in the queue.
@@ -198,9 +199,9 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | hold | An admission's queues, in which low-priority requests wait while workers are busy. |
 | ticket | A held request's place in the queue. |
 | turn | The moment a held request may go on to its profile. |
-| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. A tenant's `max_priority` can cut it to a lower number. |
+| priority band | The request's [priority after its tenant's cap](policy-spec.md#tenants), used to match a binding and choose a queue. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
+| `load_limits` | An admission's load limits: each compares how busy each worker on one side of a plan is with that worker's capacity, which the spec states or the worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |

@@ -258,7 +258,8 @@ pub(super) fn all_vetoed(
 fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
     let mut seen = false;
     for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        seen |= hard.name() == veto;
+        seen |= hard.name() == veto
+            || (veto == NotOverloaded.name() && hard.name() == HasCapacity.name());
         if hard.name() == emptied_by {
             return seen;
         }
@@ -299,11 +300,30 @@ pub(super) fn emptied(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> &'static str {
-    if set.vetoed == AllVetoed::Unasked {
+    if set.vetoed == AllVetoed::Unasked && !set.plain() {
+        // A slot counts only if its worker reached the capacity check.
+        if emptied_by == HasCapacity.name() && !cx.overload_lifted {
+            let earlier = profile
+                .filters
+                .iter()
+                .take_while(|f| f.name() != emptied_by);
+            let refused_by_load = |classes: &[u32]| {
+                places::rows(set.candidates, cx).any(|row| {
+                    row.has_capacity
+                        && row.health.overloaded
+                        && classed(classes, row.pair_class)
+                        && earlier.clone().all(|f| f.soft() || f.keep(facts, row, cx))
+                })
+            };
+            if set.partnered.is_some_and(refused_by_load) {
+                return NotOverloaded.name();
+            }
+        }
         return emptied_by;
     }
     let candidates = set.candidates;
     let steers = set.vetoed == AllVetoed::Steer;
+    let lists = |name: &str| profile.filters.iter().any(|f| f.name() == name);
     // The stage that ended the last pass. Each pass is put to no rule:
     // where it leaves nobody, its own stage stands.
     let mut ended = emptied_by;
@@ -318,11 +338,10 @@ pub(super) fn emptied(
         // The tried filter (soft) stood aside where its kept partners fail its test;
         // under a profile that lists it they pass it all or none, so `all` is `any`.
         let untried = |at: u32| NotTried.keep(facts, &candidates[at as usize], &pass);
-        let listed = || profile.filters.iter().any(|f| f.name() == NotTried.name());
         if set.class.is_some()
             && !facts.tried.is_empty()
             && filter(profile, facts, &pass, buf, set.shedding()).is_none()
-            && (!listed() || buf.all_kept(untried))
+            && (!lists(NotTried.name()) || buf.all_kept(untried))
         {
             buf.lift_overload();
             return emptied_by;
@@ -342,18 +361,30 @@ pub(super) fn emptied(
     // A doubt is a row's own bit or the host's mask. The liveness tier opens
     // only for a row the request may take that the doubt alone refuses and
     // no hold of the host stands on: lifting the doubt gains no other row.
-    let own = places::rows(candidates, cx)
-        .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
-    // The two lengths answer for the rows only where every held row is a
-    // row of the mask, named once: a host that fills the constraints
-    // owes it.
-    debug_assert!(
-        cx.held.iter().all(|held| cx.stalled.contains(held)),
-        "a held row is no row of the mask"
-    );
-    let masked = cx.stalled.len() > cx.held.len() && mask_doubts(candidates, cx);
-    if (own || masked) && veto_ran(profile, Healthy.name(), ended) {
-        return doubted(emptied_by, own, profile, facts, cx, buf, set);
+    if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
+        let own = places::rows(candidates, cx)
+            .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
+        // The two lengths answer for the rows only where every held row is a
+        // row of the mask, named once: a host that fills the constraints
+        // owes it.
+        debug_assert!(
+            cx.held.iter().all(|held| cx.stalled.contains(held)),
+            "a held row is no row of the mask"
+        );
+        if own || (cx.stalled.len() > cx.held.len() && mask_doubts(candidates, cx)) {
+            return doubted(emptied_by, own, profile, facts, cx, buf, set);
+        }
+    }
+    // A strict pass names overload only if lifting it would leave a usable slot.
+    let capacity =
+        ended == HasCapacity.name() || (ended == NotOverloaded.name() && lists(HasCapacity.name()));
+    if !steers && !cx.overload_lifted && !set.encode && capacity {
+        let pass = lifted_cx(cx, true, false);
+        if let Some(hard) = filter(profile, facts, &pass, buf, set.shedding()) {
+            return hard;
+        }
+        buf.keep_none();
+        return NotOverloaded.name();
     }
     ended
 }
@@ -618,13 +649,22 @@ impl<'a> Half<'a> {
 
     /// The side's hard filters, in the profile's order: the filters a row
     /// of the side is judged by wherever the pair's default or a pair's
-    /// shed reads one. No soft filter, and not the admission limit on a
-    /// side whose limit is set aside.
+    /// shed reads one. No soft filter. On a side whose limit is set aside,
+    /// the host's slot check is left out and the overload test stays.
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> {
         let aside = self.limit_aside;
-        let hard = self.profile.filters.iter().filter(|f| !f.soft());
-        let asked = hard.filter(move |f| !(aside && f.name() == HasCapacity.name()));
-        asked.map(|f| &**f)
+        let filters = &self.profile.filters;
+        let hard = filters.iter().filter(|f| !f.soft());
+        hard.filter_map(move |f| {
+            if aside && f.name() == HasCapacity.name() {
+                let listed = filters
+                    .iter()
+                    .any(|other| other.name() == NotOverloaded.name());
+                (!listed).then_some(&NotOverloaded as &dyn Filter)
+            } else {
+                Some(&**f)
+            }
+        })
     }
 
     /// This side with its admission limit set aside: a pair's prefill
@@ -839,7 +879,7 @@ impl<'a> Half<'a> {
     fn limit_refusing(&self, row: &Candidate) -> Option<&'a dyn Filter> {
         let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
         let limit = hard.find(|f| f.name() == HasCapacity.name());
-        let refusing = limit.filter(|limit| !limit.keep(self.facts, row, self.cx));
+        let refusing = limit.filter(|_| !row.has_capacity);
         refusing.map(|limit| &**limit)
     }
 }

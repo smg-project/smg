@@ -6,10 +6,11 @@ mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
@@ -25,8 +26,9 @@ use self::{
 };
 use crate::{
     config::{
-        validation::ConfigValidator, AccessLogField, ConfigError, GroupedDpSticky,
-        PowerOfTwoLoadMetric, TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        bounds::CONTROLLER_ANSWER_WAIT_MS, validation::ConfigValidator, AccessLogField,
+        ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -141,21 +143,7 @@ enum Commands {
     Spec(spec::Spec),
 }
 
-// clap renders `--help` by `help_heading`: the headings in first-use order,
-// the fields of a heading in declaration order. The sections below follow
-// that grouping, one header per heading, so a field is added under its
-// heading's header; the Mesh Server section is the exception, its flags
-// carry no heading and `--help` lists them under Options. A field's doc
-// comment is its help text. The second
-// spellings, each a `visible_alias` of its field and mirrored by the Python
-// launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
-// --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
-// (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override), --worker-auto-recovery
-// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
-// --policy-controller is the switch's name before #8451); the hidden ones:
-// --model (--model-path), --runtime (--backend), and `start` for the
-// `launch` subcommand.
+// Mirror visible aliases in Python's RouterArgs. Clap lists Mesh Server flags under Options.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -769,9 +757,9 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
-    /// Put this gateway under a Grand Central controller: the address of
-    /// the controller's gateway listener. The controller supplies the
-    /// workers. The gateway follows its worker list, and registers,
+    /// List the Grand Central controller's gateway listeners in the order
+    /// to try them. Separate addresses with commas. The controller supplies
+    /// the workers. The gateway follows its worker list, and registers,
     /// discovers and health-checks no worker of its own and polls no load.
     /// The controller decides a request's worker on the routes that ask it
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
@@ -782,8 +770,19 @@ struct RoutingArgs {
     /// comes, and the gateway asks again. Needs --grand-central on and
     /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
-    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
+
+    /// Milliseconds to wait for each controller reply. A controller ticket can extend the wait.
+    #[arg(
+        long,
+        value_name = "1 to 50",
+        default_value_t = DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(CONTROLLER_ANSWER_WAIT_MS),
+        help_heading = "Routing Policy"
+    )]
+    grand_central_answer_wait_ms: i64,
 
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
@@ -817,24 +816,24 @@ struct RoutingArgs {
     /// checks it: the routing flags, the discovery flags and the tenant
     /// header's name. A Consul address and the Consul environment are
     /// resolved at a start alone. A flag of a wrong shape is refused first,
-    /// as at a start. Nothing is started and no file is read, so no secret
-    /// and no key. A start checks the rest of the command line. A setting the
-    /// document cannot say yet, and a part of the document this build's
-    /// controller does not run yet, is named in one sentence on stderr, and
-    /// the exit is then a failure
+    /// as at a start. Nothing is started, and no secret and no key is read.
+    /// One file is read, where the line names it: the file of
+    /// --priority-scheduler-config. The document caps each tenant's priority
+    /// as that file and --priority-scheduler-default-max-class say, for the
+    /// tenants that --trust-tenant-header lets a request have. A start
+    /// checks the rest of the command line. A setting the document cannot
+    /// say yet, a scheduler setting that cannot be read, and a part of the
+    /// document this build's controller does not run yet, is named in one
+    /// sentence on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
-    /// Check the file of --policy-spec as a start of this command line
-    /// checks it, say the result in one line, and exit. The whole line is
-    /// read as a start reads it, since a spec's checks read it too: the
-    /// priority scheduler's flags, the tenant header's and the overload
-    /// thresholds. A spec that a start would take is one line on stdout and
-    /// exit 0. One that a start would refuse is the start's own error line
-    /// on stderr and exit 1. A warning that a start logs while it checks
-    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
-    /// started: no listener, no worker and no dial of a controller. Needs
-    /// --policy-spec, and is refused beside --print-policy-spec
+    /// Check --policy-spec as startup would, including the priority scheduler,
+    /// tenant header and overload settings. A pass lists each profile's stages
+    /// and built-in picker settings on stdout and exits 0. A refusal prints the
+    /// startup error to stderr and exits 1. WARNING rows on stderr leave the
+    /// exit code unchanged. Starts no listener, worker or controller connection.
+    /// Requires --policy-spec and conflicts with --print-policy-spec
     #[arg(
         long,
         default_value_t = false,
@@ -1189,7 +1188,8 @@ struct DiscoveryArgs {
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
-    /// Label selector for router pod discovery in HA mesh mode (format: key=value)
+    /// Label selector for router pod discovery in HA mesh mode and, with Kubernetes discovery,
+    /// for the count of gateways that divides an admission of `share: auto` (format: key=value)
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     router_selector: Vec<String>,
 
@@ -2285,7 +2285,7 @@ fn serve(
 /// A host may exit as soon as the document is printed. Success requires
 /// both a flushed document and a passing check.
 pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
-    use std::io::{self, Write as _};
+    use std::io::Write as _;
 
     if let Err(error) = answer.write_document(io::stdout().lock()) {
         let _ = writeln!(
@@ -2301,38 +2301,50 @@ pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
     true
 }
 
-/// Check a supplied document as a start does ([`server::policy_spec_checked`]).
-/// A pass goes to stdout, warnings to stderr, and a refusal returns the start's error.
-#[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
 pub(super) fn check_policy_spec(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
     let router = &config.router_config;
     ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
-    if router.policy_spec.is_none() {
-        return Err(ConfigError::MissingRequired {
-            field: "policy_spec".to_owned(),
-        }
-        .to_string());
-    }
-    let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+    let Some(document) = &router.policy_spec else {
+        let field = "policy_spec".to_owned();
+        return Err(ConfigError::MissingRequired { field }.to_string());
+    };
+    let rows = warning_rows(BoxMakeWriter::new(io::stderr));
     let _rows_until_the_answer = tracing::subscriber::set_default(rows);
     server::policy_spec_checked(config, extensions)?;
     let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
-    println!("Grand Central: the policy spec {file} passes this gateway's checks");
-    Ok(())
+    match write_policy_check(io::stdout().lock(), file, document) {
+        // A reader may stop at the original pass line.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|error| format!("failed to write policy spec check: {error}")),
+    }
 }
 
-/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
-/// check, so this one writes to `out` each warning that a start logs while
-/// it checks the spec: an event at the warning level or above. A warning is
-/// one row in the shape of the command line's own warnings: the word
-/// `WARNING:`, then the event's message and its fields as a line of a
-/// start's text log ends, `message name=value`. The fields are written by
-/// that log's own format ([`TextFields`]), which spells out a line break,
-/// so a warning stays one row. The word stands where the format writes its
-/// clock, so a row holds no time. It holds no level, source or colour.
+fn write_policy_check(mut out: impl io::Write, file: &str, spec: &PolicySpec) -> io::Result<()> {
+    writeln!(
+        out,
+        "Grand Central: the policy spec {file} passes this gateway's checks"
+    )?;
+    writeln!(out, "Grand Central: stages named by each profile")?;
+    for (name, profile) in &spec.profiles {
+        let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
+        let scores: Vec<_> = profile.score.iter().map(ScoreSpec::name).collect();
+        let pick = match &profile.pick {
+            pick @ PickSpec::Params(_) => serde_json::to_string(pick)?,
+            pick => format!("{:?}", pick.name()),
+        };
+        writeln!(
+            out,
+            "- {name:?}: filter={filters:?} score={scores:?} pick={pick}"
+        )?;
+    }
+    out.flush()
+}
+
+/// The check runs before logging starts. Use startup's `TextFields` to escape line breaks
+/// so each warning or error fits one WARNING row without a clock, level, source or colour.
 fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
     let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
     tracing_subscriber::fmt()
@@ -2349,11 +2361,8 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 /// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
 /// writes only the document to stdout or its refusal to stderr.
 ///
-/// `--check-policy-spec` is answered behind the secrets' sources and ahead
-/// of the banner. The configuration is built as a start builds it, which
-/// reads the spec's file, and the spec is checked as a start checks it
-/// ([`check_policy_spec`]). A refusal is the error return, so its line is a
-/// start's own. The configuration's build runs ahead of the warnings' rows.
+/// `--check-policy-spec` builds the startup configuration, including secrets and the file,
+/// before capturing warnings. It returns startup errors before the banner.
 #[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
@@ -2379,7 +2388,6 @@ pub(super) fn main_from_args(
     let mut cli_args = Cli::parse_from(command_line.clap_args)
         .launch_args()
         .unwrap_or_else(|error| error.exit());
-    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
@@ -2395,11 +2403,7 @@ pub(super) fn main_from_args(
         check_policy_spec(&config, extensions)?;
         return Ok(ExitCode::SUCCESS);
     }
-    cli_args.announce(
-        igw_enabled_for_discovery,
-        &command_line.prefill_urls,
-        &command_line.encode_urls,
-    );
+    cli_args.announce(&command_line.prefill_urls, &command_line.encode_urls);
     let server_config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
     serve(server_config, extensions)?;
     Ok(ExitCode::SUCCESS)
@@ -2514,15 +2518,9 @@ mod tests {
 
     fn policy_file(
         name: &str,
-    ) -> Result<
-        (
-            tempfile::NamedTempFile,
-            smg_grand_central::document::PolicySpec,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<(tempfile::NamedTempFile, PolicySpec), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let document = smg_grand_central::document::PolicySpec::preset(name)?;
+        let document = PolicySpec::preset(name)?;
         serde_yaml::to_writer(file.as_file(), &document)?;
         Ok((file, document))
     }
@@ -2567,9 +2565,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 11] = [
+    const BESIDE_A_DOCUMENT: [&str; 12] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
@@ -3107,8 +3106,8 @@ mod tests {
     /// The scheduler's file with the scheduler off. With Grand Central off
     /// the launcher's note reads as it always read, word for word, with
     /// the option written out or left at its default. With Grand Central
-    /// on the note is not said: the engine reads the file's classes for a
-    /// request's priority band there.
+    /// on the note is not said: the spec built from the flags takes the
+    /// file's classes as its tenants' caps there.
     #[test]
     fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
         let file = ["--priority-scheduler-config", "/dev/null"];
@@ -4934,34 +4933,69 @@ mod tests {
         }
     }
 
-    /// IGW mode follows the selected provider, whichever spelling selected it.
     #[test]
     fn selecting_a_discovery_provider_enables_igw() {
-        for selection in [
-            &["--service-discovery"][..],
-            &["--discovery-provider", "kubernetes"][..],
-            &["--discovery-provider", "file", "--discovery-file", "w.json"][..],
-            &[
-                "--discovery-provider",
-                "slurm",
-                "--slurm-job-name",
-                "w",
-                "--slurm-port",
-                "8000",
-            ][..],
-        ] {
-            let mut cli = cli_args_from(selection);
-            assert!(cli.enable_igw_for_discovery(), "{selection:?}");
-            assert!(cli.routing.enable_igw, "{selection:?}");
+        let discovery = (true, Some("service discovery is turned on"));
+        for provider in DiscoveryProvider::value_variants() {
+            let cli = cli_args_from(&["--discovery-provider", &provider.to_string()]);
+            assert_eq!(cli.igw_mode(), discovery, "{provider}");
         }
 
-        let mut already_on = cli_args_from(&["--service-discovery", "--enable-igw"]);
-        assert!(!already_on.enable_igw_for_discovery());
-        assert!(already_on.routing.enable_igw);
+        assert_eq!(
+            cli_args_from(&["--service-discovery"]).igw_mode(),
+            discovery
+        );
+        let explicit = cli_args_from(&["--service-discovery", "--enable-igw"]);
+        assert_eq!(explicit.igw_mode(), (true, None));
+        let native = cli_args_from(&[
+            "--service-discovery",
+            "--epd-disaggregation",
+            "--backend=sglang",
+        ]);
+        assert_eq!(native.igw_mode(), (false, None));
+        assert_eq!(cli_args_from(&[]).igw_mode(), (false, None));
+    }
 
-        let mut no_discovery = cli_args_from(&[]);
-        assert!(!no_discovery.enable_igw_for_discovery());
-        assert!(!no_discovery.routing.enable_igw);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn following_a_controllers_worker_list_enables_igw() {
+        let under = ["--grand-central=on", "--grand-central-address=ctl:30100"];
+        let why =
+            Some("the gateway follows its controller's worker list (--grand-central-address)");
+        for (flags, enabled, reason) in [
+            (&[][..], true, why),
+            (&["--backend", "sglang"], true, why),
+            (&["--backend", "vllm"], true, why),
+            (&["--backend", "trtllm"], true, why),
+            (&["--backend", "tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=sglang"], false, None),
+            (&["--enable-igw"], true, None),
+        ] {
+            let cli = launch_args_from(&[&under[..], flags].concat());
+            let config = cli.to_router_config(vec![], vec![]).expect("valid launch");
+            assert_eq!(config.enable_igw, enabled, "{flags:?}");
+            assert_eq!(cli.igw_mode(), (enabled, reason), "{flags:?}");
+        }
+        for backend in ["openai", "anthropic", "gemini"] {
+            let mut flags = [&under[..], &["--backend", backend]].concat();
+            let cli = launch_args_from(&flags);
+            assert_eq!(cli.igw_mode(), (false, None), "{backend}");
+            let error = cli
+                .to_router_config(vec![], vec![])
+                .expect_err("provider alone");
+            let error = error.to_string();
+            assert!(error.contains("grand_central_address"), "{error}");
+            assert!(error.contains(&format!("mode = {backend}")), "{error}");
+            flags.push("--enable-igw");
+            let explicit = launch_args_from(&flags);
+            assert_eq!(explicit.igw_mode(), (true, None), "{backend}");
+            let config = explicit
+                .to_router_config(vec![], vec![])
+                .expect("explicit IGW");
+            assert!(config.enable_igw);
+            assert_eq!(config.mode_type(), backend);
+        }
     }
 
     /// `--worker-auto-recovery` follows discovery when it is not given:

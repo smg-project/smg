@@ -30,11 +30,13 @@
 //!   release the ones a report already reflects when it reads the report.
 //! - **A failed fetch keeps a report beside the entries.** A tick prunes
 //!   the entry of a worker whose load fetch failed, as of one that answered
-//!   with no row. Where that entry states a running or waiting request it
-//!   is kept in a side table, with its own sample instant, until the worker
-//!   answers again or leaves, and no further than the first tick of its
-//!   group that finds the sample 30 seconds old. Only Grand Central reads
-//!   the retained report.
+//!   with no row. That entry is kept in a side table, with its own sample
+//!   instant, until the worker answers again or leaves. Grand Central's
+//!   admission reads it whatever it states and judges its age itself
+//!   ([`LoadSnapshot::report_for`]). The scoring read
+//!   ([`LoadSnapshot::report_or_kept`]) takes it only while it states a
+//!   running or waiting request, and no further than the first tick of its
+//!   group that finds the sample 30 seconds old.
 
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -85,12 +87,18 @@ struct LoadEntry {
     source: Weak<dyn Worker>,
 }
 
+#[derive(Clone)]
+struct Retained {
+    entry: LoadEntry,
+    for_scoring: bool,
+}
+
 /// An immutable point-in-time view of every published worker load.
 #[derive(Default)]
 pub struct LoadSnapshot {
     entries: HashMap<Arc<str>, LoadEntry>,
     /// The last report of each worker whose load fetch fails.
-    kept: FxHashMap<Arc<str>, LoadEntry>,
+    kept: FxHashMap<Arc<str>, Retained>,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -111,6 +119,21 @@ impl LoadSnapshot {
         self.entries
             .get(url)
             .map(|entry| (&*entry.load, entry.sampled_at))
+    }
+
+    /// The live or retained report of `worker`, with its sample instant, only
+    /// if `worker` produced it. A failed poll retains any report, idle or not.
+    pub fn report_for(&self, worker: &Arc<dyn Worker>) -> Option<(&WorkerLoadResponse, Instant)> {
+        let url = worker.url();
+        let entry = self
+            .entries
+            .get(url)
+            .or_else(|| self.kept.get(url).map(|kept| &kept.entry))?;
+        let same = std::ptr::addr_eq(entry.source.as_ptr(), Arc::as_ptr(worker));
+        #[cfg(any(test, feature = "test-util"))]
+        let same =
+            same || std::ptr::addr_eq(entry.source.as_ptr(), Weak::<BasicWorker>::new().as_ptr());
+        same.then(|| (&*entry.load, entry.sampled_at))
     }
 
     /// A worker's report as [`Self::report`] gives it, and where the
@@ -136,7 +159,10 @@ impl LoadSnapshot {
     }
 
     fn entry_or_kept(&self, url: &str) -> Option<&LoadEntry> {
-        self.entries.get(url).or_else(|| self.kept.get(url))
+        let kept = self.kept.get(url).filter(|kept| kept.for_scoring);
+        self.entries
+            .get(url)
+            .or_else(|| kept.map(|kept| &kept.entry))
     }
 
     #[cfg(test)]
@@ -299,15 +325,8 @@ impl<G: Generation> LoadState<G> {
     /// Publish one group's polling tick: prune every entry for the group's
     /// URLs, then insert the fresh reports that pass the incarnation fence.
     ///
-    /// `failed` are the group's workers whose fetch failed this tick. The
-    /// entry each loses is kept for Grand Central while it is that worker's
-    /// own, the worker is its URL's `Ready` worker, the report states a
-    /// running or waiting request and its sample is younger than
-    /// [`KEPT_REPORT_LIFE`]: a worker with no report reads as an idle one,
-    /// so a report that states no request is worth no keeping. A kept
-    /// report ends at the first tick that finds one of those untrue, at a
-    /// tick whose fetch answers, with a fresh row or with none, and with
-    /// its worker's eviction.
+    /// A failed poll retains the last sample while the worker stays current
+    /// and ready. A successful poll, even one with no row, ends that retention.
     ///
     /// The fence admits a report only while the registry still holds the
     /// exact worker (`Arc` identity) that produced it, and holds it Ready. A
@@ -330,16 +349,15 @@ impl<G: Generation> LoadState<G> {
         failed: &[Arc<dyn Worker>],
     ) -> Vec<Replaced> {
         let published_at = Instant::now();
-        let admitted: Vec<(Arc<str>, LoadEntry)> = fresh
+        let admitted: Vec<_> = fresh
             .into_iter()
             .filter(|(worker, _)| self.is_current_incarnation(worker))
             .map(|(worker, load)| {
-                let entry = LoadEntry {
-                    sampled_at: load.sampled_at.unwrap_or(published_at),
+                (
+                    Arc::<str>::from(worker.url()),
+                    Arc::downgrade(&worker),
                     load,
-                    source: Arc::downgrade(&worker),
-                };
-                (Arc::<str>::from(worker.url()), entry)
+                )
             })
             .collect();
 
@@ -352,18 +370,15 @@ impl<G: Generation> LoadState<G> {
                 // an earlier tick, is kept past this tick.
                 let failed: FxHashMap<&str, &Arc<dyn Worker>> =
                     failed.iter().map(|worker| (worker.url(), worker)).collect();
-                let keeps =
-                    |url: &str, entry: &LoadEntry| {
-                        failed.get(url).is_some_and(|worker| {
-                            Weak::ptr_eq(&entry.source, &Arc::downgrade(worker))
-                                && self.is_current_incarnation(worker)
-                                && entry.load.loads.iter().any(|rank| {
-                                    rank.num_running_reqs > 0 || rank.num_waiting_reqs > 0
-                                })
-                                && published_at.saturating_duration_since(entry.sampled_at)
-                                    < KEPT_REPORT_LIFE
-                        })
-                    };
+                let keeps = |url: &str, entry: &LoadEntry| {
+                    failed.get(url).is_some_and(|worker| {
+                        Weak::ptr_eq(&entry.source, &Arc::downgrade(worker))
+                            && self.is_current_incarnation(worker)
+                    })
+                };
+                let recent = |entry: &LoadEntry| {
+                    published_at.saturating_duration_since(entry.sampled_at) < KEPT_REPORT_LIFE
+                };
                 // A URL with a fresh row keeps its entry for the insert
                 // below, which reads whose row it replaces. The fresh rows
                 // come in the URLs' order, less the ones that failed, so
@@ -376,13 +391,13 @@ impl<G: Generation> LoadState<G> {
                 for url in group_urls {
                     if admitted
                         .get(next)
-                        .is_some_and(|(fresh, _)| **fresh == **url)
+                        .is_some_and(|(fresh, ..)| **fresh == **url)
                     {
                         next += 1;
                         continue;
                     }
                     let fresh_urls = out_of_order.get_or_insert_with(|| {
-                        admitted.iter().map(|(fresh, _)| &**fresh).collect()
+                        admitted.iter().map(|(fresh, ..)| &**fresh).collect()
                     });
                     if fresh_urls.contains(url.as_str()) {
                         continue;
@@ -395,15 +410,35 @@ impl<G: Generation> LoadState<G> {
                                 .map(|worker| (worker, Arc::clone(&old.load))),
                         );
                         if keeps(&url, &old) {
-                            kept.insert(url, old);
+                            let for_scoring = recent(&old)
+                                && old.load.loads.iter().any(|rank| {
+                                    rank.num_running_reqs > 0 || rank.num_waiting_reqs > 0
+                                });
+                            kept.insert(
+                                url,
+                                Retained {
+                                    entry: old,
+                                    for_scoring,
+                                },
+                            );
                         }
-                    } else if kept.get(url.as_str()).is_some_and(|old| !keeps(url, old)) {
-                        kept.remove(url.as_str());
-                        changed = true;
+                    } else if let Some(old) = kept.get_mut(url.as_str()) {
+                        if !keeps(url, &old.entry) {
+                            kept.remove(url.as_str());
+                            changed = true;
+                        } else if old.for_scoring && !recent(&old.entry) {
+                            old.for_scoring = false;
+                            changed = true;
+                        }
                     }
                 }
             }
-            for (url, entry) in admitted {
+            for (url, source, load) in admitted {
+                let entry = LoadEntry {
+                    sampled_at: load.sampled_at.unwrap_or(published_at),
+                    load,
+                    source,
+                };
                 // No look-up of a fresh row's URL while nothing is kept.
                 if !kept.is_empty() {
                     kept.remove(&url);
@@ -503,7 +538,7 @@ impl<G: Generation> LoadState<G> {
                 // A kept report ends with its own worker's leave.
                 if kept
                     .get(worker.url())
-                    .is_some_and(|entry| Weak::ptr_eq(&entry.source, &Arc::downgrade(worker)))
+                    .is_some_and(|old| Weak::ptr_eq(&old.entry.source, &Arc::downgrade(worker)))
                 {
                     kept.remove(worker.url());
                     changed = true;
@@ -563,7 +598,7 @@ impl<G: Generation> LoadState<G> {
         &self,
         mutate: impl FnOnce(
             &mut HashMap<Arc<str>, LoadEntry>,
-            &mut FxHashMap<Arc<str>, LoadEntry>,
+            &mut FxHashMap<Arc<str>, Retained>,
         ) -> bool,
     ) {
         self.tx.send_if_modified(|snapshot| {
@@ -618,6 +653,34 @@ mod tests {
         let registry = Arc::new(WorkerRegistry::new());
         let state = LoadState::new(Arc::clone(&registry));
         (registry, state)
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_idle_and_kv_samples_for_their_worker() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let urls = [worker.url().to_owned()];
+        for usage in [0.0, 0.8] {
+            let mut report = one_rank_load_reqs_only(0, usage, 0.0);
+            report.loads[0].num_running_reqs = 0;
+            let sample = Arc::new(report);
+            let _ = state.publish_group(&[], vec![(Arc::clone(&worker), sample)]);
+            let fresh = state.snapshot();
+            let at = fresh.report_for(&worker).expect("published").1;
+            let replacement = ready_worker(worker.url(), "m");
+            assert!(fresh.report_for(&replacement).is_none());
+            for _ in 0..2 {
+                let _ = state.publish(&urls, vec![], std::slice::from_ref(&worker));
+                let snapshot = state.snapshot();
+                assert!(snapshot.report_or_kept(worker.url()).is_none());
+                let (report, time) = snapshot.report_for(&worker).expect("same worker");
+                assert_eq!((report.loads[0].token_usage, time), (usage, at));
+                assert!(snapshot.report_for(&replacement).is_none());
+            }
+            let _ = state.publish(&urls, vec![], &[]);
+            assert!(state.snapshot().report_for(&worker).is_none());
+        }
     }
 
     #[test]

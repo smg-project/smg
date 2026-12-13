@@ -18,7 +18,7 @@ use crate::{
                 NO_PLAN_BOUND_CODE, NO_TRUSTED_WORKERS_CODE,
             },
         },
-        error::extract_error_code_from_response,
+        error::{extract_error_code_from_response, is_admission_refusal},
         grpc::common::stages::SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
         PD_PREFILL_QUEUE_FULL, PD_PREFILL_QUEUE_TIMEOUT,
     },
@@ -77,10 +77,10 @@ const GATEWAY_REFUSAL_CODES: &[&str] = &[
 
 /// The `error_type` label of a response the gateway answers.
 ///
-/// One of the gateway's own refusals ([`GATEWAY_REFUSAL_CODES`], recognised
-/// by the code the response carries) counts as `unavailable`: the gateway
-/// minted the code, no worker took the request, so it is not a backend's
-/// error whatever its status. The one relay that copies a worker's own code
+/// A policy rate limit, full queue or timeout counts as `rate_limit_error`
+/// even when its refusal block changes the status. Other capacity refusals
+/// in `GATEWAY_REFUSAL_CODES` count as `unavailable` because no worker took
+/// the request. The one relay that copies a worker's own code
 /// into the response, the Decisions path, counts a worker that answers with
 /// one of these codes the same way. A failure of the request's media
 /// (a response under one of the [`MediaErrorCode`]s, from the router's own
@@ -94,6 +94,9 @@ const GATEWAY_REFUSAL_CODES: &[&str] = &[
 /// untouched: a 503 reads `server_error` as before.
 pub(crate) fn error_type_for_response(response: &Response) -> &'static str {
     let code = extract_error_code_from_response(response);
+    if is_admission_refusal(code) {
+        return metrics_labels::ERROR_RATE_LIMIT;
+    }
     if GATEWAY_REFUSAL_CODES.contains(&code) {
         return metrics_labels::ERROR_UNAVAILABLE;
     }
@@ -132,7 +135,7 @@ pub(crate) fn mark_error_reason(response: &mut Response, reason: &'static str) {
 /// ([`ErrorReason`], set by `TonicStatusExt::to_http_error`). Else the
 /// gateway's own code names the refusal: a pool with no available worker (the
 /// placement's verdict, the HTTP routers' and the prefill side's own words
-/// for it), the overload shed and a prefill admission queue that is full,
+/// for it), policy admission refusals, overload and a full prefill queue,
 /// the bound of the selection queue or of the prefill admission queue, a
 /// model nobody serves, the tenant limit, a constraint the engine could not
 /// continue under, a pool with no capable worker or a policy spec with no
@@ -151,6 +154,7 @@ pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
     }
     let status = response.status();
     match extract_error_code_from_response(response) {
+        code if is_admission_refusal(code) => REASON_OVERLOAD_SHED,
         // routers/http/router.rs and pd_router.rs answer their empty pools
         // under `no_workers` and `no_prefill_servers`.
         NO_AVAILABLE_WORKERS_CODE | "no_workers" | "no_prefill_servers" => {

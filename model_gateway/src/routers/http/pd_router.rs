@@ -1152,7 +1152,7 @@ impl PDRouter {
                 // request: a retry's placement reads the first attempt's.
                 move || {
                     lease.with_view(|view| {
-                        stated_of_body(policies.callers(), view.request, sized, headers, caller)
+                        stated_of_body(policies.callers(), view.request, sized, caller)
                     })
                 },
                 // The body's own id, read where an engine stands and
@@ -2428,7 +2428,7 @@ impl PDRouter {
     /// `again` asks the pair's decode again once the prefill has answered
     /// ([`AskAgain`]): the decode side goes to the decode that answer names.
     /// Where the gateway's controller is asked, the dispatch waits for its
-    /// answer there, [`placement::CONTROLLER_WAIT`] at most. `None` where
+    /// answer there, `--grand-central-answer-wait-ms` at most. `None` where
     /// the decode the selection named stands whatever happens meanwhile.
     #[expect(
         clippy::too_many_arguments,
@@ -3223,10 +3223,7 @@ impl PDRouter {
         }
     }
 
-    /// The first half of a pair's decode asked again of the controller this
-    /// gateway is under, behind its prefill's answer: this route's one call
-    /// of [`placement::Asking::ask_decode`]. `asking` is the gateway's side
-    /// of its controller, which the attempt keeps: the wait borrows it.
+    /// Ask for the decode after the prefill answers. The wait borrows `asking`.
     ///
     /// The frame's id is `own_id`, the body's own, as the pair's ask states
     /// it ([`Self::select_pd_pair_with_admission`]). The attempt's inputs
@@ -3244,7 +3241,8 @@ impl PDRouter {
             rid: own_id,
             ..call.inputs
         };
-        asking.ask_decode(placement::DecodeCall { inputs, ..call }, first)
+        let call = placement::DecodeCall { inputs, ..call };
+        asking.ask_decode(call, first, Default::default())
     }
 
     /// The pair index `model_id` routes within. Shared HTTP-transport
@@ -4268,7 +4266,6 @@ impl RouterTrait for PDRouter {
                 },
                 placement::stating(
                     &self.policy_registry,
-                    headers,
                     Some(tenant_meta),
                     placement::Stated::nothing,
                 ),

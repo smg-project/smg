@@ -164,16 +164,16 @@ impl MemoryStore {
         revision: u64,
     ) -> Option<MembershipChange> {
         let mut workers = self.writing_under(None);
-        let from = workers.guarded(id, revision)?.status();
-        // This road hands no models: the journal is told the kept row's.
-        match workers.set_status(id, status, None) {
-            StatusSet::Moved => Some(MembershipChange::StatusChanged {
-                id,
-                from,
-                to: status,
-            }),
-            StatusSet::Stood | StatusSet::Refused => None,
+        let (from, overloaded) = workers.guarded(id, revision)?.health();
+        if from == status || !workers.write_status(id, from, (status, overloaded), None) {
+            return None;
         }
+        Some(MembershipChange::StatusChanged {
+            id,
+            from,
+            to: status,
+            overloaded,
+        })
     }
 }
 

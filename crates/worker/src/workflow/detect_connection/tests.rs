@@ -1,6 +1,9 @@
 //! The connection detection's cases.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -307,6 +310,245 @@ async fn a_bare_address_only_a_grpc_engine_answers_is_detected_as_grpc() {
     assert!(ctx.data.http_client_handle.is_none());
 }
 
+fn grpc_engine(healthy: bool) -> ScriptedConnector {
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy,
+        message: String::new(),
+    })));
+    ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine)
+}
+
+/// The host's own key is withheld from a bare address that answers gRPC, which registers as
+/// gRPC. A key given through the API is refused there, and the refusal is not retried.
+#[tokio::test]
+async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_key() {
+    let refused = RefusedAddress::reserve();
+    let mut spec = WorkerSpec::new(format!("127.0.0.1:{}", refused.port()));
+    spec.api_key = Some("host-key".to_owned());
+    for asker in [WorkerJobAsker::Startup, WorkerJobAsker::Discovery] {
+        let host = ProbingHost::withholding_its_key(grpc_engine(true));
+        let mut ctx = local_context(host, spec.clone());
+        ctx.data.asker = asker;
+        let result = DetectConnectionModeStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(result, StepResult::Success);
+        assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Grpc));
+        assert_eq!(ctx.data.config.api_key, None);
+    }
+    let host = ProbingHost::withholding_its_key(grpc_engine(true));
+    let mut ctx = local_context(host, spec.clone());
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("authenticated TLS"), "{err}");
+    assert!(!<DetectConnectionModeStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DetectConnectionModeStep, &err));
+    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(true)), spec);
+    ctx.data.asker = WorkerJobAsker::Discovery;
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("answers gRPC"), "{err}");
+}
+
+/// A gRPC engine still loading answers no gRPC probe, and its port answers HTTP/1.1 with
+/// nothing: no request carries the key, nor the address's userinfo.
+#[tokio::test]
+async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
+    for userinfo in ["", "user:secret@"] {
+        let heads = keyed_heads_of_a_silent_port(userinfo).await;
+        assert!(!heads.is_empty());
+        assert!(
+            heads.iter().all(|head| !head.contains("authorization")),
+            "{heads:?}"
+        );
+    }
+}
+
+/// The requests a keyed registration at the bare address `userinfo` + a port that reads
+/// each request and answers nothing sent there, in lower case, a loading gRPC engine behind it.
+async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (heads, received) = mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = heads.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+        }
+    });
+    let mut spec = WorkerSpec::new(format!("{userinfo}{addr}"));
+    spec.api_key = Some("host-key".to_owned());
+    spec.health.timeout_secs = Some(1);
+    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(false)), spec);
+
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("not healthy"), "{err}");
+    received.try_iter().collect()
+}
+
+/// A gRPC engine still loading answers no gRPC probe, but its HTTP/2 server answers a GET the
+/// way a gRPC server does. On either HTTP version the keyless request reads it as gRPC, and no
+/// request carries the key or the address's userinfo.
+#[tokio::test]
+async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
+    for upstream_http2 in [false, true] {
+        let (sent, received) = mpsc::channel();
+        let answer = move |uri: http::Uri, headers: HeaderMap| {
+            let _ = sent.send((uri.path_and_query().map(ToString::to_string), headers));
+            async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/grpc"), ("grpc-status", "12")],
+                )
+            }
+        };
+        let base = serve(axum::Router::new().fallback(answer)).await;
+        let addr = base.trim_start_matches("http://");
+        let mut spec = WorkerSpec::new(format!("user:secret@{addr}"));
+        spec.api_key = Some("host-key".to_owned());
+        spec.health.timeout_secs = Some(1);
+        let host = ProbingHost::new(upstream_http2, grpc_engine(false));
+        let mut ctx = local_context(host, spec);
+
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("not healthy"), "{err}");
+        let requests: Vec<_> = received.try_iter().collect();
+        assert!(!requests.is_empty(), "upstream_http2 {upstream_http2}");
+        for (uri, headers) in &requests {
+            assert_eq!(
+                uri.as_deref(),
+                Some("/health"),
+                "upstream_http2 {upstream_http2}"
+            );
+            assert!(!headers.contains_key(AUTHORIZATION), "{headers:?}");
+        }
+    }
+}
+
+/// At a keyed bare address with a path, the keyed request goes to the route the keyless request
+/// found an HTTP server at, `/health` joined to the path, as the worker's later health checks do.
+/// A keyed bare address with a query or a fragment is refused before any request: the keyless
+/// request may not carry either, so it could not show where the keyed one goes.
+#[tokio::test]
+async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
+    let (sent, received) = mpsc::channel();
+    let answer = move |uri: http::Uri, headers: HeaderMap| {
+        let _ = sent.send((
+            uri.path_and_query().map(ToString::to_string),
+            headers.contains_key(AUTHORIZATION),
+        ));
+        async { StatusCode::OK }
+    };
+    let base = serve(axum::Router::new().fallback(answer)).await;
+    let addr = base.trim_start_matches("http://");
+    let keyed_context = |url: String| {
+        let mut spec = WorkerSpec::new(url);
+        spec.api_key = Some("host-key".to_owned());
+        spec.health.timeout_secs = Some(1);
+        local_context(host(false), spec)
+    };
+
+    let mut ctx = keyed_context(format!("{addr}/prefix"));
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+    assert_eq!(result.expect("registers"), StepResult::Success);
+    let requests: Vec<_> = received.try_iter().collect();
+    assert_eq!(
+        requests,
+        [
+            (Some("/prefix/health".to_owned()), false),
+            (Some("/prefix/health".to_owned()), true),
+        ]
+    );
+
+    for url in [format!("{addr}/prefix?token=v"), format!("{addr}/prefix#v")] {
+        let mut ctx = keyed_context(url.clone());
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must name its transport"), "{err}");
+        // A keyed worker cannot register under either gRPC scheme, so the refusal names neither.
+        assert!(!err.to_string().contains("grpc://"), "{err}");
+        assert!(!err.to_string().contains("grpcs://"), "{err}");
+        assert!(!<DetectConnectionModeStep as StepExecutor<
+            WorkerRegistrationWorkflowData<ProbingHost>,
+        >>::is_retryable(&DetectConnectionModeStep, &err));
+        assert_eq!(received.try_iter().count(), 0, "{url}");
+    }
+
+    let mut ctx = keyed_context(format!("{base}/prefix?token=v"));
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+    assert_eq!(
+        result.expect("an explicit transport registers"),
+        StepResult::Success
+    );
+}
+
+/// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
+/// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
+/// goes over HTTP/2 too.
+#[tokio::test]
+async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
+    const KEY: &str = "made-up-key-of-this-case";
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let keyed = spawn_keyed_server(KEY).await;
+    let upstream = keyed.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let upstream = upstream.clone();
+            #[expect(clippy::disallowed_methods, reason = "one task per test connection")]
+            tokio::spawn(async move {
+                let mut head = [0u8; PREFACE.len()];
+                if stream.read_exact(&mut head).await.is_err() || head != *PREFACE {
+                    return;
+                }
+                let mut server = tokio::net::TcpStream::connect(upstream)
+                    .await
+                    .expect("connect");
+                server.write_all(&head).await.expect("forward");
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut server).await;
+            });
+        }
+    });
+    let mut spec = WorkerSpec::new(addr.to_string());
+    spec.api_key = Some(KEY.to_owned());
+    let mut ctx = local_context(host(true), spec);
+
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+
+    assert_eq!(result.expect("registers"), StepResult::Success);
+    assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
+    assert_eq!(ctx.data.http2, Some(true));
+}
+
 /// An explicit gRPC address is asked over gRPC alone. With no engine that
 /// answers there the step fails, and its message names the address masked.
 #[tokio::test]
@@ -376,9 +618,17 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
             "ipc:///run/engine.sock".to_string(),
         ),
     ] {
-        for kind in [WorkerKind::Local, WorkerKind::External] {
+        for (kind, key) in [
+            (WorkerKind::Local, None),
+            (WorkerKind::External, None),
+            // The requirement refuses ahead of a key's own check, and of
+            // the probes a keyed bare address is given.
+            (WorkerKind::Local, Some("worker-key")),
+        ] {
             let host = tls_only();
-            let mut ctx = local_context(Arc::clone(&host), WorkerSpec::new(url.clone()));
+            let mut spec = WorkerSpec::new(url.clone());
+            spec.api_key = key.map(str::to_owned);
+            let mut ctx = local_context(Arc::clone(&host), spec);
             ctx.data.worker_kind = Some(kind);
 
             let refusal = DetectConnectionModeStep
