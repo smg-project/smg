@@ -478,16 +478,19 @@ impl Replication {
         // leaves its room where it is dropped.
         let published = copies.then(|| self.samples.lock());
         let cut = self.cut(term)?;
+        // The limits are read before the document: an apply holds the
+        // door's lock across the store's entry and the swap, so limits
+        // seen here mean the document read below waits for that swap.
+        let limited = copies
+            && rate_limits::limits(self.store.snapshot().spec())
+                .next()
+                .is_some();
         let generation = self
             .documents
             .as_ref()
             .filter(|_| copies)
             .and_then(|door| door.standing_sent());
         let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
-        let limited = copies
-            && rate_limits::limits(self.store.snapshot().spec())
-                .next()
-                .is_some();
         let Some(pages) = Pages::new(generation, samples, limited)? else {
             return Ok(None);
         };
@@ -1127,7 +1130,14 @@ impl Feed {
     }
 
     /// Spending sent at `at` that lands at `through` alone.
+    /// A debt that waited for the copy at `at` now waits for `through`:
+    /// that copy is itself a pointer.
     fn owe(&mut self, at: u64, through: u64) {
+        for debt in &mut self.owed {
+            if debt.1 == at {
+                debt.1 = through;
+            }
+        }
         self.owed.push((at, through));
     }
 
@@ -1143,8 +1153,9 @@ impl Feed {
     fn ack(&mut self, seq: u64) {
         let seq = seq.min(self.place.seq);
         self.acked = self.acked.max(seq);
-        let acked = self.acked;
-        self.owed.retain(|&(_, through)| through > acked);
+        // Matched on the ack's own place: a stale ack after a restore's
+        // last part settles nothing the restore owes.
+        self.owed.retain(|&(_, through)| through > seq);
         if matches!(self.restore, Restore::No) {
             let first = self.owed.iter().map(|&(at, _)| at).min();
             let landed = first.map_or(seq, |at| seq.min(at - 1));
@@ -1239,8 +1250,10 @@ impl Feed {
         if let Some(at) = ends {
             self.place = at;
             self.acked = at.seq;
-            // The parts carried the spending of the set at the cut.
+            // The parts carried the spending of the set at the cut: it
+            // lands with the standby's acknowledgement of the restore.
             self.owed.clear();
+            self.owed.push((1, at.seq));
             self.restored = Some(now);
         } else {
             self.restore = Restore::Parts(parts);

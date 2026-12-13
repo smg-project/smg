@@ -816,6 +816,47 @@ fn each_pointer_lands_when_its_own_replacement_is_acknowledged() {
 }
 
 #[test]
+fn a_pointer_to_a_pointer_lands_with_the_last_replacement() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+    // The copy at 20 replaces the pointer at 10, and was sent as a pointer to 30.
+    feed.place.seq = 40;
+    feed.owe(10, 20);
+    feed.owe(20, 30);
+    feed.ack(20);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 9, "the counts are at 30");
+    feed.ack(30);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 30);
+}
+
+#[test]
+fn a_stale_ack_after_a_restore_leaves_the_mark_until_the_restores_own() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let mut feed = leader.feed(Position { seq: 1, term: 1 }, RING);
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let at = cut.at;
+    drop(cut);
+    let last = batch(feed.part(parts, leader.at));
+    assert!(last.snapshot.expect("one part").last);
+    let before = feed.said.load(Ordering::Relaxed);
+    let stale = at.seq - 1;
+    assert!(before < stale, "the stale ack is above the mark");
+    feed.ack(stale);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        before,
+        "the restore is owed"
+    );
+    feed.ack(at.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
 fn a_standby_that_takes_copies_stands_at_nothing_before_the_joins_sample() {
     let leader = Leader::leading();
     let source = source(&leader);
