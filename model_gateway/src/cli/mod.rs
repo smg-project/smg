@@ -2271,14 +2271,22 @@ fn write_policy_check(mut out: impl io::Write, file: &str, spec: &PolicySpec) ->
     writeln!(out, "Grand Central: stages named by each profile")?;
     for (name, profile) in &spec.profiles {
         let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
-        let scores: Vec<_> = profile.score.iter().map(ScoreSpec::name).collect();
+        let scores = profile
+            .score
+            .iter()
+            .map(|score| match score {
+                ScoreSpec::Params(_) => serde_json::to_string(score),
+                score => Ok(format!("{:?}", score.name())),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
         let pick = match &profile.pick {
             pick @ PickSpec::Params(_) => serde_json::to_string(pick)?,
             pick => format!("{:?}", pick.name()),
         };
         writeln!(
             out,
-            "- {name:?}: filter={filters:?} score={scores:?} pick={pick}"
+            "- {name:?}: filter={filters:?} score=[{scores}] pick={pick}"
         )?;
     }
     out.flush()
