@@ -1,14 +1,8 @@
-// A request's end on the served worker's circuit breaker.
 mod breaker;
-// What an applied document keeps of the stages, and who hears a lease
-// of the document before it.
 mod kept_stages;
-// The rule a guard's lease is told by.
 mod lease_on_file;
 mod pair_on_file;
-// What a restore of a gateway's pages files and tells.
 mod restored;
-// The same of a pair's lease, a side at a time.
 mod restored_pairs;
 
 use std::{
@@ -61,12 +55,9 @@ use crate::{
 
 const A: GatewayId = GatewayId(11);
 const B: GatewayId = GatewayId(12);
-/// The session of the keyed leases.
 const KEY: Session = Session::from_raw(41);
-/// The sessions rule under which a case claims a key itself, at the
-/// engine's table: the cases' documents state none. Its keys idle out
-/// after an hour: an entry such a claim makes ends then, and no key of
-/// these cases leaves the table before.
+/// The fixtures claim keys by hand because their specs have no sessions rule.
+/// An hour of idle time keeps those entries live throughout each case.
 const IDLES: SessionRule = SessionRule {
     assignment: Assignment::Delegate,
     inflight_cap: 0,
@@ -80,16 +71,12 @@ const IDLES: SessionRule = SessionRule {
 const BURSTS: u64 = 99;
 
 thread_local! {
-    /// A case's own step inside a stage's call: the hearing stage's
-    /// next release on this thread runs it once, before it returns.
+    /// The next `Hears` release callback on this thread consumes this hook before returning.
     static AT_RELEASE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// A hand at the leases' files of a case's store, which no deciders
-/// were started over. Where the store holds no word to the engine it
-/// is given the engine's own ([`told`]) with no worker object to ask:
-/// a count takes a send at a rank it does not know. The first word a
-/// store is given stays.
+/// Installs the engine's tell callback if the store has none.
+/// The fallback has no worker objects and counts sends even for unknown ranks.
 pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
     store.tell_through(|store, world, found, said, by| {
         told(store, world, found, said, by, |_, _| true);
@@ -97,12 +84,8 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
     Hand::new(gateway)
 }
 
-/// The arm of a `Completed` frame ([`super::completed`]) for a case that
-/// sends a frame under a lease. Such an end is recorded through the
-/// store's word, and the arm reads no worker object by its own hand: it
-/// is handed a holder of none, and a count of no session's. A case of an
-/// end under a gateway's own id calls the arm itself, with its worker
-/// objects and its session's count.
+/// A leased completion goes through the store's tell callback.
+/// Use `super::completed` with real worker objects and session counts for a gateway's own ID.
 pub(crate) fn completed(
     store: &MemoryStore,
     hand: &Hand,
@@ -112,7 +95,6 @@ pub(crate) fn completed(
     super::completed(store, hand, &objects, &mut said, frame).map(drop)
 }
 
-/// What a worker of the cases states under `key`.
 fn stated(key: &str) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -124,8 +106,6 @@ fn stated(key: &str) -> WorkerFacts {
     }
 }
 
-/// A worker the store holds a row for, in a store no holder of worker
-/// objects stands over.
 pub(crate) fn worker(store: &MemoryStore, key: &str) -> WorkerId {
     store.upsert(stated(key)).id()
 }
@@ -166,16 +146,11 @@ fn state(store: &MemoryStore, gateway: GatewayId, lease: u64) -> Option<LeaseSta
     MemoryStore::get(store, gateway, LeaseId(lease)).map(|record| record.state)
 }
 
-/// What the engine told a stage of leases: the call, the lease's id and
-/// the worker the call named. A release names no worker: a pair's is
-/// kept by its side.
+/// Release records use the side and omit the worker.
 type Heard = Vec<(&'static str, u64, WorkerId)>;
 
-/// The index each dispatch's lease named and the rank of the target it
-/// was told on, as a stage reads them off what it is handed.
 type Indexes = Arc<Mutex<Vec<(u8, u16)>>>;
 
-/// The `random` picker, keeping what the engine tells it of leases.
 #[derive(Debug)]
 struct Hears(Arc<Mutex<Heard>>, Indexes);
 
@@ -231,14 +206,10 @@ impl Picker for Hears {
     }
 }
 
-/// Applies `generation` of a document whose picker keeps what it hears,
-/// and hands back what that generation's stage heard.
 fn hearing(store: &MemoryStore, generation: u64) -> Arc<Mutex<Heard>> {
     hearing_indexes(store, generation).0
 }
 
-/// [`hearing`], with the index each dispatch's lease named and the rank
-/// it was told.
 fn hearing_indexes(store: &MemoryStore, generation: u64) -> (Arc<Mutex<Heard>>, Indexes) {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let indexes = Indexes::default();
@@ -260,7 +231,6 @@ fn hearing_indexes(store: &MemoryStore, generation: u64) -> (Arc<Mutex<Heard>>, 
     (heard, indexes)
 }
 
-/// Files the lease `id` of [`A`] as `generation` issued it.
 fn issued(store: &MemoryStore, id: u64, generation: u64, now: Instant) {
     let mut record = lease(A, id, now);
     record.lease.generation = generation;
@@ -277,7 +247,6 @@ fn a_frame_tells_the_engine_that_issued_its_lease() {
         issued(&store, id, 1, t0);
     }
     dispatched(&store, &open(&store, A), &a_dispatched(1), t0).expect("the frame reads");
-    // The dispatch names the worker the lease books.
     assert_eq!(*heard.lock(), [("dispatched", 1, WorkerId(7))]);
     completed(&store, &open(&store, A), &a_completed(1, served)).expect("the frame reads");
     released(&store, &open(&store, A), &a_released(2)).expect("the frame reads");
@@ -287,11 +256,7 @@ fn a_frame_tells_the_engine_that_issued_its_lease() {
     );
 }
 
-/// A stage's call that panics is held where the engine is told,
-/// whoever applies the frame: here the thread that hands it, as a
-/// session does with no decider at work. The lease left the file
-/// ahead of the call, the fault is counted, and the next frame is
-/// told.
+/// With no decider at work, the caller catches the panic after the lease leaves the file.
 #[test]
 fn a_stages_call_that_panics_is_held_and_the_next_frame_is_told() {
     let store = MemoryStore::new();
@@ -311,13 +276,7 @@ fn a_stages_call_that_panics_is_held_and_the_next_frame_is_told() {
     assert_eq!(store.live(A), 0);
 }
 
-/// A pair's release that names no side ends its two live sides in one
-/// word, and the session table hears both ahead of any stage, by the rule
-/// a guard's lease is told by. So inside the stage's call of the prefill's
-/// end the decode side's claim is gone already, behind a commit that
-/// refused every target, and a call that panics there leaves none. No call
-/// of that telling behind the one that panicked is made: no stage hears
-/// the decode side's end.
+/// Both live sides update the session table before either stage callback, as with a guard's release.
 #[test]
 fn a_pairs_whole_release_takes_back_its_decodes_claim_ahead_of_a_stage_that_panics() {
     let store = Arc::new(MemoryStore::new());
@@ -325,13 +284,12 @@ fn a_pairs_whole_release_takes_back_its_decodes_claim_ahead_of_a_stage_that_pani
     let heard = hearing(&store, 1);
     let key = Session::from_raw(43);
     let (prefill, decode, none) = (WorkerId(3), WorkerId(7), WorkerId(0));
-    // The instant the pair's lease is issued under, which dates its claim.
+    // Use one timestamp for the lease and the claim it must undo.
     let issued = 1_000;
     let pins = move |store: &MemoryStore| {
         let read = store.with_snapshot(|world| world.spec().engine().sessions().pins(key));
         read.unwrap_or_default()
     };
-    // The pair's first decision claims the decode for its side's key.
     let claimed = store.with_snapshot(|world| {
         let table = world.spec().engine().sessions();
         table.claim(key, [none, none], decode, issued, &IDLES)
@@ -358,8 +316,7 @@ fn a_pairs_whole_release_takes_back_its_decodes_claim_ahead_of_a_stage_that_pani
     MemoryStore::issue_pair(&store, record, side).expect("the key is free");
     assert_eq!(pins(&store), [decode, none], "the claim is the key's pin");
 
-    // The stage reads the key's pins inside its call of the prefill's end,
-    // ahead of its panic.
+    // Read inside the prefill callback. Its panic prevents the decode callback from running.
     let inside = Arc::new(Mutex::new(None));
     let (reads, kept) = (Arc::clone(&store), Arc::clone(&inside));
     AT_RELEASE.set(Some(Box::new(move || {
@@ -391,7 +348,6 @@ fn a_lease_is_told_dispatched_once_and_nothing_once_it_left_the_file() {
         dispatched(&store, &open(&store, A), &a_dispatched(1), t0).expect("the frame reads");
     }
     assert_eq!(heard.lock().len(), 1, "a second dispatch of one lease");
-    // A lease that was never on file, and one that left it.
     dispatched(&store, &open(&store, A), &a_dispatched(2), t0).expect("no error");
     released(&store, &open(&store, A), &a_released(2)).expect("no error");
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
@@ -399,9 +355,6 @@ fn a_lease_is_told_dispatched_once_and_nothing_once_it_left_the_file() {
     assert_eq!(heard.lock()[1..], [("released", 1, WorkerId(0))]);
 }
 
-/// A pair's lease is a record with a decode side beside it: the engine
-/// is told of each side once, by that side's own frame and on that
-/// side's worker.
 #[test]
 fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
     let store = MemoryStore::new();
@@ -454,9 +407,6 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         target_index: index,
         ..a_dispatched(1)
     };
-    // The decode's dispatch on the alternate is told on that decode,
-    // the prefill's on the prefill. A second dispatch of a side and a
-    // frame on a side the pair does not hold tell nothing.
     for (side, index) in [
         (proto::Side::Decode, 1),
         (proto::Side::Prefill, 0),
@@ -466,7 +416,6 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         dispatched(&store, &open(&store, A), &frame(side, index), now).expect("the frame reads");
     }
     assert_eq!(*heard.lock(), [("dispatched", 1, d1), ("dispatched", 1, p)]);
-    // A side's completion is told once, and the other side stands.
     let ended = |side: proto::Side, served: WorkerId| proto::Completed {
         side: side.into(),
         ..a_completed(1, served)
@@ -476,7 +425,6 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
             .expect("the frame reads");
     }
     assert_eq!(heard.lock()[2..], [("completed", 1, p)]);
-    // A release with no side ends what stands: the decode alone.
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
     assert_eq!(heard.lock()[3..], [("released decode", 1, WorkerId(0))]);
     assert_eq!(MemoryStore::get(&store, A, LeaseId(1)), None);
@@ -505,9 +453,6 @@ fn a_lease_of_a_generation_that_left_tells_no_engine() {
     );
 }
 
-/// Files the pair `id` of [`A`] as `generation` issued it: the prefill
-/// side on `prefill`, and the decode side on `decode`, standing as
-/// `stands`.
 fn issued_pair(
     store: &MemoryStore,
     (id, generation): (u64, u64),
@@ -521,9 +466,6 @@ fn issued_pair(
     MemoryStore::issue_pair(store, record, decode_on(decode, stands)).expect("the key is free");
 }
 
-/// A decode side on `decode` that stands as `stands`, under a pick of
-/// that one target: what [`issued_pair`] files, and what a decode call
-/// issues.
 fn decode_on(decode: WorkerId, stands: LeaseState) -> DecodeSide {
     DecodeSide {
         target: decode,
@@ -537,9 +479,7 @@ fn decode_on(decode: WorkerId, stands: LeaseState) -> DecodeSide {
     }
 }
 
-/// A pair's words reach the stages of the generation that issued its
-/// lease and of no later one, as a single's do: no dispatch and no end
-/// of a side, also of a decode side its dispatch issues.
+/// The issuing-generation rule also covers a chosen decode whose dispatch is its issue.
 #[test]
 fn a_pairs_lease_of_a_generation_that_left_tells_no_engine() {
     let store = MemoryStore::new();
@@ -548,7 +488,6 @@ fn a_pairs_lease_of_a_generation_that_left_tells_no_engine() {
     let workers = (WorkerId(7), WorkerId(8));
     issued_pair(&store, (1, 1), workers, LeaseState::ISSUED, t0);
     issued_pair(&store, (2, 1), workers, LeaseState::Chosen, t0);
-    // A later generation's stages never saw the issue.
     let second = hearing(&store, 2);
     for id in [1, 2] {
         let sent = proto::Dispatched {
@@ -571,12 +510,7 @@ fn a_pairs_lease_of_a_generation_that_left_tells_no_engine() {
     );
 }
 
-/// Two frames of one take are handed one world, the take's: a
-/// generation that starts inside the first frame's call starts behind
-/// that load. The second frame is told by the generation that stands
-/// at its word all the same, and so is the next take's frame. The
-/// stage that left with the generation before hears neither, and the
-/// stage built for the later one never saw the issues.
+/// A take carries one world, but each frame resolves stage delivery against the generation in force.
 #[test]
 fn a_takes_second_frame_is_told_by_the_generation_that_started_inside_its_first() {
     let store = Arc::new(MemoryStore::new());
@@ -586,7 +520,7 @@ fn a_takes_second_frame_is_told_by_the_generation_that_started_inside_its_first(
         issued(&store, id, 1, t0);
     }
     let hand = open(&store, A);
-    // The first release's call applies generation 2 before it returns.
+    // Apply generation 2 from inside the first callback, while the take still holds generation 1.
     let second = Arc::new(Mutex::new(None));
     let (applies, kept) = (Arc::clone(&store), Arc::clone(&second));
     AT_RELEASE.set(Some(Box::new(move || {
@@ -597,7 +531,7 @@ fn a_takes_second_frame_is_told_by_the_generation_that_started_inside_its_first(
         released(&store, &hand, &a_released(id)).expect("the frame reads");
     }
     at_work.apply();
-    // The first frame's word was under way when the generation started.
+    // The new stage never saw the issued leases and must hear neither later release.
     let told = [("released", 1, WorkerId(0))];
     assert_eq!(*first.lock(), told);
     released(&store, &hand, &a_released(3)).expect("the frame reads");
@@ -625,7 +559,6 @@ fn a_dispatch_that_names_no_target_of_the_pick_is_not_told() {
     assert_eq!(state(&store, A, 1), Some(LeaseState::Dispatched { at: t0 }));
 }
 
-/// A pick of the workers 7 and 9, the second at rank 2.
 fn two_targets() -> PickRecord {
     let mut targets = Targets::new();
     for (id, dp_rank) in [(7, 0), (9, 2)] {
@@ -654,11 +587,8 @@ fn a_dispatch_on_another_target_of_the_pick_is_told_on_that_target() {
     second_target.target_index = 1;
     dispatched(&store, &open(&store, A), &second_target, t0).expect("the frame reads");
     assert_eq!(*heard.lock(), [("dispatched", 1, WorkerId(9))]);
-    // The lease told names the dispatched index, which the door wrote
-    // after the record was read: a stage that reads the index off the
-    // lease is told the second target, at that target's rank.
+    // The stage sees the dispatched index and rank even though the file was read before the index was written.
     assert_eq!(*indexes.lock(), [(1, 2)]);
-    // The key's pin follows the dispatch, and so does the lease.
     let pins = store.with_snapshot(|world| world.spec().engine().sessions().pins(session));
     assert_eq!(pins, Some([WorkerId(9), WorkerId(0)]));
     let filed = MemoryStore::get(&store, A, LeaseId(1)).expect("on file");
@@ -666,7 +596,6 @@ fn a_dispatch_on_another_target_of_the_pick_is_told_on_that_target() {
     assert_eq!(filed.target_at(1), Some((WorkerId(9), 2)));
 }
 
-/// A store whose standing spec is the `bucket` preset, as generation 1.
 fn under_bucket() -> MemoryStore {
     let store = MemoryStore::new();
     let mut document = PolicySpec::preset("bucket").expect("a preset of this build");
@@ -676,9 +605,6 @@ fn under_bucket() -> MemoryStore {
     store
 }
 
-/// The standing engine's decision of a prefill request of `tokens` at
-/// `now_micros`, over two workers of one model as a view shows them:
-/// workers 7 and 9.
 fn decided(store: &MemoryStore, tokens: u32, seed: u64, now_micros: u64) -> Decision {
     let view: Vec<Candidate> = [7, 9]
         .iter()
@@ -713,11 +639,7 @@ fn decided(store: &MemoryStore, tokens: u32, seed: u64, now_micros: u64) -> Deci
     })
 }
 
-/// The worker the bucket stage leads a request of `tokens` with, beside
-/// the two workers of its view as a first pick ordered them, after a
-/// lease of that size was issued on that pick's first target and its
-/// gateway dispatched on the pick's second: the other worker, or
-/// `another_rank` of the first target's own.
+/// Returns the next bucket choice and the original worker order after dispatch on the second target.
 fn led_after_a_dispatch_on_the_second_target(
     tokens: u32,
     another_rank: bool,
@@ -728,9 +650,7 @@ fn led_after_a_dispatch_on_the_second_target(
     let pick = decision.pick().expect("a pick");
     let [owner, other] = [0, 1].map(|at| pick.targets.as_slice()[at].id);
     assert_ne!(owner, other);
-    // What the record keeps of the pick: its second target as the
-    // engine listed it, or the first target's worker again at its
-    // second rank, as a pick over a worker of two ranks lists it.
+    // Model a two-rank pick when the fixture needs both targets to name the same worker.
     let mut targets = pick.targets;
     if another_rank {
         targets = Targets::new();
@@ -742,10 +662,8 @@ fn led_after_a_dispatch_on_the_second_target(
             });
         }
     }
-    // The lease is issued on the pick's first target, which its record
-    // names, and the engine that decided is told: the stage books that
-    // worker. The lease on file names no booked worker: the store names
-    // it from the record where it tells of the dispatch.
+    // The store reconstructs the booked worker from the record when telling dispatch.
+    // The fixture first tells the issuing stage so it books the original worker.
     let mut record = lease(A, 1, t0);
     record.lease.generation = 1;
     record.lease.tokens = tokens;
@@ -758,7 +676,6 @@ fn led_after_a_dispatch_on_the_second_target(
         engine.on_decision_issued(&issued, &decision);
     });
     store.issue(record).expect("a lease");
-    // Its gateway dispatches on the pick's second target.
     let mut second_target = a_dispatched(1);
     second_target.target_index = 1;
     dispatched(&store, &open(&store, A), &second_target, t0).expect("the frame reads");
@@ -767,26 +684,17 @@ fn led_after_a_dispatch_on_the_second_target(
     (led, [owner, other])
 }
 
-/// A stage that books at the issue books the worker that serves: the
-/// bucket stage hears a `Dispatched` frame that names its pick's second
-/// target and books the lease's tokens on that worker too.
 #[test]
 fn a_dispatch_on_another_target_is_booked_by_a_stage_that_books_at_the_issue() {
-    // Both workers carry the lease's tokens: the next request of that
-    // size goes to its range's owner again. With the first target alone
-    // booked, the balance rule would hand it to the other.
+    // At 3,000 tokens, the range owner wins with both workers booked. Booking only the owner would favor the other.
     let (led, [owner, _]) = led_after_a_dispatch_on_the_second_target(3_000, false);
     assert_eq!(led, owner);
 }
 
-/// A dispatch that names the worker the issue booked books nothing
-/// more: the frame names another rank of the lease's own worker.
 #[test]
 fn a_dispatch_on_another_rank_of_the_leases_worker_is_booked_once() {
-    // Booked once, the worker carries 50 tokens, under the balance
-    // rule's 64: the next request of that size goes to its range's
-    // owner again. Booked twice it would carry 100, and the rule would
-    // hand the request to the other worker.
+    // One booking holds 50 tokens below the balance cutoff of 64.
+    // A second booking would reach 100 and send the next request to the other worker.
     let (led, [owner, _]) = led_after_a_dispatch_on_the_second_target(50, true);
     assert_eq!(led, owner);
 }
@@ -808,8 +716,6 @@ fn a_dispatched_frame_books_a_keyed_leases_pin_in_its_engines_table() {
     assert_eq!(pins(), Some([WorkerId(7), WorkerId(0)]));
 }
 
-/// Files the keyed lease `id` of [`A`] on `target`, as generation 1
-/// issued it under `verdict`.
 fn keyed(store: &MemoryStore, id: u64, target: u64, verdict: SessionVerdict, now: Instant) {
     let mut record = lease(A, id, now);
     record.lease.generation = 1;
@@ -819,12 +725,7 @@ fn keyed(store: &MemoryStore, id: u64, target: u64, verdict: SessionVerdict, now
     store.issue(record).expect("a lease");
 }
 
-/// A lease whose generation left tells its dispatch to the session
-/// table, which the generation that stands reads though it kept none
-/// of that generation's stages: the key is pinned there on the worker
-/// the request went to. The table is the store's engine's, one for
-/// every generation. The lease here is filed by hand, so no decision
-/// claimed its key: the dispatch's pin is the key's first.
+/// The session table spans generations. The hand-filed lease has no earlier claim, so dispatch makes its first pin.
 #[test]
 fn a_dispatch_of_a_lease_whose_generation_left_pins_its_key_in_the_standing_table() {
     let store = MemoryStore::new();
@@ -880,9 +781,7 @@ fn a_lease_not_on_file_is_no_error_and_changes_nothing() {
     assert_eq!(store.live(A), 1);
 }
 
-/// A ticket this build never issued is a ticket not on file: no error
-/// and nothing written, a lease under the ticket's number included.
-/// The frame is read whole all the same.
+/// Even an unissued ticket must pass frame validation and leave a lease with the same number intact.
 #[test]
 fn a_released_ticket_is_no_error_and_writes_nothing() {
     let store = MemoryStore::new();
@@ -955,7 +854,6 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
         tokens_in: 2,
         tokens_out: 3,
         duration_micros: 4,
-        // A cached count over the frame's input: it is read as stated.
         tokens_cached: 5,
     })
     .expect("the frame reads");
@@ -976,11 +874,9 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
             }
         )
     );
-    // A frame that states no cached count, as a gateway built before the
-    // field sends every one: its input reads as uncached, whole.
+    // An omitted cached count means all the input is uncached, including from older gateways.
     let (_, older) = outcome(&a_completed(6, WorkerId(7))).expect("the frame reads");
     assert_eq!((older.tokens_in, older.tokens_cached), (12, 0));
-    // A release of no side names every side; a named side, its own.
     assert_eq!(
         release(&a_released(8)).expect("the frame reads"),
         (Some(LeaseId(8)), None, ReleaseReason::ClientGone)
@@ -1120,22 +1016,16 @@ fn a_frame_that_reads_wrong_is_refused_by_its_fields_name_and_writes_nothing() {
         Code::InvalidArgument,
         "Released.what names neither a lease nor a ticket",
     );
-    // Nothing was written: the lease stands as issued.
     assert_eq!(state(&store, A, 1), Some(LeaseState::ISSUED));
 }
 
-/// The model of the cases of a profile's count of sends.
 const COUNTED: &str = "counted";
 
-/// `generation` of the least-load preset, whose scorer reads its
-/// profile's count of sends.
 fn counted(generation: u64) -> AppliedSpec {
     counted_under(generation, None)
 }
 
-/// [`counted`] with `limit` as its profile's time limit on a send. A
-/// document that states another limit than the standing one builds the
-/// profile and its count anew.
+/// Changing a profile's send time limit builds a new profile and count.
 fn counted_under(generation: u64, limit: Option<u32>) -> AppliedSpec {
     let mut document = PolicySpec::preset("least_load").expect("a preset of this build");
     document.generation = generation;
@@ -1146,13 +1036,10 @@ fn counted_under(generation: u64, limit: Option<u32>) -> AppliedSpec {
         .expect("a preset of this build validates")
 }
 
-/// Applies [`counted`] of `generation` and hands back that generation's
-/// count of sends.
 fn counting(store: &MemoryStore, generation: u64) -> Arc<DispatchCredit> {
     counting_under(store, generation, None)
 }
 
-/// [`counting`] for [`counted_under`].
 fn counting_under(store: &MemoryStore, generation: u64, limit: Option<u32>) -> Arc<DispatchCredit> {
     store
         .apply(counted_under(generation, limit))
@@ -1160,7 +1047,6 @@ fn counting_under(store: &MemoryStore, generation: u64, limit: Option<u32>) -> A
     store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]))
 }
 
-/// Files the lease `id` of [`A`] on `target`, as `generation` issued it.
 fn issued_on(store: &MemoryStore, id: u64, generation: u64, target: WorkerId, now: Instant) {
     let mut record = lease(A, id, now);
     record.lease.generation = generation;
@@ -1168,8 +1054,7 @@ fn issued_on(store: &MemoryStore, id: u64, generation: u64, target: WorkerId, no
     store.issue(record).expect("a lease");
 }
 
-/// The sends `count` holds on the first rank of `worker`, read under no
-/// report and at the clock's start: none is ended or aged.
+/// Read without a report at time zero so sends are neither ended nor aged out.
 fn sends(count: &DispatchCredit, worker: WorkerId) -> u32 {
     let row = Candidate {
         id: worker,
@@ -1178,11 +1063,6 @@ fn sends(count: &DispatchCredit, worker: WorkerId) -> u32 {
     count.read(&RequestFacts::default(), &row).requests
 }
 
-/// A dispatch enters the count of sends of the generation that stands,
-/// whichever generation issued its lease: the store tells the standing
-/// engine of every send, and a generation that left counts no more.
-/// The standing generation states another limit, so its count is built
-/// new.
 #[test]
 fn a_dispatch_of_an_older_generations_lease_enters_the_standing_generations_sends() {
     let store = Arc::new(MemoryStore::new());
@@ -1205,10 +1085,7 @@ fn a_dispatch_of_an_older_generations_lease_enters_the_standing_generations_send
     assert_eq!(sends(&first, served), 0, "the generation that left");
 }
 
-/// A generation that states the profile as it stood keeps the
-/// profile's count of sends: the standing count is the one object, with
-/// the sends it holds. A dispatch of an older generation's lease is
-/// counted in it once.
+/// A late dispatch for the old generation must enter the shared count only once.
 #[test]
 fn an_apply_keeps_the_count_of_an_unchanged_profile_with_its_sends() {
     let store = Arc::new(MemoryStore::new());
@@ -1234,9 +1111,6 @@ fn an_apply_keeps_the_count_of_an_unchanged_profile_with_its_sends() {
     assert_eq!(sends(&kept, served), 2);
 }
 
-/// Applies `generation` of the least-load preset under the picker that
-/// keeps what it hears: that generation's count of sends, and what its
-/// stage heard.
 fn counting_and_hearing(
     store: &MemoryStore,
     generation: u64,
@@ -1259,12 +1133,7 @@ fn counting_and_hearing(
     (count, heard)
 }
 
-/// A lease of a generation above the one in force tells no stage and
-/// moves no pin: no stage of this replica booked it. Its dispatch is a
-/// send of the host's all the same, and the counts of sends in force
-/// take it. No decision files such a lease on one replica: a decision
-/// reads its generation off a published world, and the generations
-/// only rise. The case files one by hand.
+/// The fixture files this lease by hand because decisions use published generations, which only rise on a replica.
 #[test]
 fn a_lease_above_the_generation_in_force_tells_no_stage_and_its_send_is_counted() {
     let store = Arc::new(MemoryStore::new());
@@ -1296,15 +1165,8 @@ fn a_lease_above_the_generation_in_force_tells_no_stage_and_its_send_is_counted(
     assert_eq!(store.lifecycle_faults(), 0);
 }
 
-/// Two sends said inside an apply, between the engine's turn and the
-/// publication of the generation's world: each enters the count of the
-/// generation the standing world holds. `apply` puts the second
-/// generation in force and hands back its count. The answer is whether
-/// that count is the count before, what it reads, and then what the
-/// count before reads, on a worker sent to before the apply and on one
-/// first sent to inside it. No word of a lease takes a send out of a
-/// count, so the ends said behind the publication leave both counts as
-/// they stood.
+/// Sends after the engine turn and before publication belong to the count in the still-published world.
+/// Cover both an existing entry and a rank first seen in that window. The later ends leave both counts intact.
 fn said_inside_an_apply(
     apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>,
 ) -> (bool, [[u32; 2]; 2]) {
@@ -1331,7 +1193,6 @@ fn said_inside_an_apply(
     for (id, target) in [(1, known), (2, known), (3, fresh)] {
         issued_on(&store, id, 1, target, t0);
     }
-    // A send before the apply: the count holds an entry of the rank.
     dispatched(&store, &open(&store, A), &a_dispatched(1), t0).expect("the frame reads");
     let inside = Arc::clone(&store);
     seam::on_turn(move || {
@@ -1356,11 +1217,6 @@ fn said_inside_an_apply(
     (Arc::ptr_eq(&first, &standing), read)
 }
 
-/// A generation that builds its profile anew under the settings that
-/// stood goes on with the count before: the count in force is that
-/// count itself. It reads each send said inside the apply as it reads
-/// the sends said before it, on a rank that stood there and on a rank
-/// first heard in the window.
 #[test]
 fn a_send_said_inside_an_apply_is_read_by_the_count_that_goes_on() {
     let (same, read) = said_inside_an_apply(|store| counting_and_hearing(store, 2).0);
@@ -1368,11 +1224,7 @@ fn a_send_said_inside_an_apply_is_read_by_the_count_that_goes_on() {
     assert_eq!(read, [[2, 1], [2, 1]]);
 }
 
-/// A count built new under settings no standing count has shares no
-/// entry with the count before: at the engine's turn it took a copy of
-/// the sends that count held. It holds the send said before the apply
-/// and neither of the two said inside it, on a rank that stood as on a
-/// rank first heard there: the count before holds those alone.
+/// A new count copies entries at the engine turn, before either in-window send.
 #[test]
 fn a_send_said_inside_an_apply_is_in_no_copy_of_a_count_under_other_settings() {
     let (same, read) = said_inside_an_apply(|store| counting_under(store, 2, Some(60_000)));
@@ -1380,10 +1232,7 @@ fn a_send_said_inside_an_apply_is_in_no_copy_of_a_count_under_other_settings() {
     assert_eq!(read, [[1, 0], [2, 1]]);
 }
 
-/// [`counted`] with a second profile `late` of the same stages, bound
-/// to a model no case asks for. `limits` are the milliseconds a send
-/// counts for under the preset's profile and under `late`: two limits,
-/// so each profile reads a count of its own.
+/// The second profile uses the same stages and an unused model. Distinct time limits give it a separate count.
 fn counted_twice(generation: u64, limits: [u32; 2]) -> AppliedSpec {
     let mut document = PolicySpec::preset("least_load").expect("a preset of this build");
     document.generation = generation;
@@ -1400,9 +1249,6 @@ fn counted_twice(generation: u64, limits: [u32; 2]) -> AppliedSpec {
         .expect("the document validates")
 }
 
-/// The sends the standing generation counts on the first rank of
-/// `worker` under the time limit `limit_ms`, as a decision at
-/// `now_micros` reads them.
 fn sends_under(store: &MemoryStore, limit_ms: u32, worker: WorkerId, now_micros: u64) -> u32 {
     let row = Candidate {
         id: worker,
@@ -1420,13 +1266,7 @@ fn sends_under(store: &MemoryStore, limit_ms: u32, worker: WorkerId, now_micros:
     })
 }
 
-/// A count of sends a generation builds new holds the sends its own
-/// time limit still counts, whichever standing count let them go. The
-/// first generation's two profiles count a send for one millisecond
-/// and for nine. Two milliseconds behind a send, the count under one
-/// has let it go and the count under nine holds it. The second
-/// generation writes nine for the one and a longer limit for the nine:
-/// the send is inside both, and both of its counts hold it.
+/// A new count uses its own time limit even when another standing count has aged the send out.
 #[test]
 fn a_generation_under_other_limits_keeps_the_sends_those_limits_count() {
     const ISSUED: u64 = 91_300;
@@ -1460,7 +1300,6 @@ fn a_generation_under_other_limits_keeps_the_sends_those_limits_count() {
     assert_eq!(held, [1, 1], "under the limit that stood and a longer one");
 }
 
-/// The `random` picker, whose call at a dispatch panics.
 #[derive(Debug)]
 struct Bursts;
 
@@ -1492,10 +1331,7 @@ impl Picker for Bursts {
     }
 }
 
-/// A single's dispatch is told in one order: the count of sends, the
-/// session table, then the stages. A stage whose call panics at the
-/// dispatch is held and counted as a fault, and the send is counted and
-/// the session's pin moved all the same.
+/// A single's dispatch handles send counts before session pins, then calls stages.
 #[test]
 fn a_stage_that_panics_at_a_dispatch_leaves_the_send_counted_and_the_pin_moved() {
     let store = Arc::new(MemoryStore::new());
@@ -1535,11 +1371,7 @@ fn a_stage_that_panics_at_a_dispatch_leaves_the_send_counted_and_the_pin_moved()
     assert_eq!(pins.map(|pins| pins[0]), Some(served));
 }
 
-/// A dispatch that comes late enters no rank of a worker that left: a
-/// count asks the worker objects the store's word holds whether the
-/// rank is listed, and the removal took the worker's object out
-/// behind the store's yes. The lease reads dispatched all the same,
-/// and a worker whose object stands is counted.
+/// Store removal takes the worker object out after approval. Later counts check the listed rank there.
 #[test]
 fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let store = Arc::new(MemoryStore::new());
@@ -1579,13 +1411,7 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     assert_eq!(sends(&count, stays), 1);
 }
 
-/// A pair's dispatch is counted as a single's is: on the side's own
-/// worker, by the generation that stands, whichever issued the lease,
-/// and at no rank of a worker that left. The standing generation states
-/// another limit, so its count is built new. The decodes counted here
-/// stood chosen, so each one's dispatch is its issue. A decode issued with
-/// its prefill was counted where that issue was told: its dispatch frame
-/// enters no count.
+/// A chosen decode's dispatch is its issue. A decode issued with prefill counts when issue is told.
 #[test]
 fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stands() {
     let store = Arc::new(MemoryStore::new());
@@ -1603,9 +1429,6 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
         )
     });
     let first = counting(&store, 1);
-    // Two pairs of the first generation whose decodes stand chosen, each
-    // on a decode of its own, and a third whose decode was issued with its
-    // prefill.
     for (id, decode) in [(1, stays), (2, left)] {
         issued_pair(&store, (id, 1), (prefill, decode), LeaseState::Chosen, t0);
     }
@@ -1629,10 +1452,7 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
     assert_eq!(sends(&first, stays), 0, "the generation that left");
 }
 
-/// A pair that its prefill's late dispatch files again stands issued once
-/// more, each side that waited. The counts of sends take its decode at
-/// that issue, as at its first, and the decode's own dispatch frame then
-/// enters none. The prefill is counted at its dispatch, as ever.
+/// Reissue counts the decode once. Prefill counts at its own dispatch.
 #[test]
 fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
     let store = Arc::new(MemoryStore::new());
@@ -1651,8 +1471,7 @@ fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
     });
     let count = counting(&store, 1);
     issued_pair(&store, (1, 1), (prefill, decode), LeaseState::ISSUED, t0);
-    // The sweep one second behind the pair's dispatch deadline takes it
-    // whole, and its file remembers it.
+    // Sweep after the dispatch deadline to expire both waiting sides while retaining the record.
     let end = t0 + Duration::from_secs(6);
     MemoryStore::expire(&store, end);
     let late = end + Duration::from_secs(30);
@@ -1672,9 +1491,7 @@ fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
     );
 }
 
-/// An apply hands the standing generation's sends to the generation it
-/// takes, under the profile's name. A generation the store refuses
-/// takes none.
+/// Transfer counts by profile name only after the store accepts the generation.
 #[test]
 fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     let store = Arc::new(MemoryStore::new());
@@ -1692,7 +1509,6 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     issued_on(&store, 1, 1, served, t0);
     dispatched(&store, &open(&store, A), &a_dispatched(1), t0).expect("the frame reads");
     assert_eq!(sends(&first, served), 1);
-    // A generation no newer than the one that stands is refused.
     let stale = counted(1);
     let refused = Arc::clone(&stale.engine().sent_credits[0]);
     assert!(store.apply(stale).is_err());
@@ -1701,12 +1517,7 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     assert_eq!(sends(&next, served), 1);
 }
 
-/// Every completion a host can say of a request it placed itself reads
-/// whole at this door, as the host's link writes it: under an id of the
-/// host's own, for each side a placement ends, each class, and a status at
-/// either end of its range. They go under one id, as a pair's two sides
-/// do: a second completion under it reads as the first. None is refused,
-/// so no such frame ends its session by its form, and none finds a lease.
+/// Both sides of a host-placed pair may report completion under one ID without finding a lease.
 #[cfg(feature = "follower")]
 #[test]
 fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
