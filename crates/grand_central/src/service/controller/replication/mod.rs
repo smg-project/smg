@@ -490,25 +490,31 @@ impl Replication {
         // swap: limits seen here mean the document read below waits for
         // that swap. A cut that is refused gives the room back: the
         // reservation leaves its room where it is dropped.
+        // A standby that takes no copies is sent the document at send time
+        // ([`Feed::part`]): its cut is one, under whatever policy.
+        if !copies {
+            let cut = self.cut(term)?;
+            between();
+            return Ok(Some((
+                room.fill(Arc::clone(&cut), now, Pages::default()),
+                cut,
+            )));
+        }
         let (cut, limited, generation, samples) = one_policy(
             || self.store.snapshot().spec().generation(),
             || {
-                if copies {
-                    let _refreshed = self.sample(term, now, false);
-                }
-                let published = copies.then(|| self.samples.lock());
+                let _refreshed = self.sample(term, now, false);
+                let published = self.samples.lock();
                 let cut = self.cut(term)?;
                 between();
-                let limited = copies
-                    && rate_limits::limits(self.store.snapshot().spec())
-                        .next()
-                        .is_some();
+                let limited = rate_limits::limits(self.store.snapshot().spec())
+                    .next()
+                    .is_some();
                 let generation = self
                     .documents
                     .as_ref()
-                    .filter(|_| copies)
                     .and_then(|door| door.standing_sent());
-                let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
+                let samples = published.as_ref().cloned();
                 Ok((cut, limited, generation, samples))
             },
         )?;
@@ -1001,6 +1007,10 @@ fn one_policy<T>(
     )))
 }
 
+/// How many debts a stream holds at most ([`Feed::bound_debts`]): a
+/// standby restored again and again without a word adds one a restore.
+const DEBTS: usize = 8;
+
 /// How many times a restore reads its limits and document before it
 /// gives up on a policy that keeps changing ([`one_policy`]).
 const POLICY_READS: usize = 4;
@@ -1107,8 +1117,8 @@ struct Feed {
     /// debt per replacement, from the earliest place that waits for it. A
     /// join behind the set's last copy owes from 1; a restore owes from
     /// the place after the last one sent before it, or the earliest place
-    /// of a debt whose replacement its cut carries, which it takes in; the
-    /// debts that place settles become one. A debt lands with an
+    /// of a debt whose replacement its cut carries, which it takes in.
+    /// Past [`DEBTS`], the two that land first become one. A debt lands with an
     /// acknowledgement of its own `through` or later, never with an older
     /// one; the mark stops before the lowest `from` still owed.
     owed: Vec<(u64, u64)>,
@@ -1201,6 +1211,19 @@ impl Feed {
             !joins
         });
         self.owed.push((from, through));
+        self.bound_debts();
+    }
+
+    /// Holds the debts to [`DEBTS`]: past it, the two that land first
+    /// become one, from the earlier of their places to the later
+    /// replacement. Each other debt keeps its own `through`, so an
+    /// acknowledgement of it still meets a hand-off waiting for it.
+    fn bound_debts(&mut self) {
+        while self.owed.len() > DEBTS {
+            self.owed.sort_unstable_by_key(|&(_, through)| through);
+            let (from, _) = self.owed.remove(0);
+            self.owed[0].0 = self.owed[0].0.min(from);
+        }
     }
 
     const fn idle_until(&mut self, at: Instant) -> Step {
@@ -1312,32 +1335,23 @@ impl Feed {
         if let Some(at) = ends {
             // The places the restore carries, with the spending of the set
             // at the cut, land with the standby's acknowledgement of the
-            // restore. A place sent before it still lands with its own: the
-            // debts that place settles become one, which its
-            // acknowledgement still clears, so a hand-off waiting for it
-            // is met. A debt whose replacement the cut carries instead
-            // folds into the restore's own. A standby that takes snapshot
-            // after snapshot unacknowledged holds two debts at most: the
-            // last restore's own and the one before it, as each restore's
-            // debt is settled by the place the next one starts from.
+            // restore. A debt sent before it keeps its own `through`, which
+            // its acknowledgement still clears, so a hand-off waiting for
+            // it is met. A debt whose replacement was not sent yet and the
+            // cut carries instead folds into the restore's own. A standby
+            // that takes snapshot after snapshot unacknowledged holds
+            // [`DEBTS`] at most ([`Feed::bound_debts`]).
             let place = self.place.seq;
             let mut from = if self.vouched { place + 1 } else { 1 };
-            let mut sent: Option<(u64, u64)> = None;
             self.owed.retain(|&(start, through)| {
-                if through <= place {
-                    sent = Some(sent.map_or((start, through), |(first, last)| {
-                        (first.min(start), last.max(through))
-                    }));
-                    false
-                } else if through <= at.seq {
+                let carried = place < through && through <= at.seq;
+                if carried {
                     from = from.min(start);
-                    false
-                } else {
-                    true
                 }
+                !carried
             });
-            self.owed.extend(sent);
             self.owed.push((from, at.seq));
+            self.bound_debts();
             self.place = at;
             self.acked = at.seq;
             self.vouched = true;

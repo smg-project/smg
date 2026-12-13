@@ -921,15 +921,14 @@ fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
 }
 
 #[test]
-fn a_standby_restored_again_and_again_unacknowledged_holds_two_debts_at_most() {
+fn a_standby_restored_again_and_again_unacknowledged_holds_a_bounded_count_of_debts() {
     let leader = Leader::leading();
     let _id = leader.writes(3);
     let place = Position { seq: 2, term: 1 };
     let (mut feed, mut at) = restored(&leader, place, true);
-    let (first, _) = feed.owed[0];
     let mut before = at;
     // Writes go on and each restore ends unacknowledged.
-    for _ in 0..10 {
+    for _ in 0..3 * DEBTS {
         let _id = leader.writes(1);
         before = at;
         let (parts, cut) = feed
@@ -945,12 +944,9 @@ fn a_standby_restored_again_and_again_unacknowledged_holds_two_debts_at_most() {
                 .expect("one part")
                 .last
         );
+        assert!(feed.owed.len() <= DEBTS, "{:?}", feed.owed);
     }
-    // The restores before the last are one debt, the last its own.
-    assert_eq!(
-        feed.owed,
-        vec![(first, before.seq), (before.seq + 1, at.seq)]
-    );
+    assert_eq!(feed.owed.len(), DEBTS);
     // The acknowledgement before them all still meets a hand-off,
     feed.ack(place.seq);
     assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
@@ -960,6 +956,58 @@ fn a_standby_restored_again_and_again_unacknowledged_holds_two_debts_at_most() {
     feed.ack(at.seq);
     assert!(feed.owed.is_empty());
     assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn each_pointer_sent_before_a_restore_keeps_its_own_replacement() {
+    let leader = Leader::leading();
+    let _id = leader.writes(45);
+    let mut feed = leader.feed(Position { seq: 2, term: 1 }, RING);
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let at = cut.at;
+    drop(cut);
+    assert!(at.seq > 41);
+    // The stream sent through 41: pointers at 10 and 30, replaced at 20 and 40.
+    feed.place.seq = 41;
+    feed.owe(10, 20);
+    feed.owe(30, 40);
+    assert!(
+        batch(feed.part(parts, leader.at))
+            .snapshot
+            .expect("one part")
+            .last
+    );
+    // The acknowledgement of 20 was on its way: the hand-off waiting for 10 is met.
+    feed.ack(20);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 20);
+    feed.ack(at.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn a_restore_that_takes_no_copies_cuts_once_under_a_moving_policy() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("a policy"));
+    let profiles = ["turns", "rounds"];
+    let mut applies = 0;
+    let restored = source.restore_between(leader.term, leader.at, false, || {
+        // A policy lands after each cut.
+        let document = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  {name}:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n  - {{ match: {{ model: \"*\" }}, profile: {name} }}\n",
+            name = profiles[applies % 2]
+        );
+        applies += 1;
+        documents
+            .apply(document.into(), Format::Yaml)
+            .expect("a policy with no limit");
+    });
+    assert!(restored.expect("one cut").is_some());
+    assert_eq!(applies, 1, "the cut is taken once");
 }
 
 #[test]
