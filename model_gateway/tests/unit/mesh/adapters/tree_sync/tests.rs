@@ -1977,7 +1977,7 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
             model_id: &str,
             tree_kind: TreeKind,
         ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-            self.open_repair_stream_bound(model_id, tree_kind, None)
+            self.open_repair_stream_bound(model_id, tree_kind, None, None)
                 .map(|(_, s)| s)
         }
         fn open_repair_stream_bound(
@@ -1985,6 +1985,7 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
             _: &str,
             _: TreeKind,
             preferred_policy_id: Option<u64>,
+            _preferred_hash: Option<u64>,
         ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
             match preferred_policy_id {
                 Some(id) if id == self.decode_id => Some((
@@ -2218,10 +2219,11 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
     // Progress exists on live `node-b`: first retry keeps `node-b` + cursor so
     // bound progress is not discarded across two live responders.
     let bound_cursor = encode_cursor(4, 22, 12345);
-    let mut progress = RepairProgress::new(
+    let mut progress = RepairProgress::with_trigger_hash(
         Uuid::now_v7(),
         "node-b".into(),
         Instant::now() - Duration::from_secs(10),
+        0xfeed_face,
     );
     progress.applied.insert(0, Some(bound_cursor.clone()));
     adapter
@@ -2238,10 +2240,15 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
         "retry with contiguous cursor must prefer original live responder"
     );
     assert_eq!(req1.cursor.as_deref(), Some(bound_cursor.as_slice()));
+    assert_eq!(
+        req1.reason,
+        RepairReason::UnknownHash(0xfeed_face),
+        "retry must preserve the original triggering hash"
+    );
 
     // If `node-b` still fails to deliver any page on that retry, the next
     // timeout has no new applied pages (`cursor == None`) and fails over to
-    // `node-c` starting at 0.
+    // `node-c` starting at 0 while still carrying `trigger_hash`.
     adapter.scan_for_retries(
         Instant::now() + Duration::from_secs(10),
         Duration::from_secs(5),
@@ -2256,6 +2263,11 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
         "subsequent timeout without progress must fail over to another peer"
     );
     assert_eq!(req2.cursor, None);
+    assert_eq!(
+        req2.reason,
+        RepairReason::UnknownHash(0xfeed_face),
+        "failover must preserve the original triggering hash for policy selection"
+    );
 
     // If the original responder leaves `alive_peers` while a cursor exists,
     // failover to `node-c` explicitly clears the cursor to `None`.
@@ -2285,5 +2297,202 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
     assert_eq!(
         req_fo.cursor, None,
         "failover to a different peer must clear the old responder's cursor"
+    );
+}
+
+#[tokio::test]
+async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_alias() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        config::types::PolicyConfig,
+        mesh::wiring::PolicyRegistryTreeHandle,
+        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyRegistry},
+    };
+
+    // Part 1: Responder has BOTH a populated 32-token prefill policy (first in
+    // chain) and a 16-token decode policy holding a 48-token prefix. When a
+    // peer sends `RepairReason::UnknownHash(hash_48)`, the responder must serve
+    // `decode_16`'s stream rather than repeatedly sending `prefill_32`.
+    let responder_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let responder_prefill_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    let responder_decode_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    responder_reg.set_prefill_policy(responder_prefill_32.clone());
+    responder_reg.set_decode_policy(responder_decode_16.clone());
+
+    let prefill_only_32: Vec<u32> = (500..532).collect();
+    let decode_48: Vec<u32> = (1..=48).collect();
+    let hash_48 = hash_token_path(&decode_48);
+    assert_eq!(
+        responder_prefill_32.apply_repair_page(&TreeRepairPage {
+            session_id: Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: prefill_only_32,
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    assert_eq!(
+        responder_decode_16.apply_repair_page(&TreeRepairPage {
+            session_id: Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: decode_48.clone(),
+                tenants: vec![(Arc::from("http://d0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+
+    let responder_handle: Arc<dyn TreeHandle> =
+        Arc::new(PolicyRegistryTreeHandle::new(responder_reg));
+    let responder_mesh = MeshKV::new("node-a".into());
+    let responder = adapter_over(&responder_mesh, responder_handle, empty_peers());
+    responder.respond_to_repair_request(
+        TreeRepairRequest {
+            session_id: Uuid::now_v7(),
+            target_peer_id: "node-a".into(),
+            requester_peer_id: "node-b".into(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            cursor: None,
+            reason: RepairReason::UnknownHash(hash_48),
+        },
+        || true,
+    );
+    let pages: Vec<TreeRepairPage> = drain_page_publishes(&responder_mesh)
+        .into_iter()
+        .map(|(_, _, payload)| bincode::deserialize(&payload).unwrap())
+        .collect();
+    assert!(!pages.is_empty());
+
+    let requester_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let requester_prefill_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    let requester_decode_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    requester_reg.set_prefill_policy(requester_prefill_32);
+    requester_reg.set_decode_policy(requester_decode_16.clone());
+    let requester_handle = PolicyRegistryTreeHandle::new(requester_reg);
+    for page in &pages {
+        requester_handle.apply_repair_page(page);
+    }
+    assert!(
+        requester_decode_16
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+            .is_some(),
+        "responder must serve decode_16 stream so requester restores the 48-token path"
+    );
+    assert!(
+        requester_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            hash_48,
+            "http://d1:8000",
+        ),
+        "subsequent 48-token delta must succeed after responder-driven repair"
+    );
+
+    // Part 2: When >64 distinct 48-token suffixes share one 32-token prefix on
+    // a 16-token responder, a 32-token-only requester's `UnknownHash` repair
+    // must keep the triggering alias alive through repair completion rather
+    // than evicting it before the walk ends.
+    let fanout_responder_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let fanout_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    fanout_responder_reg.set_prefill_policy(fanout_16.clone());
+
+    let shared_32: Vec<u32> = (10..42).collect();
+    let mut suffix_entries = Vec::with_capacity(96);
+    let mut suffix_hashes = Vec::with_capacity(96);
+    for idx in 0..96u32 {
+        let mut path_48 = shared_32.clone();
+        let base = 50_000 + idx * 16;
+        path_48.extend(base..base + 16);
+        suffix_hashes.push(hash_token_path(&path_48));
+        suffix_entries.push(RepairEntry::Token {
+            tokens: path_48,
+            tenants: vec![(Arc::from("http://w0:8000"), 1)],
+        });
+    }
+    assert_eq!(
+        fanout_16.apply_repair_page(&TreeRepairPage {
+            session_id: Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: suffix_entries,
+            next_cursor: None,
+            is_last: true,
+        }),
+        96
+    );
+
+    let fanout_mesh = MeshKV::new("node-a".into());
+    let fanout_responder = adapter_over(
+        &fanout_mesh,
+        Arc::new(PolicyRegistryTreeHandle::new(fanout_responder_reg)),
+        empty_peers(),
+    );
+    // Test with the very first suffix hash (earliest in traversal order).
+    let trigger_hash = suffix_hashes[0];
+    fanout_responder.respond_to_repair_request(
+        TreeRepairRequest {
+            session_id: Uuid::now_v7(),
+            target_peer_id: "node-a".into(),
+            requester_peer_id: "node-b".into(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            cursor: None,
+            reason: RepairReason::UnknownHash(trigger_hash),
+        },
+        || true,
+    );
+    let fanout_pages: Vec<TreeRepairPage> = drain_page_publishes(&fanout_mesh)
+        .into_iter()
+        .map(|(_, _, payload)| bincode::deserialize(&payload).unwrap())
+        .collect();
+    assert!(!fanout_pages.is_empty());
+
+    let coarse_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let coarse_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    coarse_reg.set_prefill_policy(coarse_32);
+    let coarse_handle = PolicyRegistryTreeHandle::new(coarse_reg);
+    for page in &fanout_pages {
+        coarse_handle.apply_repair_page(page);
+    }
+    assert!(
+        coarse_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            trigger_hash,
+            "http://w1:8000",
+        ),
+        "triggering alias must survive a full repair even when >64 suffixes share one aligned prefix"
     );
 }

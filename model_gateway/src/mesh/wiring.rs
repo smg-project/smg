@@ -180,12 +180,12 @@ impl PeerList for ClusterStatePeerList {
 /// [`CacheAwarePolicy`] the registry has for that model. Non-cache-aware
 /// policies (or absent models) return the "unknown hash / no local tree"
 /// defaults so the adapter can request repair or skip the update.
-struct PolicyRegistryTreeHandle {
+pub(crate) struct PolicyRegistryTreeHandle {
     registry: Arc<PolicyRegistry>,
 }
 
 impl PolicyRegistryTreeHandle {
-    fn new(registry: Arc<PolicyRegistry>) -> Self {
+    pub(crate) fn new(registry: Arc<PolicyRegistry>) -> Self {
         Self { registry }
     }
 
@@ -232,44 +232,53 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         // Apply the delta to every tree-mode cache-aware policy in the chain
         // that knows this hash so PD/EPD deployments keep both prefill and
         // decode trees updated when a shared or decode-only prefix gains a
-        // new worker. If only a coarser policy's truncated alias matched while
-        // a finer-grained policy capable of storing a longer prefix of that
-        // remote path missed, return `false` so repair restores the full path.
+        // new worker. When one policy hits canonically (`Exact`), propagate
+        // the resolved path and worker to every missed policy (updating
+        // evicted, replaced, unhashed-split, or alias-evicted siblings without
+        // a network repair). If only an unaligned alias matched while any
+        // missed token policy can store at least one page of `remote_len`,
+        // return `false` so repair restores that sibling.
         self.with_tree_policies(model_id, true, |policies| {
-            let mut any_exact = false;
-            let mut best_alias: Option<(usize, usize)> = None;
-            let mut missed_block_sizes: Vec<usize> = Vec::new();
+            let mut exact_policy: Option<&CacheAwarePolicy> = None;
+            let mut alias_remote_len: Option<usize> = None;
+            let mut missed: Vec<&CacheAwarePolicy> = Vec::new();
             for &policy in policies {
                 match policy
                     .apply_known_remote_insert_outcome(model_id, tree_kind, node_hash, worker_url)
                 {
-                    kv_index::HashInsertOutcome::Exact => any_exact = true,
+                    kv_index::HashInsertOutcome::Exact => {
+                        exact_policy.get_or_insert(policy);
+                    }
                     kv_index::HashInsertOutcome::Alias { remote_len } => {
-                        let block = policy.block_size();
-                        let aligned = (remote_len / block) * block;
-                        best_alias = Some(match best_alias {
-                            Some((prev_len, prev_aligned)) => {
-                                (prev_len.max(remote_len), prev_aligned.max(aligned))
-                            }
-                            None => (remote_len, aligned),
-                        });
+                        alias_remote_len =
+                            Some(alias_remote_len.map_or(remote_len, |prev| prev.max(remote_len)));
                     }
                     kv_index::HashInsertOutcome::Miss => {
-                        missed_block_sizes.push(policy.block_size());
+                        missed.push(policy);
                     }
                 }
             }
-            if any_exact {
+            if let Some(exact) = exact_policy {
+                if !missed.is_empty() {
+                    let Some(entry) = exact.lookup_repair_entry(model_id, tree_kind, node_hash)
+                    else {
+                        return false;
+                    };
+                    for policy in missed {
+                        policy
+                            .apply_remote_insert_for_entry(model_id, &entry, node_hash, worker_url);
+                    }
+                }
                 return true;
             }
-            let Some((remote_len, best_aligned)) = best_alias else {
+            let Some(remote_len) = alias_remote_len else {
                 return false;
             };
-            let finer_policy_missed = tree_kind == TreeKind::Token
-                && missed_block_sizes
+            let capable_policy_missed = tree_kind == TreeKind::Token
+                && missed
                     .into_iter()
-                    .any(|block| (remote_len / block) * block > best_aligned);
-            !finer_policy_missed
+                    .any(|policy| remote_len >= policy.block_size());
+            !capable_policy_missed
         })
     }
 
@@ -346,7 +355,7 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        self.open_repair_stream_bound(model_id, tree_kind, None)
+        self.open_repair_stream_bound(model_id, tree_kind, None, None)
             .map(|(_, stream)| stream)
     }
 
@@ -355,12 +364,14 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
         preferred_policy_id: Option<u64>,
+        preferred_hash: Option<u64>,
     ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
         // Defer multi-policy stream merging until bounded repair-page windows
         // land in the downstream `tree_sync` responder PR; meanwhile, reopen
-        // the exact pinned policy on cursor-resumed retries, or skip non-tree,
-        // empty, and root-only trees so the first populated tree stream is
-        // served.
+        // the exact pinned policy on cursor-resumed retries, prefer the policy
+        // canonically holding `preferred_hash` on `UnknownHash` repairs, or
+        // skip non-tree, empty, and root-only trees so the first populated
+        // tree stream is served.
         self.with_tree_policies(model_id, true, |policies| {
             if let Some(target_id) = preferred_policy_id {
                 return policies
@@ -375,6 +386,18 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                         ProbedRepairStream::Populated(stream) => Some((target_id, stream)),
                         ProbedRepairStream::RootOnly(_) | ProbedRepairStream::Empty => None,
                     });
+            }
+            if let Some(target_hash) = preferred_hash {
+                for &policy in policies {
+                    if !policy.has_canonical_hash(model_id, tree_kind, target_hash) {
+                        continue;
+                    }
+                    if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
+                        if let ProbedRepairStream::Populated(stream) = probe_repair_stream(stream) {
+                            return Some((policy.instance_id(), stream));
+                        }
+                    }
+                }
             }
             let mut first_root_only: Option<(u64, RepairEntry)> = None;
             let mut first_empty: Option<u64> = None;

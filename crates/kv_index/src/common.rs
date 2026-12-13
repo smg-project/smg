@@ -87,3 +87,33 @@ pub trait MatchResult {
 /// pressure selection to discriminate, small enough to bound the per-match
 /// allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
+
+/// Up to `MATCHED_TENANTS_CAP` tenants of a node drawn from `candidates`,
+/// probing `tenants` directly per candidate URL and stopping once the cap
+/// (or node tenant count) is reached.
+pub(super) fn matched_tenants_for_candidates(
+    tenants: &DashMap<TenantId, u64, FxBuildHasher>,
+    candidates: &mut dyn Iterator<Item = &str>,
+) -> Vec<TenantId> {
+    let cap = MATCHED_TENANTS_CAP.min(tenants.len());
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<TenantId> = Vec::with_capacity(cap);
+    for url in candidates {
+        if let Some(entry) = tenants.get(url) {
+            let tenant = Arc::clone(entry.key());
+            drop(entry);
+            if !out
+                .iter()
+                .any(|existing| existing.as_ref() == tenant.as_ref())
+            {
+                out.push(tenant);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}

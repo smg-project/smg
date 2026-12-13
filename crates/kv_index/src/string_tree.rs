@@ -13,7 +13,10 @@ use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{
+        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, MatchResult, TenantId,
+        MATCHED_TENANTS_CAP,
+    },
     RadixTree,
 };
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
@@ -363,27 +366,7 @@ impl Node {
         &self,
         candidates: &mut dyn Iterator<Item = &str>,
     ) -> Vec<TenantId> {
-        let cap = MATCHED_TENANTS_CAP.min(self.tenant_last_access_time.len());
-        if cap == 0 {
-            return Vec::new();
-        }
-        let mut out: Vec<TenantId> = Vec::with_capacity(cap);
-        for url in candidates {
-            if let Some(entry) = self.tenant_last_access_time.get(url) {
-                let tenant = Arc::clone(entry.key());
-                drop(entry);
-                if !out
-                    .iter()
-                    .any(|existing| existing.as_ref() == tenant.as_ref())
-                {
-                    out.push(tenant);
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-            }
-        }
-        out
+        matched_tenants_for_candidates(&self.tenant_last_access_time, candidates)
     }
 
     /// Attach `tenant` with `timestamp` unless already present. Returns true
@@ -690,6 +673,19 @@ impl Tree {
             return None;
         }
         Some((path, tenants))
+    }
+
+    /// Whether a live node in this tree currently owns canonical `path_hash`.
+    pub fn has_canonical_hash(&self, path_hash: u64) -> bool {
+        path_hash != 0
+            && self
+                .hashed
+                .get(&path_hash)
+                .and_then(|entry| entry.value().upgrade())
+                .is_some_and(|node| {
+                    node.path_hash.load(Ordering::Relaxed) == path_hash
+                        && !node.tenant_last_access_time.is_empty()
+                })
     }
 
     /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs holding the

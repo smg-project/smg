@@ -3680,7 +3680,6 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
     // Evicting the node immediately sweeps the alias map before any lookup runs.
     tree.evict_tenant_by_size(0);
     assert!(tree.remote_hashed.is_empty());
-    assert!(tree.remote_hashed_order.lock().is_empty());
     assert_eq!(
         tree.insert_tenant_by_hash_outcome(hash_48, "w3"),
         HashInsertOutcome::Miss
@@ -3696,7 +3695,6 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
     assert!(tree.insert_tenant_by_hash(hash_48, "w0"));
     tree.remove_tenant_all(&intern_tenant("w0"));
     assert!(tree.remote_hashed.is_empty());
-    assert!(tree.remote_hashed_order.lock().is_empty());
     assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
 
     tree.insert_tokens_with_hash_unless_named_and_alias(
@@ -3707,17 +3705,18 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
     );
     tree.clear();
     assert!(tree.remote_hashed.is_empty());
-    assert!(tree.remote_hashed_order.lock().is_empty());
     assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
 }
 
 #[test]
-fn remote_hash_aliases_stay_bounded_under_many_suffixes_for_one_prefix() {
+fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_purge_cycles() {
     let tree = TokenTree::with_config(32, EvictionPolicy::Lru);
     let shared_prefix: Vec<TokenId> = (1..=32).collect();
     let hash_32 = crate::hash_token_path(&shared_prefix);
 
-    let total_suffixes = MAX_REMOTE_HASH_ALIASES + 256;
+    // 1. Many distinct suffixes sharing ONE 32-token node stay strictly capped
+    // at `MAX_REMOTE_HASH_ALIASES_PER_NODE` while the tree stays at 32 tokens.
+    let total_suffixes = MAX_REMOTE_HASH_ALIASES_PER_NODE + 32;
     let mut alias_hashes = Vec::with_capacity(total_suffixes);
     for suffix_idx in 0..total_suffixes {
         let mut tokens_48 = shared_prefix.clone();
@@ -3733,14 +3732,8 @@ fn remote_hash_aliases_stay_bounded_under_many_suffixes_for_one_prefix() {
         );
     }
 
-    // Even though the tree holds only 32 tokens (well under any token budget),
-    // the remote alias table stays strictly capped at `MAX_REMOTE_HASH_ALIASES`.
     assert_eq!(tree.total_token_size(), 32);
-    assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES);
-    assert!(tree.remote_hashed_order.lock().len() <= MAX_REMOTE_HASH_ALIASES * 2);
-
-    // Oldest suffixes were evicted FIFO while newest suffixes and the canonical
-    // 32-token hash remain live.
+    assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES_PER_NODE);
     assert_eq!(
         tree.insert_tenant_by_hash_outcome(alias_hashes[0], "w1"),
         HashInsertOutcome::Miss
@@ -3753,4 +3746,85 @@ fn remote_hash_aliases_stay_bounded_under_many_suffixes_for_one_prefix() {
         tree.insert_tenant_by_hash_outcome(hash_32, "w2"),
         HashInsertOutcome::Exact
     );
+
+    // Re-inserting an evicted/older alias refreshes it to the newest slot
+    // without creating duplicate entries on the node.
+    tree.insert_tokens_with_hash_unless_named_and_alias(
+        &shared_prefix,
+        "w0",
+        hash_32,
+        Some((alias_hashes[0], 48)),
+    );
+    assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES_PER_NODE);
+    assert_eq!(
+        tree.insert_tenant_by_hash_outcome(alias_hashes[0], "w1"),
+        HashInsertOutcome::Alias { remote_len: 48 }
+    );
+
+    // 2. Distinct live aligned nodes each retain their own alias without
+    // evicting one another even past the per-node cap.
+    let distinct_tree = TokenTree::with_config(32, EvictionPolicy::Lru);
+    let distinct_count = MAX_REMOTE_HASH_ALIASES_PER_NODE + 32;
+    let mut distinct_aliases = Vec::with_capacity(distinct_count);
+    for idx in 0..distinct_count {
+        let base = 500_000 + (idx as u32) * 64;
+        let tokens_48: Vec<TokenId> = (base..base + 48).collect();
+        let aligned = &tokens_48[..32];
+        let h32 = crate::hash_token_path(aligned);
+        let h48 = crate::hash_token_path(&tokens_48);
+        distinct_aliases.push(h48);
+        distinct_tree.insert_tokens_with_hash_unless_named_and_alias(
+            aligned,
+            "w0",
+            h32,
+            Some((h48, 48)),
+        );
+    }
+    assert_eq!(distinct_tree.remote_hashed.len(), distinct_count);
+    for &h48 in &distinct_aliases {
+        assert_eq!(
+            distinct_tree.insert_tenant_by_hash_outcome(h48, "w1"),
+            HashInsertOutcome::Alias { remote_len: 48 }
+        );
+    }
+
+    // 3. Repeated purge-and-repair of one prefix while an unrelated alias stays
+    // live never accumulates duplicate queue entries.
+    let cycle_tree = TokenTree::with_config(32, EvictionPolicy::Lru);
+    let keep_tokens: Vec<TokenId> = (1..=48).collect();
+    let keep_h32 = crate::hash_token_path(&keep_tokens[..32]);
+    let keep_h48 = crate::hash_token_path(&keep_tokens);
+    cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
+        &keep_tokens[..32],
+        "keep",
+        keep_h32,
+        Some((keep_h48, 48)),
+    );
+
+    let churn_tokens: Vec<TokenId> = (10_001..=10_048).collect();
+    let churn_h32 = crate::hash_token_path(&churn_tokens[..32]);
+    let churn_h48 = crate::hash_token_path(&churn_tokens);
+    for _ in 0..200 {
+        cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
+            &churn_tokens[..32],
+            "churn",
+            churn_h32,
+            Some((churn_h48, 48)),
+        );
+        cycle_tree.remove_tenant_all(&intern_tenant("churn"));
+        assert_eq!(cycle_tree.remote_hashed.len(), 1);
+    }
+    cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
+        &churn_tokens[..32],
+        "churn",
+        churn_h32,
+        Some((churn_h48, 48)),
+    );
+    assert_eq!(cycle_tree.remote_hashed.len(), 2);
+    let churn_node = cycle_tree
+        .hashed
+        .get(&churn_h32)
+        .and_then(|e| e.value().upgrade())
+        .expect("live churn node");
+    assert_eq!(churn_node.remote_aliases.lock().len(), 1);
 }

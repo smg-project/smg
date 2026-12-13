@@ -389,7 +389,7 @@ impl Iterator for PagingIter {
         let next_cursor = if is_last {
             None
         } else {
-            // u64 / (u64, u64, u64) always bincode-serialize; if it ever
+            // u64 / 5-tuple of u64 always bincode-serialize; if it ever
             // didn't, an empty cursor decodes back to 0 ("start over") —
             // safe best-effort fallback rather than a panic.
             Some(encode_cursor(
@@ -512,10 +512,24 @@ struct RepairProgress {
     /// is complete only when every page through this index has
     /// been applied.
     terminal_page_index: Option<u32>,
+    /// Unknown-hash trigger carried across retries and peer failovers so
+    /// responders keep selecting the matching policy and re-emitting the
+    /// triggering entry last.
+    trigger_hash: u64,
 }
 
 impl RepairProgress {
+    #[cfg(test)]
     fn new(session_id: Uuid, target_peer_id: String, now: Instant) -> Self {
+        Self::with_trigger_hash(session_id, target_peer_id, now, 0)
+    }
+
+    fn with_trigger_hash(
+        session_id: Uuid,
+        target_peer_id: String,
+        now: Instant,
+        trigger_hash: u64,
+    ) -> Self {
         Self {
             session_id,
             target_peer_id,
@@ -524,6 +538,7 @@ impl RepairProgress {
             retry_count: 0,
             applied: BTreeMap::new(),
             terminal_page_index: None,
+            trigger_hash,
         }
     }
 
@@ -996,53 +1011,71 @@ impl TreeSyncAdapter {
             );
             return;
         }
+        let requested_hash = match request.reason {
+            RepairReason::UnknownHash(node_hash) => (node_hash != 0).then_some(node_hash),
+        };
         let decoded = decode_cursor(request.cursor.as_deref(), self.responder_instance_id);
-        let (policy_id, stream, start_skip): (
+        let (policy_id, mut stream, start_skip): (
             u64,
             Box<dyn Iterator<Item = RepairEntry> + Send>,
             u64,
-        ) =
-            match decoded {
-                DecodedCursor::Bound {
-                    skip,
-                    policy_id: target_pid,
-                } => match self.tree.open_repair_stream_bound(
-                    &request.model_id,
-                    request.tree_kind,
-                    Some(target_pid),
-                ) {
-                    Some((pid, stream)) => (pid, stream, skip),
-                    None => match self.tree.open_repair_stream_bound(
-                        &request.model_id,
-                        request.tree_kind,
-                        None,
-                    ) {
-                        Some((pid, stream)) => (pid, stream, 0),
-                        None => (0, Box::new(std::iter::empty()), 0),
-                    },
-                },
-                DecodedCursor::LegacySkip(skip) => match self.tree.open_repair_stream_bound(
+        ) = match decoded {
+            DecodedCursor::Bound {
+                skip,
+                policy_id: target_pid,
+            } => match self.tree.open_repair_stream_bound(
+                &request.model_id,
+                request.tree_kind,
+                Some(target_pid),
+                requested_hash,
+            ) {
+                Some((pid, stream)) => (pid, stream, skip),
+                None => match self.tree.open_repair_stream_bound(
                     &request.model_id,
                     request.tree_kind,
                     None,
-                ) {
-                    // Only apply an unbound legacy skip to unbound handles
-                    // (`pid == 0`); bound policy streams restart from `0` during
-                    // rolling upgrades because the legacy cursor carries no peer
-                    // or policy identity.
-                    Some((0, stream)) => (0, stream, skip),
-                    Some((pid, stream)) => (pid, stream, 0),
-                    None => (0, Box::new(std::iter::empty()), 0),
-                },
-                DecodedCursor::Fresh => match self.tree.open_repair_stream_bound(
-                    &request.model_id,
-                    request.tree_kind,
-                    None,
+                    requested_hash,
                 ) {
                     Some((pid, stream)) => (pid, stream, 0),
                     None => (0, Box::new(std::iter::empty()), 0),
                 },
-            };
+            },
+            DecodedCursor::LegacySkip(skip) => match self.tree.open_repair_stream_bound(
+                &request.model_id,
+                request.tree_kind,
+                None,
+                requested_hash,
+            ) {
+                // Only apply an unbound legacy skip to unbound handles
+                // (`pid == 0`); bound policy streams restart from `0` during
+                // rolling upgrades because the legacy cursor carries no peer
+                // or policy identity.
+                Some((0, stream)) => (0, stream, skip),
+                Some((pid, stream)) => (pid, stream, 0),
+                None => (0, Box::new(std::iter::empty()), 0),
+            },
+            DecodedCursor::Fresh => match self.tree.open_repair_stream_bound(
+                &request.model_id,
+                request.tree_kind,
+                None,
+                requested_hash,
+            ) {
+                Some((pid, stream)) => (pid, stream, 0),
+                None => (0, Box::new(std::iter::empty()), 0),
+            },
+        };
+        // Re-emit the triggering `UnknownHash` entry last so even if a single
+        // aligned node on a coarser-block requester receives more suffixes than
+        // its per-node alias cap during the full walk, the triggering alias is
+        // refreshed last and survives through repair completion.
+        if let Some(target_hash) = requested_hash {
+            if let Some(trigger_entry) =
+                self.tree
+                    .lookup_repair_entry(&request.model_id, request.tree_kind, target_hash)
+            {
+                stream = Box::new(stream.chain(std::iter::once(trigger_entry)));
+            }
+        }
 
         let mut pager = PagingIter::new_for_policy(
             stream,
@@ -1162,7 +1195,12 @@ impl TreeSyncAdapter {
         // ghost entry blocking future requests.
         self.outstanding_repairs.insert(
             key,
-            RepairProgress::new(request.session_id, target.clone(), Instant::now()),
+            RepairProgress::with_trigger_hash(
+                request.session_id,
+                target.clone(),
+                Instant::now(),
+                node_hash,
+            ),
         );
 
         debug!(
@@ -1303,18 +1341,26 @@ impl TreeSyncAdapter {
             .collect();
 
         for key in stale_keys {
-            let (session_id, cursor, retry_count, prev_target, started_at, last_activity_at) =
-                match self.outstanding_repairs.get(&key) {
-                    Some(p) => (
-                        p.session_id,
-                        p.contiguous_cursor(),
-                        p.retry_count,
-                        p.target_peer_id.clone(),
-                        p.started_at,
-                        p.last_activity_at,
-                    ),
-                    None => continue,
-                };
+            let (
+                session_id,
+                cursor,
+                retry_count,
+                prev_target,
+                started_at,
+                last_activity_at,
+                trigger_hash,
+            ) = match self.outstanding_repairs.get(&key) {
+                Some(p) => (
+                    p.session_id,
+                    p.contiguous_cursor(),
+                    p.retry_count,
+                    p.target_peer_id.clone(),
+                    p.started_at,
+                    p.last_activity_at,
+                    p.trigger_hash,
+                ),
+                None => continue,
+            };
             if now.duration_since(last_activity_at) < retry_timeout {
                 continue;
             }
@@ -1380,7 +1426,7 @@ impl TreeSyncAdapter {
                 model_id: key.0.clone(),
                 tree_kind: key.1,
                 cursor: retry_cursor,
-                reason: RepairReason::UnknownHash(0),
+                reason: RepairReason::UnknownHash(trigger_hash),
             };
 
             let Some(bytes) = encode(&request, |err| {
@@ -1412,6 +1458,7 @@ impl TreeSyncAdapter {
                         retry_count: retry_count + 1,
                         applied: BTreeMap::new(),
                         terminal_page_index: None,
+                        trigger_hash,
                     };
                     true
                 });

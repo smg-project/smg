@@ -27,7 +27,10 @@ use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
 use super::{
-    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{
+        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, MatchResult, TenantId,
+        MATCHED_TENANTS_CAP,
+    },
     RadixTree,
 };
 
@@ -57,11 +60,11 @@ const ROOT_SHARD_COUNT: usize = 32;
 /// a cache-padded lock in every node. Two is dashmap's minimum.
 const NODE_SHARD_COUNT: usize = 2;
 
-/// Upper bound on unaligned remote hash aliases retained by a single
-/// [`TokenTree`] so many distinct suffixes sharing one live aligned prefix
-/// cannot grow the alias table without bound while the tree stays under its
-/// token budget.
-pub(crate) const MAX_REMOTE_HASH_ALIASES: usize = 4096;
+/// Upper bound on unaligned remote hash aliases retained per aligned node so
+/// many distinct suffixes sharing one live aligned prefix cannot grow the alias
+/// table without bound while the tree stays under its token budget, while
+/// distinct live aligned nodes each keep their own aliases.
+pub(crate) const MAX_REMOTE_HASH_ALIASES_PER_NODE: usize = 64;
 
 /// Result of applying a remote tenant delta by path hash on a [`TokenTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +274,11 @@ struct Node {
     /// that carried one ended here (see [`TokenTree::insert_tokens_with_hash`]);
     /// `0` when none did. A split leaves it on the node that keeps the path.
     path_hash: AtomicU64,
+    /// Per-node FIFO of unaligned remote alias hashes (at most
+    /// `MAX_REMOTE_HASH_ALIASES_PER_NODE`) currently pointing at this node in
+    /// `TokenTree::remote_hashed`. Empty `VecDeque` allocates no heap memory,
+    /// so homogeneous meshes pay no heap overhead.
+    remote_aliases: ParkingLotMutex<VecDeque<u64>>,
 }
 
 /// Takes the children apart by a stack: the derived drop would recurse one
@@ -314,6 +322,7 @@ impl Node {
             creation_time: next_timestamp(),
             priority: AtomicI32::new(0),
             path_hash: AtomicU64::new(0),
+            remote_aliases: ParkingLotMutex::new(VecDeque::new()),
         }
     }
 
@@ -335,6 +344,7 @@ impl Node {
             creation_time: 0,                   // Root is always oldest
             priority: AtomicI32::new(i32::MIN), // Root has minimum priority (matches SGLang)
             path_hash: AtomicU64::new(0),
+            remote_aliases: ParkingLotMutex::new(VecDeque::new()),
         }
     }
 
@@ -393,27 +403,7 @@ impl Node {
         &self,
         candidates: &mut dyn Iterator<Item = &str>,
     ) -> Vec<TenantId> {
-        let cap = MATCHED_TENANTS_CAP.min(self.tenant_last_access_time.len());
-        if cap == 0 {
-            return Vec::new();
-        }
-        let mut out: Vec<TenantId> = Vec::with_capacity(cap);
-        for url in candidates {
-            if let Some(entry) = self.tenant_last_access_time.get(url) {
-                let tenant = Arc::clone(entry.key());
-                drop(entry);
-                if !out
-                    .iter()
-                    .any(|existing| existing.as_ref() == tenant.as_ref())
-                {
-                    out.push(tenant);
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-            }
-        }
-        out
+        matched_tenants_for_candidates(&self.tenant_last_access_time, candidates)
     }
 
     /// Update tenant access and cache (with probabilistic update to reduce contention).
@@ -517,13 +507,12 @@ pub struct TokenTree {
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
     /// Bounded, eviction-aware alias map from remote unaligned path hashes
     /// (e.g., a 48-token hash from a 16-token peer) to the locally aligned node
-    /// (e.g., 32 tokens) for delta application only. [`TokenTree::entry_by_hash`]
-    /// ignores this map so exact-path repair lookups never return a truncated
-    /// prefix for a longer hash.
+    /// (e.g., 32 tokens) for delta application only. Bounded per node by
+    /// `MAX_REMOTE_HASH_ALIASES_PER_NODE` via `Node::remote_aliases`, so total
+    /// aliases scale with live nodes bounded by the tree's token budget.
+    /// [`TokenTree::entry_by_hash`] ignores this map so exact-path repair
+    /// lookups never return a truncated prefix for a longer hash.
     remote_hashed: DashMap<u64, RemoteHashAlias, FxBuildHasher>,
-    /// FIFO eviction order capping [`Self::remote_hashed`] at
-    /// `MAX_REMOTE_HASH_ALIASES` even while the tree stays under its token budget.
-    remote_hashed_order: ParkingLotMutex<VecDeque<u64>>,
     /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
     /// stop instead of walking subtrees unlinked by clearing the root.
     clear_epoch: Arc<AtomicU64>,
@@ -584,7 +573,6 @@ impl TokenTree {
             page_size,
             hashed: DashMap::with_hasher(FxBuildHasher),
             remote_hashed: DashMap::with_hasher(FxBuildHasher),
-            remote_hashed_order: ParkingLotMutex::new(VecDeque::new()),
             clear_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -665,40 +653,24 @@ impl TokenTree {
     }
 
     fn record_remote_hash_alias(&self, alias_hash: u64, end: &NodeRef, remote_len: usize) {
-        if let Some(existing) = self.remote_hashed.get(&alias_hash) {
-            if existing.remote_len == remote_len
-                && existing
-                    .node
-                    .upgrade()
-                    .is_some_and(|node| Arc::ptr_eq(&node, end))
-            {
-                return;
+        let mut aliases = end.remote_aliases.lock();
+        if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
+            aliases.remove(pos);
+        }
+        aliases.push_back(alias_hash);
+        self.remote_hashed.insert(
+            alias_hash,
+            RemoteHashAlias {
+                node: Arc::downgrade(end),
+                remote_len,
+            },
+        );
+        while aliases.len() > MAX_REMOTE_HASH_ALIASES_PER_NODE {
+            if let Some(victim) = aliases.pop_front() {
+                self.remote_hashed.remove_if(&victim, |_, alias| {
+                    std::ptr::eq(alias.node.as_ptr(), Arc::as_ptr(end))
+                });
             }
-        }
-        let mut order = self.remote_hashed_order.lock();
-        let was_absent = self
-            .remote_hashed
-            .insert(
-                alias_hash,
-                RemoteHashAlias {
-                    node: Arc::downgrade(end),
-                    remote_len,
-                },
-            )
-            .is_none();
-        if was_absent {
-            order.push_back(alias_hash);
-        }
-        while self.remote_hashed.len() > MAX_REMOTE_HASH_ALIASES {
-            let Some(victim) = order.pop_front() else {
-                break;
-            };
-            if victim != alias_hash {
-                self.remote_hashed.remove(&victim);
-            }
-        }
-        if order.len() > MAX_REMOTE_HASH_ALIASES * 2 {
-            order.retain(|hash| self.remote_hashed.contains_key(hash));
         }
     }
 
@@ -706,10 +678,20 @@ impl TokenTree {
         if !self.remote_hashed.is_empty() {
             self.remote_hashed
                 .retain(|_, alias| alias.node.strong_count() > 0);
-            if self.remote_hashed.is_empty() {
-                self.remote_hashed_order.lock().clear();
-            }
         }
+    }
+
+    /// Whether a live node in this tree currently owns canonical `path_hash`.
+    pub fn has_canonical_hash(&self, path_hash: u64) -> bool {
+        path_hash != 0
+            && self
+                .hashed
+                .get(&path_hash)
+                .and_then(|entry| entry.value().upgrade())
+                .is_some_and(|node| {
+                    node.path_hash.load(Ordering::Relaxed) == path_hash
+                        && !node.tenant_last_access_time.is_empty()
+                })
     }
 
     /// Attach `tenant` to the path an earlier hashed insert recorded under
@@ -981,13 +963,20 @@ impl TokenTree {
         }
     }
 
-    /// Drop the entry that names `node`, if it still does (a re-inserted
-    /// twin's entry stays), once the node has left the tree.
+    /// Drop the canonical hash and any per-node remote aliases naming `node`,
+    /// if they still point to `node` (a re-inserted twin's entries stay), once
+    /// the node has left the tree.
     fn forget_hash(&self, node: &NodeRef) {
         let path_hash = node.path_hash.load(Ordering::Relaxed);
         if path_hash != 0 {
             self.hashed.remove_if(&path_hash, |_, weak| {
                 std::ptr::eq(weak.as_ptr(), Arc::as_ptr(node))
+            });
+        }
+        let aliases = std::mem::take(&mut *node.remote_aliases.lock());
+        for alias_hash in aliases {
+            self.remote_hashed.remove_if(&alias_hash, |_, alias| {
+                std::ptr::eq(alias.node.as_ptr(), Arc::as_ptr(node))
             });
         }
     }
@@ -1258,6 +1247,7 @@ impl TokenTree {
             creation_time: child.creation_time,
             priority: AtomicI32::new(child.priority.load(Ordering::Relaxed)),
             path_hash: AtomicU64::new(0),
+            remote_aliases: ParkingLotMutex::new(VecDeque::new()),
         });
 
         // Populate the fresh private intermediate node's child link before
@@ -2176,7 +2166,6 @@ impl TokenTree {
         self.total_token_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
         self.remote_hashed.clear();
-        self.remote_hashed_order.lock().clear();
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.
         self.clear_epoch.fetch_add(1, Ordering::Release);

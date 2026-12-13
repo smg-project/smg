@@ -514,6 +514,68 @@ impl CacheAwarePolicy {
         self.config.cache_index != CacheIndexKind::Hash
     }
 
+    /// Whether this policy currently holds a live canonical node for
+    /// `node_hash` in `(model_id, tree_kind)`.
+    pub(crate) fn has_canonical_hash(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> bool {
+        if !self.uses_prefix_tree() {
+            return false;
+        }
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => self
+                .trees
+                .string_tree(model_id)
+                .is_some_and(|tree| tree.has_canonical_hash(node_hash)),
+            TreeKind::Token => self
+                .trees
+                .token_tree(model_id)
+                .is_some_and(|tree| tree.has_canonical_hash(node_hash)),
+        }
+    }
+
+    /// Apply a remote tenant delta along an already-resolved repair entry's
+    /// path into this policy, naming any unnamed/split node and recording an
+    /// unaligned remote alias when `block_size` is coarser than the entry.
+    pub(crate) fn apply_remote_insert_for_entry(
+        &self,
+        model_id: &str,
+        entry: &RepairEntry,
+        node_hash: u64,
+        worker_url: &str,
+    ) {
+        if !self.uses_prefix_tree() {
+            return;
+        }
+        let model_id = normalize_model_key(model_id);
+        match entry {
+            RepairEntry::String { path, .. } => {
+                let tree = self.trees.string_tree_or_new(model_id);
+                let path_hash = kv_index::hash_node_path(path);
+                tree.insert_text_with_hash_unless_named(path, worker_url, path_hash);
+            }
+            RepairEntry::Token { tokens, .. } => {
+                let tree = self.trees.token_tree_or_new(model_id);
+                let aligned = tree.aligned_len(tokens.len());
+                if aligned > 0 {
+                    let aligned_tokens = &tokens[..aligned];
+                    let path_hash = kv_index::hash_token_path(aligned_tokens);
+                    let alias = (aligned < tokens.len()).then_some((node_hash, tokens.len()));
+                    tree.insert_tokens_with_hash_unless_named_and_alias(
+                        aligned_tokens,
+                        worker_url,
+                        path_hash,
+                        alias,
+                    );
+                }
+            }
+        }
+    }
+
     /// Look up live `(tenant, epoch)` pairs holding the exact path named by
     /// `entry` when a policy missed hash lookup (for example, an unhashed split
     /// prefix node). Read-only and uncapped: delegates to
@@ -1032,15 +1094,18 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
 
     /// Open a repair stream together with an opaque policy-instance token
     /// identifying which local policy tree backs it, or reopen that specific
-    /// policy when `preferred_policy_id` is `Some(id)`. Used by
-    /// `TreeSyncAdapter` so cursor-resumed retries reopen the same policy tree
-    /// rather than applying a cursor to a different role's tree. Returns
-    /// `None` when no matching tree exists or the pinned policy was replaced.
+    /// policy when `preferred_policy_id` is `Some(id)`. When
+    /// `preferred_policy_id` is `None` and `preferred_hash` is `Some(hash)`,
+    /// prefer a policy that canonically holds `hash` (for example a finer-
+    /// grained decode tree holding a 48-token prefix while a 32-token prefill
+    /// tree precedes it). Returns `None` when no matching tree exists or the
+    /// pinned policy was replaced.
     fn open_repair_stream_bound(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
         preferred_policy_id: Option<u64>,
+        _preferred_hash: Option<u64>,
     ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
         if preferred_policy_id.is_some() {
             return None;
@@ -1069,22 +1134,8 @@ impl TreeHandle for CacheAwarePolicy {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        if !self.uses_prefix_tree() {
-            return false;
-        }
-        // Normalize empty → UNKNOWN_MODEL_ID so lookups match the
-        // key shape every insert site already uses.
-        let model_id = normalize_model_key(model_id);
-        match tree_kind {
-            TreeKind::String => {
-                let tree = self.trees.string_tree(model_id);
-                tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
-            }
-            TreeKind::Token => {
-                let tree = self.trees.token_tree(model_id);
-                tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
-            }
-        }
+        self.apply_known_remote_insert_outcome(model_id, tree_kind, node_hash, worker_url)
+            != kv_index::HashInsertOutcome::Miss
     }
 
     fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
@@ -1170,6 +1221,7 @@ impl TreeHandle for CacheAwarePolicy {
         model_id: &str,
         tree_kind: TreeKind,
         preferred_policy_id: Option<u64>,
+        _preferred_hash: Option<u64>,
     ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
         if preferred_policy_id.is_some_and(|id| id != self.instance_id) {
             return None;
