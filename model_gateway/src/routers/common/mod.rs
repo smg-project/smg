@@ -237,8 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
-            PlacementInputs, RequestEnd, RequestHold, Stated,
+            select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, PipelinePin, Placed,
+            PlacedPair, PlacementInputs, RequestEnd, RequestHold, Stated, WireConstraint,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -318,6 +318,52 @@ pub mod bench_support {
                 Some(_) => None,
                 None => placed.ok(),
             }
+        }
+
+        /// A retry's single placement as the gRPC stage makes it where it
+        /// selects again (`WorkerSelectionStage::reselect_workers`): pinned
+        /// to `wire`, the wire of the request's retained plan, and placed by
+        /// the gateway's own placer where no controller decides. That stage
+        /// lends a retry no hold, so none is lent or read here. A function
+        /// of its own, so that a first attempt runs the code it ran before
+        /// this one.
+        #[inline(always)]
+        fn single_again(
+            self,
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            model: &str,
+            wire: WireConstraint,
+            inputs: PlacementInputs<'_>,
+        ) -> Option<Placed> {
+            let (pool, stated) = (self.pool(), Stated::nothing);
+            let own = match OwnPlacer(policies.engine()).decider(policies) {
+                Decider::Here(own) => own,
+                Decider::Controller(_) => return None,
+            };
+            own.select_single(registry, policies, model, pool, Some(wire), inputs, stated)
+                .ok()
+        }
+    }
+
+    /// The wire a retry's retained plan was built for, as the gRPC stage
+    /// keeps it with a request it may send again: a runtime and a transport,
+    /// with no media reference. A bench makes one of a worker of its fleet,
+    /// once, and hands it to each retry ([`route_retried`]).
+    #[derive(Clone, Copy, Debug)]
+    pub struct RetainedWire(WireConstraint);
+
+    impl RetainedWire {
+        /// The wire of a plan built for `worker`.
+        pub fn of(worker: &dyn Worker) -> Self {
+            Self(WireConstraint {
+                runtime: worker.metadata().spec.runtime_type,
+                connection: *worker.connection_mode(),
+                requires_media_refs: false,
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            })
         }
     }
 
@@ -648,6 +694,77 @@ pub mod bench_support {
         }
         let went = placed_on(worker.worker());
         let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_classic`] for a request's retry, as the gRPC stage selects
+    /// again for one (`WorkerSelectionStage::reselect_workers`). Its first
+    /// attempt went to the engines `tried` names
+    /// (`PlacementInputs::tried`). Its selection is pinned to `wire`, the
+    /// wire of its retained plan, and states a rule of its stage
+    /// (`PlacementInputs::candidate_filter`): here one that takes every
+    /// worker and costs nothing itself. A function of its own, so that a
+    /// first attempt runs the code it ran before this one.
+    pub fn route_retried(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        tried: &[String],
+        wire: RetainedWire,
+    ) -> Option<usize> {
+        let everyone = |_: &dyn Worker| true;
+        let inputs = PlacementInputs {
+            tokens,
+            tried,
+            candidate_filter: Some(&everyone),
+            ..Default::default()
+        };
+        let worker = route.single_again(registry, policies, model, wire.0, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(None, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_retried`] under a rule that refuses one worker: the fleet's
+    /// second, the first in the fleet's order that the retry did not try. A
+    /// selection in that order would land on that worker. The classic path
+    /// narrows its list by the rule ahead of its policy, and the engine is
+    /// handed the rule, which refuses the worker it names first. A function
+    /// of its own, so that a retry whose rule takes every worker runs the
+    /// code it ran before this one.
+    pub fn route_retried_refused(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        tried: &[String],
+        wire: RetainedWire,
+    ) -> Option<usize> {
+        let but_second = |worker: &dyn Worker| !worker.url().ends_with("-0001:9000");
+        let inputs = PlacementInputs {
+            tokens,
+            tried,
+            candidate_filter: Some(&but_second),
+            ..Default::default()
+        };
+        let worker = route.single_again(registry, policies, model, wire.0, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(None, None));
         drop(guard);
         Some(went)
     }

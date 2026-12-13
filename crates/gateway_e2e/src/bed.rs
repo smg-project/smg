@@ -27,10 +27,16 @@ use tokio::{
 };
 
 use crate::{
-    cell::{self, Loaded, ATTEMPTS, SPEC_FILE},
+    cell::{self, Loaded, SPEC_FILE},
     files::{self, make_way},
     http, suite,
 };
+
+mod gateway;
+mod worker;
+
+pub use gateway::Load;
+pub use worker::Worker;
 
 /// The file that marks a run folder as one the harness made.
 pub(crate) const RUN_MARKER: &str = ".gateway-e2e-run";
@@ -52,9 +58,6 @@ const PORT_TAKEN: &str = "Address already in use";
 /// The async runtime threads of each program: a cell's traffic is small,
 /// and a runtime thread for every core of a large machine is not.
 const RUNTIME_THREADS: &str = "4";
-/// How often the gateway reads its workers' load reports, in milliseconds:
-/// a cell waits for a report to be read, so the read is frequent.
-const LOAD_READ_MS: &str = "100";
 /// What no program of a bed is handed of the harness's environment: the
 /// proxy settings, and the settings by which a gateway asks its callers for
 /// a key or a token. A gateway that took one of those there would shut its
@@ -154,28 +157,6 @@ pub fn program(path: &Path) -> Result<PathBuf> {
     })
 }
 
-/// One mock worker of a bed that is up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worker {
-    /// The cell's name of the worker.
-    pub name: String,
-    /// The address the gateway knows the worker by.
-    pub url: String,
-    /// The mock worker's admin API: its scripts and its own counts.
-    admin: String,
-    /// The worker's name in its own process, which the admin API calls it by.
-    listener: String,
-}
-
-/// What a load report counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Load {
-    /// The requests that run.
-    pub running: u64,
-    /// The requests that wait in the worker's own queue.
-    pub waiting: u64,
-}
-
 /// One program of the bed.
 struct Program {
     name: String,
@@ -234,33 +215,6 @@ impl Bed {
         }
     }
 
-    /// The command of the gateway `program` for a cell and this bed's
-    /// workers, on a port and a metrics port: the harness's own words, then
-    /// the cell's. The gateway of a cell that leaves requests to it open
-    /// gets one attempt a request: each request then reaches one worker,
-    /// once, and the wait for the workers' count is exact. The limit stands
-    /// among the harness's own words, ahead of the cell's: none of those can
-    /// take it for a value. Every other cell's gateway retries as the cell's
-    /// own words say.
-    fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
-        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
-        let mut command = Command::new(program);
-        command
-            .arg("launch")
-            .args(["--host", HOST, "--port", &ports.0.to_string()])
-            .args(["--prometheus-host", HOST])
-            .args(["--prometheus-port", &ports.1.to_string()])
-            .args(["--grand-central", "on", "--policy-spec"])
-            .arg(dir.join(SPEC_FILE))
-            .arg("--debug-headers")
-            .args(["--load-monitor-interval-ms", LOAD_READ_MS])
-            .args(one_attempt.into_iter().flatten())
-            .arg("--worker-urls")
-            .args(self.workers.iter().map(|worker| worker.url.as_str()))
-            .args(&cell.gateway.args);
-        command
-    }
-
     /// One start, by `deadline`. A failure drops the bed, which ends what
     /// had started.
     async fn start_once(
@@ -282,37 +236,20 @@ impl Bed {
             _ports: ports,
         };
         for worker in &cell.workers {
-            let (worker_port, admin_port) = (port()?, port()?);
-            let command = mock_worker(&programs.mock_worker, worker, (worker_port, admin_port));
-            bed.spawn(format!("worker-{}", worker.name), command, dir)?;
-            bed.workers.push(Worker {
-                name: worker.name.clone(),
-                url: format!("http://{HOST}:{worker_port}"),
-                admin: format!("http://{HOST}:{admin_port}"),
-                listener: format!("http:{worker_port}"),
-            });
+            let worker_ports = (port()?, port()?);
+            bed.start_worker(&programs.mock_worker, worker, worker_ports, dir)?;
         }
-        for worker in bed.workers.clone() {
-            // The admin API answers before the worker's own port does.
-            for url in [
-                format!("{}/admin/health", worker.admin),
-                format!("{}/health", worker.url),
-            ] {
-                bed.until_ready(client, &url, deadline, |_| true).await?;
-            }
-        }
-        let command = bed.launch(&programs.gateway, cell, dir, (gateway_port, metrics_port));
-        bed.spawn("gateway".to_string(), command, dir)?;
-        // The list is this bed's own gateway's when it names this bed's
-        // workers: another process on the gateway's port would name others.
-        let urls: Vec<String> = bed
-            .workers
-            .iter()
-            .map(|worker| worker.url.clone())
-            .collect();
-        let workers = format!("{}/workers", bed.gateway);
-        bed.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
-            .await?;
+        bed.until_workers_ready(client, deadline).await?;
+        let gateway_ports = (gateway_port, metrics_port);
+        bed.start_gateway(
+            &programs.gateway,
+            cell,
+            dir,
+            gateway_ports,
+            client,
+            deadline,
+        )
+        .await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
         // the ports it was given.
@@ -410,49 +347,6 @@ impl Bed {
             let _ = program.child.wait().await;
         }
     }
-
-    /// The worker of that name in the cell.
-    pub fn worker(&self, name: &str) -> Result<&Worker> {
-        self.workers
-            .iter()
-            .find(|worker| worker.name == name)
-            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
-    }
-
-    /// The cell's name of the worker the gateway names in an answer's
-    /// routed-worker header.
-    pub fn name_of(&self, routed: &str) -> Option<&str> {
-        let routed = routed.trim_end_matches('/');
-        self.workers
-            .iter()
-            .find(|worker| worker.url == routed)
-            .map(|worker| worker.name.as_str())
-    }
-
-    /// What the gateway last read of a worker's load report, or `None`
-    /// where it has read none yet.
-    pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
-        let list = http::get_json(client, &format!("{}/workers", self.gateway)).await?;
-        Ok(load_of(&list, &worker.url))
-    }
-
-    /// Makes a worker state `load` in its reports from now on. The worker
-    /// refuses a field it does not take.
-    pub async fn state_load(&self, client: &Client, worker: &Worker, load: &Value) -> Result<()> {
-        let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
-        http::post_json(client, &url, load).await.map(drop)
-    }
-
-    /// How many generation requests a worker says it received, whoever sent
-    /// them.
-    pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
-        let url = format!("{}/admin/ops/all", worker.admin);
-        let ops = http::get_json(client, &url).await?;
-        let count = rows(&ops)
-            .find(|row| row["worker"] == worker.listener.as_str())
-            .and_then(|row| row["requests"].as_u64());
-        count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
-    }
 }
 
 impl Program {
@@ -484,20 +378,6 @@ impl Program {
 /// again by `deadline`: where a program found its port taken.
 fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
     tries < START_TRIES && Instant::now() < deadline && format!("{error:#}").contains(PORT_TAKEN)
-}
-
-/// The command of the mock worker `program` for a worker of a cell, on
-/// loopback, a port and an admin port: the harness's own words, then the
-/// worker's.
-fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args(["--host", HOST])
-        .args(["--http-base-port", &ports.0.to_string()])
-        .args(["--http-count", "1"])
-        .args(["--admin-port", &ports.1.to_string()])
-        .args(&worker.args);
-    command
 }
 
 /// Makes sure the harness owns the run folder `dir` before it removes or
@@ -544,33 +424,6 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
 /// list and the mock worker's admin API both give.
 fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
-}
-
-/// Whether the gateway's worker list names every one of `urls` as a healthy
-/// worker.
-fn all_healthy(list: &str, urls: &[String]) -> bool {
-    serde_json::from_str::<Value>(list).is_ok_and(|list| {
-        urls.iter().all(|url| {
-            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
-        })
-    })
-}
-
-/// The load the gateway's worker list states for the worker at `url`: the
-/// sum over the ranks of its last report.
-fn load_of(list: &Value, url: &str) -> Option<Load> {
-    let row = rows(list).find(|row| row["url"] == url)?;
-    let ranks = row["engine_load"]["loads"].as_array()?;
-    let sum = |field: &str| {
-        ranks
-            .iter()
-            .filter_map(|rank| rank[field].as_u64())
-            .sum::<u64>()
-    };
-    Some(Load {
-        running: sum("num_running_reqs"),
-        waiting: sum("num_waiting_reqs"),
-    })
 }
 
 #[cfg(test)]
