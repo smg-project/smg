@@ -1769,9 +1769,13 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
 /// made beside it. An image too thin for a patch
 /// grid is refused on the float path and on the one-pass wire path before anything large
 /// is allocated. Each call is counted with nothing idle in the pool, so the wire's take
-/// is an allocation the count sees, as a take ahead of the refusal would be.
+/// is an allocation the count sees, as a take ahead of the refusal would be; each image is
+/// measured on a thread of its own, unwarmed, so no float scratch a two-pass writer gave
+/// back to its thread could serve the tensor it takes.
 #[test]
 fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
+    use common::counting_alloc::{record, recorded};
+
     let _window = window();
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
@@ -1790,21 +1794,26 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     assert!(result.is_err());
     assert_eq!(count.large, 0, "{count:?}");
     for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-        // Warm: the first pass pays for the thread-local scratch.
-        returned(
-            processor
-                .preprocess_wire(&[&image], dtype)
-                .expect("the dtype is written in one pass")
-                .expect("warm"),
-        );
-        // Nothing idle in the byte pool or on the float shelf: a buffer another test, or
-        // the warm pass, left there would serve a take without an allocation to count.
+        // Nothing idle in the byte pool or on the float shelf: a buffer another test left
+        // there would serve a take without an allocation to count.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let (inputs, count) = counted(|| {
-            processor
-                .preprocess_wire(&[&image], dtype)
-                .expect("the dtype is written in one pass")
-                .expect("preprocess")
+        // A thread of its own holds no float scratch, so a float tensor taken beside the
+        // wire is an allocation the count sees, not storage an earlier call kept.
+        let (inputs, count, sizes) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let recording = record();
+                    let (inputs, count) = counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("the dtype is written in one pass")
+                            .expect("preprocess")
+                    });
+                    drop(recording);
+                    (inputs, count, recorded())
+                })
+                .join()
+                .expect("the measured thread")
         });
         assert!(
             matches!(&inputs.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
@@ -1813,7 +1822,8 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
         returned(inputs);
         assert_eq!(
             count.large, 1,
-            "{dtype}: the wire is the one large buffer, with no float tensor beside it: {count:?}"
+            "{dtype}: the wire is the one large buffer, with no float tensor beside it: {count:?}, \
+             large requests {sizes:?}"
         );
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (result, count) = counted(|| {
