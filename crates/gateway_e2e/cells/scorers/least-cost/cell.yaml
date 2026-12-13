@@ -3,26 +3,31 @@ shows: Under a least-cost profile the gateway sends each request to the worker w
 workers:
   - name: a
   - name: b
+  - name: c
 
 script:
-  # `a` costs 900: no queue, and 900 permille of its cache in use.
-  # `b` costs 500: four queued at 100 each, and 100 permille in use.
-  # A scorer that read the queue alone would pick `a`.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9 } }
+  # `a` costs 900: no queue, and 900 permille of its cache in use, 100 of
+  # it active. `b` costs 500: four queued at 100 each, and 100 permille in
+  # use. `c` costs 650: six queued, and 50 permille in use. The queue alone
+  # or the active use would pick `a`, and the cache alone `c`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9, active_token_usage: 0.1 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, token_usage: 0.1 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.05 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 0 }
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 4 }
+  - until:
+      gateway_reads: { worker: c, running: 1, waiting: 6 }
   - send: { as: burst, count: 10 }
 
 expect:
-  # Round robin would send five of the ten to `a`.
+  # Round robin would send three or four of the ten to each worker.
   - answers:
       of: burst
       status: 200
       worker: { b: 10 }
-  - received: { a: 0, b: 10 }
+  - received: { a: 0, b: 10, c: 0 }
   # No request to the gateway stays open, so it reads every body whole.
   - metric:
       name: smg_router_request_body_path_total

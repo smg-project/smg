@@ -1,11 +1,18 @@
-# One binding takes every request, and its profile picks the worker with
-# the fewest requests in flight through the gateway.
+# The profile picks the worker with the fewest requests in flight through
+# the gateway. The first binding holds a request carrying `x-pin: a` to the
+# workers labelled with a context of 65,536 tokens: the cell's `a` alone.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 profiles:
   default:
     filter: [healthy]
     score: [least-requests]
     pick: best
 bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
   - match: { model: "*" }
     profile: default
