@@ -1,0 +1,243 @@
+"""Use Python 3.11+ and set IN_PROCESS to the executable from a grand-central-perf build."""
+
+import json
+import os
+import subprocess
+import tomllib
+import unittest
+from pathlib import Path
+
+CRATES = Path(__file__).resolve().parents[2]
+BENCH = CRATES / "grand_central/benches/in_process"
+CUSTOM_LOOPS = ("cache_aware", "pair_round_robin", "encode_round_robin")
+CALLER_WARM = 256
+COUNTER_LIMIT = 65_536
+
+
+def cells():
+    return tomllib.loads((CRATES / "grand_central_perf/cells.toml").read_text())
+
+
+def tenant_cells():
+    table = cells()
+    for cell in table["cell"]:
+        words = cell["args"].split()
+        if "--tenants" in words:
+            yield cell, dict(zip(words[::2], words[1::2], strict=True)), table["sizes"]
+
+
+def mix(value):
+    mask = (1 << 64) - 1
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
+    return value ^ (value >> 31)
+
+
+class Workloads(unittest.TestCase):
+    def test_switches_are_checked_before_a_cell_can_take_over(self):
+        main = BENCH.with_suffix(".rs").read_text().split("fn main() {", 1)[1]
+        first_dispatch = min(main.index(f"if {kind}::runs(") for kind in ("pair", "encode"))
+        for module in ("rebuilt", "composed"):
+            with self.subTest(module=module):
+                self.assertIn(f"{module}::fits(&run)", main[:first_dispatch])
+
+    def test_every_run_takes_the_snapshot_before_the_first_decision(self):
+        measure = BENCH.with_suffix(".rs").read_text().split("fn measure(")[1]
+        setup = (BENCH / "runs/threads.rs").read_text()
+        rebuild = (BENCH / "runs/rebuilt.rs").read_text()
+        self.assertNotIn("|| 1, decide", rebuild)
+        self.assertIn("threads::start(", measure.split("decide(mix(turn))")[0])
+        self.assertIn("task.as_mut().poll(", setup)
+        self.assertIn("upkeep.block_on(", setup)
+
+    def test_rebuilds_share_list_setup_and_keep_registration_out_of_the_loop(self):
+        rebuild = (BENCH / "runs/rebuilt.rs").read_text()
+        main = BENCH.with_suffix(".rs").read_text().split("fn main() {", 1)[1]
+        table = {cell["name"]: cell for cell in cells()["cell"]}
+        for name, control in [
+            ("list-new", "decide-at"),
+            ("spec-validate", "list-new"),
+            ("spec-apply", "spec-validate"),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(table[name]["control"], control)
+        with self.subTest(step="list"):
+            self.assertIn("published(workers)", rebuild)
+            self.assertNotIn("host.place(", rebuild)
+            self.assertEqual(rebuild.count(".place("), 1)
+        with self.subTest(step="catalog"):
+            setup = main.split("InProcess::new(spec)", 1)[0]
+            self.assertIn("catalog()", setup)
+            self.assertNotIn("run.cell.validated", rebuild)
+            self.assertNotIn("StageRegistry::builtin()", rebuild)
+
+    def test_resident_work_gets_resident_token_reports_in_any_profile(self):
+        cell = next(cell for cell in cells()["cell"] if cell["name"] == "score-resident-work")
+        profile = json.loads(cell["args"].split("--profile ")[1])
+        self.assertIn("resident-work", profile["score"][0])
+        source = BENCH.with_suffix(".rs").read_text()
+        reports = source.split("fn reports(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('"resident-work"', reports)
+        self.assertIn("resident(&mut loads)", reports)
+
+    def test_tenant_runs_exclude_turns_that_leave_the_tenant_unset(self):
+        threads = (BENCH / "runs/threads.rs").read_text()
+        fits = threads.split("fn fits(", 1)[1].split("if run.seconds == 0", 1)[0]
+        self.assertIn("waited::stated(run).is_none()", fits)
+
+    def test_tenant_lookups_start_full_and_each_new_tenant_fits(self):
+        measure = BENCH.with_suffix(".rs").read_text().split("fn measure(")[1]
+        place = (BENCH / "entry/place.rs").read_text()
+        for cell, flags, sizes in tenant_cells():
+            with self.subTest(cell=cell["name"]):
+                tenants = int(flags["--tenants"])
+                self.assertEqual(flags["--upkeep-thread"], "0")
+                self.assertEqual(flags["--callers"], "1")
+                if cell["name"] != "tenants-new":
+                    self.assertLessEqual(tenants, COUNTER_LIMIT)
+                    self.assertIn("for tenant in 0..run.tenants", place)
+                    self.assertIn("place::warm_tenants(", measure.split("Barrier::new")[0])
+                    continue
+                self.assertIn("counts", cell)
+                short, long = cell["counts"]
+                self.assertGreaterEqual(short + CALLER_WARM, max(4096, 8 * max(sizes)))
+                self.assertLessEqual(long + CALLER_WARM, COUNTER_LIMIT)
+                self.assertIn("seed % tenants", place)
+                keys = [mix(turn) % tenants for turn in range(long + CALLER_WARM)]
+                added = len(set(keys)) - len(set(keys[: short + CALLER_WARM]))
+                self.assertEqual(added, long - short)
+
+
+@unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
+class InProcess(unittest.TestCase):
+    def bench(self, *args):
+        defaults = []
+        for flag, value in [("--workers", "8"), ("--upkeep-thread", "0")]:
+            if flag not in args:
+                defaults.extend([flag, value])
+        if "--seconds" not in args and "--decisions" not in args:
+            defaults.extend(["--decisions", "2"])
+        return subprocess.run(
+            [os.environ["IN_PROCESS"], *defaults, *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def refuses(self, switch, value, *args):
+        run = self.bench(switch, value, *args)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn(switch, run.stderr)
+        self.assertNotIn("decisions=", run.stdout)
+
+    def test_clock_runs_state_tenants_for_both_limits_and_queues(self):
+        for flag, value in [("--limit", "tenant"), ("--admission", "enforced-queue")]:
+            with self.subTest(mode=value):
+                args = "--cell power_of_two --entry place --tenants 100000 --seconds 1"
+                run = self.bench(*args.split(), flag, value)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("seconds=1", run.stdout.split())
+                self.assertIn("tenants=100000", run.stdout.split())
+
+    def test_counted_tenant_cells_report_their_population_and_length(self):
+        for cell, flags, sizes in tenant_cells():
+            for count in cell.get("counts", [2]):
+                with self.subTest(cell=cell["name"], count=count):
+                    line = cell["args"].replace("{workers}", str(min(sizes)))
+                    run = self.bench(*line.replace("{count}", str(count)).split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertRegex(
+                        run.stdout, r"publications=\d+ conversions=\d+ allocations_per_decision="
+                    )
+                    self.assertIn(f"tenants={flags['--tenants']}", run.stdout.split())
+                    self.assertIn(f"decisions={count}", run.stdout.split())
+
+    def test_insertion_runs_must_get_past_warmup_and_fit_the_limit(self):
+        cell, flags, _ = next(row for row in tenant_cells() if row[0]["name"] == "tenants-new")
+        short, long = cell["counts"]
+        for workers, turns, callers in [
+            (8, 100, 1),
+            (4096, short, 1),
+            (8, COUNTER_LIMIT - CALLER_WARM + 1, 1),
+            (8, long, 2),
+        ]:
+            with self.subTest(workers=workers, turns=turns, callers=callers):
+                args = f"--cell power_of_two --limit tenant --entry place --workers {workers}"
+                args += f" --decisions {turns} --callers {callers}"
+                self.refuses("--tenants", flags["--tenants"], *args.split())
+
+    def test_only_composed_takes_profile_switches_even_before_the_cell_name(self):
+        for switch, value in [
+            ("--profile", '{"pick":"random"}'),
+            ("--keep-all", "16"),
+            ("--constant", "1"),
+            ("--plain-stages", "1"),
+            ("--keep-all", "0"),
+            ("--constant", "0"),
+            ("--plain-stages", "0"),
+        ]:
+            with self.subTest(switch=switch, value=value):
+                for name in ("power_of_two", *CUSTOM_LOOPS):
+                    self.refuses(switch, value, "--cell", name)
+                profile = [] if switch == "--profile" else ["--profile", '{"pick":"best"}']
+                run = self.bench(switch, value, "--cell", "composed", *profile)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn(f"{switch[2:].replace('-', '_')}={value}", run.stdout)
+
+    def test_rebuild_requires_one_caller_that_runs_the_counted_turn(self):
+        for mode in ("validate", "apply", "list"):
+            for switch, value in [
+                ("--entry", "place"),
+                *(("--cell", name) for name in CUSTOM_LOOPS),
+                ("--callers", "2"),
+                ("--seconds", "1"),
+                ("--lists", "2"),
+                ("--engines", "2"),
+                ("--admission", "held"),
+                ("--limit", "tenant"),
+            ]:
+                with self.subTest(mode=mode, switch=switch, value=value):
+                    self.refuses("--rebuild", mode, switch, value)
+            for args in [
+                ["--cell", "power_of_two"],
+                ["--cell", "host_scorer"],
+                ["--cell", "composed", "--profile", '{"pick":"best"}', "--constant", "1"],
+            ]:
+                with self.subTest(mode=mode, args=args):
+                    run = self.bench(*args, "--rebuild", mode)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f"rebuild={mode}", run.stdout.split())
+                    self.assertIn("decisions=2", run.stdout.split())
+                    self.assertNotIn("conversions=", run.stdout)
+
+    def test_tenant_limit_requires_requests_that_charge_their_tenant(self):
+        for by in ("tenant", "both"):
+            args = ["--entry", "place", "--limit", by, "--admission", "enforced"]
+            for value in ("0", "1", "2", "3"):
+                with self.subTest(limit=by, put_out=value):
+                    line = [*args, "--put-out", value]
+                    if value in ("2", "3"):
+                        self.refuses("--tenants", "1000", *line)
+                    else:
+                        run = self.bench("--tenants", "1000", *line)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn("tenants=1000", run.stdout.split())
+            for extra in [
+                ["--limit-elsewhere", "1"],
+                ["--admission", "elsewhere"],
+                ["--limit-mode", "refused"],
+            ]:
+                with self.subTest(limit=by, extra=extra):
+                    self.refuses("--tenants", "1000", "--entry", "place", "--limit", by, *extra)
+
+    def test_clock_and_tenant_runs_also_require_the_standard_loop(self):
+        for name in CUSTOM_LOOPS:
+            with self.subTest(cell=name):
+                self.refuses("--seconds", "1", "--cell", name)
+                self.refuses(
+                    "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

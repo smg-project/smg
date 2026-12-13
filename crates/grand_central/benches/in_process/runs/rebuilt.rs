@@ -1,35 +1,20 @@
-//! `--rebuild WHAT`: a turn that builds again what a host builds rarely, in
-//! the place of a turn's request alone.
+//! A list keeps one entry per document that used it. Walking past old
+//! entries would slow each successive decision after an apply. All three
+//! modes use a fresh list and one caller keeps generations in order.
 //!
-//! Each turn then places one request, as the cell's own turn does.
-//!
-//! - `validate`: the cell's document, with its generation one higher,
-//!   validated over the cell's catalog. Nothing is applied.
-//! - `apply`: that document validated and applied to the engine
-//!   ([`InProcess::apply`]). Less `validate`, it is what an apply costs,
-//!   with what the decision behind it builds again.
-//! - `list`: the cell's workers published as a new list, and the request
-//!   placed through it. Less the cell's own turn, it is what a list's first
-//!   decision builds: its rows from the workers and their reports.
-//!
-//! The rows of an old list go with it: a run that keeps memory a turn here
-//! keeps it for each list or each document it was handed.
+//! `list` measures publication and the first decision. `validate` adds the
+//! next generation's validation. `apply` also installs that generation.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, OnceLock,
 };
 
-use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
-    engine::InProcess,
-};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::identity::basic::Worker;
-use tokio::runtime::Runtime;
 
 use super::{measure, published, Host, Run};
 
-/// What a turn builds again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rebuilt {
     Validate,
@@ -39,7 +24,6 @@ enum Rebuilt {
 
 static STATED: OnceLock<Rebuilt> = OnceLock::new();
 
-/// Reads `--rebuild`.
 pub(super) fn named(value: &str) {
     let what = match value {
         "validate" => Rebuilt::Validate,
@@ -47,84 +31,63 @@ pub(super) fn named(value: &str) {
         "list" => Rebuilt::List,
         other => panic!("no rebuild {other}"),
     };
-    STATED.set(what).ok().expect("one --rebuild");
+    assert!(STATED.set(what).is_ok(), "one --rebuild");
 }
 
-/// What the run builds again, where it states it.
-fn stated() -> Option<Rebuilt> {
-    STATED.get().copied()
+pub(super) fn fits(run: &Run) {
+    if STATED.get().is_none() {
+        return;
+    }
+    let every_turn = run.entry == "decide_at"
+        && run.cell.uses_standard_loop()
+        && run.callers == 1
+        && run.seconds == 0
+        && run.lists == 1
+        && run.engines == 1
+        && run.admission.is_none()
+        && run.limit.is_none();
+    assert!(
+        every_turn,
+        "--rebuild requires one caller counting decisions at decide_at on a single-request cell \
+         without a custom loop, with one list, one engine and no admission or limit"
+    );
 }
 
-/// Measures the run's turns where it states `--rebuild`, by the engine's
-/// own entry; hands `upkeep` back where it states none.
 pub(super) fn measured(
     run: &Run,
     host: &Host,
-    upkeep: Runtime,
     publish: impl Fn() + Sync,
     document: &PolicySpec,
-    validated: fn(&PolicySpec) -> AppliedSpec,
+    validate: impl Fn(&PolicySpec) -> AppliedSpec + Sync,
     workers: &Arc<[Arc<dyn Worker>]>,
-) -> Option<Runtime> {
-    let Some(what) = stated() else {
-        return Some(upkeep);
+) -> bool {
+    let Some(&what) = STATED.get() else {
+        return false;
     };
-    assert!(
-        run.entry == "decide_at",
-        "--rebuild at the engine's own entry"
-    );
-    // A list converts its reports once its requests have looked up as many
-    // as it holds: a list or a document new at every turn never does, and
-    // no probe waits for it.
-    let decide = |seed| turn(what, host, document, validated, workers, seed);
-    measure(run, host, upkeep, publish, || 1, decide);
-    None
-}
-
-/// The generation the next turn's document states: above the one the
-/// engine started with.
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// One turn of a run that builds `what` again.
-fn turn(
-    what: Rebuilt,
-    host: &Host,
-    document: &PolicySpec,
-    validated: fn(&PolicySpec) -> AppliedSpec,
-    workers: &Arc<[Arc<dyn Worker>]>,
-    seed: u64,
-) -> Option<u32> {
-    match what {
-        Rebuilt::Validate | Rebuilt::Apply => {
+    let generation = AtomicU64::new(document.generation);
+    let decide = |seed| {
+        if what != Rebuilt::List {
             let mut next = document.clone();
-            next.generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-            let spec = validated(&next);
+            next.generation = generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let spec = validate(&next);
             if what == Rebuilt::Apply {
-                apply(host.engine, spec);
+                host.engine
+                    .apply(spec)
+                    .expect("a generation above the standing one");
             }
-            host.place(seed, None)
         }
-        Rebuilt::List => {
-            let list = Host {
-                engine: host.engine,
-                list: published(workers),
-                request: host.request,
-                plain: host.plain,
-            };
-            list.place(seed, None)
-        }
-    }
+        let fresh = Host {
+            list: published(workers),
+            ..*host
+        };
+        fresh.place(seed, None)
+    };
+    measure(run, host, publish, None::<fn() -> u64>, decide);
+    true
 }
 
-fn apply(engine: &InProcess, spec: AppliedSpec) {
-    engine
-        .apply(spec)
-        .expect("a generation above the standing one");
-}
-
-/// The word the line adds: what the run builds again.
 pub(super) fn word() -> &'static str {
-    match stated() {
+    match STATED.get().copied() {
         None => "",
         Some(Rebuilt::Validate) => " rebuild=validate",
         Some(Rebuilt::Apply) => " rebuild=apply",

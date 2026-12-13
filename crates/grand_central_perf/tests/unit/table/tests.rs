@@ -1,6 +1,7 @@
 use std::{fs, path::Path};
 
 use super::*;
+use crate::programs::Side;
 
 /// A small table's text: its head, then `cells`.
 fn table(cells: &str) -> String {
@@ -26,7 +27,7 @@ fn refused(text: &str) -> String {
 
 #[test]
 fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
-    let table = Table::builtin().unwrap();
+    let table = Table::current().expect("the current table");
     assert_eq!(table.sizes, [8, 64, 512]);
     let cells: Vec<(&str, Option<&str>)> = table
         .cells
@@ -90,33 +91,94 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("limit-both", Some("plain")),
             ("tenants-1", Some("plain")),
             ("tenants-1000", Some("plain")),
-            ("tenants-100000", Some("plain")),
+            ("tenants-50000", Some("plain")),
             ("tenants-new", Some("tenants-1")),
             ("canary-half", Some("decide-at")),
             ("shadow-twin", Some("plain")),
             ("bindings-16", Some("plain")),
             ("bindings-256", Some("bindings-16")),
             ("decide-at", None),
-            ("spec-validate", Some("decide-at")),
+            ("spec-validate", Some("list-new")),
             ("spec-apply", Some("spec-validate")),
             ("list-new", Some("decide-at")),
             ("sessions-million", None),
         ]
     );
-    // A cell that meets a new key at every counted decision runs past the untimed
-    // first ones: 4,096 of them or eight a worker, and 256 more of its caller. Each
-    // cell's shorter run stands over that.
+    // Even the shorter run must outlast the list's warm-up and the caller's.
     let untimed = 4_096.max(8 * u64::from(*table.sizes.iter().max().unwrap())) + 256;
     for cell in &table.cells {
         assert!(table.counts_of(cell, None)[0] > untimed, "{}", cell.name);
     }
-    // Such a cell states its lengths as its own: a run that is asked shorter ones
-    // leaves them, and so still reads a new key a counted decision.
+    // For new keys even an override must leave the difference past the warm-up.
     let fresh = |cell: &&Cell| cell.args.contains("--new-keys");
     let short = Some([100, 200]);
     assert!(table.cells.iter().any(|cell| fresh(&cell)));
     for cell in table.cells.iter().filter(fresh) {
         assert!(table.counts_of(cell, short)[0] > untimed, "{}", cell.name);
+    }
+}
+
+#[test]
+fn a_checkout_and_a_folder_without_a_table_only_run_the_original_cells() {
+    let current = include_str!("../../../cells.toml");
+    let head = Table::current().expect("the current table");
+    let original = Table::builtin().expect("the original table");
+    let names = original.cells.iter().map(|cell| cell.name.as_str());
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "plain",
+            "rate-limit",
+            "rate-limit-refused",
+            "pair",
+            "has-capacity",
+            "all-overloaded",
+            "admitted",
+            "ticket",
+            "scheduler-pass",
+            "turn-fifo",
+            "turn-first-fit",
+            "turn-best-fit",
+            "turn-smallest-first",
+            "turn-tenant-fair",
+            "eviction",
+            "sessions",
+            "sessions-first",
+        ]
+    );
+    assert!(original
+        .cells
+        .iter()
+        .all(|cell| !cell.args.contains("composed")));
+    for (text, expected) in [
+        (None, &original),
+        (Some(BUILTIN), &original),
+        (Some(current), &head),
+    ] {
+        let dir = tempfile::tempdir().expect("a programs folder");
+        if let Some(text) = text {
+            fs::write(dir.path().join(FILE), text).expect("the table copied by a build");
+        }
+        let side = Side::open("base", dir.path()).expect("the base");
+        assert_eq!(&side.table, expected);
+    }
+}
+
+#[test]
+fn each_rebuild_adds_one_step_to_the_same_decision() {
+    let table = Table::current().expect("the current table");
+    let plain = table.cell("decide-at").expect("the plain decision");
+    let steps = [
+        ("list-new", "list", "decide-at"),
+        ("spec-validate", "validate", "list-new"),
+        ("spec-apply", "apply", "spec-validate"),
+    ];
+    for (name, mode, control) in steps {
+        let cell = table.cell(name).expect("a rebuild");
+        assert_eq!(cell.control.as_deref(), Some(control), "{name}");
+        assert_eq!(cell.program, plain.program, "{name}");
+        assert_eq!(cell.args, format!("{} --rebuild {mode}", plain.args));
+        assert_eq!(cell.counts, Some([5_000, 15_000]), "{name}");
     }
 }
 
@@ -258,12 +320,10 @@ fn sources(dir: &Path, bench: &str, inside: bool, text: &mut String) {
     }
 }
 
-/// A change that retires a switch of a bench, or a cell of it, turns the table's line
-/// in the same change: every switch a line names is an arm of its program's reader, and
-/// every cell it names is one the program has. Whether a line runs, a run alone shows.
+/// This checks names. Only a run can check values and combinations.
 #[test]
 fn every_switch_of_a_line_is_one_its_bench_program_reads() {
-    let table = Table::builtin().unwrap();
+    let table = Table::current().expect("the current table");
     let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
     for (name, program) in &table.programs {
         assert_eq!(
@@ -320,8 +380,7 @@ fn files_saying(dir: &Path, text: &str) -> Vec<String> {
     files
 }
 
-/// A run's `--tenants` word is said by the one file that says its limit's words, on a
-/// counted line and on a line by the clock alike.
+/// Counted and clock runs share the same output for limits and tenants.
 #[test]
 fn the_tenants_word_is_said_by_the_file_of_the_limits_words() {
     let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
@@ -330,12 +389,10 @@ fn the_tenants_word_is_said_by_the_file_of_the_limits_words() {
     assert_eq!(files_saying(&benches, "\" tenants="), limits);
 }
 
-/// A cell whose requests a canary takes by a share runs at the engine's own entry,
-/// whose requests state the run's seeds, so its count repeats. The one call draws a
-/// seed of its own at each request, and the share with it.
+/// A repeatable split needs the run's seeds because `place` draws its own.
 #[test]
 fn a_cell_split_by_a_share_runs_at_the_entry_that_states_the_runs_seeds() {
-    let table = Table::builtin().unwrap();
+    let table = Table::current().expect("the current table");
     for cell in &table.cells {
         let words: Vec<&str> = cell.args.split_whitespace().collect();
         let share = words
@@ -349,6 +406,51 @@ fn a_cell_split_by_a_share_runs_at_the_entry_that_states_the_runs_seeds() {
     }
 }
 
+#[test]
+fn each_tenant_cell_measures_only_lookups_or_only_new_counters() {
+    const COUNTERS: u64 = 65_536;
+    const CALLER_WARM: u64 = 256;
+    let table = Table::current().expect("the current table");
+    let largest = *table.sizes.iter().max().expect("a worker count");
+    let warm = 4_096.max(8 * u64::from(largest));
+    for cell in &table.cells {
+        let words: Vec<&str> = cell.args.split_whitespace().collect();
+        let flag = |name: &str| words.windows(2).find(|w| w[0] == name).map(|w| w[1]);
+        let Some(kind) = cell.name.strip_prefix("tenants-") else {
+            assert_eq!(flag("--tenants"), None, "{}", cell.name);
+            continue;
+        };
+        let tenants = flag("--tenants")
+            .expect("a tenant count")
+            .parse::<u64>()
+            .expect("a number");
+        assert_eq!(flag("--entry"), Some("place"));
+        assert_eq!(flag("--limit"), Some("tenant"));
+        assert_eq!(flag("--callers"), Some("1"));
+        assert_eq!(flag("--upkeep-thread"), Some("0"));
+        if kind != "new" {
+            assert_eq!(cell.name, format!("tenants-{tenants}"));
+            assert!((1..=COUNTERS).contains(&tenants), "{}", cell.name);
+            continue;
+        }
+        assert!(tenants > COUNTERS);
+        let [short, long] = cell.counts.expect("tenants-new needs fixed lengths");
+        for asked in [None, Some([100, 200]), Some([10_000, 100_000])] {
+            assert_eq!(table.counts_of(cell, asked), [short, long]);
+        }
+        // Caller zero replays the list's first seeds before drawing any new ones.
+        assert!(short + CALLER_WARM >= warm);
+        assert!(long + CALLER_WARM <= COUNTERS);
+        let distinct = |count: u64| {
+            (0..count + CALLER_WARM)
+                .map(|turn| mix(turn) % tenants)
+                .collect::<BTreeSet<_>>()
+                .len() as u64
+        };
+        assert_eq!(distinct(long) - distinct(short), long - short);
+    }
+}
+
 /// The bench's mix of a turn's number into its seed, letter for letter.
 fn mix(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -356,14 +458,7 @@ fn mix(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// The `sessions` cell against a base whose bench is from before the untimed request of
-/// every session. On such a bench a caller's turn states the key of its seed among
-/// 4,096, the list's untimed first requests state the keys of its first 4,096 turns, and
-/// its first 256 turns are untimed too: 2,611 keys are met ahead of the counted
-/// requests, and the last key at the 37,894th of them. The cell's own two lengths stand
-/// over that request, so the requests between them all come back on such a base, as
-/// they do on the head: the two sides' differences count one workload. A run that is
-/// asked shorter lengths leaves the cell's own.
+/// Both lengths must reach every key even on a base that warmed only a sample.
 #[test]
 fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
     const SESSIONS: usize = 4_096;
@@ -380,7 +475,8 @@ fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
         "(0..4_096).map(one).collect()",
         "(seed % sessions.len() as u64) as usize",
         "let seed = |turn: u64| mix(caller << 40 | turn);",
-        "for turn in 0..(run.workers as u64 * 8).max(4_096) {",
+        "let warm = (run.workers as u64 * 8).max(4_096);",
+        "for turn in 0..warm {",
         "const CALLER_WARM: u64 = 256;",
         "for at in CALLER_WARM..CALLER_WARM + decisions {",
     ];
@@ -402,7 +498,7 @@ fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
     let last_first = turns - CALLER_WARM;
     assert_eq!((ahead, last_first), (2_611, 37_894));
 
-    let table = Table::builtin().unwrap();
+    let table = Table::current().expect("the current table");
     let sessions = table.cell("sessions").unwrap();
     assert!(sessions.args.contains("--callers 1 ") && !sessions.args.contains("--new-keys"));
     // At the table's sizes the list's untimed requests are those 4,096: eight a worker

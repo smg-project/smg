@@ -169,8 +169,7 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
     let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
-    // A set is its cells by name: a run of one set reads no cell the head's table
-    // dropped, as a run of named cells reads none.
+    // Selecting by name also excludes cells dropped from the head's table.
     let cells = match cmd.set {
         Some(set) => head.table.of_set(set),
         None => cmd.cells.clone(),
@@ -209,7 +208,7 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
 fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
     let table = match &cmd.dir {
         Some(dir) => Side::open("pr", dir)?.table,
-        None => Table::builtin()?,
+        None => Table::current()?,
     };
     println!("sizes {:?}, run lengths {:?}", table.sizes, table.counts);
     for (name, program) in &table.programs {

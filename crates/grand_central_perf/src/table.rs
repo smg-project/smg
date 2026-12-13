@@ -4,8 +4,8 @@
 //! The table travels with the tree: a side's folder of programs holds the table of the
 //! tree that built them, and a run reads each side's own. A cell is the same cell on
 //! both sides by its name, so a change that turns a switch of a bench turns the cell's
-//! line in the same change, and the base still runs by its old line. A tree from before
-//! the table has none: its programs run by the lines of this harness's own.
+//! line in the same change, and the base still runs by its old line. Programs without a
+//! table can only run the commands available before the first table.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,9 +17,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 use crate::programs::COMMIT_FILE;
-
-/// The table this build of the harness carries: its own tree's.
-pub const BUILTIN: &str = include_str!("../cells.toml");
 
 /// The table's file name, in the crate and beside a side's programs.
 pub const FILE: &str = "cells.toml";
@@ -155,9 +152,14 @@ impl Table {
         Ok(table)
     }
 
-    /// The table this build carries.
+    /// The fallback for a folder of programs without its own table.
     pub fn builtin() -> Result<Self> {
-        Self::parse(BUILTIN).context("the harness's own cell table")
+        Self::parse(BUILTIN).context("the original cell table")
+    }
+
+    /// The table of the checkout that built this harness.
+    pub fn current() -> Result<Self> {
+        Self::parse(include_str!("../cells.toml")).context("the harness's own cell table")
     }
 
     /// The table of a file.
@@ -265,6 +267,136 @@ impl Table {
         Ok(())
     }
 }
+
+/// The first manifest, frozen for checkouts and binary folders without a table.
+/// Changes to a current command must never reach those older programs.
+pub const BUILTIN: &str = r#"
+sizes = [8, 64, 512]
+
+counts = [20000, 60000]
+
+[program.in_process]
+package = "smg-grand-central"
+bench = "in_process"
+features = ["in-process"]
+counted = "decisions"
+allocations = "allocations_per_decision"
+nanos = "ns_per_decision"
+
+[[cell]]
+name = "plain"
+part = "A plain decision: a preset's profile, no admission and no limit."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "rate-limit"
+part = "A rate limit by tenant in `enforce`: looked at, charged and placed."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --limit-mode enforce"
+control = "plain"
+
+[[cell]]
+name = "rate-limit-refused"
+part = "A rate limit's refusal: a limit holds one request a minute, and every request behind a budget's first is shed."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --limit-mode refused"
+
+[[cell]]
+name = "pair"
+part = "A pair, a prefill and a decode, under a host that keeps no gate: a pool is that many prefills and as many decodes."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "has-capacity"
+part = "A pair under a host that keeps its gate on its workers: a prefill is asked `has-capacity` and a decode `has-room`, each by a read of its worker."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1"
+control = "pair"
+
+[[cell]]
+name = "all-overloaded"
+part = "A decision over a pool whose every worker is over its overload threshold."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --overloaded 1"
+control = "plain"
+
+[[cell]]
+name = "admitted"
+part = "An admission in `enforce` that holds the request's band, with room: judged, booked and placed at once."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced"
+control = "plain"
+
+[[cell]]
+name = "ticket"
+part = "A ticket under `first-fit`: a request finds its load limit full and takes a ticket, and its host gives the ticket up."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-issue --order first-fit"
+
+[[cell]]
+name = "scheduler-pass"
+part = "A scheduler's pass: such a ticket, whose give-up wakes the order while the load limit is full, behind 32 tickets that stand and do not fit."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-reach --order first-fit"
+control = "ticket"
+
+[[cell]]
+name = "turn-fifo"
+part = "A queued turn under `fifo`: a request fills the load limit, two take tickets behind it, the last ticket is given up, and the first is placed in its turn."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn"
+control = "plain"
+
+[[cell]]
+name = "turn-first-fit"
+part = "That queued turn under `first-fit`. Its two tickets are equal: the figure is what the order costs to keep, and nothing of what it chooses."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order first-fit"
+control = "plain"
+
+[[cell]]
+name = "turn-best-fit"
+part = "That queued turn under `best-fit`, over two equal tickets."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order best-fit"
+control = "plain"
+
+[[cell]]
+name = "turn-smallest-first"
+part = "That queued turn under `smallest-first`, over two equal tickets."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order smallest-first"
+control = "plain"
+
+[[cell]]
+name = "turn-tenant-fair"
+part = "That queued turn under `tenant-fair`, over two equal tickets of no tenant."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order tenant-fair"
+control = "plain"
+
+[[cell]]
+name = "eviction"
+part = "An eviction: a request of the band below fills the load limit, an arrival puts it out and takes a ticket, and the arrival is placed in its turn."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --put-out 4"
+
+[[cell]]
+name = "sessions"
+part = "A session that comes back: a keyed request of one of 4,096 sessions under a binding's `sessions` rule, placed by its pin."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
+counts = [40000, 80000]
+
+[[cell]]
+name = "sessions-first"
+part = "A session's first request: each request states a key of its own, and is pinned. At the table's sizes the first 3,840 timed requests state keys of the untimed ones: both runs hold them, so the time does and the differences do not."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --new-keys 1"
+counts = [20000, 60000]
+"#;
 
 #[cfg(test)]
 #[path = "../tests/unit/table/tests.rs"]

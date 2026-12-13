@@ -15,10 +15,9 @@
 //! under a switch that adds a word of its own to a counted run's line
 //! ([`fits`]).
 //!
-//! `--tenants N` has the requests of such a run under a limit by tenant
-//! take turns among `N` tenants, where they take turns among 1,024. Under
-//! `1` every request charges one counter: the most that callers can stand
-//! in each other's way at a limit. The line says the number (`tenants`).
+//! `--tenants N` spreads plain `place` requests under a tenant limit
+//! among `N` tenants in both clock and counted runs. The default is
+//! 1,024. With one tenant every caller charges the same counter.
 //!
 //! `--admission enforced-mix`: the callers take the tickets of one load
 //! limit ([`Mixed`]; the bench's `admitted` file says the admission). The
@@ -65,17 +64,19 @@
 //! [`InProcess::turn`]: smg_grand_central::engine::InProcess::turn
 
 use std::{
+    future::{pending, poll_fn, Future},
     hint::black_box,
     sync::{
         atomic::{AtomicBool, Ordering},
         Barrier,
     },
+    task::Poll,
     thread,
     time::{Duration, Instant},
 };
 
 use smg_grand_central::{
-    engine::{Ticket, Turn, Unplaced},
+    engine::{InProcess, Ticket, Turn, Unplaced},
     tracking::{Placement, ReleaseReason},
 };
 use tokio::runtime::{Builder, Runtime};
@@ -84,7 +85,7 @@ use super::{
     admitted::{self, Ticketed},
     calls, mix, place,
     spans::Spans,
-    Host, Run, CALLER_WARM,
+    waited, Host, Run, CALLER_WARM,
 };
 
 /// The turns a caller makes between two looks at the deadline.
@@ -93,31 +94,46 @@ const LOOK: u64 = 32;
 /// The turns of the read that says what the clock itself takes.
 const CLOCK_TURNS: u64 = 1_000_000;
 
-/// Stops a run that states its tenants where its requests would not state
-/// them: anywhere but at the entry `place`, with no ticket, under a limit
-/// by tenant that passes, or in a queue of tickets (`enforced-queue`).
-/// And a run by the clock that this file cannot make: on a cell whose
-/// callers make turns of their own or whose run is another file's, or
-/// under a switch whose word a counted run's line says and this one's
-/// does not. And a second engine beside `enforced-mix` or `enforced-queue`,
-/// whose callers ask one.
+pub(super) fn start(run: &Run, engine: &'static InProcess) -> Option<Runtime> {
+    let upkeep = Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    // The first poll takes the published snapshot and sweeps counters, even
+    // when no thread will drive the engine during the run.
+    let mut task = Box::pin(engine.run());
+    let first = poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx).is_pending()));
+    assert!(upkeep.block_on(first), "the engine waits for its next tick");
+    upkeep.spawn(task);
+    if run.upkeep_thread {
+        thread::spawn(move || upkeep.block_on(pending::<()>()));
+        return None;
+    }
+    assert_eq!(run.publish_ms, 0, "the task's thread reads a publication");
+    Some(upkeep)
+}
+
+/// A tenant count needs a turn that charges that tenant or queues its
+/// ticket. Clock runs must also report every switch their callers use.
 pub(super) fn fits(run: &Run) {
-    let states = run.entry == "place"
-        && run.ticketed == Ticketed::No
+    let charges = run.ticketed == Ticketed::No
+        && waited::stated(run).is_none()
         && admitted::states_tenants(run)
+        && !run.elsewhere
+        && !run.limit_elsewhere
         && !admitted::refuses(run);
+    let states = run.entry == "place"
+        && run.cell.uses_standard_loop()
+        && (charges || run.ticketed == Ticketed::Queue);
     assert!(
-        run.tenants == 0 || states || run.ticketed == Ticketed::Queue,
-        "--tenants: a run at the entry `place`: with no ticket, under --limit tenant or both in a mode that passes, or a run of enforced-queue"
+        run.tenants == 0 || states,
+        "--tenants requires enforced-queue or a plain place request that charges a passing \
+         tenant or both limit on its own binding, without tickets or --put-out 2 or 3"
     );
     if run.seconds == 0 {
         return;
     }
-    let by_its_file = ["pair_", "encode_"]
-        .iter()
-        .any(|kind| run.cell.name.starts_with(kind));
-    let plain = run.cell.caller.is_none()
-        && !by_its_file
+    let plain = run.cell.uses_standard_loop()
         && run.cold_kb == 0
         && run.publish_ms == 0
         && !run.new_keys

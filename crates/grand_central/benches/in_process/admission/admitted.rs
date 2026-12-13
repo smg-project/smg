@@ -427,36 +427,18 @@ fn standing(run: &Run) -> usize {
     }
 }
 
-/// Stops a run that times a ticket anywhere but in a single request's
-/// cell, by one caller at the one call: the load limit holds one request, so a
-/// second caller's turn would find it full. And one that names its
-/// admission at another model's binding anywhere but in an encode
-/// request's cell, and one that lists a queue of one band where it times
-/// no ticket of one caller, and one that reserves room where its admission
-/// does not hold the requests' band. A run of `enforced-mix` takes any
-/// number of callers, at the one call of a single request's cell and by
-/// the clock (`--seconds`): its load limit holds a request a caller. It
-/// takes no `--limit`: its requests state no tenant, so a limit by tenant
-/// would count none of them, and a refused request is none of its kinds.
-/// A run of `enforced-queue` takes none either, whatever tenant its
-/// requests state (`--tenants`): a refused request is none of its kinds.
-/// Its load limit holds fewer requests than the run has callers, or the
-/// one caller's one: with room for every caller the order would empty, and
-/// a request would pass. A run names its order (`--order`) where it times
-/// one caller's ticket or every caller's (`enforced-queue`), and beside no
-/// `--bands`: the order's entry is the one entry of the requests' band. A
-/// run of `enforced-reach` names one: that entry holds the tickets that
-/// stand. A run of `enforced-queue` alone states sizes for its prompts
-/// (`--sizes`): no more of them than the plain prompt has tokens. Its room
-/// then counts the largest prompt, and a caller holds the mean one: the
-/// room stays under what the callers hold. And it reserves no room
-/// (`--reserve`): a band's share of room for one would not hold the
-/// largest prompt.
+/// When timing one ticket, a second caller would find the one-request
+/// limit full. The order needs the requests' band to have a single entry.
+/// In `enforced-reach` that entry holds the tickets that stay queued.
+///
+/// The clock runs differ. `enforced-mix` holds one request per caller.
+/// `enforced-queue` holds fewer, or one for a lone caller. With room
+/// for every caller the queue could empty. Neither handles refusals
+/// and only the queue states tenants. With varied sizes the room counts
+/// the largest prompt, while a caller holds the mean one. Reserving part
+/// of one place for another band could exclude the largest prompt.
 pub(super) fn fits(run: &Run) {
-    let by_its_file = ["pair_", "encode_"]
-        .iter()
-        .any(|kind| run.cell.name.starts_with(kind));
-    let single = !by_its_file && run.entry == "place";
+    let single = run.cell.single_request() && run.entry == "place";
     let fits = match run.ticketed {
         Ticketed::No => true,
         Ticketed::Mix | Ticketed::Queue => single && run.seconds != 0,
@@ -1013,40 +995,29 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     }
 }
 
-/// `document` as the run's host applies it: by the cell's own validator,
-/// and under a run that names an admission by the stock catalog of a host
-/// that states each request's priority band, as an admission's load limits ask,
-/// and each request's tenant, as a rate limit by tenant asks. Under
-/// `--refusal-block` the host says that it answers by a refusal's block
-/// too, as a written block asks.
-pub(super) fn applied(
+/// Load limits can read priority bands and rate limits can count tenants.
+/// Reuse the host's stage table so an apply can keep unchanged profiles.
+pub(super) fn validator(
     run: &Run,
-    validated: fn(&PolicySpec) -> AppliedSpec,
-    document: &PolicySpec,
-) -> AppliedSpec {
-    if run.admission.is_none() && run.limit.is_none() {
-        return validated(document);
+    mut catalog: StageRegistry,
+) -> impl Fn(&PolicySpec) -> AppliedSpec {
+    if run.admission.is_some() || run.limit.is_some() {
+        catalog = catalog
+            .holding_labels()
+            .following_first_decisions()
+            .stating_priorities()
+            .stating_tenants();
+        if run.enforced {
+            catalog = catalog.holding_requests();
+        }
+        if run.block != Block::No {
+            catalog = catalog.answering_refusal_blocks();
+        }
+        if run.hosts != 0 {
+            catalog = catalog.stating_hosts();
+        }
     }
-    let catalog = StageRegistry::builtin().holding_labels();
-    let catalog = catalog.following_first_decisions().stating_priorities();
-    let catalog = if run.enforced {
-        catalog.holding_requests()
-    } else {
-        catalog
-    };
-    let catalog = if run.block == Block::No {
-        catalog
-    } else {
-        catalog.answering_refusal_blocks()
-    };
-    let catalog = catalog.stating_tenants();
-    let catalog = if run.hosts == 0 {
-        catalog
-    } else {
-        catalog.stating_hosts()
-    };
-    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
-    applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
+    move |document| AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
 /// Under `--hosts`: states the run's count of hosts to `engine`, as a host
