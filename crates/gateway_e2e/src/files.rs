@@ -145,3 +145,78 @@ pub(crate) fn own_folders() -> DirBuilder {
     builder.mode(0o700);
     builder
 }
+
+pub(crate) fn remove_folder(path: &Path, folder: &File) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let original = folder.metadata()?;
+    let check = || -> Result<()> {
+        let current = path.symlink_metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (original.dev(), original.ino()),
+            "the run folder was replaced"
+        );
+        Ok(())
+    };
+    check()?;
+    empty_folder(folder.try_clone()?)?;
+    check()?;
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "stable Rust has no directory-relative traversal and removal on Unix"
+)]
+fn empty_folder(folder: File) -> io::Result<()> {
+    use std::{
+        ffi::CStr,
+        os::fd::{AsRawFd, FromRawFd, IntoRawFd},
+    };
+
+    struct Entries(*mut libc::DIR);
+    impl Drop for Entries {
+        fn drop(&mut self) {
+            // SAFETY: Entries owns the stream and its descriptor after fdopendir succeeds.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    // SAFETY: folder owns a live descriptor and gives it up only on success.
+    let stream = unsafe { libc::fdopendir(folder.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let entries = Entries(stream);
+    let fd = folder.into_raw_fd();
+    loop {
+        // SAFETY: the stream stays open and its name is valid until its next readdir.
+        let entry = unsafe { libc::readdir(entries.0) };
+        if entry.is_null() {
+            // Any entries left by a read error will prevent removal of the folder.
+            return Ok(());
+        }
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        // SAFETY: fd is live and name is one NUL-terminated component for both calls.
+        let child = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+        let remove = if child >= 0 {
+            // SAFETY: openat returned a new descriptor owned by this call.
+            empty_folder(unsafe { File::from_raw_fd(child) })?;
+            libc::AT_REMOVEDIR
+        } else {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) {
+                return Err(error);
+            }
+            0
+        };
+        if unsafe { libc::unlinkat(fd, name.as_ptr(), remove) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}

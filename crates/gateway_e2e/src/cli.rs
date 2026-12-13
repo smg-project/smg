@@ -125,8 +125,11 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         mock_worker: program(args.mock_worker_bin, "mock-worker")?,
     };
     let (out, made) = match args.out {
-        Some(out) => (out, false),
-        None => (suite::new_run_folder()?, true),
+        Some(out) => (out, None),
+        None => {
+            let (out, folder) = suite::new_run_folder()?;
+            (out, Some(folder))
+        }
     };
     // The run folder as the run writes to it. The path given may go through
     // a folder that does not stand: no reader of the first line could follow
