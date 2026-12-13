@@ -271,8 +271,8 @@ impl SubPatchSplit {
 /// One [`SubPatchSplit`], for a band layout compiled once for each: the
 /// `patch_size` rows of the sub-patch whose first pixel is pixel `first` of
 /// `raw` (interleaved RGB rows `width` pixels wide, so the rows lie `width`
-/// pixels apart) into `planes`, red, green and blue, `patch_size *
-/// patch_size` bytes each, row after row.
+/// pixels apart) into `planes`, red, green and blue, each
+/// `patch_size * patch_size` bytes, row after row.
 trait SplitSubPatch {
     fn split(
         splitter: rgb_runs::RgbSplitter,
@@ -3589,11 +3589,10 @@ mod layout_tests {
     /// words: patch sides that take every split a band chooses (a call a row
     /// under eight pixels, in-place steps from eight to fifteen, every one of
     /// them, one call from sixteen) and one wider than the wire's planes on
-    /// the stack, merge and temporal sizes of one
-    /// to three, grids of one block and of several, and two grids large
-    /// enough to be split into bands, each laid out on the caller's thread
-    /// and again through the pool, which splits them where it has threads
-    /// to spare.
+    /// the stack, merge and temporal sizes of one to three, grids of one
+    /// block and of several, and two grids large enough to be split into
+    /// bands, each laid out on the caller's thread and again through the
+    /// pool, which splits them where it has threads to spare.
     #[test]
     fn every_image_patch_layout_puts_each_byte_where_its_definition_does() {
         let mut cases = Vec::new();
