@@ -3455,11 +3455,24 @@ impl HuggingFaceTokenizer {
         // A seed whose decode ends in U+FFFD takes main's handling below on
         // a modeled chain: main keeps its run as decode context and emits
         // it, which a caller reads as the whole decode.
-        let prefill = self.window_decode(ids, skip_special_tokens)?;
-        let ends_in_replacement = prefill.ends_with('\u{FFFD}');
+        // Whether the window's text ends in U+FFFD, without a decode where
+        // a table renders the window and its last id is no byte: then the
+        // table's own test answers.
+        let ends_in_replacement = match ids.last() {
+            Some(&last)
+                if (self.pieces.is_some() || self.token_texts().is_some())
+                    && !self.byte_piece_at_end(last, skip_special_tokens) =>
+            {
+                self.ends_window_in_replacement(last, skip_special_tokens)
+            }
+            _ => self
+                .window_decode(ids, skip_special_tokens)?
+                .ends_with('\u{FFFD}'),
+        };
         if self.byte_runs_modeled && !ends_in_replacement && !self.run_spans_a_gap(ids) {
             return self.modeled_seed_window(ids, prefix, prefix_index, skip_special_tokens);
         }
+        let prefill = self.window_decode(ids, skip_special_tokens)?;
         if !self.byte_spellings_read && self.byte_text_kept {
             // A character the end reads as cut short through the decoder
             // (see `cut_tail_of_chain`) stays context past the prefix, where
