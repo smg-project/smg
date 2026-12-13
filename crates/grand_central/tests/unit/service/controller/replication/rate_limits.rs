@@ -1112,6 +1112,59 @@ fn a_place_the_log_never_held_lands_only_with_the_restore() {
 }
 
 #[test]
+fn a_debt_past_the_bound_still_follows_its_replacement() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 9, term: 1 }, RING);
+    // One batch sends nine limits as pointers: 10 + i to 100 + i.
+    for limit in 0..9 {
+        feed.owe(10 + limit, 100 + limit);
+    }
+    // Limit 0's replacement at 100 goes out as a pointer to 200, in a
+    // batch through 150 that the standby acknowledges.
+    feed.place.seq = 99;
+    feed.owe(100, 200);
+    feed.place.seq = 150;
+    feed.ack(150);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        9,
+        "limit 0 is due at 200"
+    );
+    feed.ack(200);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 150);
+}
+
+#[test]
+fn replay_keeps_each_debt_past_the_bound() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+    // Nine pointers sent and replaced: 10 to 20, 30 to 40, and so on.
+    feed.place.seq = 200;
+    for pair in 0..9 {
+        feed.owe(10 + 20 * pair, 20 + 20 * pair);
+    }
+    assert_eq!(feed.owed.len(), 9);
+    // A late acknowledgement of 20 meets a hand-off waiting for 10.
+    feed.ack(20);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 20);
+    // Nine pointers at 10..=18 to 20..=28 not yet sent; 20 then goes
+    // out as a pointer to 40.
+    let mut feed = leader.feed(Position { seq: 9, term: 1 }, RING);
+    for limit in 0..9 {
+        feed.owe(10 + limit, 20 + limit);
+    }
+    feed.place.seq = 19;
+    feed.owe(20, 40);
+    feed.place.seq = 30;
+    feed.ack(28);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        9,
+        "the copy at 10 lands at 40"
+    );
+}
+
+#[test]
 fn a_long_chain_of_pointers_holds_one_debt() {
     let leader = Leader::leading();
     let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);

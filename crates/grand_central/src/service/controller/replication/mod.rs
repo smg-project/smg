@@ -1007,8 +1007,10 @@ fn one_policy<T>(
     )))
 }
 
-/// How many debts a stream holds at most ([`Feed::bound_debts`]): a
-/// standby restored again and again without a word adds one a restore.
+/// How many debts a restore leaves at most among those it sent
+/// ([`Feed::bound_debts`]): a standby restored again and again without a
+/// word adds one a restore. Replay needs no such bound: a debt there lands
+/// within the standby's backlog, which a look never reads past.
 const DEBTS: usize = 8;
 
 /// How many times a restore reads its limits and document before it
@@ -1118,9 +1120,10 @@ struct Feed {
     /// join behind the set's last copy owes from 1; a restore owes from
     /// the place after the last one sent before it, or the earliest place
     /// of a debt whose replacement its cut carries, which it takes in.
-    /// Past [`DEBTS`], the two that land first become one. A debt lands with an
-    /// acknowledgement of its own `through` or later, never with an older
-    /// one; the mark stops before the lowest `from` still owed.
+    /// At a restore's end, past [`DEBTS`], the sent debts that land first
+    /// become one. A debt lands with an acknowledgement of its own
+    /// `through` or later, never with an older one; the mark stops before
+    /// the lowest `from` still owed.
     owed: Vec<(u64, u64)>,
     /// Whether `place` is one this log held when the stream stood there:
     /// false from a hello whose place the log does not hold, until a
@@ -1211,16 +1214,22 @@ impl Feed {
             !joins
         });
         self.owed.push((from, through));
-        self.bound_debts();
     }
 
-    /// Holds the debts to [`DEBTS`]: past it, the two that land first
-    /// become one, from the earlier of their places to the later
-    /// replacement. Each other debt keeps its own `through`, so an
-    /// acknowledgement of it still meets a hand-off waiting for it.
+    /// Holds the debts to [`DEBTS`] at a restore's end: past it, the two
+    /// that land first become one, from the earlier of their places to the
+    /// later replacement, while the first one's replacement was sent. A
+    /// sent replacement is never sent again as a pointer, so no later
+    /// [`Feed::owe`] looks for its place. A debt whose replacement was not
+    /// sent keeps its own `through`: [`Feed::owe`] moves it on where that
+    /// replacement goes out as a pointer, which a merged debt would hide.
     fn bound_debts(&mut self) {
+        let sent = self.place.seq;
         while self.owed.len() > DEBTS {
             self.owed.sort_unstable_by_key(|&(_, through)| through);
+            if self.owed[0].1 > sent {
+                break;
+            }
             let (from, _) = self.owed.remove(0);
             self.owed[0].0 = self.owed[0].0.min(from);
         }
@@ -1351,8 +1360,8 @@ impl Feed {
                 !carried
             });
             self.owed.push((from, at.seq));
-            self.bound_debts();
             self.place = at;
+            self.bound_debts();
             self.acked = at.seq;
             self.vouched = true;
             self.restored = Some(now);
