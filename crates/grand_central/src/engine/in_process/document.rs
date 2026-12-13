@@ -1083,8 +1083,8 @@ impl InProcess {
     /// on with another standing count (`Engine::keep_from`). Every other stage, a registered one
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
-    /// until it falls ([`LentList`]). While the task updates the stages, a request without a snapshot
-    /// reads the previous one. A joining list can use reports already published to its limits.
+    /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
+    /// the one before; a list first asked then reads that in its load limits till another is told.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.

@@ -55,13 +55,20 @@ const HELD: &str = "held.lock";
 /// The file of a side's folder whose lock one build at a time holds.
 const BUILD_LOCK: &str = "build.lock";
 
-/// A file under its lock, which goes by an unlock when this is dropped. Closing the
+/// A file under its lock, unlocked on drop unless already released. Closing the
 /// file is not enough: a child that any thread forks holds a copy of the descriptor
 /// until its exec, and the lock stays with that copy. Every lock here is held by one.
 #[derive(Debug)]
-pub struct Held(File);
+pub struct Held {
+    file: File,
+    locked: bool,
+}
 
 impl Held {
+    fn new(file: File) -> Self {
+        Self { file, locked: true }
+    }
+
     /// `file` under its lock, held alone: none where another holds it.
     fn alone(file: File) -> io::Result<Option<Self>> {
         let tried = file.try_lock();
@@ -80,16 +87,29 @@ impl Held {
 
     fn taken(file: File, tried: Result<(), TryLockError>) -> io::Result<Option<Self>> {
         match tried {
-            Ok(()) => Ok(Some(Self(file))),
+            Ok(()) => Ok(Some(Self::new(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        if !self.locked {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(error) = tests::UNLOCK_ERROR.take() {
+            return Err(error);
+        }
+        self.file.unlock()?;
+        self.locked = false;
+        Ok(())
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.unlock();
     }
 }
 
@@ -187,7 +207,7 @@ fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     let Some(held) = Held::shared(file, wait).with_context(locking)? else {
         return Ok(None);
     };
-    let ours = held.0.metadata().with_context(locking)?;
+    let ours = held.file.metadata().with_context(locking)?;
     let stands = match fs::metadata(path) {
         Ok(stands) => stands,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -201,8 +221,8 @@ fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
 /// build is its own, as one filled by hand is. A build's own folder, given by its
 /// path, is held as a named build is, and is a side only once it stands whole. Its
 /// builder holds its lock alone until the side's folder names it ([`build_side`]), so
-/// no side opens a build that may yet fail. What a build that ended early left has no
-/// commit, the last file a build writes ahead of the name, and is no side either.
+/// no side opens a folder its builder may remove. A build interrupted before it
+/// writes its commit, the last file ahead of the name, is no side either.
 ///
 /// A build is taken only where the folder still names it once its lock is shared: one
 /// that a later build replaced meanwhile is let go, and the name is read again. A
@@ -295,9 +315,9 @@ fn tree_table(tree: &Path) -> Result<(Table, String)> {
 
 /// Builds every program of `tree`'s table into a new folder under `out`, the table and
 /// `commit` beside them, and names that folder the side's build once all of it stands,
-/// by one rename. A build that fails leaves the side as it was. One build at a time
-/// fills a side's folder: a second is refused. `target` is the build's target
-/// directory, cargo's own where none is given.
+/// by one rename. Failure before the rename leaves the side as it was. Failure to
+/// unlock leaves the new build in place. A concurrent build of the same side is refused.
+/// `target` is the build's target directory, cargo's own where none is given.
 ///
 /// The build holds its folder's lock alone from the folder's making until the side
 /// names it, or until what a failed build made is gone. So no run opens the folder by
@@ -306,7 +326,7 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
     let (table, text) = tree_table(tree)?;
     fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let _one = lock(&out.join(BUILD_LOCK), "another build fills this folder")?;
-    let (stage, held) = staged(out)?;
+    let (stage, mut held) = staged(out)?;
     let whole = programs_into(tree, target, &table, &stage)
         .and_then(|()| publish(out, &stage, &text, commit));
     if whole.is_err() {
@@ -314,7 +334,8 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
         let _ = fs::remove_dir_all(&stage);
         return whole;
     }
-    drop(held);
+    held.unlock()
+        .with_context(|| format!("unlocking {}", stage.join(HELD).display()))?;
     superseded(out, &stage);
     Ok(())
 }
@@ -339,7 +360,8 @@ fn staged(out: &Path) -> Result<(PathBuf, Held)> {
         match fs::create_dir(&stage) {
             Ok(()) => {
                 let path = stage.join(HELD);
-                let made = File::create(&path).and_then(|file| file.lock().map(|()| Held(file)));
+                let made =
+                    File::create(&path).and_then(|file| file.lock().map(|()| Held::new(file)));
                 let held = made.with_context(|| format!("holding {}", path.display()))?;
                 return Ok((stage, held));
             }
