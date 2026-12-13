@@ -12,7 +12,7 @@ use std::process::Command;
 /// Runs the executable with jemalloc's JSON statistics printed at exit under
 /// the given `_RJEM_MALLOC_CONF` and returns the statistics text (stderr).
 fn jemalloc_stats(malloc_conf: &str) -> Result<String, String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_smg"))
+    let output = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .arg("--version")
         .env("_RJEM_MALLOC_CONF", malloc_conf)
         .output()

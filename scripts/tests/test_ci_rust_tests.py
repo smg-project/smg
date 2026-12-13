@@ -168,10 +168,7 @@ class ShardTableTests(unittest.TestCase):
         )
         for name in members:
             shards = owners[name]
-            if name == "smg":
-                self.assertEqual(shards, {"gateway-unit", "gateway-integration"})
-            else:
-                self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
+            self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
 
     def test_shard_filters_cover_the_dependency_closures(self):
         members = workspace()
@@ -578,7 +575,10 @@ class ShardTableTests(unittest.TestCase):
         )
         gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
         self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
-        self.assertEqual(script("packages", "gateway-integration").split(), ["smg"])
+        self.assertEqual(
+            script("packages", "gateway-integration").split(),
+            ["smg-gateway-tests", "smg-test-harness"],
+        )
         # The plain run sets SMG_REQUIRE_* according to the tools the shard
         # installs. A tool-free shard keeps both runs on the same setup,
         # with SMG_TEST_GRAND_CENTRAL as the sole difference.

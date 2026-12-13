@@ -2914,8 +2914,8 @@ fn a_cached_download_outlives_a_rate_limit_and_a_failed_download_before_it() {
 #[test]
 fn the_hub_fetch_module_is_the_tokenizer_crate_s_copy() {
     assert_eq!(
-        include_str!("../src/routers/grpc/tokenizer_cache/hub_fetch.rs"),
-        include_str!("../../crates/tokenizer/tests/common/hub_fetch.rs"),
+        include_str!("../../src/routers/grpc/tokenizer_cache/hub_fetch.rs"),
+        include_str!("../../../crates/tokenizer/tests/common/hub_fetch.rs"),
         "the two hub_fetch.rs copies have drifted"
     );
 }

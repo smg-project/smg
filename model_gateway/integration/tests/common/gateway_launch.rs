@@ -4,7 +4,7 @@
 //! [`Launch`]. Declared by path at the root of the start-up binary
 //! (`startup_tests.rs`) and reached as `crate::gateway_launch` by its tests;
 //! `runtime_worker_threads_startup_test.rs` includes it by path too. It stays
-//! out of `smg-test-harness` because `CARGO_BIN_EXE_smg` is defined only for
+//! out of `smg-test-harness` because `CARGO_BIN_EXE_smg-test-gateway` is defined only for
 //! the gateway's own test targets.
 #![allow(
     dead_code,
@@ -173,7 +173,7 @@ pub fn launch(args: &[&str], until: Until, log_path: &Path) -> Launch {
 /// [`serial`] from the moment it picked the ports.
 pub fn launch_with(args: &[String], watch: &[u16], until: Until, log_path: &Path) -> Launch {
     let log = File::create(log_path).expect("log file");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_smg"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(args)
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
@@ -254,7 +254,7 @@ impl Gateway {
     /// The caller holds [`serial`] from the moment it picked the ports.
     pub fn start(args: &[String], addr: SocketAddr, log: &Path) -> Self {
         let file = File::create(log).expect("log file");
-        let child = Command::new(env!("CARGO_BIN_EXE_smg"))
+        let child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
             .args(args)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())

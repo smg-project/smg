@@ -391,8 +391,8 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
 
 #[test]
 fn grpc_control_client_refreshes_on_tls_reload_and_drains_old_pool() {
-    let certs1 = smg_test_harness::test_certs::TestCertificates::generate().expect("certs1");
-    let certs2 = smg_test_harness::test_certs::TestCertificates::generate().expect("certs2");
+    let certs1 = crate::test_certs::TestCertificates::generate().expect("certs1");
+    let certs2 = crate::test_certs::TestCertificates::generate().expect("certs2");
     let ca1 = std::fs::read(&certs1.ca_cert_path).expect("ca1");
     let ca2 = std::fs::read(&certs2.ca_cert_path).expect("ca2");
 
