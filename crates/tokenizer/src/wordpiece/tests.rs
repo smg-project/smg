@@ -489,13 +489,18 @@ fn before_a_high_mark(c: char, text: &mut String) {
     text.push(' ');
 }
 
-/// A code point after a letter and before U+1B44, a mark the strip keeps of
-/// a low class (9), which the decomposition sorts before any mark of a
-/// higher class the code point leaves.
+/// The mark `before_a_low_mark` writes: U+11446, which the strip keeps, of
+/// class 7, the lowest class of any mark the strip keeps
+/// (`no_kept_mark_is_of_a_lower_class_than_the_low_mark`).
+const LOW_MARK: char = '\u{11446}';
+
+/// A code point after a letter and before `LOW_MARK`, which the
+/// decomposition sorts before any mark of a higher class the code point
+/// leaves, a virama of class 9 among them.
 fn before_a_low_mark(c: char, text: &mut String) {
     text.push('x');
     text.push(c);
-    text.push('\u{1b44}');
+    text.push(LOW_MARK);
     text.push('y');
     text.push(' ');
 }
@@ -549,9 +554,30 @@ fn every_code_point_leaves_the_words_of_the_library_under(
     }
 }
 
+/// `LOW_MARK` is a mark the strip keeps, and no mark the strip keeps is of
+/// a lower class: a mark of a class from 1 to 6 after a code point could
+/// move before a class-7 mark the code point leaves, which the form of
+/// `before_a_low_mark` would not show. Fails with the code point when the
+/// decomposition's data gains such a mark.
+#[test]
+fn no_kept_mark_is_of_a_lower_class_than_the_low_mark() {
+    let kept = |c: char| !in_class(classes::NONSPACING_MARK, c);
+    let low = canonical_combining_class(LOW_MARK);
+    assert_eq!(low, 7);
+    assert!(kept(LOW_MARK));
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let class = canonical_combining_class(c);
+        assert!(
+            class == 0 || class >= low || !kept(c),
+            "U+{:04X} is kept and of class {class}",
+            u32::from(c)
+        );
+    }
+}
+
 /// Every code point from U+0000 to U+10FFFF under each of the 16 rule
 /// sets, in each of the three forms of `FORMS`: `x{c}y`, `x{c}\u{1d165}y`
-/// and `x{c}\u{1b44}y`, each behind a space. The words the encoder ends
+/// and `x{c}\u{11446}y`, each behind a space. The words the encoder ends
 /// (the table's answer where it holds the character, the general path or
 /// the rules where it does not) are compared with the words the library's
 /// normalizer leaves, cut as its pre-tokenizer cuts; and, once, the
@@ -560,7 +586,8 @@ fn every_code_point_leaves_the_words_of_the_library_under(
 /// first form checks what each character leaves; the two with a kept mark
 /// after it check that a character the table answers alone (by its entry,
 /// or as one of `known::ALONE_IN_RUN` before a byte of ASCII) is one the
-/// canonical order cannot move past a mark of either class. A table that
+/// canonical order cannot move past a mark of either class (216, and 7,
+/// the lowest of the marks the strip keeps). A table that
 /// parts from the library, through a dependency that moves the Unicode
 /// data or a rule of the normalizer, or through an entry, a block or a
 /// list of `known` edited by hand, fails here with the code point and the
