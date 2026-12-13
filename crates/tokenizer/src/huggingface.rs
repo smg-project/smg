@@ -3527,7 +3527,7 @@ impl HuggingFaceTokenizer {
                 .window_decode(ids, skip_special_tokens)?
                 .ends_with('\u{FFFD}'),
         };
-        if self.byte_runs_modeled && !ends_in_replacement && !self.run_spans_a_gap(ids) {
+        if self.byte_runs_modeled && !ends_in_replacement {
             return self.modeled_seed_window(ids, prefix, prefix_index, skip_special_tokens);
         }
         let prefill = self.window_decode(ids, skip_special_tokens)?;
@@ -3535,7 +3535,7 @@ impl HuggingFaceTokenizer {
             // A character the end reads as cut short through the decoder
             // (see `cut_tail_of_chain`) stays context past the prefix, where
             // the part of its run ahead of it is valid: behind an invalid
-            // part, main's handling below keeps the whole run as context.
+            // part, the handling below keeps the whole run as context.
             let open = self
                 .cut_tail_by_decoder(ids, &[], true, skip_special_tokens)
                 .unwrap_or(0);
@@ -3629,18 +3629,6 @@ impl HuggingFaceTokenizer {
         Ok(())
     }
 
-    /// Whether an id with no token stands just ahead of the trailing byte
-    /// run of `ids` (or ends them): the decode drops it and joins the bytes
-    /// on its two sides, where the run's reading here splits them.
-    fn run_spans_a_gap(&self, ids: &[TokenIdType]) -> bool {
-        let gap = |id| self.has_no_token(id);
-        let start = ids
-            .iter()
-            .rposition(|&id| self.byte_value_at_end(id).is_none())
-            .map_or(0, |index| index + 1);
-        start > 0 && gap(ids[start - 1])
-    }
-
     /// Whether a seed's completed trailing run, from `start` to the end of
     /// `ids`, may leave the window (see [`Self::modeled_seed_window`]).
     fn run_may_leave(
@@ -3659,14 +3647,12 @@ impl HuggingFaceTokenizer {
     /// The byte `ByteFallback` reads in each of `ids`, through the decoder's
     /// own stages ahead of it: `None` for a special token the decode skips,
     /// `Some(None)` for an id with no token (it splits a run here, as in the
-    /// byte table's reading), else the byte of what those
-    /// stages make of the id's decode spelling, if any. Read only where
-    /// every stage ahead is a `Replace` or a `Strip`, which map each token to
-    /// one token; `None` in all where another stage stands ahead (one that
-    /// joins, drops or decodes tokens), where `ByteFallback` is not a stage
-    /// of the top-level sequence, and where a stage fails. Never runs a stage on an empty list (ids the decode drops
-    /// only), which the whole decode does not build and on which a
-    /// `tokenizers` stage can panic (`Strip` with a stop).
+    /// byte table's reading), else the byte of what those stages make of
+    /// the id's decode spelling, if any. Read only where every stage ahead
+    /// is a `Replace` or a `Strip`, which map each token to one token (an
+    /// empty list stays empty); `None` in all where another stage stands
+    /// ahead (one that joins, drops or decodes tokens), where `ByteFallback`
+    /// is not a stage of the top-level sequence, and where a stage fails.
     #[cold]
     #[inline(never)]
     fn bytes_by_decoder(
@@ -3701,9 +3687,6 @@ impl HuggingFaceTokenizer {
                 }
                 None => bytes[index] = Some(None),
             }
-        }
-        if spellings.is_empty() {
-            return Some(bytes);
         }
         for stage in &decoders[..at] {
             spellings = stage.decode_chain(spellings).ok()?;
@@ -3740,14 +3723,18 @@ impl HuggingFaceTokenizer {
             .unwrap_or_else(|| self.cut_tail(held, end_entries, skip_special_tokens))
     }
 
-    /// The decoder's half of [`Self::cut_tail_of_chain`]: `None` where it
-    /// cannot tell the bytes, where an id with no token follows a byte in
-    /// `held` or starts a window with nothing before it (the decode joins
-    /// the bytes on its two sides; the table's reading splits them, and the
-    /// two readings must not mix), or where the run reaches the start of
-    /// `held` with a byte before it (`before`) or with nothing before it in
-    /// the window and `held` not at the stream's start (`stream_start`): a
-    /// `DecodeStream`'s end holds no ids of its prompt.
+    /// The decoder's half of [`Self::cut_tail_of_chain`] (`emitted` the
+    /// window's ids ahead of `held`; `stream_start` where `held` is the
+    /// stream's first ids, a seed's): `None` where it cannot tell the
+    /// bytes, where an id with no token follows a byte in `held` or starts a
+    /// window with nothing before it (the decode joins the bytes on its two
+    /// sides, the table's reading splits them), or where the run reaches
+    /// the start of `held` with a byte before it or with nothing before it
+    /// in the window (a `DecodeStream`'s end holds no ids of its prompt).
+    /// At a stream's end, ids with no token after a run that is all of
+    /// `held` are dropped as the decode drops them, so that a cut-short
+    /// character a seed's set-up read this way is read this way at the end
+    /// too, even where the generated ids after it have no token.
     fn cut_tail_by_decoder(
         &self,
         held: &[TokenIdType],
