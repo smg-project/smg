@@ -375,6 +375,7 @@ impl Deciders<'_> {
     async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Answered, bool) {
         let placed = counted_for_the_controller(self.series);
         let refused_here = counted_here(self.app, "refused");
+        let before = placed_without_controller(self.app, &[]);
         let answer = sent.by(tenant).await;
         let ((status, ..), _) = &answer;
         let by_controller = if *status == StatusCode::OK {
@@ -382,6 +383,12 @@ impl Deciders<'_> {
         } else {
             counted_here(self.app, "refused") == refused_here
         };
+        let local_sends = placed_without_controller(self.app, &[]) - before;
+        if by_controller || *status != StatusCode::OK {
+            assert_eq!(local_sends, 0, "no local placement");
+        } else {
+            assert_eq!(local_sends, 1, "the gateway sent the request once");
+        }
         (answer, by_controller)
     }
 }

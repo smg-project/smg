@@ -101,6 +101,7 @@ mod limit_trued_up;
 mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
+pub(crate) const ANSWER_WAIT_MS: i64 = 50;
 /// The path a worker answers a transcription on.
 const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// How long a step of another task may take: far more than a busy machine
@@ -389,6 +390,28 @@ async fn a_start_under_an_address_the_validator_refuses_ends_in_its_words() {
         refused.starts_with("Grand Central: ") && refused.contains("--grand-central on"),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn a_start_that_skipped_validation_still_checks_the_controller_answer_wait() {
+    for grand_central in [false, true] {
+        let config = RouterConfig {
+            grand_central,
+            grand_central_address: grand_central.then(|| "controller:30100".to_owned()),
+            grand_central_answer_wait_ms: 51,
+            // Building the HTTP client would fail before the engine starts.
+            client_identity: Some(b"invalid PEM".to_vec()),
+            ..RouterConfig::default()
+        };
+        let refused = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect_err("the wait is checked before building clients");
+        assert!(
+            refused.contains("grand_central_answer_wait_ms"),
+            "{refused}"
+        );
+        assert!(refused.contains("1 to 50"), "{refused}");
+    }
 }
 
 /// The gateway states its host's name and its listen port where a
@@ -1748,7 +1771,11 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
 /// A gateway under the controller at `address`, started and following the
 /// one worker the controller was told at `url`, with its session standing.
 pub(crate) async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
-    gateway_of(RouterConfig::default(), address, url).await
+    let config = RouterConfig {
+        grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+        ..RouterConfig::default()
+    };
+    gateway_of(config, address, url).await
 }
 
 /// [`gateway_following`], with the gateway's other settings as `settings`
@@ -1782,26 +1809,14 @@ pub(crate) fn link(app: &AppContext) -> Link {
     under.expect("the registry's cell is set").link.clone()
 }
 
-/// What one placement of a request says of itself ([`placing`]).
 struct Placing {
-    /// Whether the controller's answer placed the request. The selection
-    /// series says so: a controller's placement is counted there under the
-    /// policy value `controller`, and one the gateway's own engine decides
-    /// under the name of its own policy.
+    /// The selection metric names the policy `controller` for a controller's pick.
     by_controller: bool,
-    /// Whether the request tells its end. A controller's placement does:
-    /// its lease hears the request. So does one the gateway's own engine
-    /// decides behind an ask over a session that stands: it tells the
-    /// controller its end. With no session the gateway's own tells nothing,
-    /// under a spec whose stages keep nothing of a request.
+    /// After an ask on a live session, even a local pick reports the request's end.
     tells_end: bool,
-    /// The address of the worker the request was placed on.
     url: String,
 }
 
-/// Places one request of [`MODEL`] as the regular HTTP router places it,
-/// by the gateway's own placer or by the two halves around the route's
-/// wait, and says what the placement says of itself.
 async fn placing(app: &AppContext) -> Placing {
     let placing = placing_stating(app, Stated::nothing()).await;
     placing.expect("a worker for the model")
@@ -1859,34 +1874,72 @@ async fn placed_stating(
     Some((placed, by_controller))
 }
 
-/// Whether the controller's answer places one request of [`MODEL`]
-/// ([`placing`]).
-async fn placed_by_the_controller(app: &AppContext) -> bool {
-    placing(app).await.by_controller
-}
-
-/// Asks until the controller's answer places a request of [`MODEL`]
-/// ([`placed_by_the_controller`]), [`WITHIN`] at most. An answer that comes
-/// behind the wait leaves its request to the gateway's own engine, as the
-/// design says it should: that is no fault, and the case asks again. So no
-/// case of this file needs an answer inside the wait.
 async fn the_controller_places(app: &AppContext) {
     let asked = async {
-        while !placed_by_the_controller(app).await {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            let pick = placing_stating(app, Stated::nothing()).await;
+            if pick.is_some_and(|pick| pick.by_controller) {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
     };
     tokio::time::timeout(WITHIN, asked)
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"));
+        .expect("the controller places a request");
 }
 
-/// A gateway under a controller asks it for a single request's worker. The
-/// controller's decision places the request on the gateway's own object of
-/// the worker, and the request through the regular HTTP router is answered
-/// by that worker. Once the controller is gone the link is cut: nothing is
-/// asked, and the gateway's own engine decides the next request over the
-/// list it followed.
+pub(crate) fn placed_without_controller(app: &AppContext, labels: &[&str]) -> u64 {
+    let mut page = String::new();
+    let engine = app.policy_registry.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    counted_in(&page, "smg_policy_placed_without_controller_total{", labels)
+}
+
+pub(crate) async fn send_with_controller<T>(
+    app: &AppContext,
+    send: impl std::future::Future<Output = T>,
+) -> T {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    // The blocking task prevents automatic clock advances and bounds the loopback I/O.
+    let (done, waiting) = mpsc::channel::<()>();
+    let deadline = tokio::task::spawn_blocking(move || waiting.recv_timeout(WITHIN));
+    tokio::time::pause();
+    let mut send = std::pin::pin!(send);
+    assert!(futures::poll!(send.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let answer = tokio::select! {
+        answer = send => answer,
+        _ = deadline => panic!("the controller and worker did not answer"),
+    };
+    tokio::time::resume();
+    drop(done);
+    assert!(counted_for_the_controller(&recorder.handle()) > 0);
+    assert_eq!(placed_without_controller(app, &[]), 0);
+    answer
+}
+
+pub(crate) async fn after_answer_wait<F: std::future::Future>(ms: u64, ask: F) -> F::Output {
+    use tokio::time;
+
+    let tick = Duration::from_millis(1);
+    let wait = Duration::from_millis(ms);
+    // The spec reader blocks automatic advances. Tokio rounds deadlines up to the next tick.
+    time::pause();
+    let mut ask = std::pin::pin!(time::timeout(wait + tick, ask));
+    assert!(futures::poll!(ask.as_mut()).is_pending(), "no reply yet");
+    if wait > tick {
+        let early = time::timeout(wait - 2 * tick, ask.as_mut());
+        time::advance(wait - tick).await;
+        assert!(early.await.is_err(), "placement finished before {ms} ms");
+    }
+    time::advance(3 * tick).await;
+    let placed = ask.await;
+    time::resume();
+    placed.expect("placement finishes when the wait expires")
+}
+
 #[tokio::test]
 async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -1917,22 +1970,25 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
         let (url, sent) = counting_worker().await;
         tell(&store, &holder, &url, Role::Single, MODEL);
         let app = gateway_following(address, &url).await;
-        let router = Router::new(&app).await.expect("the HTTP router");
+        let router = front_door(&app, app.router_config.max_payload_size).await;
+        let send = || generate_at_the_front_door(&router, None);
 
-        // The controller decides, and the worker it names answers.
         the_controller_places(&app).await;
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(placed_without_controller(&app, &[]), 0, "no send yet");
+        assert_eq!(send_with_controller(&app, send()).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
 
-        // The controller stops: the session ends, and the gateway decides
-        // by itself over the list it followed. With no session it tells
-        // nothing of that request.
         stop.send(()).expect("the controller still serves");
         until("the session's end", || !link(&app).stands()).await;
         let decided = placing(&app).await;
         assert!(!decided.by_controller && !decided.tells_end);
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(send().await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
+        assert_eq!(placed_without_controller(&app, &[]), 1);
+        assert_eq!(
+            placed_without_controller(&app, &["reason=\"no-session\""]),
+            1
+        );
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
@@ -2658,25 +2714,7 @@ fn hold_here(app: &AppContext, url: &str) {
         .expect("the gateway's registry takes the worker");
 }
 
-/// The router's own requests go where the controller decides, read at the
-/// workers. The gateway holds a second worker its controller was never
-/// told. Under the pushed spec the gateway's own engine takes its turns
-/// over the two, so a gateway that decided by itself would keep the two
-/// level, one request apart at most. The controller knows one worker and
-/// names it every time. So the requests go on until that worker has taken
-/// six more than the other, which only the controller's placements bring
-/// about: a request whose answer came behind the wait is decided here, by
-/// those turns, and no count of the case depends on an answer inside the
-/// wait. Once the controller is gone the gateway's own engine decides, and
-/// four requests reach two workers twice each.
-///
-/// `kind` is the request the case sends. One that names no model states the
-/// worker crate's wildcard to the placement: the controller reads it as the
-/// gateway's own registry does, every worker it knows. One the router
-/// streams through states the one model the gateway's workers name.
-///
-/// `pushed` is the spec the controller's file holds: one whose rotation
-/// takes the gateway's own turns.
+/// Only the gateway knows the second worker. Both policies use round robin.
 async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), pushed).expect("the spec is written");
@@ -2716,7 +2754,10 @@ async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
 
         let (told_url, told) = counting_worker().await;
         tell(&store, &holder, &told_url, Role::Single, MODEL);
-        let mut settings = RouterConfig::default();
+        let mut settings = RouterConfig {
+            grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+            ..RouterConfig::default()
+        };
         if !matches!(kind, Sent::HeldTranscription) {
             // No body is kept for a retry, so a request with a length
             // streams, and a transcription is sent in its one attempt.
@@ -2732,22 +2773,19 @@ async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
         let router = Router::new(&app).await.expect("the HTTP router");
         let sent = || (told.load(Ordering::SeqCst), own.load(Ordering::SeqCst));
 
-        // The gateway's own turns move the two workers' difference by one
-        // at most, however many requests it decides: six is the
-        // controller's doing.
-        let ahead = || {
-            let (at_told, at_own) = sent();
-            at_told >= at_own + 6
-        };
-        let asked = async {
-            while !ahead() {
+        let lead = async {
+            loop {
                 assert_eq!(kind.through(&router).await, StatusCode::OK);
+                let (at_told, at_own) = sent();
+                if at_told >= at_own + 6 {
+                    break (at_told, at_own);
+                }
             }
         };
-        tokio::time::timeout(WITHIN, asked)
+        let (at_told, at_own) = tokio::time::timeout(WITHIN, lead)
             .await
             .unwrap_or_else(|_| panic!("the controller's worker never led by six: {:?}", sent()));
-        let (at_told, at_own) = sent();
+        let local = placed_without_controller(&app, &[]);
 
         // The controller stops: the session ends, and the gateway's own
         // engine takes its turns over the two workers.
@@ -2757,6 +2795,7 @@ async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
             assert_eq!(kind.through(&router).await, StatusCode::OK);
         }
         assert_eq!(sent(), (at_told + 2, at_own + 2));
+        assert_eq!(placed_without_controller(&app, &[]), local + 4);
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
@@ -3195,9 +3234,7 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
     assert!(waits.is_some(), "the hold keeps the ticket");
 }
 
-/// A placement of the controller's for one request of [`MODEL`], kept: its
-/// lease keeps the request's send at the controller. Asked until the
-/// controller's answer places one, as [`the_controller_places`] asks.
+/// Keep the controller's lease for one request of `MODEL`.
 pub(crate) async fn kept_by_the_controller(app: &AppContext) -> placement::Placed {
     kept_with_headers(app, None).await
 }
@@ -3232,21 +3269,7 @@ fn bound_by_a_header_key(spec: PolicySpec) -> PolicySpec {
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// A request its controller's admission holds waits in its route of the
-/// regular HTTP router, and is asked of the controller again at the turn
-/// the controller tells. The controller's catalog says that it holds
-/// requests, and its spec holds a request behind one send on a worker
-/// ([`holding_spec`]). The gateway takes that spec: its own table says the
-/// word under a controller's address too. A placement ahead keeps the
-/// worker's one send. The request of `kind` is answered the controller's
-/// ticket and waits on it, and no byte of it reaches the worker. Once the
-/// placement ahead is let go the controller tells the turn, and the worker
-/// answers the request.
-///
-/// Where `takes` says no, the controller's spec binds one tenant by a
-/// `header:` key too ([`bound_by_a_header_key`]). This gateway does not
-/// trust the tenant header, so it refuses the pushed spec and keeps its
-/// start's, which holds nothing.
+/// A gateway that rejects the spec's tenant header still waits on the controller's ticket.
 async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bool) {
     let spec = holding_spec(60_000, false);
     let spec = if takes {
@@ -3287,6 +3310,7 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         // No body is kept for a retry, so a request with a length streams.
         let settings = RouterConfig {
             max_buffered_request_bytes: 0,
+            grand_central_answer_wait_ms: ANSWER_WAIT_MS,
             ..RouterConfig::default()
         };
         let app = gateway_of(settings, address, &url).await;
@@ -3319,6 +3343,9 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         let at_its_turn = sent.load(Ordering::SeqCst) - before;
         assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
         assert_eq!(taken(), takes, "the spec in force at the gateway");
+        if takes {
+            assert_eq!(placed_without_controller(&app, &[]), 0);
+        }
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);
@@ -4039,17 +4066,8 @@ impl Apart {
         }
     }
 
-    /// Holds the controller's one thread still: its session stands, and it
-    /// answers nothing until the case uses the sender this answers.
     pub(crate) async fn held(&self) -> mpsc::Sender<()> {
-        let (held, holding) = oneshot::channel::<()>();
-        let (let_go, gone) = mpsc::channel::<()>();
-        drop(self.its_thread.spawn(async move {
-            assert!(held.send(()).is_ok(), "the case waits for the hold");
-            let _ = gone.recv();
-        }));
-        holding.await.expect("the controller's thread is held");
-        let_go
+        hold_controller(&self.its_thread).await
     }
 
     /// Stops the controller and waits for its thread's end. Joined off this
@@ -4061,6 +4079,22 @@ impl Apart {
         let ended = joined.await.expect("the join is waited for");
         ended.expect("the controller's thread ends");
     }
+}
+
+/// Keep the session open without answering, even if the gateway advances its own clock.
+pub(crate) async fn hold_controller(runtime: &tokio::runtime::Handle) -> mpsc::Sender<()> {
+    let (held, holding) = oneshot::channel();
+    let (release, released) = mpsc::channel();
+    drop(runtime.spawn(async move {
+        if held.send(()).is_ok() {
+            let _ = released.recv_timeout(WITHIN);
+        }
+    }));
+    tokio::time::timeout(WITHIN, holding)
+        .await
+        .expect("the controller starts the hold")
+        .expect("the controller's thread is held");
+    release
 }
 
 /// Under a controller that answers nothing a gateway's held requests never
@@ -4765,108 +4799,52 @@ async fn a_routing_key_has_one_worker_under_a_controller_and_in_the_gateways_own
     served.expect("the controller stops clean");
 }
 
-/// A controller that hangs costs a request the wait and no more: the ask
-/// goes out over a session that stands, no answer comes, and at the wait's
-/// end the gateway's own engine decides. The controller is served on a
-/// thread of its own, which the case holds still while it asks.
-///
-/// A transcription waits the same wait, and is placed over the model's
-/// list as it stands behind it. Inside the wait the model's one worker
-/// leaves the gateway's registry: the request is answered as one of a
-/// model nobody serves, and the worker is sent nothing. A list read ahead
-/// of the wait would still hold the worker.
 #[tokio::test]
 async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_here() {
-    let file = tempfile::NamedTempFile::new().expect("a spec file");
-    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
-    let path = file.path().to_owned();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the controller's runtime");
-    let its_thread = runtime.handle().clone();
-    let (bound, told) = oneshot::channel();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let serving = std::thread::spawn(move || {
-        runtime.block_on(async {
-            let mut controller = Controller::bind(controller_config())
-                .await
-                .expect("the controller binds");
-            controller
-                .identity_as_told("gateway")
-                .expect("a listener of the configuration");
-            controller
-                .spec_file(path)
-                .await
-                .expect("the controller takes the file's spec");
-            let address = controller
-                .addresses()
-                .of(Scope::Gateway)
-                .expect("the gateway scope is mounted");
-            let parts = (
-                address,
-                controller.readiness(),
-                controller.store(),
-                controller.workers(),
-            );
-            assert!(
-                bound.send(parts).is_ok(),
-                "the case waits for the controller"
-            );
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
-            served.await.expect("the controller stops clean");
-        });
-    });
-    let (address, mut readiness, store, holder) = told.await.expect("the controller is bound");
-    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+    Box::pin(check_late_http_answer(RouterConfig::default(), 5)).await;
+}
+
+#[tokio::test]
+async fn a_late_controller_answer_counts_once_when_the_gateway_sends_the_request() {
+    let config = RouterConfig {
+        grand_central_answer_wait_ms: 37,
+        ..RouterConfig::default()
+    };
+    Box::pin(check_late_http_answer(config, 37)).await;
+}
+
+async fn check_late_http_answer(config: RouterConfig, wait_ms: u64) {
+    let served = Apart::serving(PUSHED[1].as_bytes().to_vec()).await;
     let (url, sent) = counting_worker().await;
-    tell(&store, &holder, &url, Role::Single, MODEL);
-    let app = gateway_following(address, &url).await;
+    tell(&served.store, &served.holder, &url, Role::Single, MODEL);
+    let app = gateway_of(config, served.address, &url).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     the_controller_places(&app).await;
 
-    // The controller's one thread is held still: its session stands, and
-    // it answers nothing until the case lets it go.
-    let (held, holding) = oneshot::channel::<()>();
-    let (let_go, gone) = mpsc::channel::<()>();
-    drop(its_thread.spawn(async move {
-        assert!(held.send(()).is_ok(), "the case waits for the hold");
-        let _ = gone.recv();
-    }));
-    holding.await.expect("the controller's thread is held");
+    let let_go = served.held().await;
     assert!(link(&app).stands());
-    let began = Instant::now();
-    let decided = placing(&app).await;
+    let decided = after_answer_wait(wait_ms, placing(&app)).await;
     assert!(!decided.by_controller);
-    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
-    // Decided here behind an ask over a session that stands: the request
-    // tells the controller its end.
     assert!(decided.tells_end);
-    assert_eq!(generate(&router).await, StatusCode::OK);
+    assert_eq!(placed_without_controller(&app, &[]), 0, "no send yet");
+    let sent_request = tokio::time::timeout(WITHIN, generate(&router)).await;
+    assert_eq!(sent_request.expect("the worker answers"), StatusCode::OK);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(placed_without_controller(&app, &["reason=\"late\""]), 1);
 
-    // Held still yet: a transcription asks and waits. One poll takes its
-    // route to the wait, and the worker leaves the registry inside it. The
-    // time shows the order: a pool that is empty ahead of the ask is
-    // refused unasked, at once.
-    let began = Instant::now();
-    let mut transcription = Box::pin(transcribe(&router));
-    assert!(futures::poll!(transcription.as_mut()).is_pending());
-    let left = app.worker_registry.remove_by_url(&url);
-    assert!(left.is_some(), "the worker stood in the registry");
-    assert_eq!(transcription.await, StatusCode::NOT_FOUND);
-    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
+    let status = after_answer_wait(wait_ms, async {
+        let mut transcription = Box::pin(transcribe(&router));
+        assert!(futures::poll!(transcription.as_mut()).is_pending());
+        let left = app.worker_registry.remove_by_url(&url);
+        assert!(left.is_some(), "the worker stood in the registry");
+        transcription.await
+    })
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
-
     let_go.send(()).expect("the controller's thread waits");
-    stop.send(()).expect("the controller still serves");
-    // Joined off this thread: the gateway's side of the session's end runs
-    // here.
-    let joined = tokio::task::spawn_blocking(move || serving.join());
-    let ended = joined.await.expect("the join is waited for");
-    ended.expect("the controller's thread ends");
+    served.stopped().await;
+    assert_eq!(placed_without_controller(&app, &[]), 1);
 }
 
 /// The settings of a gateway of round robin that pairs by `pairing`: of
@@ -5869,6 +5847,24 @@ pub(crate) async fn limit_counted(admin: SocketAddr, result: &str) -> u64 {
     limit_rows(&page, result).unwrap_or(0)
 }
 
+pub(crate) async fn assert_controller_grants(
+    app: &AppContext,
+    admin: SocketAddr,
+    expected: u32,
+    sent: u64,
+    by_controller: u64,
+) {
+    let grants = limit_counted(admin, "passed").await;
+    assert_eq!(grants, u64::from(expected));
+    assert_eq!(sent, by_controller + placed_without_controller(app, &[]));
+    // A grant can arrive after the gateway has already refused the request.
+    let refused = counted_here(app, "refused").unwrap_or_default();
+    assert!(
+        (by_controller..=sent + refused).contains(&grants),
+        "{grants} granted, {by_controller} placed by the controller, {sent} sent, {refused} refused locally"
+    );
+}
+
 /// What a refusal says: its status, its code and its `Retry-After`.
 pub(crate) type Refusal = (StatusCode, String, Option<String>);
 
@@ -6141,11 +6137,8 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
             generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
-        // A controller grant can arrive too late to prevent a local refusal.
-        let budget = u64::from(BUDGET);
-        assert_eq!(limit_counted(admin, "passed").await, budget);
         let by_controller = counted_for_the_controller(&series);
-        assert!(by_controller <= budget, "and no ask more: {by_controller}");
+        assert_controller_grants(&app, admin, BUDGET, answered, by_controller).await;
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
         assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
 
@@ -6224,25 +6217,19 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         let (app, router) = gateway_under_the_limit(address, &url).await;
         let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
         let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let series = recorder.handle();
 
-        // One tenant's requests, until its controller refuses one. The
-        // controller decides a stream's asks in order, so it has counted
-        // every ask of that tenant by then: it passed the tenant's budget
-        // and no ask more. The worker was sent the requests that were
-        // answered and no other.
         let ((refusal, _), Asked { answered, asked }) =
             generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
-        let budget = u64::from(BUDGET);
         assert!(
-            asked >= budget,
+            asked >= u64::from(BUDGET),
             "the controller passed the tenant's budget: {asked} asked, {answered} answered"
         );
-        assert_eq!(
-            limit_counted(admin, "passed").await,
-            budget,
-            "the controller passed the tenant's budget and no ask more"
-        );
+        let by_controller = counted_for_the_controller(&series);
+        assert_controller_grants(&app, admin, BUDGET, answered, by_controller).await;
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
         assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
         assert_ne!(
@@ -6251,12 +6238,11 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
             "the controller refused"
         );
 
-        // Another tenant's budget is its own, and a request of no tenant
-        // passes uncounted: each is answered behind the first tenant's
-        // refusal, whoever decided it.
         assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
         assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
         assert_eq!(generate_as(&router, None).await, StatusCode::OK);
+        let local = placed_without_controller(&app, &[]);
+        assert_eq!(answered + 2, counted_for_the_controller(&series) + local);
         let uncounted = tokio::time::timeout(WITHIN, async {
             loop {
                 let uncounted = limit_counted(admin, "no-tenant").await;

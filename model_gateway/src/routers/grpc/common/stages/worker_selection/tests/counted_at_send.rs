@@ -708,9 +708,7 @@ async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() 
     keeper.stop().await;
 }
 
-/// An encode request that no encoder of the engine's spec takes is
-/// refused, and counts nothing: both asks for its items miss, and the
-/// pair the classic lines then select alone is let go unsent.
+/// A pair chosen only to explain a failed encode request counts no fallback or send.
 #[tokio::test]
 async fn a_refused_encode_request_counts_nothing_under_no_session() {
     let model = "epd-no-encoder-kept";
@@ -719,15 +717,23 @@ async fn a_refused_encode_request_counts_nothing_under_no_session() {
         (9721, WorkerType::Prefill, "ECCPUConnector", "one", true),
         (9722, WorkerType::Decode, "ECCPUConnector", "one", true),
     ];
+    let registry = hints_fleet(model, &fleet);
+    let decode = registry
+        .get_by_url("grpc://127.0.0.1:9722")
+        .expect("decode");
+    registry.set_worker_overloaded(&decode, true);
     let stage = WorkerSelectionStage::new(
-        hints_fleet(model, &fleet),
+        registry,
         Arc::new(policies_keeping_no_encoder()),
         WorkerSelectionMode::EncodePrefillDecode,
         None,
     );
     let (keeper, _unserved) = under_no_session(&stage);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let refused = asked_and_placed(&stage, model).await;
     assert!(matches!(refused, Err(EpdSelectionFailure::Unavailable)));
+    assert_eq!(overload_fallbacks(&recorder.handle().render()), 0);
     assert!(!page_of(&stage).contains(FAMILY), "{}", page_of(&stage));
     keeper.stop().await;
 }
