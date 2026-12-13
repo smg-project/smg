@@ -207,6 +207,7 @@ fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
         acquired_at_micros: 1_700_000_000_000_001,
         renewed_at_micros,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     }
 }
 
@@ -248,18 +249,27 @@ fn a_record_round_trips_through_the_lease_object() {
     // A release: no holder, no duration, the term kept.
     let released = LeaseRecord {
         holder: String::new(),
-        duration_ms: 0,
         renewed_at_micros: 1_700_000_000_000_003,
+        duration_ms: 0,
+        released_by: Some((first.holder.clone(), first.term)),
         ..first.clone()
     };
     assert_eq!(
         backend.write(Some(&first), &released).expect("release"),
         ConditionalWriteOutcome::Done
     );
-    assert_eq!(backend.read().expect("read"), Some(released));
-    let spec = cell.server.object().spec.expect("a spec");
+    assert_eq!(backend.read().expect("read"), Some(released.clone()));
+    let mut object = cell.server.object();
+    let spec = object.spec.as_mut().expect("a spec");
     assert_eq!(spec.holder_identity, None);
     assert_eq!(spec.lease_duration_seconds, None);
+    spec.acquire_time = micro_time(first.acquired_at_micros + 1).expect("a different stamp");
+    assert_eq!(
+        backend.record_of(&object).expect("old writer").released_by,
+        None
+    );
+    backend.write(Some(&released), &first).expect("take");
+    assert_eq!(backend.read().expect("read"), Some(first));
     assert!(cell
         .server
         .calls()

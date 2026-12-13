@@ -2,14 +2,13 @@
 //! one `Lease` object of `coordination.k8s.io/v1` holds the record, and the
 //! compare-and-swap is the object's resource version.
 //!
-//! The record maps onto the `Lease` spec field for field: the holder is
-//! `holderIdentity`, the two wall timestamps are `acquireTime` and
-//! `renewTime` (a `MicroTime`, exact to the microsecond), the duration is
-//! `leaseDurationSeconds`, so the object reads to `kubectl` and to any other
-//! leader election as a lease. The term has no spec field: it lives in the
-//! [`TERM_ANNOTATION`], and `leaseTransitions` carries the count of holder
-//! changes the term is one ahead of, a restart under the same identity
-//! counted as one. The spec stores whole seconds, so an election duration
+//! The `Lease` spec stores the holder in `holderIdentity`, the two wall
+//! timestamps in `acquireTime` and `renewTime` (a `MicroTime`, exact to the
+//! microsecond), and the duration in `leaseDurationSeconds`. A release
+//! clears `holderIdentity` and records the acquisition in an annotation.
+//! The term lives in [`TERM_ANNOTATION`]. `leaseTransitions` records one
+//! less than the term, counting a restart under the same identity as a
+//! change of holder. The spec stores whole seconds, so an election duration
 //! with a fraction of a second is refused at the first write, and the wait
 //! a release hands on is rounded up to them.
 //!
@@ -37,6 +36,7 @@ use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 
 /// The annotation on the `Lease` object that carries the fencing term.
 pub const TERM_ANNOTATION: &str = "smg.policy/term";
+const RELEASE_ANNOTATION: &str = "smg.policy/released-by";
 
 /// How many times a write follows an object whose metadata moved under an
 /// unchanged record before it gives up.
@@ -114,19 +114,29 @@ impl KubernetesLease {
         Ok(record)
     }
 
+    fn annotate(&self, metadata: &mut ObjectMeta, record: &LeaseRecord) -> Result<(), ElectError> {
+        let annotations = metadata.annotations.get_or_insert_with(BTreeMap::new);
+        annotations.insert(TERM_ANNOTATION.to_string(), record.term.to_string());
+        if let Some((holder, term)) = &record.released_by {
+            let value = serde_json::to_string(&(record.acquired_at_micros, holder, term))
+                .map_err(|err| self.malformed(err.to_string()))?;
+            annotations.insert(RELEASE_ANNOTATION.to_string(), value);
+        } else {
+            annotations.remove(RELEASE_ANNOTATION);
+        }
+        Ok(())
+    }
+
     fn create(&mut self, record: &LeaseRecord) -> Result<ConditionalWriteOutcome, ElectError> {
-        let object = Lease {
+        let mut object = Lease {
             metadata: ObjectMeta {
                 name: Some(self.name.clone()),
                 namespace: Some(self.namespace.clone()),
-                annotations: Some(BTreeMap::from([(
-                    TERM_ANNOTATION.to_string(),
-                    record.term.to_string(),
-                )])),
                 ..ObjectMeta::default()
             },
             spec: Some(spec_of(record, LeaseSpec::default())?),
         };
+        self.annotate(&mut object.metadata, record)?;
         match self
             .handle
             .block_on(self.api.create(&PostParams::default(), &object))
@@ -145,11 +155,7 @@ impl KubernetesLease {
     /// the object moved (its version, or the object itself) since `seen`.
     fn replace(&self, seen: &Lease, record: &LeaseRecord) -> Result<Option<Lease>, ElectError> {
         let mut object = seen.clone();
-        object
-            .metadata
-            .annotations
-            .get_or_insert_with(BTreeMap::new)
-            .insert(TERM_ANNOTATION.to_string(), record.term.to_string());
+        self.annotate(&mut object.metadata, record)?;
         object.spec = Some(spec_of(record, seen.spec.clone().unwrap_or_default())?);
         match self.handle.block_on(
             self.api
@@ -163,16 +169,25 @@ impl KubernetesLease {
 
     fn record_of(&self, object: &Lease) -> Result<LeaseRecord, ElectError> {
         let spec = object.spec.as_ref();
-        let term = match object
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(TERM_ANNOTATION))
-        {
+        let annotation = |key: &str| object.metadata.annotations.as_ref()?.get(key);
+        let term = match annotation(TERM_ANNOTATION) {
             None => 0,
             Some(text) => text.parse().map_err(|err| {
                 self.malformed(format!("the {TERM_ANNOTATION} annotation {text:?}: {err}"))
             })?,
+        };
+        let acquired_at_micros = micros_of(spec.and_then(|spec| spec.acquire_time.as_ref()))
+            .map_err(|detail| self.malformed(detail))?;
+        let released_by = match annotation(RELEASE_ANNOTATION) {
+            None => None,
+            Some(text) => {
+                // Older writers preserve unknown annotations across acquisitions.
+                let (stamp, holder, term): (u64, String, u64) = serde_json::from_str(text)
+                    .map_err(|err| {
+                        self.malformed(format!("the {RELEASE_ANNOTATION} annotation: {err}"))
+                    })?;
+                (stamp == acquired_at_micros).then_some((holder, term))
+            }
         };
         let seconds = spec
             .and_then(|spec| spec.lease_duration_seconds)
@@ -185,11 +200,11 @@ impl KubernetesLease {
                 .and_then(|spec| spec.holder_identity.clone())
                 .unwrap_or_default(),
             term,
-            acquired_at_micros: micros_of(spec.and_then(|spec| spec.acquire_time.as_ref()))
-                .map_err(|detail| self.malformed(detail))?,
+            acquired_at_micros,
             renewed_at_micros: micros_of(spec.and_then(|spec| spec.renew_time.as_ref()))
                 .map_err(|detail| self.malformed(detail))?,
             duration_ms,
+            released_by,
         })
     }
 

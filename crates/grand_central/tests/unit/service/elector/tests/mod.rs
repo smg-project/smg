@@ -49,6 +49,7 @@ fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms,
+        ..LeaseRecord::default()
     }
 }
 
@@ -193,6 +194,7 @@ fn a_record_serializes_as_one_json_object() {
         acquired_at_micros: 10,
         renewed_at_micros: 20,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let json = serde_json::to_string(&record).expect("serialize");
     assert_eq!(
