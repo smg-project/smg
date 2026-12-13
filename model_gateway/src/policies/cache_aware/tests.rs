@@ -6602,6 +6602,7 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
             now: None,
             avg_local_load: 0.0,
             avg_reported_load: None,
+            reported_count: 0,
             all_reported: false,
             min_backlog: None,
         },
@@ -7829,6 +7830,7 @@ fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_h
         ..Default::default()
     };
     let holder = policy.select_worker(&workers, &info).unwrap();
+    workers[holder].enable_load_timeline();
 
     for _ in 0..10 {
         workers[holder].increment_load();
@@ -7857,5 +7859,72 @@ fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_h
         policy.select_worker(&workers, &info),
         Some(holder),
         "completions between sampled_at and publish followed by replacements must not double-count to 20 and spill"
+    );
+}
+
+#[test]
+fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder() {
+    // 1) Overloaded running holder (5 running, 11 idle peers): adding 7 short
+    // cached waiting requests whose queued tokens fit in its 16K prefix must
+    // NOT inflate the comparison mean and shut off the spill gate.
+    let urls12: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
+    let workers12: Vec<Arc<dyn Worker>> = urls12
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy12 = CacheAwarePolicy::with_config(launcher_defaults());
+    policy12.init_workers(&workers12);
+    let feed12 = TestFeed::attached_to(|rx| policy12.set_load_receiver(rx));
+
+    let prefix16k: Vec<u32> = (0..16_384).collect();
+    let mut prompt = prefix16k.clone();
+    prompt.extend(16_384..16_896);
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let holder12 = policy12.select_worker(&workers12, &info).unwrap();
+
+    let mut loads12: HashMap<String, WorkerLoadResponse> = urls12
+        .iter()
+        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
+        .collect();
+    loads12.insert(urls12[holder12].clone(), backend_queue_load(5, 7, 3_584));
+    feed12.publish(&loads12);
+    assert_ne!(
+        policy12.select_worker(&workers12, &info),
+        Some(holder12),
+        "adding cached waiting requests to an already-overloaded holder must not prevent spilling"
+    );
+
+    // 2) Multi-replica case (4 workers, 3 routers): holder caches 16K tokens,
+    // has local=7 on this router, and reports 2 running + 20 waiting short
+    // turns (10,240 queued tokens <= 16,384 held) while 3 peers are idle.
+    // Discounting the holder's 20 waiting requests from its comparison mean
+    // yields avg = 7/4 = 1.75, so local=7 still clears both gates and spills.
+    let urls4: Vec<String> = (0..4).map(|i| format!("http://q{i}:8000")).collect();
+    let workers4: Vec<Arc<dyn Worker>> = urls4
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy4 = CacheAwarePolicy::with_config(launcher_defaults());
+    policy4.init_workers(&workers4);
+    let feed4 = TestFeed::attached_to(|rx| policy4.set_load_receiver(rx));
+    let holder4 = policy4.select_worker(&workers4, &info).unwrap();
+
+    for _ in 0..7 {
+        workers4[holder4].increment_load();
+    }
+    let mut loads4: HashMap<String, WorkerLoadResponse> = urls4
+        .iter()
+        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
+        .collect();
+    loads4.insert(urls4[holder4].clone(), backend_queue_load(2, 20, 10_240));
+    feed4.publish_with_workers(&workers4, &loads4);
+    assert_ne!(
+        policy4.select_worker(&workers4, &info),
+        Some(holder4),
+        "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
     );
 }

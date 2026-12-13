@@ -577,12 +577,35 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
     if worker.dp_rank().is_some() {
         return 1;
     }
+    if worker.metadata().spec.runtime_type == RuntimeType::Vllm {
+        // vLLM's discovered `dp_size` label is cluster-wide
+        // (`parallel_config.data_parallel_size`), whereas a multi-frontend
+        // vLLM deployment only pushes records for ranks managed by that
+        // frontend (`vllm/servicer.py:managed_ranks`). Use only a verified
+        // per-worker rank count or local-rank label; otherwise keep the floor
+        // at 1 so a frontend serving a subset of cluster ranks is not excluded
+        // from spill baselines while its pushes suppress polling.
+        let local = worker.dp_size().or_else(|| {
+            let labels = &worker.metadata().discovered_labels;
+            labels
+                .get("dp_size_local")
+                .or_else(|| labels.get("data_parallel_size_local"))
+                .and_then(|value| value.parse::<usize>().ok())
+        });
+        return local.unwrap_or(1).clamp(1, value_bounds::MAX_RANKS);
+    }
     let declared = worker.dp_size().or_else(|| {
-        worker
-            .metadata()
-            .discovered_labels
+        let labels = &worker.metadata().discovered_labels;
+        let dp = labels
             .get("dp_size")
-            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        let attn_dp = labels
+            .get("attn_dp_size")
+            .and_then(|value| value.parse::<usize>().ok());
+        match (dp, attn_dp) {
+            (None, None) => None,
+            _ => dp.unwrap_or(1).checked_mul(attn_dp.unwrap_or(1)),
+        }
     });
     declared.unwrap_or(1).clamp(1, value_bounds::MAX_RANKS)
 }
@@ -1065,6 +1088,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
             state.note_load_record();
+            state.enable_load_timeline();
+        } else {
+            worker.enable_load_timeline();
         }
         if !value_bounds::considers(worker.dp_rank(), dp_rank) {
             return;
@@ -1255,6 +1281,11 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = file.filter(|_| load.ranks_are_dp_ranks()) else {
             return (Vec::new(), None);
         };
+        if load.dp_rank_count > 0 {
+            file.expected_dp_ranks = usize::try_from(load.dp_rank_count)
+                .unwrap_or(1)
+                .clamp(1, value_bounds::MAX_RANKS);
+        }
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
@@ -3497,6 +3528,9 @@ async fn poll_group<G: Generation>(
             of_engines(&workers, &members, true)
         });
         let to_ask = joiners.as_deref().unwrap_or(&workers);
+        for worker in to_ask {
+            worker.enable_load_timeline();
+        }
         if open.asked.is_empty() {
             open.ask(monitor, group_key, interval, now, to_ask);
         } else {
@@ -7705,6 +7739,55 @@ mod native_loads_tests {
             complete.lists_every_rank(),
             "once all four DP ranks push, the report must read as complete"
         );
+    }
+
+    #[tokio::test]
+    async fn grouped_vllm_frontends_serving_subset_of_cluster_dp_ranks_report_complete() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let frontend_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-fe-a.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .discovered_labels(HashMap::from([("dp_size".to_string(), "4".to_string())]))
+                .build(),
+        );
+        let frontend_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-fe-b.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .discovered_labels(HashMap::from([("dp_size".to_string(), "4".to_string())]))
+                .build(),
+        );
+        for w in [&frontend_a, &frontend_b] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).unwrap();
+        }
+
+        let t0 = Instant::now();
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&frontend_a, rank, &PushedRecord::requests(0, 0), t0);
+        }
+        for rank in [2, 3] {
+            monitor.apply_pushed_load(&frontend_b, rank, &PushedRecord::requests(0, 0), t0);
+        }
+        monitor.flush_pushed();
+
+        for (label, w) in [("frontend_a", &frontend_a), ("frontend_b", &frontend_b)] {
+            let report = monitor
+                .load_state
+                .snapshot()
+                .get(w.url())
+                .expect("vllm frontend pushed report")
+                .clone();
+            assert_eq!(report.loads.len(), 2, "{label}");
+            assert_eq!(report.dp_rank_count, 2, "{label}");
+            assert!(
+                report.lists_every_rank(),
+                "{label} serving 2 of 4 cluster ranks must report complete once both managed ranks push"
+            );
+        }
     }
 }
 

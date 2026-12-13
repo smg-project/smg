@@ -272,12 +272,15 @@ impl TestFeed {
     }
 
     /// Publish `loads` while reconciling each live worker's `local_at_sample`
-    /// at `sampled_at`, matching `LoadState::publish`.
+    /// against its load timeline, matching `LoadState::publish`.
     pub fn publish_with_workers(
         &self,
         workers: &[Arc<dyn Worker>],
         loads: &HashMap<String, WorkerLoadResponse>,
     ) {
+        for worker in workers {
+            worker.enable_load_timeline();
+        }
         let published_at = Instant::now();
         let workers_by_url: FxHashMap<&str, &Arc<dyn Worker>> =
             workers.iter().map(|w| (w.url(), w)).collect();
@@ -290,7 +293,7 @@ impl TestFeed {
                     sampled_at,
                     local_at_sample: workers_by_url
                         .get(url.as_str())
-                        .map(|w| w.load_at(sampled_at)),
+                        .and_then(|w| reconcile_local_at_sample(w, load, sampled_at)),
                     synthetic: true,
                     load: Arc::new(load.clone()),
                     source: dangling,
@@ -412,20 +415,20 @@ impl<G: Generation> LoadState<G> {
         failed: &[Arc<dyn Worker>],
     ) -> Vec<Replaced> {
         let published_at = Instant::now();
-        let admitted: Vec<(Arc<str>, LoadEntry, usize)> = fresh
+        let admitted: Vec<(Arc<str>, LoadEntry)> = fresh
             .into_iter()
             .filter(|(worker, _)| self.is_current_incarnation(worker))
             .map(|(worker, load)| {
-                let sampled_at = load.sampled_at.unwrap_or(published_at);
-                let live_load = worker.load();
+                worker.enable_load_timeline();
+                let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
                 let entry = LoadEntry {
                     sampled_at,
-                    local_at_sample: Some(worker.load_at(sampled_at)),
+                    local_at_sample: reconcile_local_at_sample(&worker, &load, sampled_at),
                     synthetic: false,
                     load,
                     source: Arc::downgrade(&worker),
                 };
-                (Arc::<str>::from(worker.url()), entry, live_load)
+                (Arc::<str>::from(worker.url()), entry)
             })
             .collect();
 
@@ -501,7 +504,7 @@ impl<G: Generation> LoadState<G> {
                     }
                 }
             }
-            for (url, mut entry, live_load) in admitted {
+            for (url, mut entry) in admitted {
                 // No look-up of a fresh row's URL while nothing is kept.
                 if !kept.is_empty() {
                     kept.remove(&url);
@@ -517,12 +520,18 @@ impl<G: Generation> LoadState<G> {
                                     // replacements on a retained busy rank do not double-count.
                                     entry.local_at_sample = slot.get().local_at_sample;
                                 }
-                                LocalBaselineAction::ClampToCurrent => {
+                                LocalBaselineAction::ClearUnknown => {
                                     // A previously idle rank disappeared while busy ranks kept
-                                    // their older stamps: clamp down to live load so requests
-                                    // that finished on the removed rank cannot mask new growth.
-                                    entry.local_at_sample =
-                                        slot.get().local_at_sample.map(|prev| prev.min(live_load));
+                                    // their older stamps. When the prior baseline was already 0,
+                                    // no local completions could have happened on either rank, so
+                                    // preserving `Some(0)` retains post-sample growth credit;
+                                    // otherwise an unpinned grouped worker cannot attribute local
+                                    // completions between the dropped and surviving ranks, so
+                                    // clear the baseline to `None` until a surviving rank refreshes.
+                                    entry.local_at_sample = match slot.get().local_at_sample {
+                                        Some(0) => Some(0),
+                                        _ => None,
+                                    };
                                 }
                             }
                         }
@@ -702,6 +711,43 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
+/// Reconcile this router's local in-flight baseline against `load`'s sample
+/// window.
+///
+/// For DP-rank reports, uses the span `[min_at, max_at]` across ranks that
+/// report load (running/waiting requests or queued tokens) — falling back to
+/// `sampled_at` when all ranks are idle or omit per-rank timestamps. That way:
+/// - a merged earlier idle push + newer busy poll reconciles at the busy
+///   polled rank's instant rather than the earlier push's instant (preventing
+///   double-counting dispatches that arrived between the two), and
+/// - a merged report whose busy ranks span distinct instants returns `None`
+///   whenever local load changed in between (skipping additive credit instead
+///   of guessing rank attribution).
+fn reconcile_local_at_sample(
+    worker: &Arc<dyn Worker>,
+    load: &WorkerLoadResponse,
+    sampled_at: Instant,
+) -> Option<usize> {
+    let mut busy_window: Option<(Instant, Instant)> = None;
+    if load.ranks_are_dp_ranks() {
+        for row in &load.loads {
+            let is_busy = row.num_running_reqs > 0
+                || row.num_waiting_reqs > 0
+                || row.num_waiting_uncached_tokens > 0;
+            if !is_busy {
+                continue;
+            }
+            let at = row.sampled_at.unwrap_or(sampled_at);
+            busy_window = Some(match busy_window {
+                Some((lo, hi)) => (lo.min(at), hi.max(at)),
+                None => (at, at),
+            });
+        }
+    }
+    let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
+    worker.load_at_window(start, end)
+}
+
 /// How [`LoadState::publish`] updates `local_at_sample` when a same-incarnation
 /// worker republishes a DP-rank load report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,8 +762,9 @@ enum LocalBaselineAction {
     Preserve,
     /// Every previously busy rank stayed present and unchanged and all
     /// updated/added ranks are idle, but at least one previously idle rank
-    /// disappeared: clamp the prior baseline down to `min(prev, live_load)`.
-    ClampToCurrent,
+    /// disappeared: clear the baseline to `None` so additive credit is skipped
+    /// rather than guessing which rank absorbed local completions.
+    ClearUnknown,
 }
 
 fn local_baseline_action(
@@ -764,7 +811,7 @@ fn local_baseline_action(
     if !kept_older {
         LocalBaselineAction::Refresh
     } else if dropped_idle {
-        LocalBaselineAction::ClampToCurrent
+        LocalBaselineAction::ClearUnknown
     } else {
         LocalBaselineAction::Preserve
     }
@@ -1157,6 +1204,7 @@ mod tests {
     fn idle_rank_heartbeat_preserves_local_at_sample_while_busy_update_refreshes_it() {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
+        worker.enable_load_timeline();
         registry.register(Arc::clone(&worker)).unwrap();
 
         let t0 = Instant::now();
@@ -1323,8 +1371,10 @@ mod tests {
         );
 
         // Once the idle sibling actually disappears while retaining rank 0's
-        // exact row (20 running @ t2), the baseline must clamp down to live
-        // load (0) so subsequent sends show net growth.
+        // exact row (20 running @ t2), an unpinned grouped worker cannot tell
+        // whether local completions happened on rank 0 or the dropped rank, so
+        // the baseline clears to None (skipping additive credit rather than
+        // double-counting replacements on rank 0).
         let dropped_idle_sibling = Arc::new(WorkerLoadResponse {
             dp_rank_count: 1,
             sampled_at: Some(t2),
@@ -1339,8 +1389,8 @@ mod tests {
         let _ = state.publish_group(&[], vec![(Arc::clone(&worker), dropped_idle_sibling)]);
         assert_eq!(
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(0)),
-            "dropping an idle rank after local requests finish must clamp local_at_sample to current load"
+            Some(None),
+            "dropping an idle rank while retaining a busy row must clear local_at_sample to None"
         );
 
         // Retracting a busy rank ([0 busy, 1 idle] -> [1 idle, 2 idle]) must
@@ -1470,6 +1520,7 @@ mod tests {
     fn delayed_publish_reconciles_local_at_sample_at_sample_instant() {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
+        worker.enable_load_timeline();
         registry.register(Arc::clone(&worker)).unwrap();
 
         // 10 local requests are in flight at `sampled_at`, then finish before
@@ -1526,6 +1577,95 @@ mod tests {
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(0)),
             "arrivals between sampled_at and publish must not be absorbed into local_at_sample"
+        );
+    }
+
+    #[test]
+    fn merged_push_and_poll_reconciles_against_busy_rank_sample() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        worker.enable_load_timeline();
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        // Rank 0 pushed idle at t_push while local load was 0. Then 10 local
+        // requests arrive and are already counted on polled rank 1 at t_poll.
+        // `monitor.rs` dates the merged response at the earlier push (`t_push`),
+        // but reconciling against the busy rank's sample (`t_poll`) keeps the
+        // baseline at 10 instead of 0 so those 10 dispatches are not counted twice.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t_push = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for _ in 0..10 {
+            worker.increment_load();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t_poll = Instant::now();
+
+        let merged_idle_push_busy_poll = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t_push),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t_push),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 10,
+                    sampled_at: Some(t_poll),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), merged_idle_push_busy_poll)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(10)),
+            "merged earlier idle push + newer busy poll must reconcile at the busy rank's sample"
+        );
+
+        // When both ranks are busy at distinct timestamps and local load
+        // changed between them, the baseline must clear to None rather than
+        // guessing rank attribution.
+        let (registry2, state2) = setup();
+        let worker2 = ready_worker("http://w2:8080", "m");
+        worker2.enable_load_timeline();
+        registry2.register(Arc::clone(&worker2)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t2_push = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for _ in 0..10 {
+            worker2.increment_load();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t2_poll = Instant::now();
+        let merged_two_busy_ranks = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t2_push),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    sampled_at: Some(t2_push),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 10,
+                    sampled_at: Some(t2_poll),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state2.publish_group(&[], vec![(Arc::clone(&worker2), merged_two_busy_ranks)]);
+        assert_eq!(
+            state2.snapshot().report_for_worker(&worker2).map(|r| r.2),
+            Some(None),
+            "merged busy ranks spanning a local load change must yield an unknown baseline"
         );
     }
 }
