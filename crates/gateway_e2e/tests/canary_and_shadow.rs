@@ -31,12 +31,71 @@ shadows{kind="other-target"} 2
             Some(0.0),
         ),
         (r#"picks{policy="absent"} - shadows"#, None),
+        (r#"picks{policy="absent",policy="stable"} - shadows"#, None),
         ("picks{} - missing{} - shadows", None),
         ("picks{} - missing", None),
         ("picks{} - picks", None),
     ] {
         assert_eq!(metrics::sum(&page, name, &other), expected, "{name}");
     }
+}
+
+#[test]
+fn every_term_checks_and_fills_its_worker_labels() -> Result<()> {
+    let parse = |expression: &str| {
+        cell::parse(&format!(
+            r#"shows: Compare the counts of two workers.
+workers: [{{ name: a }}, {{ name: b }}]
+script: []
+expect:
+  - metric:
+      name: '{expression}'
+      labels: {{ worker: "${{b}}" }}
+      is: 3
+"#
+        ))
+    };
+    for (expression, reason) in [
+        (r#"jobs{worker="${a}",worker="${b}"} - jobs"#, "duplicate"),
+        (
+            r#"jobs{} - jobs{worker="${b}",worker="${b}"} - jobs"#,
+            "duplicate",
+        ),
+        (
+            r#"jobs{worker="${missing}"} - jobs"#,
+            "no worker is named `missing`",
+        ),
+        (
+            r#"jobs{} - jobs{worker="${n}"} - jobs"#,
+            "no worker is named `n`",
+        ),
+    ] {
+        let Err(error) = parse(expression) else {
+            anyhow::bail!("the cell accepted {expression}");
+        };
+        assert!(
+            format!("{error:#}").contains(reason),
+            "{expression}: {error:#}"
+        );
+    }
+
+    let seen = Seen {
+        metrics: metrics::parse("jobs{worker=\"http://a\"} 7\njobs{worker=\"http://b\"} 4"),
+        ..Seen::default()
+    };
+    let fill = |value: &str| match value {
+        "${a}" => "http://a".to_owned(),
+        "${b}" => "http://b".to_owned(),
+        other => other.to_owned(),
+    };
+    for expression in [
+        r#"jobs{worker="${a}"} - jobs"#,
+        r#"jobs{} - jobs{worker="${b}"} - jobs"#,
+    ] {
+        let findings = expect::check(&parse(expression)?.expect, &seen, &fill);
+        assert!(findings.is_empty(), "{expression}: {findings:?}");
+    }
+    Ok(())
 }
 
 #[test]
