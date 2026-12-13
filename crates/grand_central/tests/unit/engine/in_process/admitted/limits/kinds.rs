@@ -40,6 +40,7 @@ fn lacking(engine: &'static InProcess, request: &PlaceRequest<'_>) -> Option<Lim
     let kept = Cell::new(None);
     let request = PlaceRequest {
         refusal_amount_kept: Some(&kept),
+        made: Default::default(),
         ..*request
     };
     let unplaced = engine.place(&request).map(drop).expect_err("no placement");
