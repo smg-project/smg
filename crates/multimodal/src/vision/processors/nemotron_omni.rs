@@ -334,6 +334,14 @@ fn clip_storage(
     })
 }
 
+/// Storage for `len` floats, or the request's refusal of `what` where it
+/// cannot be reserved.
+fn float_storage(len: usize, what: impl FnOnce() -> String) -> Result<Vec<f32>, TransformError> {
+    scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve {}: {error}", what()))
+    })
+}
+
 /// The pixels one channel of a block normalizes at a time
 /// ([`normalized_block`]): a patch row in the packed layout, a run of a window
 /// row in the reference layout.
@@ -430,6 +438,31 @@ impl PackedPlan {
             patches,
             values,
         })
+    }
+
+    /// The float path's tensor storage, or the request's refusal where it
+    /// cannot be reserved.
+    fn floats(&self) -> Result<Vec<f32>, TransformError> {
+        float_storage(self.values, || {
+            format!("{} Nemotron-H Omni patches", self.patches)
+        })
+    }
+
+    /// A pooled wire of the plan's values in `dtype`, its bytes a previous
+    /// request's until they are written, or the request's refusal where its
+    /// size overflows `usize` or it cannot be reserved.
+    fn wire(&self, dtype: EncoderDtype) -> Result<Vec<u8>, TransformError> {
+        let refused = |reason: &dyn std::fmt::Display| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve the wire of {} Nemotron-H Omni patches: {reason}",
+                self.patches
+            ))
+        };
+        let len = self
+            .values
+            .checked_mul(dtype.element_size())
+            .ok_or_else(|| refused(&"its size overflows usize"))?;
+        buffer_pool::try_take(len).map_err(|error| refused(&error))
     }
 }
 
@@ -1244,22 +1277,14 @@ impl NemotronOmniProcessor {
             self.layout
         );
         TransformError::if_empty(images)?;
+        let plan = self.packed_plan(images, None)?;
+        // The blocks below cover the wire.
+        let mut wire = plan.wire(dtype)?;
         let PackedPlan {
             grids,
             patches,
             values,
-        } = self.packed_plan(images, None)?;
-        let refused = |reason: String| {
-            TransformError::ReserveRefused(format!(
-                "cannot reserve the wire of {patches} Nemotron-H Omni patches: {reason}"
-            ))
-        };
-        let len = values
-            .checked_mul(dtype.element_size())
-            .ok_or_else(|| refused("its size overflows usize".to_string()))?;
-        // A pooled buffer: its bytes are a previous request's until every
-        // block is written, and the blocks cover it.
-        let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
+        } = plan;
         let mut sink = WireRuns {
             runs: wire.chunks_exact_mut(PATCH_VALUES * dtype.element_size()),
             patch: [[0.0; NORM_BLOCK]; PATCH_BLOCKS],
@@ -1334,16 +1359,9 @@ impl VisionPreProcessor for NemotronOmniProcessor {
                 None => self.preprocess_tiled(images),
             };
         }
-        let PackedPlan {
-            grids,
-            patches,
-            values,
-        } = self.packed_plan(images, context.token_budget)?;
-        let mut encoder_input = scratch::try_take_f32_cap(values).map_err(|error| {
-            TransformError::ReserveRefused(format!(
-                "cannot reserve {patches} Nemotron-H Omni patches: {error}"
-            ))
-        })?;
+        let plan = self.packed_plan(images, context.token_budget)?;
+        let mut encoder_input = plan.floats()?;
+        let PackedPlan { grids, patches, .. } = plan;
         for (image, &(rows, cols)) in images.iter().zip(&grids) {
             let (width, height, raw) = Self::rgb_on_white(image);
             let weights = Self::patch_weights(width as u32, height as u32, rows, cols)?;
@@ -2334,5 +2352,48 @@ mod tests {
         assert!(PackedPlan::of(vec![(usize::MAX, 1), (1, 1)]).is_none());
         assert!(PackedPlan::of(vec![(usize::MAX / PATCH_VALUES + 1, 1)]).is_none());
         assert!(PackedPlan::of(vec![(usize::MAX / PATCH_VALUES, 1)]).is_some());
+    }
+
+    /// A packed plan's float tensor, which the float path of `float16` and
+    /// `uint8` takes, and its wire in `bfloat16` and `float32` are reserved
+    /// fallibly. A plan of 2^48 patches (more bytes than any address space
+    /// holds) is the request's refusal in each, as the error it returns: an
+    /// aborting reserve would end the test binary instead. A wire whose bytes
+    /// pass `usize` is refused as an overflow. A small plan is served.
+    #[test]
+    fn a_packed_plan_that_cannot_be_reserved_is_refused() {
+        let small = PackedPlan::of(vec![(2, 2)]).unwrap();
+        assert!(small.floats().unwrap().capacity() >= 4 * PATCH_VALUES);
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            assert_eq!(
+                small.wire(dtype).unwrap().len(),
+                4 * PATCH_VALUES * dtype.element_size()
+            );
+        }
+
+        let huge = PackedPlan::of(vec![(1 << 24, 1 << 24)]).unwrap();
+        let floats = huge.floats();
+        assert!(
+            matches!(&floats, Err(TransformError::ReserveRefused(message))
+                if message.starts_with("cannot reserve 281474976710656 Nemotron-H Omni patches: ")),
+            "{floats:?}"
+        );
+        let past_usize = PackedPlan::of(vec![(usize::MAX / PATCH_VALUES, 1)]).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let wire = huge.wire(dtype);
+            assert!(
+                matches!(&wire, Err(TransformError::ReserveRefused(message))
+                    if message
+                        .strip_prefix("cannot reserve the wire of 281474976710656 Nemotron-H Omni patches: ")
+                        .is_some_and(|cause| !cause.contains("overflows"))),
+                "{dtype}: {wire:?}"
+            );
+            let wire = past_usize.wire(dtype);
+            assert!(
+                matches!(&wire, Err(TransformError::ReserveRefused(message))
+                    if message.ends_with(": its size overflows usize")),
+                "{dtype}: {wire:?}"
+            );
+        }
     }
 }
