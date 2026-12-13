@@ -88,19 +88,27 @@ pub trait MatchResult {
 /// allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
-/// Up to `MATCHED_TENANTS_CAP` tenants of a node drawn from `candidates`,
+/// Re-iterable candidate URL visitor passed to ancestor-probing lookups.
+/// Returning `false` from the inner callback stops iteration early.
+pub(super) type CandidateVisitor<'a> = dyn FnMut(&mut dyn FnMut(&str) -> bool) + 'a;
+
+/// Up to `MATCHED_TENANTS_CAP` tenants of a node drawn from `visit_candidates`,
 /// probing `tenants` directly per candidate URL and stopping once the cap
-/// (or node tenant count) is reached.
+/// (or node tenant count) is reached. Taking a visitor closure lets callers
+/// walk up ancestors without allocating or cloning candidate slices.
 pub(super) fn matched_tenants_for_candidates(
     tenants: &DashMap<TenantId, u64, FxBuildHasher>,
-    candidates: &mut dyn Iterator<Item = &str>,
+    visit_candidates: &mut CandidateVisitor<'_>,
 ) -> Vec<TenantId> {
     let cap = MATCHED_TENANTS_CAP.min(tenants.len());
     if cap == 0 {
         return Vec::new();
     }
-    let mut out: Vec<TenantId> = Vec::with_capacity(cap);
-    for url in candidates {
+    let mut out: Vec<TenantId> = Vec::new();
+    visit_candidates(&mut |url| {
+        if out.len() >= cap {
+            return false;
+        }
         if let Some(entry) = tenants.get(url) {
             let tenant = Arc::clone(entry.key());
             drop(entry);
@@ -108,12 +116,16 @@ pub(super) fn matched_tenants_for_candidates(
                 .iter()
                 .any(|existing| existing.as_ref() == tenant.as_ref())
             {
+                if out.is_empty() {
+                    out.reserve(cap);
+                }
                 out.push(tenant);
                 if out.len() >= cap {
-                    break;
+                    return false;
                 }
             }
         }
-    }
+        true
+    });
     out
 }

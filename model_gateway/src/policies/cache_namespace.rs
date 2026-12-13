@@ -76,6 +76,18 @@ pub struct CacheNamespace {
     event_seed: u64,
 }
 
+/// Result of re-aligning a token-tree key to a target `page_size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealignedTokens<'a> {
+    /// Key aligned to `target_page_size` (with namespace marker padding rebuilt
+    /// when `tokens` carried a namespace prefix at a different marker length).
+    pub tokens: Cow<'a, [u32]>,
+    /// Effective prompt token length of the sender's key (excluding any
+    /// namespace marker prefix and its padding). Used as the capability length
+    /// for cross-policy alias checks (`prompt_len >= sibling.block_size()`).
+    pub prompt_len: usize,
+}
+
 impl CacheNamespace {
     /// Derive the namespace from a request's partition fields; `None` when
     /// no field is set (an empty string counts as unset, as it does on the
@@ -155,6 +167,56 @@ impl CacheNamespace {
         keyed.resize(marker_len, MARKER_PAD_TOKEN);
         keyed.extend_from_slice(tokens);
         keyed
+    }
+
+    /// Re-align a token-tree key received from another policy or mesh peer to
+    /// `target_page_size`. Unpartitioned keys are truncated to a whole multiple
+    /// of `target_page_size` without allocating; namespaced keys have their
+    /// marker padding rebuilt to `token_marker_len(target_page_size)` before
+    /// aligning the prompt tail, returning `None` when a non-empty prompt tail
+    /// is shorter than one target page (marker-only keys from legacy peers are
+    /// preserved with `prompt_len == 0` so homogeneous/heterogeneous meshes do
+    /// not repair-loop).
+    pub fn realign_keyed_tokens(
+        tokens: &[u32],
+        target_page_size: usize,
+    ) -> Option<RealignedTokens<'_>> {
+        let page_size = target_page_size.max(1);
+        let &first = tokens.first()?;
+        if first & MARKER_TOKEN_BIT == 0 {
+            let aligned = (tokens.len() / page_size) * page_size;
+            return (aligned > 0).then(|| RealignedTokens {
+                tokens: Cow::Borrowed(&tokens[..aligned]),
+                prompt_len: tokens.len(),
+            });
+        }
+        if tokens.len() < TOKEN_MARKER_LEN || tokens[1] & MARKER_TOKEN_BIT == 0 {
+            return None;
+        }
+        let prompt_start = TOKEN_MARKER_LEN
+            + tokens[TOKEN_MARKER_LEN..]
+                .iter()
+                .take_while(|&&id| id == MARKER_PAD_TOKEN)
+                .count();
+        let prompt = &tokens[prompt_start..];
+        let aligned_prompt = (prompt.len() / page_size) * page_size;
+        if !prompt.is_empty() && aligned_prompt == 0 {
+            return None;
+        }
+        let target_marker_len = Self::token_marker_len(page_size);
+        let realigned = if prompt_start == target_marker_len {
+            Cow::Borrowed(&tokens[..target_marker_len + aligned_prompt])
+        } else {
+            let mut rebuilt = Vec::with_capacity(target_marker_len + aligned_prompt);
+            rebuilt.extend_from_slice(&tokens[..TOKEN_MARKER_LEN]);
+            rebuilt.resize(target_marker_len, MARKER_PAD_TOKEN);
+            rebuilt.extend_from_slice(&prompt[..aligned_prompt]);
+            Cow::Owned(rebuilt)
+        };
+        Some(RealignedTokens {
+            tokens: realigned,
+            prompt_len: prompt.len(),
+        })
     }
 
     /// `text` with the marker at its head.

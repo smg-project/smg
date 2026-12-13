@@ -28,8 +28,8 @@ use tracing::debug;
 
 use super::{
     common::{
-        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, MatchResult, TenantId,
-        MATCHED_TENANTS_CAP,
+        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, CandidateVisitor,
+        MatchResult, TenantId, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -64,15 +64,18 @@ const NODE_SHARD_COUNT: usize = 2;
 /// many distinct suffixes sharing one live aligned prefix cannot grow the alias
 /// table without bound while the tree stays under its token budget, while
 /// distinct live aligned nodes each keep their own aliases.
-pub(crate) const MAX_REMOTE_HASH_ALIASES_PER_NODE: usize = 64;
+pub(crate) const MAX_REMOTE_HASH_ALIASES_PER_NODE: usize = 256;
 
 /// Result of applying a remote tenant delta by path hash on a [`TokenTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashInsertOutcome {
     /// No live canonical or alias node matched the hash.
     Miss,
-    /// Matched the node's canonical page-aligned path hash.
-    Exact,
+    /// Matched the node's canonical page-aligned path hash with `path_len` tokens.
+    Exact {
+        /// Token length of the matched canonical path.
+        path_len: usize,
+    },
     /// Matched an unaligned remote alias for a path of `remote_len` tokens
     /// truncated to a coarser local `page_size`.
     Alias {
@@ -274,7 +277,7 @@ struct Node {
     /// that carried one ended here (see [`TokenTree::insert_tokens_with_hash`]);
     /// `0` when none did. A split leaves it on the node that keeps the path.
     path_hash: AtomicU64,
-    /// Per-node FIFO of unaligned remote alias hashes (at most
+    /// Per-node LRU of unaligned remote alias hashes (at most
     /// `MAX_REMOTE_HASH_ALIASES_PER_NODE`) currently pointing at this node in
     /// `TokenTree::remote_hashed`. Empty `VecDeque` allocates no heap memory,
     /// so homogeneous meshes pay no heap overhead.
@@ -397,13 +400,13 @@ impl Node {
     }
 
     /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node drawn from
-    /// `candidates`, probing the node's tenant map directly per candidate URL
-    /// and stopping as soon as the cap (or node tenant count) is reached.
+    /// `visit_candidates`, probing the node's tenant map directly per candidate
+    /// URL and stopping as soon as the cap (or node tenant count) is reached.
     fn matched_tenants_for_candidates(
         &self,
-        candidates: &mut dyn Iterator<Item = &str>,
+        visit_candidates: &mut CandidateVisitor<'_>,
     ) -> Vec<TenantId> {
-        matched_tenants_for_candidates(&self.tenant_last_access_time, candidates)
+        matched_tenants_for_candidates(&self.tenant_last_access_time, visit_candidates)
     }
 
     /// Update tenant access and cache (with probabilistic update to reduce contention).
@@ -634,43 +637,87 @@ impl TokenTree {
     /// longer prefix hash received from a peer with a smaller `page_size`),
     /// records a bounded, eviction-aware alias for
     /// [`Self::insert_tenant_by_hash`] without altering the node's canonical
-    /// [`Self::entry_by_hash`] key.
+    /// [`Self::entry_by_hash`] key. When `evict_alias_on_full` is `false`
+    /// (bulk repair replay), an already-full per-node alias table keeps its
+    /// existing hot/triggered aliases rather than evicting them in tree walk
+    /// order; when `true` (targeted trigger refresh or exact-hit propagation),
+    /// the alias is promoted to the hot back and evicts the coldest front entry.
     pub fn insert_tokens_with_hash_unless_named_and_alias(
         &self,
         tokens: &[TokenId],
         tenant: &str,
         path_hash: u64,
         alias: Option<(u64, usize)>,
+        evict_alias_on_full: bool,
     ) {
         if let Some(end) = self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash))
         {
             if let Some((alias_hash, remote_len)) =
                 alias.filter(|&(alias_hash, _)| alias_hash != 0 && alias_hash != path_hash)
             {
-                self.record_remote_hash_alias(alias_hash, &end, remote_len);
+                self.record_remote_hash_alias(alias_hash, &end, remote_len, evict_alias_on_full);
             }
         }
     }
 
-    fn record_remote_hash_alias(&self, alias_hash: u64, end: &NodeRef, remote_len: usize) {
+    fn record_remote_hash_alias(
+        &self,
+        alias_hash: u64,
+        end: &NodeRef,
+        remote_len: usize,
+        evict_on_full: bool,
+    ) {
         let mut aliases = end.remote_aliases.lock();
+        if evict_on_full {
+            if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
+                aliases.remove(pos);
+            }
+            aliases.push_back(alias_hash);
+            self.remote_hashed.insert(
+                alias_hash,
+                RemoteHashAlias {
+                    node: Arc::downgrade(end),
+                    remote_len,
+                },
+            );
+            while aliases.len() > MAX_REMOTE_HASH_ALIASES_PER_NODE {
+                if let Some(victim) = aliases.pop_front() {
+                    self.remote_hashed.remove_if(&victim, |_, alias| {
+                        std::ptr::eq(alias.node.as_ptr(), Arc::as_ptr(end))
+                    });
+                }
+            }
+        } else if aliases.contains(&alias_hash) {
+            // Bulk replay of an already-tracked alias keeps its current LRU position.
+            self.remote_hashed.insert(
+                alias_hash,
+                RemoteHashAlias {
+                    node: Arc::downgrade(end),
+                    remote_len,
+                },
+            );
+        } else if aliases.len() < MAX_REMOTE_HASH_ALIASES_PER_NODE {
+            // Bulk replay inserts into the cold front so hot/targeted aliases at
+            // the back are protected when capacity is later reached.
+            aliases.push_front(alias_hash);
+            self.remote_hashed.insert(
+                alias_hash,
+                RemoteHashAlias {
+                    node: Arc::downgrade(end),
+                    remote_len,
+                },
+            );
+        }
+    }
+
+    fn touch_remote_hash_alias(node: &NodeRef, alias_hash: u64) {
+        let mut aliases = node.remote_aliases.lock();
+        if aliases.back() == Some(&alias_hash) {
+            return;
+        }
         if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
             aliases.remove(pos);
-        }
-        aliases.push_back(alias_hash);
-        self.remote_hashed.insert(
-            alias_hash,
-            RemoteHashAlias {
-                node: Arc::downgrade(end),
-                remote_len,
-            },
-        );
-        while aliases.len() > MAX_REMOTE_HASH_ALIASES_PER_NODE {
-            if let Some(victim) = aliases.pop_front() {
-                self.remote_hashed.remove_if(&victim, |_, alias| {
-                    std::ptr::eq(alias.node.as_ptr(), Arc::as_ptr(end))
-                });
-            }
+            aliases.push_back(alias_hash);
         }
     }
 
@@ -692,6 +739,31 @@ impl TokenTree {
                     node.path_hash.load(Ordering::Relaxed) == path_hash
                         && !node.tenant_last_access_time.is_empty()
                 })
+    }
+
+    /// Look up the live root-to-node token path for canonical `path_hash`
+    /// without snapshotting or sorting tenants.
+    pub fn path_by_hash(&self, path_hash: u64) -> Option<Vec<TokenId>> {
+        if path_hash == 0 {
+            return None;
+        }
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let node = self
+            .hashed
+            .get(&path_hash)
+            .and_then(|entry| entry.value().upgrade())?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
+            || node.tenant_last_access_time.is_empty()
+        {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
+            || self.clear_epoch.load(Ordering::Acquire) != epoch
+        {
+            return None;
+        }
+        Some(path)
     }
 
     /// Attach `tenant` to the path an earlier hashed insert recorded under
@@ -717,8 +789,9 @@ impl TokenTree {
             .and_then(|entry| entry.value().upgrade())
         {
             if let Some(path) = self.path_of(&node) {
+                let path_len = path.len();
                 self.insert_tokens_hashed(&path, tenant, Naming::Newest(path_hash));
-                return HashInsertOutcome::Exact;
+                return HashInsertOutcome::Exact { path_len };
             }
         }
         let Some((node, remote_len)) = self.remote_hashed.get(&path_hash).and_then(|entry| {
@@ -740,8 +813,9 @@ impl TokenTree {
             });
             return HashInsertOutcome::Miss;
         };
-        // Keep the node's canonical aligned hash intact while applying the
-        // remote alias delta to its aligned prefix.
+        // Promote the hit alias to the hot back of this node's LRU and keep
+        // the node's canonical aligned hash intact while applying the delta.
+        Self::touch_remote_hash_alias(&node, path_hash);
         self.insert_tokens_hashed(&path, tenant, Naming::None);
         HashInsertOutcome::Alias { remote_len }
     }
@@ -1471,39 +1545,41 @@ impl TokenTree {
         })
     }
 
-    /// [`Self::match_and_insert_with_hash`], probing the matched node's tenant
-    /// map directly for each candidate URL in `candidates` until
-    /// `MATCHED_TENANTS_CAP` eligible holders are found so ineligible holders
-    /// cannot crowd out eligible ones and small pools avoid scanning every
-    /// tenant on the node.
+    /// [`Self::match_and_insert_with_hash`], probing candidate URLs directly
+    /// via `visit_candidates` until `MATCHED_TENANTS_CAP` eligible holders are
+    /// found, and walking back up to the deepest matched ancestor holding an
+    /// eligible candidate when a deeper suffix only holds ineligible tenants
+    /// (for example cross-role holders in a PD deployment).
     #[inline]
-    pub fn match_and_insert_with_hash_for_candidates<'t, 'c, I, F>(
+    pub fn match_and_insert_with_hash_for_candidates<'t, V, F>(
         &self,
         tokens: &[TokenId],
         path_hash: Option<u64>,
-        candidates: I,
+        mut visit_candidates: V,
         select: F,
     ) -> PrefixMatchResult
     where
-        I: IntoIterator<Item = &'c str>,
+        V: FnMut(&mut dyn FnMut(&str) -> bool),
         F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
     {
-        let mut candidates = candidates.into_iter();
         let mut select = Some(select);
-        self.match_and_insert_dyn(tokens, path_hash, Some(&mut candidates), &mut |result| {
-            select.take().and_then(|select| select(result))
-        })
+        self.match_and_insert_dyn(
+            tokens,
+            path_hash,
+            Some(&mut visit_candidates),
+            &mut |result| select.take().and_then(|select| select(result)),
+        )
     }
 
     /// The whole fused descent, behind one indirect call. It is deliberately
     /// not generic over the closure: a generic walk is monomorphized into
     /// every calling crate and compiled at that crate's optimization level,
     /// whereas this body is compiled once, here, at this crate's.
-    fn match_and_insert_dyn<'t, 'c>(
+    fn match_and_insert_dyn<'t>(
         &self,
         tokens: &[TokenId],
         path_hash: Option<u64>,
-        mut candidates: Option<&mut dyn Iterator<Item = &'c str>>,
+        visit_candidates: Option<&mut CandidateVisitor<'_>>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
         let page_size = self.page_size;
@@ -1553,6 +1629,7 @@ impl TokenTree {
             node: NodeRef,
             stamped: Option<TenantId>,
             key: TokenPageKey,
+            cumulative_tokens: usize,
         }
         let mut path: Vec<Step> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
@@ -1655,6 +1732,7 @@ impl TokenTree {
                         node: next,
                         stamped: tenant,
                         key: page_key,
+                        cumulative_tokens: matched_tokens,
                     });
                     remaining = &remaining[advance..];
                     current = Some(path.len() - 1);
@@ -1663,23 +1741,43 @@ impl TokenTree {
         }
 
         // ---- Decide the insert tenant from the match result ----
-        let collect_matched =
-            |node: &NodeRef, candidates: &mut Option<&mut dyn Iterator<Item = &'c str>>| {
-                match candidates {
-                    Some(candidates) => node.matched_tenants_for_candidates(*candidates),
-                    None => node.matched_tenants(),
+        let (tenant, matched_tokens, matched_tenants) = if let Some(visit) = visit_candidates {
+            // Probe from the deepest matched node upward until finding the
+            // deepest node holding at least one eligible candidate, so a
+            // deeper cross-role suffix never hides a shorter eligible hit.
+            let mut resolved: Option<(TenantId, usize, Vec<TenantId>)> = None;
+            if let Some((node, _)) = &partial {
+                let tenants = node.matched_tenants_for_candidates(visit);
+                if !tenants.is_empty() {
+                    resolved = Some((Arc::clone(&tenants[0]), matched_tokens, tenants));
                 }
-            };
-        let (tenant, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Arc::clone(t), collect_matched(node, &mut candidates)),
-            (None, Some(i)) => (
-                path[i]
-                    .stamped
-                    .as_ref()
-                    .map_or_else(|| intern_tenant("empty"), Arc::clone),
-                collect_matched(&path[i].node, &mut candidates),
-            ),
-            (None, None) => (intern_tenant("empty"), Vec::new()),
+            }
+            if resolved.is_none() {
+                if let Some(deepest) = last_full {
+                    for step in path[..=deepest].iter().rev() {
+                        let tenants = step.node.matched_tenants_for_candidates(visit);
+                        if !tenants.is_empty() {
+                            resolved =
+                                Some((Arc::clone(&tenants[0]), step.cumulative_tokens, tenants));
+                            break;
+                        }
+                    }
+                }
+            }
+            resolved.unwrap_or_else(|| (intern_tenant("empty"), 0, Vec::new()))
+        } else {
+            match (&partial, last_full) {
+                (Some((node, t)), _) => (Arc::clone(t), matched_tokens, node.matched_tenants()),
+                (None, Some(i)) => (
+                    path[i]
+                        .stamped
+                        .as_ref()
+                        .map_or_else(|| intern_tenant("empty"), Arc::clone),
+                    matched_tokens,
+                    path[i].node.matched_tenants(),
+                ),
+                (None, None) => (intern_tenant("empty"), matched_tokens, Vec::new()),
+            }
         };
         let result = PrefixMatchResult {
             tenant,

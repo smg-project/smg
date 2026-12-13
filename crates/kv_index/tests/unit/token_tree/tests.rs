@@ -3598,7 +3598,13 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let result = tree.match_and_insert_with_hash_for_candidates(
         &tokens,
         Some(hash),
-        ["http://d1:8000", "http://d0:8000", "http://d0:8000"],
+        |cb| {
+            for url in ["http://d1:8000", "http://d0:8000", "http://d0:8000"] {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
         |matched| {
             seen_matched = matched
                 .matched_tenants
@@ -3615,6 +3621,37 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
         "eligible tenant must be found directly without duplicates or crowding by >8 ineligible holders"
     );
 
+    // A deeper child held only by ineligible tenants (e.g., prefill-only suffix
+    // in a decode tree) must fall back to the deepest ancestor with an eligible
+    // holder and report that ancestor's matched token count.
+    let mut extended = tokens.clone();
+    extended.extend(make_tokens(500, 1));
+    tree.insert_tokens(&extended, "http://p-only:8000");
+    let mut fallback_matched = Vec::new();
+    let mut fallback_len = 0;
+    tree.match_and_insert_with_hash_for_candidates(
+        &extended,
+        None,
+        |cb| {
+            for url in ["http://d1:8000", "http://d0:8000"] {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
+        |matched| {
+            fallback_len = matched.matched_token_count;
+            fallback_matched = matched
+                .matched_tenants
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            None
+        },
+    );
+    assert_eq!(fallback_len, tokens.len());
+    assert_eq!(fallback_matched, vec!["http://d0:8000".to_string()]);
+
     // When >MATCHED_TENANTS_CAP eligible tenants hold the node, probing stops at the cap.
     for idx in 1..=12 {
         tree.insert_tokens_with_hash(&tokens, &format!("http://d{idx}:8000"), hash);
@@ -3623,7 +3660,13 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let capped = tree.match_and_insert_with_hash_for_candidates(
         &tokens,
         Some(hash),
-        eligible.iter().map(String::as_str),
+        |cb| {
+            for url in &eligible {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
         |_| None,
     );
     assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);
@@ -3646,6 +3689,7 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
         "w0",
         hash_32,
         Some((hash_48, tokens_48.len())),
+        true,
     );
 
     // Exact-path lookup stays strictly keyed by the locally aligned 32-token hash.
@@ -3668,7 +3712,7 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
     );
     assert_eq!(
         tree.insert_tenant_by_hash_outcome(hash_32, "w2"),
-        HashInsertOutcome::Exact
+        HashInsertOutcome::Exact { path_len: 32 }
     );
     assert!(tree.entry_by_hash(hash_48).is_none());
     let (_, updated_tenants) = tree
@@ -3691,6 +3735,7 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
         "w0",
         hash_32,
         Some((hash_48, tokens_48.len())),
+        true,
     );
     assert!(tree.insert_tenant_by_hash(hash_48, "w0"));
     tree.remove_tenant_all(&intern_tenant("w0"));
@@ -3702,6 +3747,7 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
         "w0",
         hash_32,
         Some((hash_48, tokens_48.len())),
+        true,
     );
     tree.clear();
     assert!(tree.remote_hashed.is_empty());
@@ -3729,6 +3775,7 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
             "w0",
             hash_32,
             Some((hash_48, tokens_48.len())),
+            true,
         );
     }
 
@@ -3744,20 +3791,36 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
     );
     assert_eq!(
         tree.insert_tenant_by_hash_outcome(hash_32, "w2"),
-        HashInsertOutcome::Exact
+        HashInsertOutcome::Exact { path_len: 32 }
     );
 
-    // Re-inserting an evicted/older alias refreshes it to the newest slot
-    // without creating duplicate entries on the node.
-    tree.insert_tokens_with_hash_unless_named_and_alias(
-        &shared_prefix,
-        "w0",
-        hash_32,
-        Some((alias_hashes[0], 48)),
-    );
+    // Targeted refresh of two alternating hot aliases survives subsequent
+    // bulk replays (`evict_alias_on_full = false`) of all >256 suffixes.
+    for &hot in &[alias_hashes[0], alias_hashes[1]] {
+        tree.insert_tokens_with_hash_unless_named_and_alias(
+            &shared_prefix,
+            "w0",
+            hash_32,
+            Some((hot, 48)),
+            true,
+        );
+    }
+    for &h in &alias_hashes {
+        tree.insert_tokens_with_hash_unless_named_and_alias(
+            &shared_prefix,
+            "w0",
+            hash_32,
+            Some((h, 48)),
+            false,
+        );
+    }
     assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES_PER_NODE);
     assert_eq!(
         tree.insert_tenant_by_hash_outcome(alias_hashes[0], "w1"),
+        HashInsertOutcome::Alias { remote_len: 48 }
+    );
+    assert_eq!(
+        tree.insert_tenant_by_hash_outcome(alias_hashes[1], "w1"),
         HashInsertOutcome::Alias { remote_len: 48 }
     );
 
@@ -3778,6 +3841,7 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
             "w0",
             h32,
             Some((h48, 48)),
+            false,
         );
     }
     assert_eq!(distinct_tree.remote_hashed.len(), distinct_count);
@@ -3799,6 +3863,7 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
         "keep",
         keep_h32,
         Some((keep_h48, 48)),
+        true,
     );
 
     let churn_tokens: Vec<TokenId> = (10_001..=10_048).collect();
@@ -3810,6 +3875,7 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
             "churn",
             churn_h32,
             Some((churn_h48, 48)),
+            true,
         );
         cycle_tree.remove_tenant_all(&intern_tenant("churn"));
         assert_eq!(cycle_tree.remote_hashed.len(), 1);
@@ -3819,6 +3885,7 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
         "churn",
         churn_h32,
         Some((churn_h48, 48)),
+        true,
     );
     assert_eq!(cycle_tree.remote_hashed.len(), 2);
     let churn_node = cycle_tree

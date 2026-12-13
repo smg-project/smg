@@ -2413,21 +2413,15 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
         "subsequent 48-token delta must succeed after responder-driven repair"
     );
 
-    // Part 2: When >64 distinct 48-token suffixes share one 32-token prefix on
-    // a 16-token responder, a 32-token-only requester's `UnknownHash` repair
-    // must keep the triggering alias alive through repair completion rather
-    // than evicting it before the walk ends.
-    let fanout_responder_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let fanout_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
-        block_size: 16,
-        ..CacheAwareConfig::default()
-    }));
-    fanout_responder_reg.set_prefill_policy(fanout_16.clone());
-
+    // Part 2: When >256 distinct 48-token suffixes share one 32-token prefix
+    // and pages arrive OUT OF ORDER, the requester captures the triggering
+    // entry on whichever page delivers it and refreshes it at completion;
+    // subsequent alternating repairs of a second hot suffix do not evict the
+    // first because bulk replay protects hot aliases.
     let shared_32: Vec<u32> = (10..42).collect();
-    let mut suffix_entries = Vec::with_capacity(96);
-    let mut suffix_hashes = Vec::with_capacity(96);
-    for idx in 0..96u32 {
+    let mut suffix_entries = Vec::with_capacity(280);
+    let mut suffix_hashes = Vec::with_capacity(280);
+    for idx in 0..280u32 {
         let mut path_48 = shared_32.clone();
         let base = 50_000 + idx * 16;
         path_48.extend(base..base + 16);
@@ -2437,44 +2431,6 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
             tenants: vec![(Arc::from("http://w0:8000"), 1)],
         });
     }
-    assert_eq!(
-        fanout_16.apply_repair_page(&TreeRepairPage {
-            session_id: Uuid::nil(),
-            model_id: "glm-5".into(),
-            tree_kind: TreeKind::Token,
-            page_index: 0,
-            entries: suffix_entries,
-            next_cursor: None,
-            is_last: true,
-        }),
-        96
-    );
-
-    let fanout_mesh = MeshKV::new("node-a".into());
-    let fanout_responder = adapter_over(
-        &fanout_mesh,
-        Arc::new(PolicyRegistryTreeHandle::new(fanout_responder_reg)),
-        empty_peers(),
-    );
-    // Test with the very first suffix hash (earliest in traversal order).
-    let trigger_hash = suffix_hashes[0];
-    fanout_responder.respond_to_repair_request(
-        TreeRepairRequest {
-            session_id: Uuid::now_v7(),
-            target_peer_id: "node-a".into(),
-            requester_peer_id: "node-b".into(),
-            model_id: "glm-5".into(),
-            tree_kind: TreeKind::Token,
-            cursor: None,
-            reason: RepairReason::UnknownHash(trigger_hash),
-        },
-        || true,
-    );
-    let fanout_pages: Vec<TreeRepairPage> = drain_page_publishes(&fanout_mesh)
-        .into_iter()
-        .map(|(_, _, payload)| bincode::deserialize(&payload).unwrap())
-        .collect();
-    assert!(!fanout_pages.is_empty());
 
     let coarse_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let coarse_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
@@ -2482,17 +2438,234 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
         ..CacheAwareConfig::default()
     }));
     coarse_reg.set_prefill_policy(coarse_32);
-    let coarse_handle = PolicyRegistryTreeHandle::new(coarse_reg);
-    for page in &fanout_pages {
-        coarse_handle.apply_repair_page(page);
-    }
+    let coarse_handle: Arc<dyn TreeHandle> = Arc::new(PolicyRegistryTreeHandle::new(coarse_reg));
+    let coarse_mesh = MeshKV::new("node-b".into());
+    let coarse_adapter = TreeSyncAdapter::new(
+        td_namespace(&coarse_mesh),
+        req_namespace(&coarse_mesh),
+        page_namespace(&coarse_mesh),
+        coarse_handle.clone(),
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+
+    // Deliver page 1 (terminal, carrying trigger_0) BEFORE delayed page 0
+    // (carrying 279 other suffixes).
+    let trigger_0 = suffix_hashes[0];
+    let trigger_1 = suffix_hashes[1];
+    let sid_a = Uuid::now_v7();
+    coarse_adapter.outstanding_repairs.insert(
+        ("glm-5".into(), TreeKind::Token),
+        RepairProgress::with_trigger_hash(sid_a, "node-a".into(), Instant::now(), trigger_0),
+    );
+    let page_1_bytes = Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: sid_a,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 1,
+            entries: vec![suffix_entries[0].clone()],
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    );
+    let page_0_bytes = Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: sid_a,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: suffix_entries[1..].to_vec(),
+            next_cursor: None,
+            is_last: false,
+        })
+        .unwrap(),
+    );
+    coarse_adapter.handle_incoming_repair_page(&[page_1_bytes]);
+    coarse_adapter.handle_incoming_repair_page(&[page_0_bytes]);
     assert!(
         coarse_handle.apply_known_remote_insert(
             "glm-5",
             TreeKind::Token,
-            trigger_hash,
-            "http://w1:8000",
+            trigger_0,
+            "http://w1:8000"
         ),
-        "triggering alias must survive a full repair even when >64 suffixes share one aligned prefix"
+        "trigger_0 must survive out-of-order delivery of >256 competing suffixes"
+    );
+
+    // Now repair a second hot suffix (`trigger_1`) via another full replay:
+    // bulk replay must NOT evict `trigger_0`, so both stay hot without thrashing.
+    let sid_b = Uuid::now_v7();
+    coarse_adapter.outstanding_repairs.insert(
+        ("glm-5".into(), TreeKind::Token),
+        RepairProgress::with_trigger_hash(sid_b, "node-a".into(), Instant::now(), trigger_1),
+    );
+    let full_page = Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: sid_b,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: suffix_entries,
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    );
+    coarse_adapter.handle_incoming_repair_page(&[full_page]);
+    assert!(
+        coarse_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            trigger_1,
+            "http://w2:8000"
+        ),
+        "trigger_1 must hit immediately after completion"
+    );
+    assert!(
+        coarse_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            trigger_0,
+            "http://w3:8000"
+        ),
+        "trigger_0 must remain resident across bulk replay for trigger_1"
+    );
+
+    // Part 3: Coalesced prefill-only miss arriving during an in-flight decode
+    // repair must be replayed on completion and trigger a follow-up repair for
+    // the prefill hash instead of being silently dropped.
+    let prefill_only_32_again: Vec<u32> = (500..532).collect();
+    let prefill_hash = hash_token_path(&prefill_only_32_again);
+    let coal_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let coal_prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    let coal_decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    coal_reg.set_prefill_policy(coal_prefill);
+    coal_reg.set_decode_policy(coal_decode);
+    let coal_mesh = MeshKV::new("node-b".into());
+    let coal_adapter = TreeSyncAdapter::new(
+        td_namespace(&coal_mesh),
+        req_namespace(&coal_mesh),
+        page_namespace(&coal_mesh),
+        Arc::new(PolicyRegistryTreeHandle::new(coal_reg)),
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+    let batch = Bytes::from(
+        bincode::serialize(&vec![
+            TreeDelta {
+                tree_kind: TreeKind::Token,
+                node_hash: hash_48,
+                worker_url: "http://d0:8000".into(),
+                epoch: 1,
+            },
+            TreeDelta {
+                tree_kind: TreeKind::Token,
+                node_hash: prefill_hash,
+                worker_url: "http://p0:8000".into(),
+                epoch: 1,
+            },
+        ])
+        .unwrap(),
+    );
+    coal_adapter.handle_incoming_batch("glm-5", &[batch]);
+    let reqs_1 = drain_repair_publishes(&coal_mesh);
+    assert_eq!(reqs_1.len(), 1);
+    let req_decode: TreeRepairRequest = bincode::deserialize(&reqs_1[0].2).unwrap();
+    assert_eq!(req_decode.reason, RepairReason::UnknownHash(hash_48));
+
+    // Complete decode-only repair (responder returned `decode_16`, without `prefill_hash`).
+    let decode_page = Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: req_decode.session_id,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: decode_48,
+                tenants: vec![(Arc::from("http://d0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    );
+    coal_adapter.handle_incoming_repair_page(&[decode_page]);
+    let reqs_2 = drain_repair_publishes(&coal_mesh);
+    assert_eq!(
+        reqs_2.len(),
+        1,
+        "coalesced prefill-only miss must trigger follow-up repair after decode repair completes"
+    );
+    let req_prefill: TreeRepairRequest = bincode::deserialize(&reqs_2[0].2).unwrap();
+    assert_eq!(req_prefill.reason, RepairReason::UnknownHash(prefill_hash));
+
+    // Part 4: A burst of unresolvable unknown-hash deltas must stop cascading
+    // once `MAX_COALESCED_REPLAY_HOPS` follow-up repairs have run instead of
+    // triggering one full-tree repair per delta.
+    let burst_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    burst_reg.set_prefill_policy(Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    })));
+    let burst_mesh = MeshKV::new("node-b".into());
+    let burst_adapter = TreeSyncAdapter::new(
+        td_namespace(&burst_mesh),
+        req_namespace(&burst_mesh),
+        page_namespace(&burst_mesh),
+        Arc::new(PolicyRegistryTreeHandle::new(burst_reg)),
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+    let burst_deltas: Vec<TreeDelta> = (1u64..=10)
+        .map(|i| TreeDelta {
+            tree_kind: TreeKind::Token,
+            node_hash: 0xDEAD_0000 + i,
+            worker_url: "http://p0:8000".into(),
+            epoch: 1,
+        })
+        .collect();
+    burst_adapter.handle_incoming_batch(
+        "glm-5",
+        &[Bytes::from(bincode::serialize(&burst_deltas).unwrap())],
+    );
+    let mut repairs_triggered = 0usize;
+    loop {
+        let reqs = drain_repair_publishes(&burst_mesh);
+        if reqs.is_empty() {
+            break;
+        }
+        assert_eq!(reqs.len(), 1);
+        repairs_triggered += 1;
+        let req: TreeRepairRequest = bincode::deserialize(&reqs[0].2).unwrap();
+        let empty_page = Bytes::from(
+            bincode::serialize(&TreeRepairPage {
+                session_id: req.session_id,
+                model_id: "glm-5".into(),
+                tree_kind: TreeKind::Token,
+                page_index: 0,
+                entries: Vec::new(),
+                next_cursor: None,
+                is_last: true,
+            })
+            .unwrap(),
+        );
+        burst_adapter.handle_incoming_repair_page(&[empty_page]);
+        assert!(
+            repairs_triggered <= usize::from(MAX_COALESCED_REPLAY_HOPS) + 2,
+            "unresolvable burst must stop cascading at MAX_COALESCED_REPLAY_HOPS"
+        );
+    }
+    assert_eq!(
+        repairs_triggered,
+        usize::from(MAX_COALESCED_REPLAY_HOPS) + 1,
+        "burst of 10 unresolvable deltas must cap at 1 initial + MAX_COALESCED_REPLAY_HOPS follow-up repairs"
     );
 }

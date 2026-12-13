@@ -1220,23 +1220,26 @@ async fn exact_decode_hit_updates_live_aligned_prefill_prefix_after_alias_evicti
     let (handle, prefill_32, _decode_16) = pd_handle(32, 16);
     let shared_32: Vec<u32> = (1..=32).collect();
     let hash_32 = hash_token_path(&shared_32);
-    let mut target_48 = shared_32.clone();
-    target_48.extend(1_000..1_016);
-    let target_hash_48 = hash_token_path(&target_48);
 
-    // Seed `target_48` followed by 80 distinct suffixes sharing `shared_32` so
-    // `prefill_32`'s per-node alias FIFO (cap 64) evicts `target_hash_48` while
-    // keeping its 32-token node live and `decode_16` keeps the exact 48-token node.
-    let mut entries = vec![tok_entry(target_48, &[("http://p0:8000", 1)])];
-    for idx in 0..80u32 {
+    // Seed 260 distinct suffixes sharing `shared_32` in one bulk repair page;
+    // `prefill_32`'s per-node alias table caps at 256 so the 260th suffix
+    // (`target_48`) is not aliased on `prefill_32`, while `decode_16` holds
+    // all 260 exact 48-token nodes.
+    let mut entries = Vec::with_capacity(260);
+    let mut target_48 = Vec::new();
+    for idx in 0..260u32 {
         let mut suffix_48 = shared_32.clone();
         let base = 20_000 + idx * 16;
         suffix_48.extend(base..base + 16);
+        if idx == 259 {
+            target_48 = suffix_48.clone();
+        }
         entries.push(tok_entry(suffix_48, &[("http://p0:8000", 1)]));
     }
+    let target_hash_48 = hash_token_path(&target_48);
     assert_eq!(
         handle.apply_repair_page(&repair_page("glm-5", TreeKind::Token, entries)),
-        81 * 2
+        260 * 2
     );
     assert!(
         !prefill_32.apply_known_remote_insert(
@@ -1245,7 +1248,7 @@ async fn exact_decode_hit_updates_live_aligned_prefill_prefix_after_alias_evicti
             target_hash_48,
             "http://p-check:8000",
         ),
-        "prefill_32 must have evicted target_hash_48 from its per-node alias FIFO"
+        "prefill_32 must not hold the 260th suffix alias beyond its 256 per-node cap"
     );
 
     assert!(handle.apply_known_remote_insert(
@@ -1261,5 +1264,208 @@ async fn exact_decode_hit_updates_live_aligned_prefill_prefix_after_alias_evicti
     assert!(
         entry_urls(&prefill_entry).contains(&"http://p-new:8000".to_string()),
         "new prefill worker must be propagated to prefill_32's live aligned prefix"
+    );
+
+    // Coarser sibling (block_size = 64 > 48) that cannot store any page of a
+    // 48-token exact hit must be skipped without creating an empty tree.
+    let (skip_handle, skip_16, skip_64) = pd_handle(16, 64);
+    assert_eq!(
+        skip_16.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(target_48, &[("http://p0:8000", 1)])],
+        )),
+        1
+    );
+    assert!(skip_handle.apply_known_remote_insert(
+        "glm-5",
+        TreeKind::Token,
+        target_hash_48,
+        "http://p1:8000",
+    ));
+    assert!(
+        skip_64
+            .open_repair_stream("glm-5", TreeKind::Token)
+            .is_none(),
+        "incapable 64-token sibling must not have an empty tree created on 48-token exact hit"
+    );
+}
+
+#[tokio::test]
+async fn decode_selection_uses_deepest_ancestor_when_prefill_extends_suffix() {
+    use kv_index::hash_token_path;
+
+    use crate::policies::LoadBalancingPolicy;
+
+    let (handle, prefill, decode) = pd_handle(16, 16);
+    let prefix_32: Vec<u32> = (1..=32).collect();
+    let mut extended_48 = prefix_32.clone();
+    extended_48.extend(500..516);
+    let hash_48 = hash_token_path(&extended_48);
+    let cached_decode = "http://d-cached:8000";
+
+    // Decode holds 32 tokens on `cached_decode`; prefill holds all 48 tokens.
+    assert_eq!(
+        decode.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(prefix_32, &[(cached_decode, 1)])],
+        )),
+        1
+    );
+    assert_eq!(
+        prefill.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(extended_48.clone(), &[("http://p0:8000", 1)])],
+        )),
+        1
+    );
+
+    // Propagating a prefill delta for the 48-token suffix creates a 48-token
+    // prefill-only child in `decode`. A subsequent decode request for all 48
+    // tokens must walk up to the 32-token ancestor and pick `cached_decode`.
+    assert!(handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://p1:8000"));
+    let workers = vec![
+        test_worker("http://d-cold:8000", WorkerType::Decode),
+        test_worker(cached_decode, WorkerType::Decode),
+    ];
+    let picked = decode
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                tokens: Some(&extended_48),
+                ..Default::default()
+            },
+        )
+        .expect("decode selection");
+    assert_eq!(
+        workers[picked].url(),
+        cached_decode,
+        "prefill-only 48-token child must not hide cached decode worker at 32-token ancestor"
+    );
+}
+
+#[tokio::test]
+async fn heterogeneous_namespaced_tokens_realign_marker_padding() {
+    use kv_index::hash_token_path;
+    use openai_protocol::common::CachePartition;
+
+    use crate::policies::{CacheNamespace, LoadBalancingPolicy};
+
+    let (handle, prefill_16, decode_32) = pd_handle(16, 32);
+    let partition = CachePartition {
+        cache_salt: Some("tenant-a"),
+        extra_key: None,
+        lora_path: None,
+    };
+    let ns = CacheNamespace::derive(&partition).expect("non-empty partition");
+    let prompt_32: Vec<u32> = (100..132).collect();
+    let keyed_16 = ns.prefixed_tokens(&prompt_32, 16); // 16 marker + 32 prompt = 48
+    let keyed_32 = ns.prefixed_tokens(&prompt_32, 32); // 32 marker + 32 prompt = 64
+    let hash_16 = hash_token_path(&keyed_16);
+    let hash_32 = hash_token_path(&keyed_32);
+    let cached_decode = "http://d-cached:8000";
+
+    // Seed 16-block key via repair page: `decode_32` must rebuild the marker
+    // to 32 tokens before aligning the 32-token prompt so lookups and selection
+    // probe the exact key `decode_32` generates for the same namespace.
+    assert_eq!(
+        handle.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(keyed_16, &[(cached_decode, 1)])],
+        )),
+        2
+    );
+    assert!(
+        decode_32
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_32)
+            .is_some(),
+        "32-block policy must store rebuilt 32-padded namespace marker + prompt"
+    );
+    assert!(prefill_16
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_16)
+        .is_some());
+
+    let workers = vec![
+        test_worker("http://d-cold:8000", WorkerType::Decode),
+        test_worker(cached_decode, WorkerType::Decode),
+    ];
+    let picked = decode_32
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                tokens: Some(&prompt_32),
+                cache_namespace: Some(ns),
+                ..Default::default()
+            },
+        )
+        .expect("namespaced decode selection");
+    assert_eq!(
+        workers[picked].url(),
+        cached_decode,
+        "rebuilt namespace marker must match decode_32 selection probes"
+    );
+
+    // Reverse direction (32 -> 16) plus incapable 64-block sibling: a 32-block
+    // namespaced 32-token prompt (64 keyed tokens total, 32 prompt tokens) must
+    // alias on `decode_16` with `prompt_len = 32` so an incapable `prefill_64`
+    // sibling never triggers an infinite repair loop.
+    let (mixed_handle, prefill_64, decode_16) = pd_handle(64, 16);
+    assert_eq!(
+        mixed_handle.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(keyed_32.clone(), &[("http://w0:8000", 1)])],
+        )),
+        2
+    );
+    assert!(
+        decode_16
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_16)
+            .is_some(),
+        "16-block policy must store rebuilt 16-padded marker + 32-token prompt"
+    );
+    assert!(
+        prefill_64
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_32)
+            .is_none(),
+        "64-block policy cannot store a 32-token prompt"
+    );
+    assert!(
+        mixed_handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_32, "http://w1:8000"),
+        "alias prompt_len (32 < 64) must not trigger repair for incapable 64-block sibling"
+    );
+    let updated_16 = decode_16
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_16)
+        .expect("updated 16-block entry");
+    assert_eq!(
+        entry_urls(&updated_16),
+        vec!["http://w0:8000", "http://w1:8000"]
+    );
+
+    // Marker-only namespaced key from a legacy/rolling-upgrade peer must still
+    // be accepted across homogeneous and heterogeneous policies without repair
+    // looping.
+    let marker_only_16 = ns.prefixed_tokens(&[], 16);
+    let marker_only_hash_16 = hash_token_path(&marker_only_16);
+    let (legacy_handle, _legacy_16, _legacy_32) = pd_handle(16, 32);
+    assert_eq!(
+        legacy_handle.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(marker_only_16, &[("http://w0:8000", 1)])],
+        )),
+        2
+    );
+    assert!(
+        legacy_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            marker_only_hash_16,
+            "http://w1:8000",
+        ),
+        "marker-only namespaced delta must resolve cleanly without looping"
     );
 }

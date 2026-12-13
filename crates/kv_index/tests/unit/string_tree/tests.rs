@@ -3600,7 +3600,13 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let result = tree.match_and_insert_with_hash_for_candidates(
         text,
         Some(hash),
-        ["http://d1:8000", "http://d0:8000", "http://d0:8000"],
+        |cb| {
+            for url in ["http://d1:8000", "http://d0:8000", "http://d0:8000"] {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
         |matched| {
             seen_matched = matched
                 .matched_tenants
@@ -3617,6 +3623,35 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
         "eligible tenant must be found directly without duplicates or crowding by >8 ineligible holders"
     );
 
+    // Deeper suffix held only by ineligible tenants must fall back to the
+    // deepest ancestor holding an eligible tenant and report its char count.
+    let extended = "shared-pd-prefix/prefill-only-suffix";
+    tree.insert_text(extended, "http://p-only:8000");
+    let mut fallback_len = 0;
+    let mut fallback_matched = Vec::new();
+    tree.match_and_insert_with_hash_for_candidates(
+        extended,
+        None,
+        |cb| {
+            for url in ["http://d1:8000", "http://d0:8000"] {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
+        |matched| {
+            fallback_len = matched.matched_char_count;
+            fallback_matched = matched
+                .matched_tenants
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            None
+        },
+    );
+    assert_eq!(fallback_len, text.len());
+    assert_eq!(fallback_matched, vec!["http://d0:8000".to_string()]);
+
     for idx in 1..=12 {
         tree.insert_text_with_hash(text, &format!("http://d{idx}:8000"), hash);
     }
@@ -3624,7 +3659,13 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let capped = tree.match_and_insert_with_hash_for_candidates(
         text,
         Some(hash),
-        eligible.iter().map(String::as_str),
+        |cb| {
+            for url in &eligible {
+                if !cb(url) {
+                    break;
+                }
+            }
+        },
         |_| None,
     );
     assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);

@@ -123,6 +123,7 @@ use tracing::{debug, error, warn};
 #[cfg(test)]
 use super::TEXT_MARKER_LEN;
 use super::{
+    cache_namespace::RealignedTokens,
     cost::{
         self, CandidateInputs, OptimisticAccounting, Pick, RequestInputs, WorkerSelectionPolicy,
     },
@@ -493,7 +494,7 @@ impl CacheAwarePolicy {
                     .string_tree(model_id)
                     .is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url));
                 if hit {
-                    kv_index::HashInsertOutcome::Exact
+                    kv_index::HashInsertOutcome::Exact { path_len: 0 }
                 } else {
                     kv_index::HashInsertOutcome::Miss
                 }
@@ -538,13 +539,40 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Apply a remote tenant delta along an already-resolved repair entry's
-    /// path into this policy, naming any unnamed/split node and recording an
-    /// unaligned remote alias when `block_size` is coarser than the entry.
-    pub(crate) fn apply_remote_insert_for_entry(
+    /// Lightweight path-only lookup by canonical `node_hash` without
+    /// snapshotting or sorting tenants.
+    pub(crate) fn lookup_path_by_hash(
         &self,
         model_id: &str,
-        entry: &RepairEntry,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairPath> {
+        if !self.uses_prefix_tree() {
+            return None;
+        }
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => self
+                .trees
+                .string_tree(model_id)?
+                .path_by_hash(node_hash)
+                .map(RepairPath::String),
+            TreeKind::Token => self
+                .trees
+                .token_tree(model_id)?
+                .path_by_hash(node_hash)
+                .map(RepairPath::Token),
+        }
+    }
+
+    /// Apply a remote tenant delta along an already-resolved path into this
+    /// policy, rebuilding namespaced token markers at this policy's
+    /// `block_size`, naming any unnamed/split node, and promoting an unaligned
+    /// remote alias when the local key differs from the sender's key.
+    pub(crate) fn apply_remote_insert_for_path(
+        &self,
+        model_id: &str,
+        path: &RepairPath,
         node_hash: u64,
         worker_url: &str,
     ) {
@@ -552,26 +580,27 @@ impl CacheAwarePolicy {
             return;
         }
         let model_id = normalize_model_key(model_id);
-        match entry {
-            RepairEntry::String { path, .. } => {
+        match path {
+            RepairPath::String(text) => {
                 let tree = self.trees.string_tree_or_new(model_id);
-                let path_hash = kv_index::hash_node_path(path);
-                tree.insert_text_with_hash_unless_named(path, worker_url, path_hash);
+                let path_hash = kv_index::hash_node_path(text);
+                tree.insert_text_with_hash_unless_named(text, worker_url, path_hash);
             }
-            RepairEntry::Token { tokens, .. } => {
+            RepairPath::Token(tokens) => {
+                let Some(realigned) =
+                    CacheNamespace::realign_keyed_tokens(tokens, self.block_size())
+                else {
+                    return;
+                };
                 let tree = self.trees.token_tree_or_new(model_id);
-                let aligned = tree.aligned_len(tokens.len());
-                if aligned > 0 {
-                    let aligned_tokens = &tokens[..aligned];
-                    let path_hash = kv_index::hash_token_path(aligned_tokens);
-                    let alias = (aligned < tokens.len()).then_some((node_hash, tokens.len()));
-                    tree.insert_tokens_with_hash_unless_named_and_alias(
-                        aligned_tokens,
-                        worker_url,
-                        path_hash,
-                        alias,
-                    );
-                }
+                insert_realigned_tokens(
+                    &tree,
+                    tokens,
+                    &realigned,
+                    Some(node_hash),
+                    [worker_url],
+                    true,
+                );
             }
         }
     }
@@ -1003,6 +1032,14 @@ pub enum TreeKind {
     Token,
 }
 
+/// Path-only payload resolved by [`CacheAwarePolicy::lookup_path_by_hash`] for
+/// propagating an exact delta hit to missed sibling policies without
+/// snapshotting or sorting tenants.
+pub(crate) enum RepairPath {
+    String(String),
+    Token(Vec<u32>),
+}
+
 /// Local seeding status for a `(model_id, tree_kind)` tree in a [`TreeHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeSeedState {
@@ -1124,6 +1161,11 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// `insert_tokens` are themselves idempotent for the same
     /// `(path, tenant)` pair.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
+
+    /// Promote a single triggering repair entry into each local policy's hot
+    /// alias slot after all pages of a repair session have been applied (even
+    /// when pages arrived out of order). Default no-op for mock handles.
+    fn refresh_repair_entry(&self, _model_id: &str, _tree_kind: TreeKind, _entry: &RepairEntry) {}
 }
 
 impl TreeHandle for CacheAwarePolicy {
@@ -1271,28 +1313,24 @@ impl TreeHandle for CacheAwarePolicy {
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
-                            // Hash the locally aligned prefix for the node's
-                            // canonical lookup key so exact-path repair lookups
-                            // never return a truncated path for a longer hash.
-                            // When a peer with a smaller `block_size` sent an
-                            // unaligned longer path, also retain an eviction-
-                            // aware delta alias from the received hash to this
-                            // aligned node so subsequent deltas don't keep
-                            // triggering full repairs.
-                            let aligned = tree.aligned_len(tokens.len());
-                            if aligned > 0 {
-                                let aligned_tokens = &tokens[..aligned];
-                                let path_hash = kv_index::hash_token_path(aligned_tokens);
-                                let alias = (aligned < tokens.len())
-                                    .then(|| (kv_index::hash_token_path(tokens), tokens.len()));
-                                for (tenant, _epoch) in tenants {
-                                    tree.insert_tokens_with_hash_unless_named_and_alias(
-                                        aligned_tokens,
-                                        tenant,
-                                        path_hash,
-                                        alias,
-                                    );
-                                }
+                            // Realign to this policy's `block_size` (including
+                            // rebuilding any namespace marker padding) and hash
+                            // the local key as the canonical lookup key so
+                            // exact-path repair lookups never return a truncated
+                            // or mismatched key. When the sender's key differs,
+                            // record a non-evicting bulk-replay alias so hot
+                            // aliases stay protected during full tree walks.
+                            if let Some(realigned) =
+                                CacheNamespace::realign_keyed_tokens(tokens, tree.page_size())
+                            {
+                                insert_realigned_tokens(
+                                    &tree,
+                                    tokens,
+                                    &realigned,
+                                    None,
+                                    tenants.iter().map(|(tenant, _)| tenant.as_ref()),
+                                    false,
+                                );
                             }
                             applied += 1;
                         }
@@ -1309,6 +1347,67 @@ impl TreeHandle for CacheAwarePolicy {
             }
         }
         applied
+    }
+
+    fn refresh_repair_entry(&self, model_id: &str, tree_kind: TreeKind, entry: &RepairEntry) {
+        if !self.uses_prefix_tree() {
+            return;
+        }
+        let model_id = normalize_model_key(model_id);
+        match (tree_kind, entry) {
+            (TreeKind::String, RepairEntry::String { path, tenants }) => {
+                let tree = self.trees.string_tree_or_new(model_id);
+                let path_hash = kv_index::hash_node_path(path);
+                for (tenant, _epoch) in tenants {
+                    tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
+                }
+            }
+            (TreeKind::Token, RepairEntry::Token { tokens, tenants }) => {
+                let Some(realigned) =
+                    CacheNamespace::realign_keyed_tokens(tokens, self.block_size())
+                else {
+                    return;
+                };
+                let tree = self.trees.token_tree_or_new(model_id);
+                insert_realigned_tokens(
+                    &tree,
+                    tokens,
+                    &realigned,
+                    None,
+                    tenants.iter().map(|(tenant, _)| tenant.as_ref()),
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Insert a realigned remote token key for `tenants`, hashing the local key as
+/// the canonical lookup key and recording an alias for the sender's hash (with
+/// effective prompt length) whenever the local aligned key differs from `tokens`.
+fn insert_realigned_tokens<'a>(
+    tree: &TokenTree,
+    tokens: &[u32],
+    realigned: &RealignedTokens<'_>,
+    remote_hash: Option<u64>,
+    tenants: impl IntoIterator<Item = &'a str>,
+    evict_alias_on_full: bool,
+) {
+    let local_keyed = realigned.tokens.as_ref();
+    let path_hash = kv_index::hash_token_path(local_keyed);
+    let alias = (local_keyed != tokens).then(|| {
+        let sender_hash = remote_hash.unwrap_or_else(|| kv_index::hash_token_path(tokens));
+        (sender_hash, realigned.prompt_len)
+    });
+    for tenant in tenants {
+        tree.insert_tokens_with_hash_unless_named_and_alias(
+            local_keyed,
+            tenant,
+            path_hash,
+            alias,
+            evict_alias_on_full,
+        );
     }
 }
 
@@ -3759,7 +3858,7 @@ impl CacheAwarePolicy {
         // (an aligned path) names it by; a prompt under one page is never
         // inserted, so there is no node to name and no delta.
         let aligned = tree.aligned_len(keyed.len());
-        let path_hash = (self.mesh_attached() && aligned > 0)
+        let path_hash = (self.mesh_attached() && aligned > marker_len)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
 
         // One fused descent: match first, choose and credit the final worker
@@ -3772,7 +3871,13 @@ impl CacheAwarePolicy {
         let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
-            healthy_indices.iter().map(|&idx| workers[idx].url()),
+            |cb| {
+                for &idx in healthy_indices {
+                    if !cb(workers[idx].url()) {
+                        break;
+                    }
+                }
+            },
             |result| {
                 let matched = result.matched_token_count.saturating_sub(marker_len);
                 let input = result.input_token_count.saturating_sub(marker_len);
@@ -3862,7 +3967,13 @@ impl CacheAwarePolicy {
         let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
-            healthy_indices.iter().map(|&idx| workers[idx].url()),
+            |cb| {
+                for &idx in healthy_indices {
+                    if !cb(workers[idx].url()) {
+                        break;
+                    }
+                }
+            },
             |result| {
                 let matched_chars = result.matched_char_count.saturating_sub(marker_len);
                 // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.

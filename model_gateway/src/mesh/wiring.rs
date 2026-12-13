@@ -239,15 +239,15 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         // missed token policy can store at least one page of `remote_len`,
         // return `false` so repair restores that sibling.
         self.with_tree_policies(model_id, true, |policies| {
-            let mut exact_policy: Option<&CacheAwarePolicy> = None;
+            let mut exact_policy: Option<(&CacheAwarePolicy, usize)> = None;
             let mut alias_remote_len: Option<usize> = None;
             let mut missed: Vec<&CacheAwarePolicy> = Vec::new();
             for &policy in policies {
                 match policy
                     .apply_known_remote_insert_outcome(model_id, tree_kind, node_hash, worker_url)
                 {
-                    kv_index::HashInsertOutcome::Exact => {
-                        exact_policy.get_or_insert(policy);
+                    kv_index::HashInsertOutcome::Exact { path_len } => {
+                        exact_policy.get_or_insert((policy, path_len));
                     }
                     kv_index::HashInsertOutcome::Alias { remote_len } => {
                         alias_remote_len =
@@ -258,15 +258,20 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                     }
                 }
             }
-            if let Some(exact) = exact_policy {
-                if !missed.is_empty() {
-                    let Some(entry) = exact.lookup_repair_entry(model_id, tree_kind, node_hash)
+            if let Some((exact, path_len)) = exact_policy {
+                let capable_missed: Vec<&CacheAwarePolicy> = missed
+                    .into_iter()
+                    .filter(|policy| {
+                        tree_kind != TreeKind::Token || policy.block_size() <= path_len
+                    })
+                    .collect();
+                if !capable_missed.is_empty() {
+                    let Some(path) = exact.lookup_path_by_hash(model_id, tree_kind, node_hash)
                     else {
                         return false;
                     };
-                    for policy in missed {
-                        policy
-                            .apply_remote_insert_for_entry(model_id, &entry, node_hash, worker_url);
+                    for policy in capable_missed {
+                        policy.apply_remote_insert_for_path(model_id, &path, node_hash, worker_url);
                     }
                 }
                 return true;
@@ -447,6 +452,14 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             }
             total
         })
+    }
+
+    fn refresh_repair_entry(&self, model_id: &str, tree_kind: TreeKind, entry: &RepairEntry) {
+        self.with_tree_policies(model_id, false, |policies| {
+            for policy in policies {
+                policy.refresh_repair_entry(model_id, tree_kind, entry);
+            }
+        });
     }
 }
 

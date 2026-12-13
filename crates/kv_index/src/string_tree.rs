@@ -14,8 +14,8 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     common::{
-        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, MatchResult, TenantId,
-        MATCHED_TENANTS_CAP,
+        ensure_tenant_row, intern_tenant, matched_tenants_for_candidates, CandidateVisitor,
+        MatchResult, TenantId, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -360,13 +360,13 @@ impl Node {
     }
 
     /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node drawn from
-    /// `candidates`, probing the node's tenant map directly per candidate URL
-    /// and stopping as soon as the cap (or node tenant count) is reached.
+    /// `visit_candidates`, probing the node's tenant map directly per candidate
+    /// URL and stopping as soon as the cap (or node tenant count) is reached.
     fn matched_tenants_for_candidates(
         &self,
-        candidates: &mut dyn Iterator<Item = &str>,
+        visit_candidates: &mut CandidateVisitor<'_>,
     ) -> Vec<TenantId> {
-        matched_tenants_for_candidates(&self.tenant_last_access_time, candidates)
+        matched_tenants_for_candidates(&self.tenant_last_access_time, visit_candidates)
     }
 
     /// Attach `tenant` with `timestamp` unless already present. Returns true
@@ -673,6 +673,31 @@ impl Tree {
             return None;
         }
         Some((path, tenants))
+    }
+
+    /// Look up the live root-to-node string path for canonical `path_hash`
+    /// without snapshotting or sorting tenants.
+    pub fn path_by_hash(&self, path_hash: u64) -> Option<String> {
+        if path_hash == 0 {
+            return None;
+        }
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let node = self
+            .hashed
+            .get(&path_hash)
+            .and_then(|entry| entry.value().upgrade())?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
+            || node.tenant_last_access_time.is_empty()
+        {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
+            || self.clear_epoch.load(Ordering::Acquire) != epoch
+        {
+            return None;
+        }
+        Some(path)
     }
 
     /// Whether a live node in this tree currently owns canonical `path_hash`.
@@ -1174,7 +1199,6 @@ impl Tree {
             took_slow_path,
             matched_chars,
             input_char_count,
-            None,
         )
     }
 
@@ -1260,39 +1284,40 @@ impl Tree {
         })
     }
 
-    /// [`Self::match_and_insert_with_hash`], probing the matched node's tenant
-    /// map directly for each candidate URL in `candidates` until
-    /// `MATCHED_TENANTS_CAP` eligible holders are found so ineligible holders
-    /// cannot crowd out eligible ones and small pools avoid scanning every
-    /// tenant on the node.
+    /// [`Self::match_and_insert_with_hash`], probing candidate URLs directly
+    /// via `visit_candidates` until `MATCHED_TENANTS_CAP` eligible holders are
+    /// found, and walking back up to the deepest matched ancestor holding an
+    /// eligible candidate when a deeper suffix only holds ineligible tenants.
     #[inline]
-    pub fn match_and_insert_with_hash_for_candidates<'t, 'c, I, F>(
+    pub fn match_and_insert_with_hash_for_candidates<'t, V, F>(
         &self,
         text: &str,
         path_hash: Option<u64>,
-        candidates: I,
+        mut visit_candidates: V,
         select: F,
     ) -> PrefixMatchResult
     where
-        I: IntoIterator<Item = &'c str>,
+        V: FnMut(&mut dyn FnMut(&str) -> bool),
         F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
     {
-        let mut candidates = candidates.into_iter();
         let mut select = Some(select);
-        self.match_and_insert_dyn(text, path_hash, Some(&mut candidates), &mut |result| {
-            select.take().and_then(|select| select(result))
-        })
+        self.match_and_insert_dyn(
+            text,
+            path_hash,
+            Some(&mut visit_candidates),
+            &mut |result| select.take().and_then(|select| select(result)),
+        )
     }
 
     /// The whole fused descent, behind one indirect call. It is deliberately
     /// not generic over the closure: a generic walk is monomorphized into
     /// every calling crate and compiled at that crate's optimization level,
     /// whereas this body is compiled once, here, at this crate's.
-    fn match_and_insert_dyn<'t, 'c>(
+    fn match_and_insert_dyn<'t>(
         &self,
         text: &str,
         path_hash: Option<u64>,
-        candidates: Option<&mut dyn Iterator<Item = &'c str>>,
+        visit_candidates: Option<&mut CandidateVisitor<'_>>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
         // ---- Phase 1: MATCH descent (mirrors match_prefix_with_counts) ----
@@ -1311,6 +1336,7 @@ impl Tree {
         // The char each edge of `path` was descended by, so the replay can
         // confirm an edge still exists before it attaches a tenant under it.
         let mut keys: Vec<char> = Vec::with_capacity(16);
+        let mut cumulative_chars: Vec<usize> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         // The child the match ended inside, when it ended on a partial match.
         let mut partial: Option<NodeRef> = None;
@@ -1349,6 +1375,7 @@ impl Tree {
                 remaining = &remaining[shared_bytes..];
                 path.push(matched_node);
                 keys.push(first_char);
+                cumulative_chars.push(matched_chars);
                 current = Some(path.len() - 1);
             } else {
                 // Partial match: match stops, resolving on this child node.
@@ -1363,21 +1390,64 @@ impl Tree {
 
         // ---- Match side effect + result (verbatim match_prefix_with_counts) ----
         // The node match resolves its tenant on: the partial child, the deepest
-        // full-match node, or the root if nothing matched.
-        let match_curr: &NodeRef = match (&partial, current) {
-            (Some(node), _) => node,
-            (None, Some(i)) => &path[i],
-            (None, None) => &self.root,
+        // full-match node, or the root if nothing matched. When probing a
+        // candidate pool, walk back up `path` if the deepest node holds no
+        // eligible candidate so a deeper cross-role suffix never hides a
+        // shorter eligible hit.
+        let result = if let Some(visit) = visit_candidates {
+            let mut resolved: Option<(&NodeRef, usize, Vec<TenantId>)> = None;
+            if matched_chars > 0 {
+                if let Some(node) = &partial {
+                    let tenants = node.matched_tenants_for_candidates(visit);
+                    if !tenants.is_empty() {
+                        resolved = Some((node, matched_chars, tenants));
+                    }
+                }
+                if resolved.is_none() {
+                    if let Some(deepest) = current {
+                        for idx in (0..=deepest).rev() {
+                            let tenants = path[idx].matched_tenants_for_candidates(visit);
+                            if !tenants.is_empty() {
+                                resolved = Some((&path[idx], cumulative_chars[idx], tenants));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((node, chars, matched_tenants)) = resolved {
+                let match_tenant = Arc::clone(&matched_tenants[0]);
+                self.finish_match_with_tenants(
+                    node,
+                    match_tenant,
+                    false,
+                    chars,
+                    input_char_count,
+                    matched_tenants,
+                )
+            } else {
+                PrefixMatchResult {
+                    tenant: intern_tenant("empty"),
+                    matched_char_count: 0,
+                    input_char_count,
+                    matched_tenants: Vec::new(),
+                }
+            }
+        } else {
+            let match_curr: &NodeRef = match (&partial, current) {
+                (Some(node), _) => node,
+                (None, Some(i)) => &path[i],
+                (None, None) => &self.root,
+            };
+            let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
+            self.finish_match(
+                match_curr,
+                match_tenant,
+                match_slow,
+                matched_chars,
+                input_char_count,
+            )
         };
-        let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
-        let result = self.finish_match(
-            match_curr,
-            match_tenant,
-            match_slow,
-            matched_chars,
-            input_char_count,
-            candidates,
-        );
 
         // ---- Decide the insert tenant from the match result ----
         let Some(tenant) = select(&result) else {
@@ -1495,10 +1565,6 @@ impl Tree {
     /// timestamp touch on the resolved final node, and build the match result,
     /// which takes `tenant` as it is (the callers hand over the id they
     /// resolved, so the tail costs what the inline one did).
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tail"
-    )]
     fn finish_match(
         &self,
         match_node: &NodeRef,
@@ -1506,7 +1572,34 @@ impl Tree {
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
-        candidates: Option<&mut dyn Iterator<Item = &str>>,
+    ) -> PrefixMatchResult {
+        let matched_tenants = if matched_chars > 0 {
+            match_node.matched_tenants()
+        } else {
+            Vec::new()
+        };
+        self.finish_match_with_tenants(
+            match_node,
+            tenant,
+            took_slow_path,
+            matched_chars,
+            input_char_count,
+            matched_tenants,
+        )
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "method logically belongs to the tree; the match's tail"
+    )]
+    fn finish_match_with_tenants(
+        &self,
+        match_node: &NodeRef,
+        tenant: TenantId,
+        took_slow_path: bool,
+        matched_chars: usize,
+        input_char_count: usize,
+        matched_tenants: Vec<TenantId>,
     ) -> PrefixMatchResult {
         // On the slow path the original resolution populates the cache.
         if took_slow_path {
@@ -1528,14 +1621,7 @@ impl Tree {
             tenant,
             matched_char_count: matched_chars,
             input_char_count,
-            matched_tenants: if matched_chars > 0 {
-                match candidates {
-                    Some(candidates) => match_node.matched_tenants_for_candidates(candidates),
-                    None => match_node.matched_tenants(),
-                }
-            } else {
-                Vec::new()
-            },
+            matched_tenants,
         }
     }
 
