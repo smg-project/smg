@@ -84,6 +84,7 @@ pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;
+pub(crate) use put_out::GuardHold;
 // The word of a host's wait that a controller's deciding thread says in its
 // place, and the request that waits with that thread for its lease's filing.
 // The test of an end with no byte sent is lent to the teller of a pair's
@@ -108,7 +109,9 @@ pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
+    fmt,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
@@ -120,7 +123,11 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
+use smg_worker::{
+    identity::basic::{GuardKept, Worker},
+    load::state::LoadSnapshot,
+    runtime::RoutingState,
+};
 
 pub use self::document::SpecHandle;
 // The one type the crate's own cases hand their makers through.
@@ -148,8 +155,9 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::FirstPass, release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing,
-        ModelTakers, NotAlone, OwnPicker, Picker, Place, PoolWord, ShadowRows,
+        admission::{booked, AheadState, FirstPass},
+        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
+        OwnPicker, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -246,6 +254,14 @@ impl DigestInForce {
     }
 }
 
+struct InFlightWakeFn(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for InFlightWakeFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InFlightWakeFn")
+    }
+}
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -260,12 +276,18 @@ pub struct InProcess {
     /// once, at its entry, through the reference its thread keeps
     /// ([`Self::in_force`]): the cell itself is read where a thread kept
     /// another document or none.
-    document: ArcSwap<InForce>,
+    document: Arc<ArcSwap<InForce>>,
     /// The number of the document in force ([`InForce::applied`]): what an
     /// entry compares with the number of the document its thread read
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
+    /// Whether the document in force reads `sent.in_flight` in any admission
+    /// load limit. Updated with `Ordering::Release` on [`Self::apply`] and
+    /// read with `Ordering::Acquire` on guard paths so a reload enabling
+    /// `sent.in_flight` is observed before its document and inactive policies
+    /// pay one `Acquire` load.
+    reads_in_flight: AtomicBool,
     /// Five words of the document in force, in one byte
     /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
     /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
@@ -351,7 +373,11 @@ pub struct InProcess {
     /// who waits, in what order, and whose turn has come. The engine's
     /// own, for its life: a ticket stays with the admission of its name
     /// across the documents put in force.
-    tickets: tickets::Tickets,
+    tickets: Arc<tickets::Tickets>,
+    /// Shared wakeup callback installed on `sent.in_flight` member observers
+    /// registered with worker runtimes (holds weak refs to `document` and
+    /// `tickets`, so no reference cycle exists).
+    in_flight_wake: InFlightWakeFn,
     /// What the engine keeps of the requests it listed for an arrival to
     /// put out, by the number of each one's lease ([`put_out::Listings`]):
     /// a listing ends where its request's placement ends.
@@ -1251,19 +1277,51 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
-        let tickets = tickets::Tickets::under(&document);
+        let tickets = Arc::new(tickets::Tickets::under(&document));
         let first = tickets.first_pass();
-        if let Some(admitted) = document.spec.engine().admitted() {
+        let reads_in_flight = document
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight());
+        let document = Arc::new(ArcSwap::from_pointee(document));
+        let document_w = Arc::downgrade(&document);
+        let tickets_w = Arc::downgrade(&tickets);
+        let in_flight_wake = InFlightWakeFn(Arc::new(move || {
+            let (Some(document), Some(tickets)) = (document_w.upgrade(), tickets_w.upgrade())
+            else {
+                return;
+            };
+            let in_force = document.load();
+            if in_force
+                .spec
+                .engine()
+                .admitted()
+                .is_some_and(|admitted| admitted.takes_owed())
+            {
+                let now = tokio::time::Instant::now().into_std();
+                tickets.reported(&**in_force, now);
+            }
+        }));
+        let wake_id = Arc::as_ptr(&tickets).addr();
+        if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            if admitted.reads_in_flight() {
+                admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
+            }
         }
         #[cfg(feature = "follower")]
-        let digest = Arc::new(DigestInForce(Mutex::new(document.spec.digest())));
+        let digest = Arc::new(DigestInForce(Mutex::new(document.load().spec.digest())));
+        let applied = document.load().applied;
+        let words = document.load().words();
         Self {
-            applied: AtomicU64::new(document.applied),
-            words: AtomicU8::new(document.words()),
+            applied: AtomicU64::new(applied),
+            reads_in_flight: AtomicBool::new(reads_in_flight),
+            words: AtomicU8::new(words),
             tickets,
+            in_flight_wake,
             listings: put_out::Listings::default(),
-            document: ArcSwap::from_pointee(document),
+            document,
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
@@ -1455,7 +1513,12 @@ impl InProcess {
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
+        self.word_caught(|| {
+            lease_events::sent_of_host(document.spec.engine(), sent);
+            if self.reads_in_flight.load(Ordering::Acquire) {
+                self.wake_owed(&document);
+            }
+        });
     }
 
     /// The end of a send that no lease states: the request of a placement
@@ -1466,15 +1529,20 @@ impl InProcess {
     /// counts of sends is told the end, as each is told the end of a
     /// lease's send ([`lease_events::sent_ended_of_host`]), under the
     /// catch of a word ([`Self::word_caught`]). A send that an earlier
-    /// document counted ends nothing, and counts to its worker's next
-    /// report: a count reckons an end by a generation, and such a
-    /// placement keeps none.
+    /// document counted ends no count of sends, and counts to its worker's
+    /// next report: a count reckons an end by a generation, and such a
+    /// placement keeps none. Where the document in force reads
+    /// `sent.in_flight`, every end still rejudges the worker's live
+    /// `sent.in_flight` members and wakes owed tickets.
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
-        if document.ends_unleased != ends {
-            return;
+        if document.ends_unleased == ends {
+            self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
         }
-        self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
+        if self.reads_in_flight.load(Ordering::Acquire) {
+            let ((worker, rank), _) = sent.counted();
+            self.in_flight_released_at(&document, worker, rank);
+        }
     }
 
     /// A dispatch that no lease states: the send of a placement that
@@ -1491,6 +1559,177 @@ impl InProcess {
         self.word_caught(|| table.followed_sent(sent.key, sent.worker, sent.at_micros));
     }
 
+    /// Moves a single booking's unsent `sent.in_flight` unit under `key` into
+    /// the primary `WorkerLoadGuard` that `make_guard` makes, in one transfer
+    /// that no `sent.in_flight` read sees half of, where an admission in force
+    /// reads `sent.in_flight`. The other members of the guard's worker
+    /// (`target`) are judged by the guard at once. One `Acquire` load (paired
+    /// with the `Release` stores in [`Self::apply`]) where no admission reads
+    /// `sent.in_flight`.
+    ///
+    /// With `is_ahead`, answers the pairing that a
+    /// [`Placed::ahead`](crate::tracking::Placed::ahead) guard keeps.
+    pub(crate) fn pair_primary_guard<R>(
+        &self,
+        key: Option<booked::Key>,
+        target: Option<(WorkerId, u16)>,
+        is_ahead: bool,
+        make_guard: impl FnOnce() -> R,
+    ) -> (R, Option<AheadState>) {
+        if !self.reads_in_flight.load(Ordering::Acquire) {
+            return (make_guard(), None);
+        }
+        let document = self.in_force();
+        let Some(admitted) = document
+            .spec
+            .engine()
+            .admitted()
+            .filter(|admitted| admitted.reads_in_flight())
+        else {
+            return (make_guard(), None);
+        };
+        let (guard, state, reopened) =
+            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+        if reopened {
+            self.word_caught(|| self.wake_owed(&document));
+        }
+        (guard, state)
+    }
+
+    /// The primary worker load guard was acquired on `(worker, rank)` for a
+    /// single placement ahead of telling the dispatch. Tracks the guard on any
+    /// active preemption listing whose room reads `sent.in_flight` so lookahead
+    /// and eviction handoff follow the guard's real lifetime independently of
+    /// any retained `RequestEnd`.
+    ///
+    /// Fast path: checks `lease` and `Listings::kept` (one relaxed load) before
+    /// touching any lock or `in_force()`, adding zero overhead on documents
+    /// without active preemption listings.
+    pub(crate) fn primary_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        let lease = lease?;
+        let (room, listed) = door.listings.guard_added(lease)?;
+        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+    }
+
+    /// An additional worker load guard was acquired on `(worker, rank)` for an
+    /// already-sent single placement (such as sub-requests 2..N of a gRPC
+    /// batch). Restates the worker's live `sent.in_flight` load in force
+    /// (idempotently reading `worker.load()` so an intervening load report or
+    /// repeated call never double-counts), and tracks live guards on any active
+    /// preemption listing whose room reads `sent.in_flight`.
+    pub(crate) fn in_flight_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        let document = door.in_force();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            if admitted.reads_in_flight() {
+                let target = Target {
+                    id: worker,
+                    dp_rank: rank,
+                    ..Target::default()
+                };
+                let now = Instant::now();
+                door.word_caught(|| {
+                    if admitted.restated_of_added(&target, &door.clock, now) {
+                        door.tickets.reported(&*document, now);
+                    }
+                });
+            }
+        }
+        let lease = lease?;
+        let (room, listed) = door.listings.guard_added(lease)?;
+        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+    }
+
+    /// Stable identifier of this engine's `sent.in_flight` wakeup callback,
+    /// used by `GuardHold::release_with` to suppress premature observer
+    /// wakeups during eviction handoff.
+    pub(crate) fn in_flight_wake_id(&self) -> usize {
+        Arc::as_ptr(&self.tickets).addr()
+    }
+
+    /// A [`Placed::ahead`](crate::tracking::Placed::ahead) guard of `(worker,
+    /// rank)` dropped: the booking it carried was sent or ended first, it
+    /// moved its unit back to its unsent booking, it joined another guard of
+    /// the booking, it paired with no booking, or a reload put the worker under
+    /// another document. Each of those may lower what the worker's
+    /// `sent.in_flight` members read, its booked one or a sibling admission's:
+    /// they are judged again at once and the tickets that reopens are woken,
+    /// with no load report or restate ([`Self::in_flight_released_at`]).
+    pub(crate) fn in_flight_guard_dropped(door: &'static Self, worker: WorkerId, rank: u16) {
+        if !door.reads_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        door.in_flight_released_at(&door.in_force(), worker, rank);
+    }
+
+    /// The live `sent.in_flight` of `(worker, rank)` fell, behind a guard's
+    /// drop or an unsent unit's end: each `sent.in_flight` member of the
+    /// worker under `document` is judged again with no lock
+    /// ([`Admitted::rejudge_in_flight`]), and the orders of tickets that owe a
+    /// wake are woken ([`Self::wake_owed`]).
+    ///
+    /// [`Admitted::rejudge_in_flight`]: crate::engine::framework::admission::Admitted::rejudge_in_flight
+    fn in_flight_released_at(&self, document: &InForce, worker: WorkerId, rank: u16) {
+        let Some(admitted) = document
+            .spec
+            .engine()
+            .admitted()
+            .filter(|admitted| admitted.reads_in_flight())
+        else {
+            return;
+        };
+        self.word_caught(|| {
+            admitted.rejudge_in_flight((worker, rank));
+            self.wake_owed(document);
+        });
+    }
+}
+
+/// Drop-side release hook for an unlisted `WorkerLoadGuard` whose lifetime is
+/// tracked independently of its placement's end (standalone `Placement::guard`
+/// / `Placement::guard_ahead` guards, unpaired `Placed::ahead` guards, and
+/// extra guards 2..N on an unlisted placement): rejudges the worker's live
+/// `sent.in_flight` members and wakes owed tickets behind
+/// `worker.decrement_load()`. Where the placement's end also runs, the second
+/// rejudge is an idempotent no-op.
+pub(crate) struct InFlightDrop {
+    door: &'static InProcess,
+    worker: WorkerId,
+    rank: u16,
+}
+
+impl InFlightDrop {
+    pub(crate) fn new(door: &'static InProcess, worker: WorkerId, rank: u16) -> Self {
+        Self { door, worker, rank }
+    }
+
+    pub(crate) fn matches(&self, door: &'static InProcess, worker: WorkerId, rank: u16) -> bool {
+        ptr::eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+}
+
+impl GuardKept for InFlightDrop {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for InFlightDrop {
+    fn drop(&mut self) {
+        InProcess::in_flight_guard_dropped(self.door, self.worker, self.rank);
+    }
+}
+
+impl InProcess {
     /// [`Self::told_of`] for a lease that `document` does not tell in
     /// line ([`InForce::tells_own`]): one an earlier document issued,
     /// any lease under a document that states a limit of tokens, and one
@@ -1537,6 +1776,16 @@ impl InProcess {
     /// the telling, as its own document's would be ([`Self::lease_said`]).
     fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation != document.spec.generation() {
+            if let Said::Dispatched(dispatch, _) = said {
+                if document
+                    .spec
+                    .engine()
+                    .admitted()
+                    .is_some_and(|admitted| admitted.reads_in_flight())
+                {
+                    self.listings.mark_sent(held.lease.id.0, dispatch.side);
+                }
+            }
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, document.spec.engine(), held, said);
             // What was kept of this lease's charge went with its own
@@ -1573,6 +1822,16 @@ impl InProcess {
     /// state no such right runs none of it.
     #[inline(never)]
     fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        if let Said::Dispatched(dispatch, _) = said {
+            if document
+                .spec
+                .engine()
+                .admitted()
+                .is_some_and(|admitted| admitted.reads_in_flight())
+            {
+                self.listings.mark_sent(held.lease.id.0, dispatch.side);
+            }
+        }
         self.told_own(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
@@ -4221,6 +4480,15 @@ impl DecisionEngine for InProcess {
             _ => document.hears_leases(),
         } {
             self.told_in_line(&document, held, said);
+        }
+        // `sent.in_flight` reads the worker's live guards: a single's end
+        // comes behind its guard's drop, and a release behind its unsent
+        // unit's end, so the worker's members read less from here.
+        if held.lease.side == Side::Single
+            && !matches!(said, Said::Dispatched(..))
+            && self.reads_in_flight.load(Ordering::Acquire)
+        {
+            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
         }
     }
 
