@@ -28,7 +28,7 @@ use std::{
 
 use kv_index::TokenTree;
 
-use super::{affinity::kept_document, *};
+use super::{affinity::kept_document, by_request::pairs_by_size, *};
 use crate::engine::{
     in_process::{
         lent_trees::{tests::Host as TreesHost, EngineCaches, LentTrees},
@@ -259,6 +259,41 @@ impl Lent {
 fn alone(host: &Host, maker: &Entered<'_>) -> (usize, usize) {
     let decided = host.engine.decide_without_lease(maker, Instant::now());
     host.picked(&decided.expect("a decision").0)
+}
+
+#[test]
+fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
+    let spec = pairs_by_size("cache_aware", "round_robin", "cache_aware", 64);
+    let lent = Lent::under(spec, [Some(16); 2], None);
+    let long = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&long, 1);
+    assert_eq!(pages, [16]);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&long), [vec![prefill], vec![decode]]);
+    for seed in 2..18 {
+        assert_eq!(lent.decide(&long, seed).0, first, "seed {seed}");
+    }
+
+    let short = tokens(50_000, 3);
+    let mut prefills = BTreeSet::new();
+    let mut decodes = BTreeSet::new();
+    for seed in 0..8 {
+        let ((prefill, decode), _) = lent.decide(&short, seed);
+        prefills.insert(prefill);
+        decodes.insert(decode);
+    }
+    assert_eq!(prefills.len(), 4);
+    assert_eq!(decodes.len(), 1);
+    let [prefills, decodes] = lent.holders(&short);
+    assert!(prefills.is_empty(), "the prefill tree kept {prefills:?}");
+    assert_eq!(decodes.len(), 1);
+    assert_eq!(lent.recorded(), [], "no send outside the trees");
+
+    let spec = pairs_by_size("cache_aware", "round_robin", "round_robin", 64);
+    let lent = Lent::under(spec, [Some(16), None], None);
+    let (_, pages) = lent.decide(&short, 1);
+    assert!(pages.is_empty(), "asked for a prefill key by {pages:?}");
+    assert_eq!(lent.decide(&long, 1).1, [16]);
 }
 
 /// A prompt sent to a pair whose host lends a tree a side is stored in
