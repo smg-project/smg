@@ -254,7 +254,8 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
 | `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
-| `smg_worker_overload_shed_total`, `smg_worker_overload_fallback_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
+| `smg_worker_overload_fallback_total` | Same | Kept. At `stage="selection"`, the gateway counts each accepted local or controller decision that names overload as the fallback reason. A prefill/decode pair counts once. |
+| `smg_worker_overload_shed_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
 | `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
 | `smg_cache_aware_policy_branch_total{branch}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
@@ -267,12 +268,13 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts` | New with the engine: the count of hosts that an admission's `share: auto` divides by. See [The spec's generation](#the-specs-generation). |
+| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a pair. See [The controller's round trip](#the-controllers-round-trip). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -310,6 +312,26 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Under a supplied policy document that name runs nothing.
 
 - `worker_type` holds `prefill` and `decode` for a pair's two selections, whatever `policy` holds.
+
+### The controller's round trip
+
+`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a pair or its later decode.
+It measures from the start of the ask until the answer arrives or the wait ends.
+
+- `kind` is `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
+- `outcome` is `answered` when the gateway reads a decision or `Busy` within the wait.
+  It is `unanswered` if the wait expires, the gateway cancels it, the session ends or the gateway cannot read the reply.
+- If a ticket keeps the first ask alive, the first wait records `unanswered`.
+  Waiting again on that frame adds no observation.
+  A new frame counts separately.
+- No sample is recorded if the session ends before the frame is queued or the link has no credit.
+  A request or decode the gateway places without asking also adds no sample.
+- The name takes the duration buckets (`--prometheus-duration-buckets`): give the list edges under a millisecond to read a round trip on a local network.
+
+The gateway normally waits 5 ms.
+An ask with a controller ticket can wait longer if the ticket has more time left.
+Without those longer waits, an `answered` p99 near 5 ms means the controller is close to missing the deadline.
+The [host placement counter](#requests-a-gateway-placed-by-itself) counts each locally placed attempt once, when the gateway first hands it to the transport.
 
 ### The match ratio
 
@@ -477,7 +499,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A scheduler of one queue that states its range, its `size` and its `timeout_ms` alone writes no `band-full` row.
 
-- `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` is a load limit's use over its ceiling in one model's pool.
+- `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` is a load limit's use over its ceiling in one model's pool.
   At 1 the load limit is crossed.
   A load limit that counts no worker reads 1.
   An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
@@ -492,7 +514,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
-- `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
+- The ratio reads 0 under a limit of `load.max_running` while a worker that the load limit counts states no running window.
+  The load limit holds nobody for that time.
+
+- `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
@@ -621,8 +646,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
-  `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
+  `rate_limit` is the rate limit's place in its list, from 0.
   No label names a tenant.
+
+- `role` is the role the load limit stands under: `single`, `prefill`, `decode` or `encode`.
+  `load_limit` is its index in that role's list, from 0.
+  A load limit added under one role moves no series of another.
 
 - A band has its rows while a queue of the admission takes it.
   Its ticket rows stay behind that where one of its tickets ended.

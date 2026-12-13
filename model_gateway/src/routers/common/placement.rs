@@ -20,7 +20,7 @@ use std::{
     num::NonZeroU16,
     pin::Pin,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -37,8 +37,8 @@ pub(crate) use smg_grand_central::tracking::{
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession,
-        LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide,
-        Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
+        LentList, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists,
+        PairSide, Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
         RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
@@ -924,6 +924,11 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                 }),
                 |miss| RequestHold::keep(inputs.hold, engine, miss),
             )
+            .inspect(|_| {
+                if COUNTED {
+                    count_fallback(request.lifted_veto());
+                }
+            })
             .map_err(|miss| miss.naming(request.refusal_amount()))
         }
     };
@@ -1011,6 +1016,7 @@ fn with_single_request<const REALTIME: bool, R>(
     // The cell the request lends for the amount that a limit's refusal
     // names: the call that places the request reads it off the request.
     let lacking = std::cell::Cell::new(None);
+    let lifted = std::cell::Cell::new(LiftedVeto::None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -1024,6 +1030,7 @@ fn with_single_request<const REALTIME: bool, R>(
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
+    request.lifted_veto_kept = Some(&lifted);
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     // The value lives in the arm that lends it, and that arm hands it on
@@ -3121,6 +3128,45 @@ pub(crate) fn select_pair(
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    let picked = select_pair_with_veto(
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        answer,
+    )?;
+    Ok(accept_pair(picked))
+}
+
+fn count_fallback(lifted: LiftedVeto) {
+    if lifted == LiftedVeto::Overload {
+        Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+    }
+}
+
+pub(crate) fn accept_pair((pair, lifted): (PlacedPair, LiftedVeto)) -> PlacedPair {
+    count_fallback(lifted);
+    pair
+}
+
+/// An encode request can ask for a pair just to diagnose a failure.
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "the arguments of select_pair")]
+pub(crate) fn select_pair_with_veto(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         // Two callers of the pair's one body, each out of line. A pair no
         // answer is held for runs the engine's own, the code it was: an
@@ -3167,7 +3213,7 @@ pub(crate) fn select_pair(
         prefill_capacity,
         inputs,
     )
-    .map(PlacedPair::from)
+    .map(|pair| (PlacedPair::from(pair), LiftedVeto::None))
 }
 
 /// The wait for a controller's answer to one pair ([`Asking::ask_pair`]).
@@ -3306,6 +3352,7 @@ impl Asking {
         }
         let (engine, under) = (self.engine, &*self.under);
         let profile = named_profile(engine, inputs.headers);
+        let since = Instant::now();
         let ask = with_pair_request(
             engine,
             registry,
@@ -3320,12 +3367,27 @@ impl Asking {
             encode,
             |request| {
                 let (link, objects) = (&under.link, &under.objects);
-                engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
+                engine.place_asked_with_cancel(
+                    link,
+                    objects,
+                    request,
+                    profile,
+                    CONTROLLER_WAIT,
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("pair", false, start.elapsed());
+                    })),
+                )
             },
             // The ask's frame states the issued id: its answer is placed later.
             no_id,
         );
-        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("pair", heard, since.elapsed());
+            }
+            AskedPair(Box::new(asked))
+        }))
     }
 }
 
@@ -3664,6 +3726,7 @@ fn with_pair_request<'e, R>(
     // The cell of a limit's refusal, as a single request lends one
     // ([`with_single_request`]).
     let lacking = std::cell::Cell::new(None);
+    let lifted = std::cell::Cell::new(LiftedVeto::None);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3704,6 +3767,7 @@ fn with_pair_request<'e, R>(
     };
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
+    request.lifted_veto_kept = Some(&lifted);
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -3826,7 +3890,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
         registry,
@@ -3896,7 +3960,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     let fail =
         |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
     // No refusal of an encode request is named here: its stage's classic
@@ -3917,6 +3981,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // The amount that a limit's refusal of the request names: the ask
     // below reads it off the request, which the refusal's answer outlives.
     let mut lacking = None;
+    let mut lifted = LiftedVeto::None;
     // Whether the call is a pair's own, with no items, whose route holds
     // no controller's answer, or holds one that states why the controller
     // gave none. A controller's refusal is the request's answer, and a
@@ -3978,6 +4043,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 lacking = request.refusal_amount();
             });
             let placement = answered?;
+            lifted = request.lifted_veto();
             Ok({
                 let labels = (
                     placement.profile,
@@ -4151,7 +4217,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // nothing more.
     count_key_read(keys[0]);
     count_key_read(keys[1]);
-    Ok(pair)
+    Ok((pair, lifted))
 }
 
 /// Whether a pair that the gateway's own engine shed is asked of it once
@@ -4494,7 +4560,7 @@ fn decode_taken(
         // `ahead` counts the request on its first decode across this
         // decision: the engine reads that decode without it.
         request.counted_on_decode = true;
-        taking(request)
+        taking(request).inspect(|_| count_fallback(request.lifted_veto()))
     });
     match taken {
         Ok(worker) => Some(worker),
@@ -4561,12 +4627,26 @@ impl Asking {
         decode: &Placed,
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
+        let since = Instant::now();
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
-                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+                side.decode_asked_with_cancel(
+                    &under.objects,
+                    request,
+                    CONTROLLER_WAIT,
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("decode", false, start.elapsed());
+                    })),
+                )
             })
         })?;
-        Some(Box::pin(async move { AskedDecode(ask.await) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("decode", heard, since.elapsed());
+            }
+            AskedDecode(asked)
+        }))
     }
 
     /// The second half: places the pair's decode by the controller's

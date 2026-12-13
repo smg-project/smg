@@ -515,10 +515,8 @@ impl fmt::Debug for Survivors {
 /// worker. A key handed on at its sessions rule's in-flight cap writes it
 /// too, where the veto as it stands kept no worker. So does a pair placed
 /// by its prefill profile that weighs load against affinity, where the veto
-/// as it stands kept no prefill. Every
-/// other pick reads `None`, the default. One mark is the decision's, since
-/// the pick and its alternates are of the one lifted pool. The mark sits in
-/// a byte the record had spare: the trace is no larger for it.
+/// as it stands kept no prefill. An encode request includes the overload
+/// veto lifted for its encoders. The pick and its alternates share one mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]

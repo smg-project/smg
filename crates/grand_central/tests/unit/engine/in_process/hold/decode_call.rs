@@ -20,10 +20,10 @@ use crate::engine::{
 /// The load limits of a pair's cases: a load limit a side that counts the
 /// side's sends, four of them a prefill and `decodes` a decode.
 fn load_limits(decodes: u32) -> Value {
-    json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": decodes },
-    ])
+    json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": decodes, "metrics": [{ "name": "sent.requests" }] }],
+    })
 }
 
 /// A pair's document under `enforce` whose decode is decided behind its

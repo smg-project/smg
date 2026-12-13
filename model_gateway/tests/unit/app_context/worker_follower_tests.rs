@@ -3373,7 +3373,7 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
 fn holding_spec_at_a_quarter_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["load_limits"]["single"][0]["limit"] = 2.into();
     batch["share"] = 0.25.into();
     serde_json::from_value(text).expect("a policy spec")
 }
@@ -3468,7 +3468,7 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
 fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["load_limits"]["single"][0]["limit"] = 2.into();
     let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
     let own = serde_json::json!({
         "priority": 0,
@@ -4185,7 +4185,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
-        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
+        "load_limits":{"single":[{"limit":4,"metrics":[{"name":"load.queued"},{"name":"sent.requests"}]}]},
         "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;

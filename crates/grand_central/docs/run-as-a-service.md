@@ -131,11 +131,20 @@ The gateway refuses to start with the address in these cases, among others:
 - together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
 - together with `--service-discovery` or `--discovery-provider`.
 
+A gateway with `--backend openai`, `--backend anthropic` or `--backend gemini` needs `--enable-igw` to follow a controller.
+A gateway that forwards only to one of these providers uses no routing policy.
+
 What else changes on the gateway:
 
 - Adding, changing or removing a worker at the gateway answers 409 `WORKER_CONTROLLER_OWNED`: do it at the controller.
 - `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: the gateway polls no worker's load.
 - `/readiness` answers 503 until the controller's first worker list has arrived.
+- The controller can list HTTP or gRPC workers, so the gateway enables IGW at startup to mount routers for both.
+  It logs the reason when it enables IGW automatically.
+  Native SGLang EPD keeps its own router.
+- IGW selects a router by the requested model's worker pools, even on an HTTP-only fleet.
+  A `/generate` request can omit `model` when the workers serve exactly one named model.
+  With several models, omitting `model` returns 400 `missing_model`.
 - The gateway's health check, load and overload settings apply to no worker of the list.
   The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
 - Give those settings to the controller.
@@ -293,6 +302,12 @@ Several controllers can run as replicas: one of them leads and decides, and the 
 They elect the leader over a *lease*, a lock that one replica holds at a time.
 With no lease flag a controller runs alone and leads itself.
 
+On each gateway, list the replicas' gateway listeners in the order to try them, as in `--grand-central-address gc-a:30100,gc-b:30100`.
+An empty or invalid entry prevents the gateway from starting.
+If a connection fails or a session ends, the gateway waits and tries the next address, starting over after the last.
+It follows up to two redirects in a row without waiting or losing its place in the list.
+[The leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) explains what the new leader restores.
+
 | Flag | What it does |
 |---|---|
 | `--lease-file` | Elects a leader over a file, for the replicas on one host. |
@@ -383,7 +398,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
+| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` role. It takes the name in the `single` role. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |

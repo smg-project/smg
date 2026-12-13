@@ -141,7 +141,9 @@ const MINUTE_MICROS: f64 = 60_000_000.0;
 /// It covers one refill, and not a counter's whole past. Each look at a
 /// counter stores its refill, under any budget, and many of them between
 /// two charges keep their rounding.
-const SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
+/// A load limit's tests of a bound take the same slack
+/// ([`super::admission::fits`]).
+pub(super) const SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
 
 /// The results a limit counts, as its series names them, in the order of
 /// the counts a limit reads out ([`Limit::read`]). A limit that does not

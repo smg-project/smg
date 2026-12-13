@@ -19,13 +19,13 @@ const RING: &str = "consistent_hashing";
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The load limits of the cases' admission: one a pool, of `capacity` sends a
+/// The cases' admission has one load limit per role, of `capacity` sends a
 /// worker.
 fn pool_load_limits(capacity: u32) -> serde_json::Value {
-    serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
-    ])
+    serde_json::json!({
+        "prefill": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
+    })
 }
 
 /// A store under `document` that mints its leases under term 1, with two
@@ -118,7 +118,7 @@ fn prefill_ended(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// A pair that fits books its part on the load limits of both its pools, under
+/// A pair that fits books its part on the load limits of both its roles, under
 /// its lease from the filing on. The prefills' part books on to the
 /// prefill's dispatch. A decode issued with its prefill is in the count of
 /// sends from that issue. So the decodes' part ends behind it, at the

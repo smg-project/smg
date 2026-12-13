@@ -4109,7 +4109,8 @@ impl WorkerSelectionStage {
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
                     answer.take(),
-                )?;
+                )
+                .map(placement::accept_pair)?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
                     Metrics::record_worker_selection(
@@ -4527,7 +4528,7 @@ impl WorkerSelectionStage {
                 Err(_) => {}
             }
         }
-        let pair = placement::select_pair(
+        let picked = placement::select_pair_with_veto(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -4557,6 +4558,7 @@ impl WorkerSelectionStage {
             // these lines places them: the pair is let go.
             return Err(EpdSelectionFailure::Unavailable);
         }
+        let pair = placement::accept_pair(picked);
         let handoff = PdProtocol::encode_handoff(pair.runtime);
         // The encoders that pair with the chosen prefill side: its runtime,
         // EC roles/connector under Push, and compatible prepared contract under PreparedInput.
@@ -5313,7 +5315,7 @@ mod tests {
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
-                placement::tests::Refusing,
+                placement::tests::{overload_fallbacks, Refusing},
                 prefill_admission::{
                     test_support::select_worker, PrefillLoadGuard, PrefillReservation,
                 },
@@ -6552,6 +6554,24 @@ mod tests {
             selections.any(|line| line.contains("policy=\"controller\""))
         }
 
+        /// Answered and unanswered asks, in that order.
+        fn asks_timed(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            kind: &str,
+        ) -> [u64; 2] {
+            let page = counted.render();
+            let kind = format!("kind=\"{kind}\"");
+            let name = "smg_router_controller_ask_duration_seconds_count{";
+            ["answered", "unanswered"].map(|outcome| {
+                let label = format!("outcome=\"{outcome}\"");
+                page.lines()
+                    .filter(|line| line.starts_with(name) && line.contains(&kind))
+                    .filter(|line| line.contains(&label))
+                    .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                    .sum()
+            })
+        }
+
         /// A gateway under a controller asks it for a gRPC single request's
         /// worker, in the stage's own turn. The controller's decision
         /// places the request on the gateway's own object of the worker,
@@ -7302,20 +7322,11 @@ mod tests {
         /// thread under a recorder of its own, as the single request's do.
         #[test]
         fn a_gateway_under_a_controller_asks_it_for_a_grpc_pairs_workers() {
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let counted = recorder.handle();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime of one thread");
-            metrics::with_local_recorder(&recorder, || {
-                runtime.block_on(a_pair_asked_then_left_alone(&counted));
-            });
+            counted_alone(a_pair_asked_then_left_alone);
         }
 
-        /// The turns of the case above, under its recorder.
         async fn a_pair_asked_then_left_alone(
-            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            counted: metrics_exporter_prometheus::PrometheusHandle,
         ) {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8401", "grpc://127.0.0.1:8402"];
             let (controller, _spec) = controller_with_a_pair_spec().await;
@@ -7346,15 +7357,15 @@ mod tests {
                     decode
                 };
 
-                // The controller decides once its own lists hold the pair.
-                // An answer behind the wait leaves its pair to the
-                // gateway's own engine, which is no fault: the case asks
-                // again. The first turn the series counts for the
-                // controller is one its answer placed.
+                // A late answer leaves the placement to the gateway. Check the
+                // first turn that the controller's answer actually placed.
+                let timed = || asks_timed(&counted, "pair");
                 let asked = async {
                     loop {
+                        let [answered, unanswered] = timed();
                         drop(turn().await);
-                        if counted_for_the_controller(counted) {
+                        if counted_for_the_controller(&counted) {
+                            assert_eq!(timed(), [answered + 1, unanswered], "one pair ask");
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -7363,15 +7374,38 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(10), asked)
                     .await
                     .expect("a placement of the controller's");
-
                 // The controller stops: the session ends, and the gateway
-                // decides the pair by itself over the list it followed.
+                // decides the pair by itself over the list it followed. No
+                // ask leaves, and no round trip is timed.
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
+                let before = timed();
                 assert!(!turn().await.tells_end());
+                assert_eq!(timed(), before);
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        #[test]
+        fn one_cancelled_pair_ask_records_one_unanswered_round_trip() {
+            counted_alone(|counted| {
+                over_two_pairs(move |app, stage| async move {
+                    let _following = app;
+                    let asking = asking(&stage);
+                    let ask = || {
+                        let inputs = PlacementInputs::default();
+                        let stated = placement::Stated::nothing();
+                        stage
+                            .ask_pd_pair(&asking, MODEL, inputs, None, stated)
+                            .expect("a pair")
+                    };
+                    drop(ask());
+                    assert_eq!(asks_timed(&counted, "pair"), [0, 0], "never polled");
+                    assert!(ask().now_or_never().is_none(), "waiting for the answer");
+                    assert_eq!(asks_timed(&counted, "pair"), [0, 1]);
+                })
+            });
         }
 
         /// The gRPC pair of the runtime that takes adapters, which a
@@ -7708,11 +7742,12 @@ mod tests {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
             let judging = serde_json::json!({
-                "load_limits": [{
-                    "pool": "prefill",
-                    "used": { "sent.requests": 1 },
-                    "capacity_per_worker": 8,
-                }],
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 8,
+                        "metrics": [{ "name": "sent.requests" }],
+                    }],
+                },
                 "scheduler": {
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
@@ -8491,8 +8526,14 @@ mod tests {
         ///
         /// The encode stage of the same gateway names the controller too:
         /// its own cases ask it for an encode request's decode.
-        #[tokio::test]
-        async fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+        ///
+        /// Each decode call the controller answered is timed once.
+        #[test]
+        fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+            counted_alone(a_later_decode_asked);
+        }
+
+        async fn a_later_decode_asked(counted: metrics_exporter_prometheus::PrometheusHandle) {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8411", "grpc://127.0.0.1:8412"];
             let (controller, _spec) = controller_picking_the_decode_later().await;
             let address = controller
@@ -8549,13 +8590,17 @@ mod tests {
                         let _sent = prefill.sent();
                         let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
                         let request = request_again(&routing, &ledger, wire);
+                        let [answered, unanswered] = asks_timed(&counted, "decode");
                         let Some(wait) = stage.ask_decode(&asking, &request, decode) else {
                             continue;
                         };
                         let asked = wait.await;
-                        if read() != [1, 1] {
+                        let after = asks_timed(&counted, "decode");
+                        // A late booking can still be visible until its release arrives.
+                        if after == [answered, unanswered + 1] || read() != [1, 1] {
                             continue;
                         }
+                        assert_eq!(after, [answered + 1, unanswered], "one decode ask");
                         let mut moved = None;
                         guards.map_decode(|ahead| {
                             let (decode, guard) =
@@ -14724,27 +14769,11 @@ mod tests {
         }
     }
 
-    /// Every encoder of the model over its overload thresholds, for a request
-    /// that carries an item. Under `--worker-overload-shed` a client reads
-    /// one answer whichever places the request, by its status, its code and
-    /// its retry hint: the 503 of a shed. Without it both send the item to
-    /// one of those encoders, and each item to the same one: the classic
-    /// lines by their fallback, and Grand Central at its first ask, where
-    /// its encode pass lifts the overload veto that left no encoder open.
-    /// Under the engine no classic policy is asked either way.
+    /// Both paths shed alike or place each request on the same encoder and count it once.
     #[tokio::test]
     async fn encoders_all_over_their_thresholds_are_shed_alike_and_take_an_item_under_both() {
         let model = "epd-saturated";
-        let demand = EpdDemands {
-            wire: None,
-            encode: MediaDemands {
-                vision: true,
-                ..MediaDemands::NONE
-            },
-            decode_vision: false,
-            image_fanout: true,
-            partition: CachePartitionDemand::default(),
-        };
+        let demand = one_image(false);
         let mut shed_answers = Vec::new();
         // The encoder each of eight items is sent to where nothing sheds:
         // the classic lines' first, then the engine's.
@@ -14772,6 +14801,8 @@ mod tests {
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             for item in 0u8..8 {
                 let admitted = stage
                     .admit_encode_prefill_decode_workers(
@@ -14818,6 +14849,8 @@ mod tests {
                     shed_answers.push(answer);
                 }
             }
+            let count = overload_fallbacks(&recorder.handle().render());
+            assert_eq!(count, if shed { 0 } else { 8 }, "engine={engine}");
         }
         assert_eq!(shed_answers.len(), 2);
         assert_eq!(shed_answers[0], shed_answers[1], "one answer under shed");
