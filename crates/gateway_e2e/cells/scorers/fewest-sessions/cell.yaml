@@ -1,12 +1,12 @@
-shows: Under a fewest-sessions profile the gateway sends each request to the worker that holds no session in flight, even when that worker holds more requests in flight than the other.
+shows: Under a fewest-sessions profile the gateway sends each request to the worker with the fewer sessions in flight, even when that worker holds more requests in flight than the other.
 
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
-  # Only `a` serves a context of 65,536 tokens, the label of the spec's first binding.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
   - name: a
     args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
   - name: b
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
 
 script:
   # 6,000 passes: the session `talk-1` stays in flight on `a`, where the
@@ -29,17 +29,35 @@ script:
       as: short
       count: 6
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Pinned to `b`: the sessions `visit-0` and `visit-1` stay in flight there.
+  - send:
+      as: held-on-b
+      count: 2
+      open: true
+      headers: { x-smg-routing-key: "visit-${n}", x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # As `short`, but each finds one session on `a`, and two on `b`.
+  - send:
+      as: later
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
   # Round robin would take the workers in turn. A scorer that counted
-  # requests in flight would send the six to `a`, which holds one against two.
+  # requests in flight would send the first six to `a`, which holds one
+  # against two. A pick by the list's order alone would send all twelve
+  # to one worker.
   - answers:
       of: short
       status: 200
       worker: { b: 6 }
-  - received: { a: 1, b: 8 }
+  - answers:
+      of: later
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 7, b: 10 }
   # Open requests turn the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 9
+      is: 17

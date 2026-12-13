@@ -1,11 +1,11 @@
 # The profile picks the worker with the fewest routing keys that have a
-# request in flight on it. The first binding holds a request carrying
-# `x-pin: a` to the workers labelled with a context of 65,536 tokens: the
-# cell's `a` alone.
+# request in flight on it. A request carrying `x-pin: a` or `x-pin: b` is
+# held to that worker by the context it alone is labelled with: 65,536 or
+# 32,768 tokens.
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin]
-  labels: [max_model_len=65536]
+  labels: [max_model_len=65536, max_model_len=32768]
 profiles:
   default:
     filter: [healthy]
@@ -14,6 +14,9 @@ profiles:
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
     profile: default
   - match: { model: "*" }
     profile: default
