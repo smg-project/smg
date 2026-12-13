@@ -126,7 +126,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
     let engine = spec.engine();
     let admitted = engine.admitted().expect("an admission that is on");

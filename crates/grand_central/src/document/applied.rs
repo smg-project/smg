@@ -527,14 +527,16 @@ impl AppliedSpec {
     /// the standing stage of its name: its plugin hears a lease issued
     /// before to its end.
     ///
-    /// The exception is a view that differs in its header list or its
-    /// routing key alone ([`ViewSpec::same_for_stages`]). No stage is built
-    /// from either: a factory is handed none, and the validator's own
-    /// stages read four other values of the view. A stage that reads a
-    /// request's header reads it by a place its host wrote, under the list
-    /// of the spec its decision runs under, and a stage that reads the
-    /// request's key reads the one key its host derived. So a kept stage
-    /// reads what one built anew would.
+    /// The exception is a view that differs in its header list, its
+    /// priority table or its routing key alone
+    /// ([`ViewSpec::same_for_stages`]). No stage is built from any of them:
+    /// a factory is handed none, and the validator's own stages read four
+    /// other values of the view. A stage that reads a request's header
+    /// reads it by a place its host wrote, under the list of the spec its
+    /// decision runs under; a request's priority is a number the engine
+    /// made under that spec's table; and a stage that reads the request's
+    /// key reads the one key its host derived. So a kept stage reads what
+    /// one built anew would.
     ///
     /// The engine keeps no stage across two stage tables that may build
     /// another stage under one name. A count of sends goes on wherever
