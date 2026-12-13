@@ -77,7 +77,7 @@ use tokio::{
     task::{JoinError, JoinSet},
     time::timeout,
 };
-use tonic::transport::{server::TcpIncoming, Server};
+use tonic::transport::{server::TcpIncoming, ClientTlsConfig, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
@@ -218,10 +218,7 @@ struct Bound {
     addr: SocketAddr,
     listener: TcpIncoming,
     server: Server,
-    tls: bool,
-    /// Whether it verifies its callers against a client CA, as the bind
-    /// read its TLS material.
-    mutual: bool,
+    tls: Option<tls::Material>,
     /// How the listener's calls come by a principal.
     layer: Layer,
 }
@@ -633,9 +630,7 @@ impl Controller {
         for listener in &config.listeners {
             let name = listener.name.clone();
             let mut server = Server::builder();
-            let mut mode = "off";
-            let mut mutual = false;
-            if let Some(tls) = &listener.tls {
+            let tls = if let Some(tls) = &listener.tls {
                 let material = tls::Material::read(tls)
                     .await
                     .map_err(|source| Error::Tls {
@@ -648,9 +643,15 @@ impl Controller {
                         name: name.clone(),
                         source,
                     })?;
-                mutual = material.mutual();
-                mode = if mutual { "mutual" } else { "server" };
-            }
+                Some(material)
+            } else {
+                None
+            };
+            let mode = match &tls {
+                Some(material) if material.mutual() => "mutual",
+                Some(_) => "server",
+                None => "off",
+            };
             let bind = |source| Error::Bind {
                 name: name.clone(),
                 addr: listener.addr,
@@ -672,8 +673,7 @@ impl Controller {
                 addr,
                 listener: TcpIncoming::from(socket).with_nodelay(Some(true)),
                 server,
-                tls: listener.tls.is_some(),
-                mutual,
+                tls,
                 layer: Layer::Off,
             });
         }
@@ -849,7 +849,7 @@ impl Controller {
                     name: bound.name.clone(),
                     scopes: bound.scopes.clone(),
                     addr: bound.addr,
-                    tls: bound.tls,
+                    tls: bound.tls.is_some(),
                 })
                 .collect(),
             admin: self.admin_addr,
@@ -858,21 +858,18 @@ impl Controller {
 
     /// Where this replica dials the leader it follows, or why it follows
     /// none: read once the listeners' layers stand, at the serve's start.
-    fn follows(&self) -> Result<u16, NoFollow> {
+    fn follows(&self) -> Result<(u16, Option<ClientTlsConfig>), NoFollow> {
         if !self.config.election.lease.is_shared() {
             return Err(NoFollow::Lease);
         }
-        following(&self.listeners)
+        following(&self.listeners, &self.config.controller_id)
     }
 
-    /// [`Controller::follows`] as the serve's start tells it: the port a
-    /// standby dials, or none. A replica under a shared lease that follows
-    /// no leader says why in a warning and reads
-    /// [`metrics::REPLICATION_OFF`] as `1`; a replica alone over its own
-    /// lease says nothing and reads `0`.
-    fn tell_follows(&self) -> Option<u16> {
+    /// Under a shared lease, a replica that cannot follow warns and sets
+    /// [`metrics::REPLICATION_OFF`] to `1`. A replica alone reads `0`.
+    fn tell_follows(&self) -> Option<(u16, Option<ClientTlsConfig>)> {
         let follows = match self.follows() {
-            Ok(port) => Some(port),
+            Ok(dial) => Some(dial),
             // Nobody else leads under a lease of the replica's own.
             Err(NoFollow::Lease) => None,
             Err(why) => {
@@ -911,8 +908,7 @@ impl Controller {
     /// verified, so whoever reaches the listener acts as any principal of
     /// its scopes. It is for a listener only one trust domain reaches: a
     /// loopback, or a mesh that verifies in front of the process. No
-    /// listener is named by default, and one that is not named refuses
-    /// every call that needs a principal.
+    /// listener is named by default. Replicas can use mutual TLS instead.
     ///
     /// Called between [`Controller::bind`] and [`Controller::serve`]. This
     /// method is the setting's one home until the configuration is built
@@ -930,7 +926,7 @@ impl Controller {
             .ok_or_else(|| ConfigError::UnknownListener(listener.to_owned()))?;
         // The bind read whether the listener verifies its callers: that one
         // reading is asked here, not the configuration again.
-        if bound.mutual {
+        if bound.tls.as_ref().is_some_and(tls::Material::mutual) {
             return Err(ConfigError::AsToldBesideClientCa(listener.to_owned()));
         }
         bound.layer = Layer::AsTold;
@@ -1196,7 +1192,8 @@ impl Controller {
         self.names_its_port()?;
         // A replica under a shared lease follows its leader where it can,
         // and says once why it cannot.
-        let follows = self.tell_follows();
+        let dial = self.tell_follows();
+        let follows = dial.is_some();
         let Self {
             config,
             phase,
@@ -1273,7 +1270,7 @@ impl Controller {
             Arc::clone(workers.holder().registry()),
             shared.loads.clone(),
         );
-        if let Some(port) = follows {
+        if let Some((port, tls)) = dial {
             info!(
                 controller_id = %config.controller_id,
                 port,
@@ -1282,7 +1279,7 @@ impl Controller {
             // From here this replica is ready as a follower only while
             // its standby is synced: the standby's build says so through
             // the lag's one writer, which it takes.
-            let standby = Standby::new(Arc::clone(&shared), port, lag);
+            let standby = Standby::new(Arc::clone(&shared), port, tls, lag);
             // A sync can start at a frame or at the elector's read of the
             // frame's take: the file is compared at each start.
             let compares = Arc::clone(&shared.generations).compares_at_syncs(stop.subscribe());
@@ -1428,7 +1425,7 @@ impl Controller {
                 // standby is ready only while it is synced: its word is
                 // told at each turn.
                 let mut told = None;
-                if follows.is_none() {
+                if !follows {
                     for reporter in &reporters {
                         reporter
                             .set_service_status("", ServingStatus::Serving)
@@ -1441,7 +1438,7 @@ impl Controller {
                     readiness.clone(),
                     &reporters,
                     told,
-                    follows.is_some(),
+                    follows,
                     &config.controller_id,
                     &store,
                 ));
@@ -1624,9 +1621,8 @@ enum NoFollow {
     /// The replication listener places no principal: a leader's would
     /// refuse every standby.
     Principal,
-    /// The replication listener serves TLS: a standby's dial has no
-    /// credential yet.
-    Tls,
+    ClientCa,
+    CertificateName,
 }
 
 impl NoFollow {
@@ -1635,8 +1631,11 @@ impl NoFollow {
             Self::Lease => "the lease is this replica's own",
             Self::Listener => "no listener serves the replication scope",
             Self::Principal => "the replication listener places no principal",
-            Self::Tls => {
-                "the replication listener serves TLS, and a standby's dial has no credential yet"
+            Self::ClientCa => {
+                "the TLS replication listener has no client CA (--replication-client-ca)"
+            }
+            Self::CertificateName => {
+                "the replication certificate lacks an exact subject alternative name for this controller ID"
             }
         }
     }
@@ -1651,22 +1650,29 @@ fn unnamed_port(listeners: &[Listener]) -> Option<&str> {
         .map(|listener| listener.name.as_str())
 }
 
-/// The port a standby dials its leader at, on the leader's own host: the
-/// port of this replica's listener that serves the replication scope to a
-/// stated principal in the clear, since replicas are configured alike. Or
-/// why the replica follows no leader, by its last replication listener.
-fn following(listeners: &[Bound]) -> Result<u16, NoFollow> {
+fn following(
+    listeners: &[Bound],
+    controller_id: &str,
+) -> Result<(u16, Option<ClientTlsConfig>), NoFollow> {
     let mut why = NoFollow::Listener;
-    for bound in listeners {
-        if !bound.scopes.contains(&Scope::Replication) {
-            continue;
-        }
-        if bound.layer == Layer::Off {
-            why = NoFollow::Principal;
-        } else if bound.tls {
-            why = NoFollow::Tls;
+    for listener in listeners
+        .iter()
+        .filter(|bound| bound.scopes.contains(&Scope::Replication))
+    {
+        let port = listener.addr.port();
+        if let Some(material) = &listener.tls {
+            if let Some(tls) = material.client_config(controller_id) {
+                return Ok((port, Some(tls)));
+            }
+            why = if material.mutual() {
+                NoFollow::CertificateName
+            } else {
+                NoFollow::ClientCa
+            };
+        } else if listener.layer == Layer::AsTold {
+            return Ok((port, None));
         } else {
-            return Ok(bound.addr.port());
+            why = NoFollow::Principal;
         }
     }
     Err(why)
