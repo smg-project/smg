@@ -95,6 +95,8 @@ fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> V
             row.position = i as u32;
             row.id = WorkerId(1_000 + i as u64);
             row.key = 1_000 + i as u32;
+            // Prefill keeps live_rate in the drain: the gateway recorded these
+            // counts over regular workers before they drained at default_throughput.
             row.role = Role::Prefill;
             row.health.healthy = true;
             row.in_flight = worker.in_flight;

@@ -364,25 +364,23 @@ fn both_sides_of_a_pair_use_the_report_age_limit() {
     let mut spec = PolicySpec::pair_presets("least_load", "least_load").expect("two presets");
     spec.view.max_report_age_ms = Some(LIMIT_MS);
     let engine = spec.validate().expect("the pair policy");
-    let side = |base| {
+    let side = |base, role| {
         let mut stale = candidate(0, EDGE - 1);
-        stale.load = stale.load.map(|row| {
-            let mut load = row;
-            load.live_rate = 1_000_000;
-            load
-        });
-        stale.in_flight = 3;
+        stale.in_flight = 1;
         let mut rows = [stale, candidate(1, NOW)];
         for row in &mut rows {
             row.id.0 += base;
-            row.role = smg_grand_central::engine::Role::Prefill;
+            row.role = role;
             row.pair_class = 1;
             row.has_capacity = true;
             row.has_room = true;
         }
         rows
     };
-    let (prefills, decodes) = (side(0), side(2));
+    let (prefills, decodes) = (
+        side(0, smg_grand_central::engine::Role::Prefill),
+        side(2, smg_grand_central::engine::Role::Decode),
+    );
     let cx = Constraints::default();
     let decide = |engine: &Engine| {
         let mut pools = PairPools::default();

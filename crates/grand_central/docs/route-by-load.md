@@ -107,7 +107,7 @@ A request whose prompt size is not known when it is sent counts as `mean_prefill
 |---|---|
 | `kv_pressure_weight` | 0.15 |
 | `mean_prefill_tokens` | 1024 |
-| `default_throughput` | 2000 tokens a second, used for `single` and `decode` workers, and for other roles with no live rate |
+| `default_throughput` | 2000 tokens a second, always used for `single` and `decode` workers; other roles without a live rate use the eligible peer mean, falling back to this default |
 
 **`resident-work`** adds a worker's resident tokens and `request_tokens` for each of its requests.
 When no report counts resident tokens, it uses the counts of requests in flight.

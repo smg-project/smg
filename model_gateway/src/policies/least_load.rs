@@ -2263,13 +2263,7 @@ mod tests {
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
             .into_iter()
-            .map(|url| {
-                Arc::new(
-                    BasicWorkerBuilder::new(url)
-                        .worker_type(WorkerType::Encode)
-                        .build(),
-                ) as Arc<dyn Worker>
-            })
+            .map(|url| worker_of(url, WorkerType::Encode))
             .collect();
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(5000, 0.2, 50.0));
@@ -2874,9 +2868,9 @@ mod tests {
     /// counts moving with the dispatches and with completions; token counts
     /// known and unknown; every third pick over every other worker with a
     /// holder's credit, as cache-aware picks; ties drawn from a seeded
-    /// generator. The sequence was recorded from the scorer that looked each
-    /// candidate up at every step of a decision; the scorer that resolves a
-    /// candidate once must pick the same.
+    /// generator. The sequence was recorded from this scorer once regular
+    /// workers drain at `default_throughput`, locking in deterministic replay
+    /// across candidate resolution.
     #[test]
     fn the_replayed_fleet_picks_the_recorded_sequence() {
         const WORKERS: usize = 12;
