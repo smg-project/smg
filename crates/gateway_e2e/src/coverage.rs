@@ -1,8 +1,8 @@
 //! Which paths and choices of the policy spec's schema the cells use, held
 //! against the known gaps file. A path is written as the schema nests it:
 //! `[]` for a list's items, `{}` for a map's values, `{prefill}` for a map
-//! key the schema names. A choice, a `const` or an enum value, follows its
-//! path: `sessions.{}.recovery = latest`. See `docs/coverage.md`.
+//! key the schema names. A choice is a `const`, an enum value or an example,
+//! written after its path: `sessions.{}.recovery = latest`. See `docs/coverage.md`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

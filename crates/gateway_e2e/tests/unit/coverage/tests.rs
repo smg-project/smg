@@ -220,17 +220,24 @@ fn a_spec_that_repeats_a_key_is_refused() {
 
 #[test]
 fn a_stock_stages_bare_name_is_its_choice_and_a_host_stage_uses_the_path_alone() {
-    let spec = "
-profiles:
-  bare: { pick: best }
-  host-bare: { pick: host-picker }
-  host-keyed: { pick: { host-picker: {} } }
-";
-    let coverage = Coverage::of(&schema(), "", &[cell_with("one", spec)]).unwrap();
+    let cells = [
+        cell_with("bare", "profiles: { p: { pick: best } }"),
+        cell_with("host-bare", "profiles: { p: { pick: host-picker } }"),
+        cell_with(
+            "host-keyed",
+            "profiles: { p: { pick: { host-picker: {} } } }",
+        ),
+    ];
+    let coverage = Coverage::of(&schema(), "", &cells).unwrap();
     assert_eq!(
         used(&coverage),
         ["profiles", "profiles.{}.pick", "profiles.{}.pick = best"]
     );
+    assert_eq!(
+        coverage.cells_by_path["profiles.{}.pick"],
+        ["bare", "host-bare", "host-keyed"]
+    );
+    assert_eq!(coverage.cells_by_path["profiles.{}.pick = best"], ["bare"]);
 }
 
 #[test]
