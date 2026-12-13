@@ -82,8 +82,9 @@ impl Room for LoadLimits {
         Self::ended(self, band, end, waited);
     }
 
-    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
-        Self::put_out(self, band).is_some()
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        let arrival = self.entries().sizes(band).then_some((part, pools));
+        Self::put_out(self, band, arrival).is_some()
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

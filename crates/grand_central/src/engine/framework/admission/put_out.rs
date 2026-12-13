@@ -53,7 +53,8 @@ use parking_lot::Mutex;
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad, WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
+    WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -948,10 +949,17 @@ impl Restated {
 }
 
 impl LoadLimits {
-    /// Could ending this request reopen its worker under every blocking rule?
+    /// Could ending this request reopen its worker under every blocking rule,
+    /// and leave room there for `asked`, a sized arrival's part on `pool`?
     /// Subtract whole units still in the tally before weighting. A restate may
     /// already have moved some units to the reported side of the comparison.
-    fn reopens(&self, load: &WorkerLoad, level: usize, off: (i64, i64, i64)) -> bool {
+    fn reopens(
+        &self,
+        load: &WorkerLoad,
+        level: usize,
+        off: (i64, i64, i64),
+        (pool, asked): (usize, Option<Part>),
+    ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
         if word & super::UNCOUNTED != 0 || has_room(word, level) || turn & 1 != 0 {
@@ -964,17 +972,29 @@ impl LoadLimits {
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
         let rules = self.readings(load);
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
-            if word & over_bit(at, level) == 0 || !rule.reads_sends() {
+            let over = word & over_bit(at, level) != 0;
+            let sized = asked.filter(|_| rule.pool == pool);
+            if !rule.reads_sends() || !over && sized.is_none() {
                 return true;
             }
             let (held, cap) = stated.read();
-            let (over, back) = rule.marks(entries, level, cap);
+            let marks = rule.marks(entries, level, cap);
             let (held, credit) = match &stated.before_end {
                 Some(before) if rest != (0, 0, 0) => before.without(rest, |n| rule.weighed(n)),
                 _ => (held, 0.0),
             };
-            let frees = self.is_back((over, back), held, rule.added(stays), self.each() * credit);
-            rule.ends_free() && frees
+            let added = rule.added(stays);
+            let back = self.is_back(marks, held, added, self.each() * credit);
+            // The arrival's turn tests its part as `takes` does, with this request's end off.
+            let takes = sized.is_none_or(|part| {
+                let part = rule.added(self.counted(pool, part));
+                if fits(part, cap, 0.0) {
+                    fits(held.0 + added + part, marks.0, credit)
+                } else {
+                    back
+                }
+            });
+            (!over || rule.ends_free() && back) && takes
         });
         // A restate that ran inside the reads moved its sends between them.
         frees && load.restating.load(SeqCst) == turn
@@ -1031,15 +1051,25 @@ impl LoadLimits {
         [1, whole.tokens.into(), whole.uncached.into()]
     }
 
-    /// The victim must reopen its own worker in every pool that lacks room.
-    fn gives(&self, listed: &Listed, lacking: u8, level: usize) -> bool {
+    /// The victim must reopen its own worker in every pool that lacks room,
+    /// with room there for a sized `arrival`'s part where that part books.
+    fn gives(
+        &self,
+        listed: &Listed,
+        lacking: u8,
+        level: usize,
+        arrival: Option<(Part, u8)>,
+    ) -> bool {
         listed.on.iter().enumerate().all(|(pool, on)| {
             if lacking & (1 << pool) == 0 {
                 return true;
             }
             let [requests, tokens, left] = self.frees(listed, pool);
             let on = on.as_ref().and_then(Weak::upgrade);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, (requests, tokens, left)))
+            let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
+            let asked = (pool, arrival.filter(books).map(|(part, _)| part));
+            let off = (requests, tokens, left);
+            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, off, asked))
         })
     }
 
@@ -1064,9 +1094,10 @@ impl LoadLimits {
     }
 
     /// Try one lower band request only where its end could give the arrival
-    /// room. No placed request holds an encoder. A controller counts an
-    /// eviction when the named lease ends without a first byte.
-    pub(crate) fn put_out(&self, band: i32) -> Option<i32> {
+    /// room: room for its part, for an `arrival` whose band sizes tickets.
+    /// No placed request holds an encoder. A controller counts an eviction
+    /// when the named lease ends without a first byte.
+    pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
         let list = self.outs.as_deref()?;
         let floor = self.hold.entries.right_of(band)?;
         if self.waiting_for_count() || !list.any_under(floor) {
@@ -1077,7 +1108,7 @@ impl LoadLimits {
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return None;
         }
-        let serves = |listed: &Listed| self.gives(listed, lacking, level);
+        let serves = |listed: &Listed| self.gives(listed, lacking, level, arrival);
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();

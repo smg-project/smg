@@ -469,6 +469,10 @@ impl Since {
                             self.judged();
                         }
                     }
+                    if was != read {
+                        // The judgment read the tally before a pick or a clear that ran since.
+                        self.rejudged();
+                    }
                     return;
                 }
                 Err(now) => was = now,

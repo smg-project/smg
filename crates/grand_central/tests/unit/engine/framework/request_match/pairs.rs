@@ -677,14 +677,10 @@ fn a_question_of_a_pairs_model_alone_is_answered_by_its_first_binding() {
         assert!(!engine.pairs("embed-1", Phase::Prefill));
         assert_eq!(engine.decode_profile_of("chat-1"), Some(2));
         assert_eq!(engine.decode_profile_of("embed-1"), None);
-        // No side of such a pair reads who holds a prompt: the document's
-        // check refuses one. So no side reads a record of sent prefixes,
-        // and its host keeps none and lends no token tree for it.
         for side in [Phase::Prefill, Phase::Decode] {
             assert!(!engine.side_reads_sent("chat-1", side), "{side:?}");
-            assert!(!engine.side_reads_sent_alone("chat-1", side), "{side:?}");
+            assert_eq!(engine.pool_record_for("chat-1", side), None, "{side:?}");
         }
-        assert_eq!(engine.pool_record_for("chat-1", Phase::Decode), None);
     }
     let prefill = engine.needs_for("chat-1", Phase::Prefill);
     assert!(prefill.prompt_size && prefill.loads, "{prefill:?}");
@@ -1095,14 +1091,161 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
     assert!(took < std::time::Duration::from_secs(60), "{took:?}");
 }
 
-/// What this build lacks beside a pair's plan in a document that matches
-/// by a fact of the request, refused by its path: a pair's side whose
-/// profile reads who holds a prompt. A pair's binding that lets a request
-/// name its profile is taken there. A pair's binding matches by a tenant
-/// or a priority band as a binding of one profile does: taken under a
-/// host that states the fact, and refused by the field's own name under
-/// one that does not. The `epd` plan stands beside a pair's, under every
-/// host.
+#[test]
+fn a_pairs_side_reads_who_holds_a_prompt_beside_a_match() {
+    for bindings in [PAIRS_BY_SIZE, DECODES_BY_SIZE] {
+        for name in ["first", "second", "third"] {
+            let spec = with_presets(bindings, &[(name, "cache_aware")]);
+            spec.validate().expect("either side can read holders");
+        }
+    }
+    let mut spec = with_presets(
+        PAIRS_BY_SIZE,
+        &[("first", "cache_aware"), ("third", "cache_aware")],
+    );
+    let mut alike = aware();
+    alike.score.pop().expect("the last scorer reads no holders");
+    spec.profiles.insert("second".to_owned(), alike);
+    spec.validate().expect("the prefill profiles share rows");
+}
+
+#[test]
+fn a_pairs_sides_find_their_warming_rows_beside_a_request_match() {
+    let other = format!(r#"{{{SIZED},"profile":"first"}},{{"match":{{"model":"other"}},{PAIR}}}"#);
+    let warmup = r#"{"score":["warmup-slice"],"pick":"best"}"#;
+    for (bindings, model) in [
+        (PAIRS_BY_SIZE, "chat-1"),
+        (DECODES_BY_SIZE, "chat-1"),
+        (other.as_str(), "other"),
+    ] {
+        let mut spec = document(bindings);
+        for name in ["second", "third"] {
+            let profile = serde_json::from_str(warmup).expect("a warmup profile");
+            spec.profiles.insert(name.to_owned(), profile);
+        }
+        let engine = spec.validate().expect("both sides can read warming rows");
+        for phase in [Phase::Prefill, Phase::Decode] {
+            assert!(engine.warm_up_rule_for(model, phase).is_some(), "{phase:?}");
+            assert_eq!(engine.pool_record_for(model, phase), None, "{phase:?}");
+        }
+    }
+}
+
+#[test]
+fn a_second_holder_table_on_a_pairs_side_is_refused_at_the_later_binding() {
+    let stock = StageRegistry::builtin();
+    let by_profile = StageRegistry::builtin().reading_holders_by_profile();
+    for (bindings, later, field) in [
+        (PAIRS_BY_SIZE, "second", "bindings[1].profile.prefill"),
+        (DECODES_BY_SIZE, "third", "bindings[1].profile.decode"),
+    ] {
+        let mut spec = with_presets(bindings, &[("first", "cache_aware")]);
+        let mut apart = aware();
+        apart.filter.truncate(1);
+        spec.profiles.insert(later.to_owned(), apart);
+        for catalog in [&stock, &by_profile] {
+            let (path, what) = lacks_in(&spec, catalog).expect("two sets of rows");
+            assert_eq!(path, field);
+            assert!(what.contains("rows of its own"), "{what}");
+        }
+        spec.bindings[1].matcher.model = "embed-*".to_owned();
+        spec.validate()
+            .expect("different models have separate rows");
+    }
+}
+
+fn matched_pair_with_canary(plan: &str, side: &str, profile: ProfileSpec) -> PolicySpec {
+    pair_with_canary(SIZED, plan, side, profile)
+}
+
+fn pair_with_canary(matcher: &str, plan: &str, side: &str, profile: ProfileSpec) -> PolicySpec {
+    let canary = serde_json::json!({"profile": {side: "trial"}, "percent": 5});
+    let mut spec = document(&format!(r#"{{{matcher},{plan},"canary":{canary}}}"#));
+    spec.profiles.insert("trial".into(), profile);
+    spec
+}
+
+fn prefix_profile(source: &str, time: u32) -> ProfileSpec {
+    let prefix = serde_json::json!({"source": source, "accounting_ttl_ms": time});
+    let spec = serde_json::json!({"score": [{"prefix-affinity": prefix}], "pick": "best"});
+    serde_json::from_value(spec).expect("a prefix profile")
+}
+
+#[test]
+fn a_matched_pairs_canary_cannot_read_the_index_behind_a_side_that_reads_no_holders() {
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    for (side, own) in [("prefill", "second"), ("decode", "third")] {
+        let indexed = prefix_profile("index", 0);
+        let mut spec = matched_pair_with_canary(PAIR, side, indexed.clone());
+        let (path, what) = lacks_in(&spec, &catalog).expect("only the canary reads holders");
+        assert_eq!(path, format!("bindings[0].canary.profile.{side}"));
+        assert!(what.contains("affinity rows of its own"), "{what}");
+
+        spec.profiles.insert(own.to_owned(), indexed);
+        assert_eq!(lacks_in(&spec, &catalog), None, "{side}");
+    }
+}
+
+#[test]
+fn a_matched_epd_canary_cannot_read_the_index_on_any_side() {
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let epd = r#""plan":"epd","profile":{"encode":"first","prefill":"second","decode":"third"}"#;
+    for side in ["encode", "prefill", "decode"] {
+        let spec = matched_pair_with_canary(epd, side, prefix_profile("index", 0));
+        let (path, _) = lacks_in(&spec, &catalog).expect("the canary needs a column");
+        assert_eq!(path, format!("bindings[0].canary.profile.{side}"));
+    }
+}
+
+#[test]
+fn a_pairs_canary_must_share_its_sides_accounting_time_with_or_without_a_match() {
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let sides = [("prefill", "second"), ("decode", "third")];
+    let matchers = [SIZED, r#""match":{"model":"m"}"#];
+    for ((side, own), matcher) in sides.into_iter().flat_map(|s| matchers.map(|m| (s, m))) {
+        for source in ["merged", "index", "predictor"] {
+            let base = prefix_profile(source, 250);
+            let mut spec = pair_with_canary(matcher, PAIR, side, base.clone());
+            spec.profiles.insert(own.to_owned(), base);
+            assert_eq!(lacks_in(&spec, &catalog), None, "{side} {source}");
+            spec.profiles
+                .insert("trial".into(), prefix_profile(source, 1_000));
+            let refused = lacks_in(&spec, &catalog);
+            if source == "merged" {
+                let (path, what) = refused.expect("two different accounting times");
+                assert_eq!(path, format!("bindings[0].canary.profile.{side}"));
+                assert!(what.contains("affinity rows of its own"), "{what}");
+            } else {
+                assert_eq!(refused, None, "{side} {source} ignores accounting time");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pairs_side_is_read_by_the_first_of_its_models_bindings_that_reads_holders() {
+    let sent = r#"{"score":[{"prefix-affinity":{"source":"predictor"}}],"pick":"best"}"#;
+    let timed = r#"{"score":[{"prefix-affinity":{"accounting_ttl_ms":250}}],"pick":"best"}"#;
+    for bindings in [PAIRS_BY_SIZE, DECODES_BY_SIZE] {
+        let single = r#"{"match":{"model":"other","prompt_tokens":{"min":1}},"profile":"second"}"#;
+        let mut spec = document(&format!("{bindings},{single}"));
+        for (name, profile) in [("second", sent), ("third", timed)] {
+            let profile = serde_json::from_str(profile).expect("a profile");
+            spec.profiles.insert(name.to_owned(), profile);
+        }
+        let engine = spec.validate().expect("the document validates");
+        let model = "chat-1";
+        assert!(engine.binding(model, Phase::Prefill).is_none());
+        for (side, alone, time) in [(Phase::Prefill, true, 0), (Phase::Decode, false, 250)] {
+            assert!(engine.side_reads_sent(model, side), "{side:?}");
+            assert_eq!(engine.accounting_for(model, side), time, "{side:?}");
+            assert_eq!(engine.pool_record_for(model, side), Some(alone), "{side:?}");
+            assert!(!engine.side_reads_sent("other", side));
+        }
+    }
+}
+
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -1155,29 +1298,6 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let mut tiered = document(&tiered);
     tiered.view.headers = vec!["x-tier".to_owned()];
     assert!(tiered.validate().is_ok());
-
-    // A side whose profile reads who holds a prompt, on either side and on
-    // a pair's binding that asks nothing too.
-    const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
-    for (profiles, path) in [
-        (
-            r#"{"prefill":"held","decode":"third"}"#,
-            "bindings[1].profile.prefill",
-        ),
-        (
-            r#"{"prefill":"second","decode":"held"}"#,
-            "bindings[1].profile.decode",
-        ),
-    ] {
-        let bindings = format!(
-            r#"{{{SIZED},"profile":"first"}},
-               {{"match":{{"model":"other"}},"plan":"pd-pair","profile":{profiles}}}"#
-        );
-        let mut document = document(&bindings);
-        document.profiles.insert("held".to_owned(), aware());
-        let refused = document.validate().expect_err("refused");
-        assert_eq!(lacks(refused), (path.to_owned(), HELD), "{profiles}");
-    }
 
     // A pair's binding lets a request name its profile, under a host that
     // hands names: the one that asks, and one that asks nothing. The
@@ -1581,22 +1701,9 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
     }
 }
 
-/// The stock presets a pair's side takes beside a match on the request, by
-/// name: nine of the ten, on either side. The pair is
-/// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
-/// long prompts, then for every other request. A preset whose ring places
-/// by the routing key or by a prompt's heads stands on a side there: the
-/// view names the pair's routing key, which every catalog takes beside a
-/// match. Two sides that read the ring read it by one rule, so a ring by
-/// the key beside a ring by the heads is refused by the later side's
-/// path, the prefill's. The preset that reads who holds a prompt is
-/// refused by the side that names it. The `manual` preset's profile
-/// stands, and so does its sessions rule: the binding stated twice names
-/// one key.
 #[test]
-fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
+fn all_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     const RING: &str = "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request";
-    const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     // What the document lacks with its first binding stated twice, ahead
     // for the long prompts. As it stands it validates.
@@ -1616,7 +1723,6 @@ fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     };
     let by_key = |preset: &str| preset == "consistent_hashing";
     let by_heads = |preset: &str| preset == "prefix_hash";
-    let holds = |preset: &str| preset == "cache_aware";
     let mut taken = 0;
     for prefill in PRESETS {
         for decode in PRESETS {
@@ -1625,15 +1731,7 @@ fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             // Decode is checked first. A prefill that reads the ring by
             // another rule is refused by its own path.
             let mixed = by_key(decode) && by_heads(prefill) || by_heads(decode) && by_key(prefill);
-            let expected = if mixed {
-                Some(("bindings[0].profile.prefill", RING))
-            } else if holds(decode) {
-                Some(("bindings[0].profile.decode", HELD))
-            } else if holds(prefill) {
-                Some(("bindings[0].profile.prefill", HELD))
-            } else {
-                None
-            };
+            let expected = mixed.then_some(("bindings[0].profile.prefill", RING));
             let pair = format!("{prefill} over {decode}");
             let refused = lacks(document, &pair);
             let refused = refused.as_ref().map(|(path, what)| (path.as_str(), *what));
@@ -1641,7 +1739,7 @@ fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             taken += usize::from(expected.is_none());
         }
     }
-    assert_eq!(taken, 9 * 9 - 2);
+    assert_eq!(taken, PRESETS.len() * PRESETS.len() - 2);
 
     // The `manual` preset names its sessions rule in its binding. The
     // binding stated twice names one key, so the stock table takes it.

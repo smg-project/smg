@@ -485,7 +485,11 @@ fn an_end_must_bring_the_host_back_to_its_share_of_the_reopen_mark() {
         assert!(room.pick(1, 0, sized(other)));
         assert!(room.pick(2, 0, sized(100)));
         let victim = listed(&room, sized(100));
-        assert_eq!(room.load_limits.put_out(0), out, "200 and {other} of 225");
+        assert_eq!(
+            room.load_limits.put_out(0, None),
+            out,
+            "200 and {other} of 225"
+        );
         assert_eq!(victim.sent_none(), out.is_some());
     }
 }
@@ -521,7 +525,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
     assert!(room.pick(1, 0, large));
     let list = room.load_limits.put_out_list().expect("a right is stated");
     let _victim = listed(&room, large);
-    let out = room.load_limits.put_out(0);
+    let out = room.load_limits.put_out(0, None);
     assert_eq!(out, Some(-50), "its end empties the load limit");
     assert_eq!(list.held(), (1, 0));
 }
@@ -559,7 +563,7 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_it_no_room() {
             }
             room.admitted
                 .reported(&room.loads(&[(0, 1)], at), &room.clock, dispatch);
-            let put_out = room.load_limits.put_out(0);
+            let put_out = room.load_limits.put_out(0, None);
             assert_eq!(
                 put_out, out,
                 "the queue's request at {weight}, {tokens} tokens, sent {sent}"
@@ -591,7 +595,7 @@ fn a_victims_tokens_leave_the_restate_before_the_remaining_token_is_weighed() {
     limits.sent_listed(&listed, Side::Single, Some((tokens, 0)));
     room.send(&tally, 0, 1, sent);
     room.admitted.swept(&room.clock, sent);
-    assert_eq!(limits.put_out(0), Some(-50));
+    assert_eq!(limits.put_out(0, None), Some(-50));
     room.end(&tally, 0, tokens, sent);
     room.admitted.swept(&room.clock, sent);
     assert!(limits.book(sized(1), FIRST));

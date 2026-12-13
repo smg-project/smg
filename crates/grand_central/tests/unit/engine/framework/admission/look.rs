@@ -106,7 +106,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         assert!(room.pick(2, 0, other), "the rest");
         assert_eq!(room.first().0, 8192.0, "full");
         let list = load_limits.put_out_list().expect("a right is stated");
-        let out = load_limits.put_out(0);
+        let out = load_limits.put_out(0, None);
         if out.is_some() {
             assert!(listed.sent_none());
             assert!(list.let_go(&listed));
@@ -156,13 +156,17 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     assert!(listed.is_some(), "listed");
     let inside = Rc::new(Cell::new(Some(Some(0))));
     let looked = Rc::clone(&inside);
-    let look = move || looked.set(Some(room.load_limits.put_out(0)));
+    let look = move || looked.set(Some(room.load_limits.put_out(0, None)));
     AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(look)));
     inside.set(None);
     room.admitted.swept(&room.clock, sent);
     assert_eq!(inside.get(), Some(None), "the look inside the restate");
     assert_eq!(room.first().0, 10.0, "the send, restated, and the victim");
-    assert_eq!(room.load_limits.put_out(0), None, "and behind it: 8 over 5");
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        None,
+        "and behind it: 8 over 5"
+    );
 }
 
 #[test]
@@ -191,7 +195,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first().0, weight * weight, "restated");
     assert_eq!(
-        room.load_limits.put_out(0),
+        room.load_limits.put_out(0, None),
         Some(-50),
         "its end empties the worker"
     );
@@ -240,7 +244,7 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     let dispatch = move || room.sent_listed(&victim, Side::Decode, Some((4, 0)));
     AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(dispatch)));
     assert_eq!(
-        limits.put_out(0),
+        limits.put_out(0, None),
         None,
         "six remain above the reopen mark of five"
     );
@@ -294,7 +298,7 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         if restated {
             admitted.swept(&room.clock, sent);
         }
-        load_limits.put_out(0)
+        load_limits.put_out(0, None)
     };
     assert_eq!(out(false), Some(-50), "before the restate");
     assert_eq!(out(true), Some(-50), "behind it");
