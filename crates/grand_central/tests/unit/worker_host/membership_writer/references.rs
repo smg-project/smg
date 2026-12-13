@@ -87,18 +87,15 @@ fn a_registration_that_moves_the_words_on_references_is_written_in_place() {
 
 /// A registration states whether its worker processes media by reference,
 /// and whether by its registering host's own pipeline, by the worker
-/// crate's rule for the worker. A worker under no `mm_processor` label
-/// processes none, and its row says so. A registration whose label says
-/// other words than the row holds is written in place, and the worker
-/// keeps its id: under an upsert, under an update in place and under a
-/// replacement by id, to the label and away from it. Under each verb an
+/// crate's rule. A worker under no `mm_processor` label processes none. A
+/// registration whose label says other words than the row holds is written
+/// in place under the worker's id: under an upsert, an update in place and
+/// a replacement by id, to the label and away from it. Under each verb an
 /// equal worker writes nothing, behind moved words too.
 ///
-/// The words are the worker's own over a block another hand laid on its
-/// row. Where a row says that an unlabelled worker processes media by
-/// reference, the worker's next registration states that it processes
-/// none, in place and under each verb, though the worker is the one that
-/// registered before.
+/// The words are the worker's own over a block another hand laid: where a
+/// row says an unlabelled worker processes media by reference, its next
+/// registration states none, in place and under each verb.
 fn check_moved_references_are_written_in_place(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let (_, door) = open();
@@ -109,7 +106,6 @@ fn check_moved_references_are_written_in_place(open: Open) -> Result<(), &'stati
     // against no object, and reads the verb.
     let first = serving("gold", false);
 
-    // A worker under no label: its row says that it processes none.
     let registered = door.found_built(&maker, Precondition::Absent, &first, None);
     let bare = row()?;
     assert_eq!(registered, Ok(Registered(bare.id)));
@@ -122,8 +118,6 @@ fn check_moved_references_are_written_in_place(open: Open) -> Result<(), &'stati
         (Some(Over::Replaced(&first)), "bronze", "iron"),
     ];
     for (verb, stands, tier) in verbs {
-        // What a write of the worker under `tier`, labelled or not,
-        // answers, the row before it and the row behind it.
         let wrote = |tier: &str, labelled: bool| {
             let old = row()?;
             let expect = match verb {
@@ -133,15 +127,13 @@ fn check_moved_references_are_written_in_place(open: Open) -> Result<(), &'stati
             let answer = door.found_built(&maker, expect, &serving(tier, labelled), verb);
             Ok::<_, &'static str>((answer, old, row()?))
         };
-        // A write that is laid in place: under the worker's id, one
-        // revision on. The words of the row behind it are the answer.
+        // Written in place: under the worker's id, one revision on.
         let laid = |tier: &str, labelled: bool| {
             let (answer, old, new) = wrote(tier, labelled)?;
             assert_eq!(answer, Ok(InPlace(id)), "{tier}, labelled {labelled}");
             assert_eq!((new.id, new.revision), (id, old.revision + 1));
             Ok::<_, &'static str>(words(&new))
         };
-        // A write that moves nothing: the row stands as it stood.
         let unmoved = |tier: &str, labelled: bool| {
             let (answer, old, new) = wrote(tier, labelled)?;
             assert_eq!(answer, Ok(Unmoved(id)), "{tier}, labelled {labelled}");
@@ -149,19 +141,15 @@ fn check_moved_references_are_written_in_place(open: Open) -> Result<(), &'stati
             Ok::<_, &'static str>(())
         };
 
-        // An equal worker, and another label alone.
         unmoved(stands, false)?;
         assert_eq!(laid(tier, false)?, (false, false));
 
-        // The label that states both words, the same worker again, and
-        // one whose label is gone.
         assert_eq!(laid(tier, true)?, (true, true));
         unmoved(tier, true)?;
         assert_eq!(laid(tier, false)?, (false, false));
 
-        // Another hand lays both words on the unlabelled worker's row. The
-        // worker registers again as it stands, and its own words are
-        // written in place.
+        // Another hand lays both words on the unlabelled worker's row; the
+        // worker's own words are written back in place.
         let other = door.found(&maker, Precondition::Any, URL, &|standing| {
             let read = found::facts(serving(tier, false).as_ref(), standing);
             saying(read, true)
@@ -181,14 +169,12 @@ fn an_add_tried_again_over_a_row_of_other_words_on_references_is_refused() {
 
 /// An add tried again reads a rank that stands as every write reads a
 /// standing row, and the worker's words on media by reference are its
-/// own. Where the row says others, the row's facts differ: a row written
-/// before this reading says that a worker under the label processes none,
-/// and a row can say that an unlabelled worker processes media by
-/// reference. The add is then refused as standing at every try, with
-/// nothing written. An upsert lays both ranks: the rank that stood is
-/// written in place under its id, and the other is registered. Where the
-/// row says what the worker does, it is the same add: the rank answers
-/// unmoved and the other is registered.
+/// own. Where the row says others (a row written before this reading says
+/// none under the label, or says an unlabelled worker processes media by
+/// reference), the add is refused as standing at every try, with nothing
+/// written. An upsert lays both ranks: the rank that stood is written in
+/// place under its id, and the other is registered. Where the row says what
+/// the worker does, the rank answers unmoved and the other is registered.
 fn check_add_again_over_other_references(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
@@ -223,9 +209,6 @@ fn check_add_again_over_other_references(open: Open) -> Result<(), &'static str>
         door.found_rows(&maker, Precondition::Absent, ranks, None)
     };
 
-    // The row says other words than the worker: a worker under the label
-    // over a row that says none, and an unlabelled worker over a row that
-    // says both.
     for (labelled, stood) in [(true, false), (false, true)] {
         let (_, door, old) = cut(labelled, stood)?;
         let ranks = both(labelled);
@@ -246,7 +229,6 @@ fn check_add_again_over_other_references(open: Open) -> Result<(), &'static str>
         assert_eq!(said, [(labelled, labelled); 2], "labelled {labelled}");
     }
 
-    // The row says what the worker does: the same add, which lays the rest.
     for (labelled, stood) in [(true, true), (false, false)] {
         let (_, door, old) = cut(labelled, stood)?;
         let ranks = both(labelled);
@@ -268,10 +250,9 @@ fn a_row_whose_worker_processes_references_weighs_its_block_at_the_bound() {
 /// may weigh [`WorkerFacts::ROW_BYTES`]. Two found workers differ in one
 /// letter of one label's name: `mm_processor`, under which the worker
 /// processes media by reference, and a name of as many bytes that the rule
-/// does not read. Neither states anything else of the block. Where the
-/// second one's row weighs the bound, it is registered, and the first is
-/// refused for its row's size. So it is with 21 bytes to spare. With 22
-/// to spare both are registered.
+/// does not read. Where the second one's row weighs the bound, it is
+/// registered and the first is refused for its row's size; so with 21 bytes
+/// to spare. With 22 to spare both are registered.
 fn check_references_weigh_at_the_bound(open: Open) {
     use MembershipWriteOutcome::Registered;
     assert_eq!(UNREAD.len(), MM_PROCESSOR_LABEL.len());
@@ -281,9 +262,6 @@ fn check_references_weigh_at_the_bound(open: Open) {
     assert_eq!(weight(&filled(UNREAD, last)), WorkerFacts::ROW_BYTES);
     let over = WorkerFacts::ROW_BYTES + WorkerFacts::DEMAND_FACTS;
     assert_eq!(weight(&filled(MM_PROCESSOR_LABEL, last)), over);
-    // What a door with no row answers the worker's registration, beside
-    // the registration of the row that stands behind the answer and the
-    // row's words.
     let asked = |named: &str, last: usize| {
         let (_, door) = open();
         let built = filled(named, last);

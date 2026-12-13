@@ -25,8 +25,7 @@ const B: &str = "http://b:8000";
 const GATEWAY: GatewayId = GatewayId(1);
 
 /// A holder with the store it writes, under the term its leases state.
-/// The store asks the holder for a row's count, as a host that files
-/// leases over a holder has it ask.
+/// The store asks the holder for a row's count.
 struct Replica {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -42,28 +41,24 @@ impl Replica {
         Self { store, objects }
     }
 
-    /// Have the holder lay each row written around it, by its pass over
-    /// a cut's rows.
+    /// Have the holder lay each row written around it.
     fn lay_standing(&self) {
         lay_standing(&self.objects, &self.store);
     }
 
-    /// Write the first life of the row at `url` through the holder: the
-    /// row's id.
+    /// Write the first life of the row at `url` through the holder.
     fn write(&self, url: &str) -> WorkerId {
         self.life(url, 1)
     }
 
-    /// Write the life `incarnation` of the row at `url` through the
-    /// holder: the row's id.
+    /// Write the life `incarnation` of the row at `url` through the holder.
     fn life(&self, url: &str, incarnation: u64) -> WorkerId {
         let facts = Self::facts(url, incarnation);
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
-    /// Write the life `incarnation` of the row at `url` around the
-    /// holder, which has not read it yet: the row's id.
+    /// Write the life `incarnation` of the row at `url` around the holder.
     fn row(&self, url: &str, incarnation: u64) -> WorkerId {
         self.store.upsert(Self::facts(url, incarnation)).id()
     }
@@ -90,8 +85,7 @@ impl Replica {
         self.file_of(id, target, Session::NONE);
     }
 
-    /// File a single's lease of `session` under `id` that books
-    /// `target`.
+    /// File a single's lease of `session` under `id` that books `target`.
     fn file_of(&self, id: u64, target: WorkerId, session: Session) {
         let now = Instant::now();
         let record = LeaseRecord {
@@ -120,8 +114,7 @@ impl Replica {
         assert!(self.store.completed(GATEWAY, LeaseId(id), &outcome));
     }
 
-    /// Move the facts of the row at `url` through the holder: one label
-    /// more.
+    /// Move the facts of the row at `url` through the holder, one label more.
     fn relabel(&self, url: &str) {
         let row = self.objects.read_row_under(url).expect("a row");
         let labels = [("tier".to_string(), "gold".to_string())];
@@ -151,10 +144,9 @@ impl Replica {
 
     /// Run `inside` between the two writes of the lay that `lay` makes in
     /// the place of `before`, the object the registry holds under `id`.
-    /// The registry's write of a lay waits on that object's mutation lock,
-    /// so a thread of the case holds the lock through the registry's own
-    /// call and the lay stands between its two writes. `written` says that
-    /// the first of them was made. The lay has ended when this returns.
+    /// The registry's write waits on that object's mutation lock, so a
+    /// thread holds the lock through the registry's call. `written` says
+    /// the first write was made. The lay has ended when this returns.
     fn between_two_writes<T>(
         &self,
         (id, before): (&ObjectId, &Arc<dyn Worker>),
@@ -189,8 +181,8 @@ impl Replica {
     }
 }
 
-/// A lease on file counts on its worker's object from its filing to
-/// its end, and on no other object.
+/// A lease on file counts on its worker's object from its filing to its
+/// end, and on no other.
 #[test]
 fn a_lease_on_file_counts_on_its_workers_object() {
     let replica = Replica::new();
@@ -223,10 +215,9 @@ fn keyed(object: &Arc<dyn Worker>) -> (usize, usize, usize) {
     )
 }
 
-/// A lease that names a session counts on its worker's object under
-/// the session's number as text, from its filing to its end: the count
-/// a capped sessions rule reads there. A lease with no session counts
-/// under no key.
+/// A lease that names a session counts on its worker's object under the
+/// session's number as text, from its filing to its end: the count a
+/// capped sessions rule reads. A lease with no session counts under no key.
 #[test]
 fn a_keyed_lease_counts_on_its_workers_object_under_its_sessions_text() {
     let replica = Replica::new();
@@ -253,8 +244,7 @@ fn a_keyed_lease_counts_on_its_workers_object_under_its_sessions_text() {
 }
 
 /// An object laid in another's place reads the sessions of the leases
-/// booked on the one before it: it takes that object's running state,
-/// the sessions' counts with it, and their ends are taken off both.
+/// booked on the one before it, and their ends are taken off both.
 #[test]
 fn an_object_laid_in_anothers_place_reads_the_sessions_that_stand() {
     let replica = Replica::new();
@@ -265,7 +255,6 @@ fn an_object_laid_in_anothers_place_reads_the_sessions_that_stand() {
     let before = replica.at(A);
     assert_eq!(keyed(&before), (2, 1, 2), "the leases that stand");
 
-    // The row's facts move: the holder builds another object for it.
     replica.relabel(A);
     let after = replica.at(A);
     assert!(!Arc::ptr_eq(&before, &after), "another object");
@@ -296,11 +285,11 @@ fn a_row_that_leaves_keeps_its_sessions_on_its_object_until_they_end() {
     assert_eq!(keyed(&object), (0, 0, 0));
 }
 
-/// What moves a lease's count onto its worker's object and what reads
-/// a record's count write one text. A lease of a request's session is
-/// read under the name the request's facts make for a count that
-/// stands under the session's number, with the key in either form. The
-/// key's own text names no count of a lease.
+/// What moves a lease's count onto its worker's object and what reads a
+/// record's count write one text. A lease of a request's session is read
+/// under the name the request's facts make for a count that stands under
+/// the session's number, with the key in either form. The key's own text
+/// names no count of a lease.
 #[test]
 fn a_leases_session_is_read_under_the_name_its_requests_facts_make() {
     let replica = Replica::new();
@@ -348,9 +337,8 @@ fn a_lease_filed_ahead_of_its_workers_object_books_no_count() {
 }
 
 /// An object laid in another's place under its id reads the leases
-/// booked on the one before it: it takes that object's running state.
-/// Their ends are taken off both, and a lease filed behind the lay books
-/// the new object's count.
+/// booked on the one before it. Their ends are taken off both, and a
+/// lease filed behind the lay books the new object's count.
 #[test]
 fn an_object_laid_in_anothers_place_reads_the_leases_that_stand() {
     let replica = Replica::new();
@@ -360,7 +348,6 @@ fn an_object_laid_in_anothers_place_reads_the_leases_that_stand() {
     replica.file(2, a);
     assert_eq!(before.load(), 2);
 
-    // The row's facts move: the holder builds another object for it.
     replica.relabel(A);
     let after = replica.at(A);
     assert!(!Arc::ptr_eq(&before, &after), "another object");
@@ -401,10 +388,9 @@ fn a_row_that_leaves_keeps_its_leases_on_its_object_until_they_end() {
 }
 
 /// A worker's new life reads the leases of the life before it. Its object
-/// is laid in the place of that life's and takes its running state, so
-/// the two step one number: an end of the life before it is taken off
-/// that number, and a lease of the new life books it. The old row's
-/// entry leaves with the replacement, so one row answers the number.
+/// takes that life's running state, so the two step one number: an end of
+/// the life before is taken off it, and a lease of the new life books it.
+/// The old row's entry leaves with the replacement.
 #[test]
 fn a_workers_new_life_reads_the_leases_of_the_life_before_it() {
     let replica = Replica::new();
@@ -435,8 +421,7 @@ fn a_workers_new_life_reads_the_leases_of_the_life_before_it() {
 }
 
 /// A lease filed ahead of an object that takes a standing one's place
-/// books the standing object's count, and reads on the new object: the
-/// registry's write hands it the standing one's running state.
+/// books the standing object's count, and reads on the new object.
 #[test]
 fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
     let leader = Replica::new();
@@ -446,8 +431,7 @@ fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
     assert!(follower.objects.restore_from(&follower.store, cut()));
     let before = follower.at(A);
 
-    // The leader's row moves and the follower's store takes its rows
-    // again: the row stands at a new place, with another object to lay.
+    // The row stands at a new place, with another object to lay.
     leader.relabel(A);
     assert!(follower.store.restore_from(cut()));
     follower.store.set_term(1);
@@ -462,8 +446,7 @@ fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
 
 /// A lease booked while an object is laid in another's place loses no
 /// step. Between the entry's write and the registry's, the standing
-/// object's count answers. The new object states the lease once the
-/// registry's write handed it the standing one's running state.
+/// object's count answers; after, the new object states the lease.
 #[test]
 fn a_lease_booked_between_the_two_writes_of_a_lay_reads_on_the_new_object() {
     let replica = Replica::new();
@@ -485,9 +468,8 @@ fn a_lease_booked_between_the_two_writes_of_a_lay_reads_on_the_new_object() {
 
 /// A lease booked while a row's object takes the place of one another
 /// writer left under its URL loses no step. The holder holds no entry for
-/// that object, so the registry names it: between the entry's write and
-/// the registry's, its count answers. The row's object states the lease
-/// once the registry's write handed it that object's running state.
+/// that object, so the registry names it: its count answers between the
+/// entry's write and the registry's; after, the row's object states it.
 #[test]
 fn a_lease_booked_while_a_row_takes_another_writers_objects_place_loses_no_step() {
     let replica = Replica::new();
@@ -513,11 +495,10 @@ fn a_lease_booked_while_a_row_takes_another_writers_objects_place_loses_no_step(
     assert_eq!((after.load(), left.load()), (0, 0));
 }
 
-/// What the holder answers the store for a row ([`Objects::count_of`]),
-/// three ways. For a row laid: the count of its object. Between the two
-/// writes of a lay in that object's place: the standing object's count
-/// still, and the new object's own behind the lay, on the running state
-/// it took. For a row the holder holds no object for: none.
+/// What the holder answers the store for a row ([`Objects::count_of`]).
+/// A row laid: its object's count. Between the two writes of a lay in that
+/// object's place: the standing object's count, and behind the lay the
+/// new object's own. A row with no object: none.
 #[test]
 fn the_holder_answers_a_row_laid_a_row_inside_a_lay_and_none_for_a_row_not_held() {
     let replica = Replica::new();
@@ -540,7 +521,6 @@ fn the_holder_answers_a_row_laid_a_row_inside_a_lay_and_none_for_a_row_not_held(
     behind.booked();
     assert_eq!((after.load(), before.load()), (3, 3), "one running state");
 
-    // A row written around the holder: no object is laid for it.
     let around = replica.row(B, 1);
     assert!(replica.objects.count_of(around).is_none(), "no object laid");
     for count in [laid, inside, behind] {
@@ -565,8 +545,6 @@ fn a_cut_read_again_leaves_a_standing_object_its_count() {
     follower.file(1, a);
     assert_eq!(object.load(), 1);
 
-    // The same rows again: the object stands, and the lease on file
-    // leaves it.
     assert!(follower.objects.restore_from(&follower.store, cut()));
     assert!(Arc::ptr_eq(&object, &follower.at(A)), "the object stands");
     assert_eq!(object.load(), 0, "the restore ends the lease on its count");
@@ -625,7 +603,7 @@ fn the_engine_over_worker_lists_reads_the_count_at_its_next_decision() {
     let ids: Vec<WorkerId> = stated.iter().filter_map(|fact| fact.id).collect();
     assert_eq!(ids, rows, "the list is the two rows' workers");
 
-    // A profile that takes the worker with the fewest requests in flight.
+    // Takes the worker with the fewest requests in flight.
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let fewest = r#"{"score":["least-requests"],"pick":"best"}"#;
     let profile = serde_json::from_str(fewest).expect("a profile");
