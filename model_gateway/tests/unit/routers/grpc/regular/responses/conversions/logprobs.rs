@@ -91,9 +91,13 @@ async fn read_choice(
         tokenizer,
         &mut decoder,
     );
-    let sample_first = matches!(complete, ProtoGenerateComplete::Vllm(_));
-    ResponseProcessor::responses_turn()
-        .scope(sample_first.into(), read)
+    let layout = match complete {
+        ProtoGenerateComplete::Vllm(_) => RankLayout::SampleFirst,
+        ProtoGenerateComplete::TokenSpeed(_) => RankLayout::Padded,
+        _ => RankLayout::Ranked,
+    };
+    SCORE_LAYOUT
+        .scope(layout.into(), read)
         .await
         .map(|(choice, _)| choice)
 }
@@ -345,7 +349,7 @@ async fn zero_alternatives_still_asks_mlx_for_the_sampled_score() {
 }
 
 #[tokio::test]
-async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
+async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
     use std::{collections::BTreeSet, time::Duration};
 
     use axum::body::to_bytes;
@@ -397,19 +401,35 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
         tenant::TenantKey,
     };
 
+    enum Expected {
+        Responses(&'static str),
+        Completion(serde_json::Value),
+    }
+    use Expected::{Completion, Responses};
+
+    let outside = json!({"a": -3.0, "b": -0.25});
+    let tied = json!({"a": -3.0, "b": -3.0});
+    let vllm = json!({"a": -5.0, "b": -1.0});
     const MODEL: &str = "test-model";
     for (runtime, mode, ranked, limit, sample_rank, expected) in [
-        (TokenSpeed, Zmq, false, 1, 3, ""),
-        (TokenSpeed, Zmq, true, 0, 3, ""),
-        (TokenSpeed, Zmq, true, 1, 3, "b"),
-        (TokenSpeed, Zmq, true, 1, 1, "a"),
-        (TokenSpeed, Grpc, false, 1, 3, ""),
-        (TokenSpeed, Grpc, true, 0, 3, ""),
-        (TokenSpeed, Grpc, true, 1, 3, "b"),
-        (Vllm, Zmq, true, 1, 5, "b"),
-        (Vllm, Zmq, true, 19, 20, "bcdefghijklmnopqrst"),
-        (Vllm, Zmq, true, 20, 20, "bcdefghijklmnopqrsta"),
-        (Vllm, Zmq, true, 20, 21, "bcdefghijklmnopqrstu"),
+        (TokenSpeed, Zmq, false, 1, 3, Responses("")),
+        (TokenSpeed, Zmq, true, 0, 3, Responses("")),
+        (TokenSpeed, Zmq, true, 1, 3, Responses("b")),
+        (TokenSpeed, Zmq, true, 1, 1, Responses("a")),
+        (TokenSpeed, Grpc, false, 1, 3, Responses("")),
+        (TokenSpeed, Grpc, true, 0, 3, Responses("")),
+        (TokenSpeed, Grpc, true, 1, 3, Responses("b")),
+        (TokenSpeed, Zmq, true, 1, 1, Completion(json!({"a": -3.0}))),
+        (TokenSpeed, Grpc, true, 1, 1, Completion(json!({"a": -3.0}))),
+        (TokenSpeed, Zmq, true, 1, 3, Completion(outside)),
+        (TokenSpeed, Grpc, true, 2, 1, Completion(tied)),
+        (Vllm, Zmq, true, 1, 5, Completion(vllm)),
+        (Vllm, Zmq, true, 1, 5, Responses("b")),
+        (Vllm, Zmq, true, 5, 5, Responses("bcdea")),
+        (Vllm, Zmq, true, 5, 6, Responses("bcdef")),
+        (Vllm, Zmq, true, 19, 20, Responses("bcdefghijklmnopqrst")),
+        (Vllm, Zmq, true, 20, 20, Responses("bcdefghijklmnopqrsta")),
+        (Vllm, Zmq, true, 20, 21, Responses("bcdefghijklmnopqrstu")),
     ] {
         let mut ready = default_ready_response();
         if runtime == TokenSpeed && ranked {
@@ -492,11 +512,6 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
             .expect("tokenizer");
         let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-        let request = serde_json::from_value(json!({
-            "model": MODEL, "input": "Hello", "store": false,
-            "include": ["message.output_text.logprobs"], "top_logprobs": limit
-        }))
-        .expect("a request for ranked tokens");
         let answer = async {
             if runtime == Vllm {
                 let EngineInbound::Add(request) = input.recv().await.expect("vLLM request") else {
@@ -507,10 +522,9 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
                     .sampling_params
                     .expect("sampling parameters")
                     .logprobs;
-                let wire = (limit + 1).min(20);
-                assert_eq!(count, Some(wire as i32));
+                assert_eq!(count, Some(limit as i32));
                 let entries = std::iter::once(sample_rank)
-                    .chain(1..=wire)
+                    .chain(1..=limit)
                     .map(|rank| TokenLogprob {
                         token_id: if rank == sample_rank { 100 } else { 100 + rank },
                         logprob: -(rank as f32),
@@ -569,7 +583,23 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
                     .expect("TokenSpeed answer");
             }
         };
-        let mut response = router.route_responses(None, &tenant, request, MODEL);
+        let mut response = match &expected {
+            Responses(_) => {
+                let request = serde_json::from_value(json!({
+                    "model": MODEL, "input": "Hello", "store": false,
+                    "include": ["message.output_text.logprobs"], "top_logprobs": limit
+                }))
+                .expect("a request for ranked tokens");
+                router.route_responses(None, &tenant, request, MODEL)
+            }
+            Completion(_) => {
+                let request = serde_json::from_value(json!({
+                    "model": MODEL, "prompt": "Hello", "logprobs": limit
+                }))
+                .expect("a completion with ranked tokens");
+                router.route_completion(None, &tenant, request, MODEL)
+            }
+        };
         let response = tokio::select! {
             () = answer => response.await,
             early = &mut response => early,
@@ -583,6 +613,15 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
             status.is_success(),
             "{runtime:?} ranked={ranked} {status} {body}"
         );
+        let expected = match expected {
+            Completion(map) => {
+                let choice = &body["choices"][0];
+                assert_eq!(choice["text"], "a", "{body}");
+                assert_eq!(choice["logprobs"]["top_logprobs"], json!([map]), "{body}");
+                continue;
+            }
+            Responses(tokens) => tokens,
+        };
         let part = &body["output"][0]["content"][0];
         assert_eq!(part["text"], "a", "{body}");
         let row = &part["logprobs"][0];
@@ -1193,6 +1232,10 @@ impl Encoder for Counted {
 }
 
 impl Decoder for Counted {
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.inner.token_bytes(id)
+    }
+
     fn uses_byte_fallback(&self) -> bool {
         self.inner.uses_byte_fallback()
     }
@@ -1260,6 +1303,28 @@ impl TokenizerTrait for Counted {
 }
 
 #[tokio::test]
+async fn aligned_byte_ranks_need_no_decoder_replay() {
+    let ranks: &[&[u8]] = &[b"\xc3", b"\xa9", " �".as_bytes()];
+    let ids = [0, 1, 2].repeat(64);
+    let source = "é �".repeat(64);
+    for skip in [3, 100_000_000] {
+        let tokenizer = Arc::new(Counted {
+            inner: rank_tokenizer_with_skip(ranks, skip),
+            decoded: AtomicUsize::new(0),
+            panic_outside: None,
+        });
+        let sequence = Sequence::new_with_options(tokenizer.clone(), true);
+        let (_, ends, _) = token_boundaries(&ids, sequence, &source, source.len())
+            .await
+            .expect("aligned byte ranks");
+        assert_eq!(ends[..4], [0, 1, 2, 6]);
+        assert_eq!(ends.len(), ids.len() + 1);
+        assert_eq!(ends.last(), Some(&source.len()));
+        assert_eq!(tokenizer.decoded.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_panic_while_preparing_decoder_windows_reaches_the_choice_boundary() {
     use crate::routers::grpc::utils::isolation::isolated;
 
@@ -1299,24 +1364,25 @@ async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_word
         ]}),
         json!({"▁there": 0, "Hello": 1, "▁world": 2, "[UNK]": 3, "▁�": 4, "▁x�": 5}),
     );
-    let tokenizers = [wordpiece, fallback, sentencepiece].map(|inner| {
+    let counted = |inner| {
         Arc::new(Counted {
             inner,
             decoded: AtomicUsize::new(0),
             panic_outside: None,
         })
-    });
-    let rewriting = Arc::new(Counted {
-        inner: hf_tokenizer(
-            json!({"type": "Sequence", "decoders": [
-                {"type": "ByteFallback"}, {"type": "Fuse"},
-                {"type": "Replace", "pattern": {"String": "Hello there"}, "content": "Hi"}
-            ]}),
-            json!({" there": 0, "Hello": 1, " world": 2, "[UNK]": 3, " �": 4, "</think>": 5}),
-        ),
-        decoded: AtomicUsize::new(0),
-        panic_outside: None,
-    });
+    };
+    let tokenizers = [wordpiece, fallback, sentencepiece].map(counted);
+    let rewriting = counted(hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"String": "Hello there"}, "content": "Hi"}
+        ]}),
+        json!({" there": 0, "Hello": 1, " world": 2, "[UNK]": 3, " �": 4, "</think>": 5}),
+    ));
+    let sparse = counted(rank_tokenizer_with_skip(
+        &[b" there", b"Hello", b" world", b"x", " �".as_bytes()],
+        100_000_000,
+    ));
     for count in [0, 2] {
         let (request, spec) = scoring_request(count);
         for counted in &tokenizers {
@@ -1357,13 +1423,26 @@ async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_word
         let mut ids = vec![4; 66];
         ids[0] = 1;
         ids[65] = 2;
-        let choice = scored_choice(&spec, rewriting.clone(), ids.clone(), "length").await;
-        let decoded = rewriting.decoded.swap(0, Ordering::Relaxed);
-        let output = scored_output(choice, &request);
-        let part = &output[0]["content"][0];
-        assert_eq!(part["text"], format!("Hello{} world", " �".repeat(64)));
-        assert!(decoded <= 16 * 66, "{decoded} IDs in a rewriting chain");
-        assert!(part.get("logprobs").is_none());
+        for (tokenizer, first_alternative) in [(&rewriting, "i"), (&sparse, " there")] {
+            let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
+            let decoded = tokenizer.decoded.swap(0, Ordering::Relaxed);
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], format!("Hello{} world", " �".repeat(64)));
+            assert!(
+                decoded <= 16 * ids.len(),
+                "{decoded} IDs across a long hold"
+            );
+            let rows = part["logprobs"].as_array().expect("all 66 tokens scored");
+            assert_eq!(rows.len(), ids.len());
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["logprob"], -((i + 1) as f64));
+                if count == 2 {
+                    let candidate = if i == 1 { first_alternative } else { " there" };
+                    assert_eq!(row["top_logprobs"][0]["token"], candidate, "{i}");
+                }
+            }
+        }
 
         ids.extend([5, 1]);
         let glm = glm_spec(&responses_to_chat(&request).expect("a chat request"));
@@ -1554,35 +1633,37 @@ async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
     let byte_level = json!({
         "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true
     });
-    for (decoder, piece, first, later) in [
-        (byte_level.clone(), "Ã", vec![0xc3], vec![0xc3]),
+    let replacement = "�".as_bytes();
+    let before_fallback = |text: &str| {
+        json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "<0xc3>"}, "content": text},
+            {"type": "ByteFallback"}
+        ]})
+    };
+    for (decoder, piece, expected) in [
+        (byte_level.clone(), "Ã", [b"\xc3".as_slice(); 2]),
         (
             json!({"type": "Replace", "pattern": {"String": "Ã"}, "content": "�"}),
             "Ã",
-            "�".as_bytes().to_vec(),
-            "�".as_bytes().to_vec(),
+            [replacement; 2],
         ),
-        (byte_level.clone(), "ðŁ", vec![0xf0, 0x9f], vec![0xf0, 0x9f]),
-        (byte_level.clone(), "Ġà", vec![0x20, 0xe0], vec![0x20, 0xe0]),
+        (byte_level.clone(), "ðŁ", [b"\xf0\x9f".as_slice(); 2]),
+        (byte_level.clone(), "Ġà", [b" \xe0".as_slice(); 2]),
+        (before_fallback("ok�"), "<0xc3>", ["ok�".as_bytes(); 2]),
+        (before_fallback("�"), "<0xc3>", [replacement; 2]),
+        (before_fallback("ok�"), "<0xC3>", [b"\xc3".as_slice(); 2]),
         (
             json!({"type": "Sequence", "decoders": [
                 byte_level, {"type": "Replace", "pattern": {"String": "t"}, "content": "�"}
             ]}),
             "t",
-            "�".as_bytes().to_vec(),
-            "�".as_bytes().to_vec(),
+            [replacement; 2],
         ),
-        (
-            byte_level,
-            "ï¿½",
-            vec![0xef, 0xbf, 0xbd],
-            vec![0xef, 0xbf, 0xbd],
-        ),
+        (byte_level, "ï¿½", [replacement; 2]),
         (
             json!({"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}),
             "<0xC3>",
-            vec![0xc3],
-            vec![0xc3],
+            [b"\xc3".as_slice(); 2],
         ),
         (
             json!({"type": "Sequence", "decoders": [
@@ -1590,20 +1671,17 @@ async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
                 {"type": "Replace", "pattern": {"String": "Hellot"}, "content": "Hello�"}
             ]}),
             "<0x74>",
-            b"t".to_vec(),
-            "�".as_bytes().to_vec(),
+            [b"t".as_slice(), replacement],
         ),
         (
             json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}),
             "▁world",
-            b"world".to_vec(),
-            b" world".to_vec(),
+            [b"world".as_slice(), b" world".as_slice()],
         ),
         (
             json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
             "##ing",
-            b"##ing".to_vec(),
-            b"ing".to_vec(),
+            [b"##ing".as_slice(), b"ing".as_slice()],
         ),
     ] {
         let vocab = json!({(piece): 0, "Hello": 1, "[UNK]": 2});
@@ -1611,8 +1689,8 @@ async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
         let output = scored_output(choice, &request);
         let rows = &output[0]["content"][0]["logprobs"];
         assert_eq!(rows[0]["bytes"], json!(b"Hello"));
-        for (i, bytes) in [first, later].into_iter().enumerate() {
-            let token = String::from_utf8_lossy(&bytes);
+        for (i, bytes) in expected.into_iter().enumerate() {
+            let token = String::from_utf8_lossy(bytes);
             assert_eq!(
                 rows[i]["top_logprobs"][0],
                 json!({"token": token, "bytes": bytes, "logprob": -0.5}),
@@ -1630,15 +1708,19 @@ async fn byte_level_chains_keep_the_same_bytes_for_samples_and_alternatives() {
     });
     let chain = json!({"type": "Sequence", "decoders": [byte_level]});
     for decoder in [
+        json!({"type": "Sequence", "decoders": [
+            byte_level, {"type": "Replace", "pattern": {"String": "t"}, "content": "�"}
+        ]}),
         byte_level,
         chain.clone(),
         json!({"type": "Sequence", "decoders": [chain, {"type": "Fuse"}]}),
     ] {
-        let tokenizer = hf_tokenizer(decoder, json!({"Ã": 0, "©": 1, "t": 2, "[UNK]": 3}));
+        let tokenizer = hf_tokenizer(decoder, json!({"Ã": 0, "©": 1, "x": 2, "[UNK]": 3}));
         for (ids, text, candidate, expected) in [
-            (vec![2, 2], "tt", 0, 0xc3),
-            (vec![0, 1, 2], "ét", 1, 0xa9),
-            (vec![2, 0, 4, 1], "té", 0, 0xc3),
+            (vec![0, 1], "é", 0, 0xc3),
+            (vec![2, 2], "xx", 0, 0xc3),
+            (vec![0, 1, 2], "éx", 1, 0xa9),
+            (vec![2, 0, 4, 1], "xé", 0, 0xc3),
         ] {
             let choice =
                 choice_with_alternative(&spec, tokenizer.clone(), ids, "length", candidate)
@@ -1788,6 +1870,17 @@ async fn output_text_scores_keep_the_bytes_each_token_contributed_to_the_sequenc
         "world": 0, "▁hello": 1, "▁world": 2, "▁": 3, "x": 4, "y": 5, "</think>": 6, "[UNK]": 7
     });
     for (spec, decoder, vocab, ids, text, bytes, first) in [
+        (
+            &plain,
+            json!({"type": "Sequence", "decoders": [
+                byte_level, {"type": "Replace", "pattern": {"String": "�"}, "content": "ok�"}
+            ]}),
+            split.clone(),
+            vec![1, 2],
+            "é",
+            json!([[0xc3], [0xa9]]),
+            1,
+        ),
         (
             &plain,
             byte_level.clone(),

@@ -4,8 +4,11 @@ use std::{
 };
 
 use anyhow::Result;
+use tokenizers::{decoders::DecoderWrapper, Decoder as _, Tokenizer as HfTokenizer};
 
 use crate::{
+    byte_fallback::byte_token,
+    byte_level::push_token_bytes,
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
@@ -238,6 +241,15 @@ pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
     }
 }
 
+fn after_common_prefix<'a>(decoded: &'a str, prefix: &str) -> &'a str {
+    let common = decoded
+        .char_indices()
+        .zip(prefix.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or_else(|| decoded.len().min(prefix.len()), |((index, _), _)| index);
+    &decoded[common..]
+}
+
 /// What a window's end releases: `decoded`, the window's text, past the
 /// emitted `prefix`; or, when the decode no longer starts with the emitted
 /// text, what follows their common prefix, reported as a rewritten prefix
@@ -246,18 +258,172 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
     let (text, prefix_mismatch) = match decoded.strip_prefix(prefix) {
         Some(rest) => (rest.to_string(), false),
         None => {
-            let common = decoded
-                .char_indices()
-                .zip(prefix.chars())
-                .find(|((_, a), b)| a != b)
-                .map_or_else(|| decoded.len().min(prefix.len()), |((index, _), _)| index);
             note_prefix_mismatch(false);
-            (decoded[common..].to_string(), true)
+            (after_common_prefix(decoded, prefix).to_string(), true)
         }
     };
     DecodeStep {
         text: (!text.is_empty()).then_some(text),
         prefix_mismatch,
+    }
+}
+
+/// How a vocabulary piece contributes to the text of a decoder chain.
+pub struct DecoderChain<'a> {
+    tokenizer: &'a HfTokenizer,
+    before: Vec<&'a DecoderWrapper>,
+    bytes: Option<&'a DecoderWrapper>,
+    after: Vec<&'a DecoderWrapper>,
+    pattern_chars: Option<String>,
+}
+
+impl<'a> DecoderChain<'a> {
+    pub fn new(tokenizer: &'a HfTokenizer) -> Option<Self> {
+        fn flatten<'a>(step: &'a DecoderWrapper, steps: &mut Vec<&'a DecoderWrapper>) {
+            if let DecoderWrapper::Sequence(sequence) = step {
+                for step in sequence.get_decoders() {
+                    flatten(step, steps);
+                }
+            } else {
+                steps.push(step);
+            }
+        }
+
+        let mut before = Vec::new();
+        flatten(tokenizer.get_decoder()?, &mut before);
+        let index = before
+            .iter()
+            .take_while(|step| matches!(step, DecoderWrapper::Replace(_)))
+            .count();
+        let mut after = before.split_off(index);
+        let bytes = match after.first() {
+            Some(DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)) => {
+                Some(after.remove(0))
+            }
+            _ => None,
+        };
+        let pattern_chars = match after.as_slice() {
+            [DecoderWrapper::WordPiece(_)
+            | DecoderWrapper::Metaspace(_)
+            | DecoderWrapper::CTC(_)]
+                if bytes.is_none() =>
+            {
+                Some(String::new())
+            }
+            _ => after.iter().try_fold(String::new(), |mut patterns, step| {
+                match step {
+                    DecoderWrapper::Fuse(_) => {}
+                    DecoderWrapper::Strip(strip) if strip.start == 1 && strip.stop == 0 => {}
+                    DecoderWrapper::Replace(_) => {
+                        let rule = serde_json::to_value(step).ok()?;
+                        patterns.push_str(rule["pattern"]["String"].as_str()?);
+                    }
+                    _ => return None,
+                }
+                Some(patterns)
+            }),
+        };
+        if after
+            .iter()
+            .all(|step| matches!(step, DecoderWrapper::Fuse(_)))
+        {
+            after.clear();
+        }
+        Some(Self {
+            tokenizer,
+            before,
+            bytes,
+            after,
+            pattern_chars,
+        })
+    }
+
+    /// Earlier pieces cannot participate in a later match across a character
+    /// absent from every literal pattern. Keep the last piece for position.
+    pub fn can_restart_at(&self, id: TokenIdType) -> bool {
+        let Some(patterns) = &self.pattern_chars else {
+            return false;
+        };
+        if patterns.is_empty() {
+            return true;
+        }
+        let Some(piece) = self.spelling(id) else {
+            return false;
+        };
+        let last = match self.bytes {
+            Some(DecoderWrapper::ByteLevel(_)) => {
+                let mut bytes = Vec::new();
+                push_token_bytes(&piece, &mut bytes);
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| text.chars().next_back())
+            }
+            Some(DecoderWrapper::ByteFallback(_)) if byte_token(&piece).is_some() => None,
+            _ => piece.chars().next_back(),
+        };
+        last.is_some_and(|ch| !patterns.contains(ch))
+    }
+
+    fn apply(steps: &[&DecoderWrapper], mut pieces: Vec<String>) -> Option<Vec<String>> {
+        for step in steps {
+            pieces = step.decode_chain(pieces).ok()?;
+        }
+        Some(pieces)
+    }
+
+    fn spelling(&self, id: TokenIdType) -> Option<String> {
+        let piece = self.tokenizer.id_to_token(id)?;
+        if self.before.is_empty() {
+            return Some(piece);
+        }
+        Self::apply(&self.before, vec![piece])?.pop()
+    }
+
+    /// Use the spelling entering the byte stage. A fragment of a character
+    /// can match the emitted bytes even when a later stage rewrites its
+    /// temporary U+FFFD. Alternatives have no emitted bytes to compare.
+    pub fn token_bytes(
+        &self,
+        context: &[TokenIdType],
+        id: TokenIdType,
+        emitted: &[u8],
+    ) -> Option<Vec<u8>> {
+        let stage = self.bytes?;
+        let piece = self.spelling(id)?;
+        let raw = match stage {
+            DecoderWrapper::ByteFallback(_) => match byte_token(&piece) {
+                Some(byte) => vec![byte],
+                None => piece.as_bytes().to_vec(),
+            },
+            DecoderWrapper::ByteLevel(_) => {
+                let mut bytes = Vec::new();
+                push_token_bytes(&piece, &mut bytes);
+                bytes
+            }
+            _ => return None,
+        };
+        if self.after.is_empty()
+            || (emitted.starts_with(&raw) && std::str::from_utf8(&raw).is_err())
+        {
+            return Some(raw);
+        }
+        let prefix = context
+            .iter()
+            .map(|&id| self.spelling(id))
+            .collect::<Option<Vec<_>>>()?;
+        let mut full = prefix.clone();
+        full.push(piece);
+        let joined = stage.decode_chain(full).ok()?;
+        let original = joined.concat();
+        let rewritten = Self::apply(&self.after, joined)?.concat();
+        if context.is_empty() {
+            return (original == rewritten).then_some(raw);
+        }
+        let prefix = stage.decode_chain(prefix).ok()?;
+        let previous = prefix.concat();
+        let updated = Self::apply(&self.after, prefix)?.concat();
+        (after_common_prefix(&original, &previous) == after_common_prefix(&rewritten, &updated))
+            .then_some(raw)
     }
 }
 
@@ -763,6 +929,33 @@ pub struct SpecialTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_fallback_reads_the_normalized_spelling_after_replacements() {
+        use tokenizers::{models::wordlevel::WordLevel, normalizers::Lowercase, AddedToken};
+
+        let mut tokenizer = HfTokenizer::new(WordLevel::default());
+        tokenizer
+            .with_normalizer(Some(Lowercase))
+            .expect("lowercase");
+        tokenizer
+            .add_special_tokens([AddedToken::from("<0XC3>", true).normalized(true)])
+            .expect("added token");
+        let id = tokenizer.token_to_id("<0XC3>").expect("token id");
+        assert_eq!(tokenizer.id_to_token(id).as_deref(), Some("<0xc3>"));
+        for (pattern, expected) in [("<0xc3>", "ok�".as_bytes()), ("<0XC3>", &[0xc3][..])] {
+            let decoder: DecoderWrapper = serde_json::from_value(serde_json::json!({
+                "type": "Sequence", "decoders": [
+                    {"type": "Replace", "pattern": {"String": pattern}, "content": "ok�"},
+                    {"type": "ByteFallback"}
+                ]
+            }))
+            .expect("decoder");
+            tokenizer.with_decoder(Some(decoder));
+            let chain = DecoderChain::new(&tokenizer).expect("a decoder");
+            assert_eq!(chain.token_bytes(&[], id, &[]).as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn an_encoding_that_owns_its_ids_hands_them_out_without_a_copy() {

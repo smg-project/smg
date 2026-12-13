@@ -150,41 +150,36 @@ fn shape_top_logprobs_dedups_sampled_token_at_rank_one() {
     );
 }
 
-/// A sampled token outside the top-k leads the list and the ranked
-/// candidates follow in order, truncated to the requested count.
 #[test]
-fn shape_top_logprobs_keeps_sampled_token_outside_top_k() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.5,
-            rank: 5,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 30,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.5, -0.1],
-            token_ids: vec![10, 20],
-        }
-    );
+fn shape_top_logprobs_keeps_the_sample_and_each_requested_rank_once() {
+    for (count, sample_rank) in [(0, 1), (1, 1), (1, 5), (5, 3), (5, 5), (5, 6), (20, 21)] {
+        let entries: Vec<_> = std::iter::once(sample_rank)
+            .chain(1..=count)
+            .map(|rank| TokenLogprob {
+                token_id: rank * 10,
+                logprob: -(rank as f32),
+                rank,
+            })
+            .collect();
+        let row = shape_top_logprobs(&entries, count as usize);
+        let ranks: Vec<_> = std::iter::once(sample_rank)
+            .filter(|_| count > 0)
+            .chain((1..=count).filter(|&rank| rank != sample_rank))
+            .collect();
+        assert_eq!(
+            row.token_ids,
+            ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
+            "count={count}, sample={sample_rank}"
+        );
+        assert_eq!(
+            row.values,
+            ranks.iter().map(|&rank| -(rank as f32)).collect::<Vec<_>>()
+        );
+    }
 }
 
-/// With `logprobs=k`, each position's ranked candidates are shaped into
-/// `top_logprobs`, taking the sampled entry plus the leading candidates up
-/// to the requested count (matching the gRPC servicer's `islice` behaviour).
 #[tokio::test]
-async fn generate_shapes_top_logprobs_to_requested_count() {
+async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
 
     // One position with the sampled token (actual vocab rank) first, then
@@ -258,11 +253,9 @@ async fn generate_shapes_top_logprobs_to_requested_count() {
     };
     let mut stream = client.generate_vllm(req).await.expect("generate");
 
-    // The requested count is 2, so `top_logprobs` keeps the sampled entry
-    // plus the leading candidate (the third entry is dropped).
     let expected_top = vec![vllm::TopLogProbs {
-        values: vec![-0.5, -0.1],
-        token_ids: vec![10, 20],
+        values: vec![-0.5, -0.1, -0.3],
+        token_ids: vec![10, 20, 30],
     }];
 
     // The finish tick carried a token, so the delta streams as a chunk.

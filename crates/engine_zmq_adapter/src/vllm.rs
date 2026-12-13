@@ -66,16 +66,9 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     if top_k == 0 {
         return top;
     }
-    // At the request limit a caller cannot ask for a spare slot. Carry
-    // the sample separately when it would displace the final ranked token.
-    let outside = top_k == 20 && sampled.rank as usize > top_k;
-    let slots = top_k + usize::from(outside);
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
-    for entry in ranked {
-        if top.token_ids.len() >= slots {
-            break;
-        }
+    for entry in ranked.iter().take(top_k) {
         if entry.token_id == sampled.token_id {
             continue;
         }
@@ -304,10 +297,10 @@ impl MappedGenerateStream for VllmGenerateStream {
                 });
                 state.prompt_token_ids.push(selected.token_id);
                 if self.prompt_top_logprobs > 0 {
-                    state.prompt_top_logprobs.push(shape_top_logprobs(
-                        &position.entries,
-                        self.prompt_top_logprobs,
-                    ));
+                    let mut top = shape_top_logprobs(&position.entries, self.prompt_top_logprobs);
+                    top.token_ids.truncate(self.prompt_top_logprobs);
+                    top.values.truncate(self.prompt_top_logprobs);
+                    state.prompt_top_logprobs.push(top);
                 }
             }
         }

@@ -1486,7 +1486,6 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         # Opaque connector params, passed to the engine verbatim (NIXL/Mooncake)
         extra_args = {"kv_transfer_params": kv_transfer_params} if kv_transfer_params else None
 
-        # Create SamplingParams
         # output_kind=DELTA: Return only new tokens in each chunk (for streaming)
         return SamplingParams(
             temperature=params.temperature if params.HasField("temperature") else 1.0,
@@ -1547,7 +1546,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         Args:
             logprobs: vLLM logprobs (list of dict[int, Logprob])
             token_ids: Token IDs for each position
-            num_top_logprobs: Ranked count. At the limit, a sample outside it gets an extra slot.
+            num_top_logprobs: Ranked count. The dict also includes the sample if it fell outside.
 
         Returns:
             OutputLogProbs proto or None
@@ -1563,11 +1562,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 proto.token_ids.append(token_id)
 
                 if num_top_logprobs:
-                    slots = num_top_logprobs
-                    if slots == 20 and len(logprob_entry) > slots:
-                        slots += 1
                     proto.top_logprobs.append(
-                        VllmEngineServicer._build_top_logprobs(logprob_entry, slots)
+                        VllmEngineServicer._build_top_logprobs(logprob_entry, num_top_logprobs + 1)
                     )
 
         return proto if proto.token_ids else None

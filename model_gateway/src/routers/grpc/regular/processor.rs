@@ -3,7 +3,7 @@
 //! This module contains response processing functions that are shared between
 //! the regular router and PD router.
 
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 use futures::future::try_join_all;
 use llm_tokenizer::{
@@ -15,6 +15,7 @@ use openai_protocol::{
     completion::{CompletionChoice, CompletionResponse},
     generate::{GenerateMetaInfo, GenerateResponse},
     messages::{self, Message},
+    worker::RuntimeType,
 };
 use symphony::{adapt, Events};
 use tracing::{error, warn};
@@ -41,6 +42,54 @@ use crate::{
         },
     },
 };
+
+tokio::task_local! {
+    pub(in crate::routers::grpc) static SCORE_LAYOUT: Cell<RankLayout>;
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::routers::grpc) enum RankLayout {
+    #[default]
+    Ranked,
+    SampleFirst,
+    Padded,
+}
+
+impl RankLayout {
+    // ZMQ shares a proto across engines with different candidate orders.
+    pub(in crate::routers::grpc) fn for_runtime(runtime: RuntimeType) -> Self {
+        match runtime {
+            RuntimeType::Vllm => Self::SampleFirst,
+            RuntimeType::TokenSpeed => Self::Padded,
+            _ => Self::Ranked,
+        }
+    }
+
+    // Limit ranks before deduplicating the sample. Only a separate sample gets another column.
+    pub(super) fn columns(self, requested: usize) -> usize {
+        requested.saturating_add(usize::from(requested > 0 && self == Self::SampleFirst))
+    }
+}
+
+fn trim_completion_ranks(complete: &mut ProtoGenerateComplete, requested: usize) {
+    let layout = SCORE_LAYOUT.try_with(Cell::get).unwrap_or_default();
+    let count = layout.columns(requested);
+    macro_rules! trim {
+        ($completion:ident) => {
+            if let Some(scores) = &mut $completion.output_logprobs {
+                for row in &mut scores.top_logprobs {
+                    row.token_ids.truncate(count);
+                    row.values.truncate(count);
+                }
+            }
+        };
+    }
+    match complete {
+        ProtoGenerateComplete::TokenSpeed(reply) => trim!(reply),
+        ProtoGenerateComplete::Vllm(reply) if layout != RankLayout::Ranked => trim!(reply),
+        _ => {}
+    }
+}
 
 /// Unified response processor for both routers
 #[derive(Clone)]
@@ -115,7 +164,7 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop;
         // The engine reports one logprob per generated token, including calls and reasoning.
         choice.logprobs = match complete.output_logprobs() {
-            Some(scores) if Self::responses_turn().try_get().is_ok() => {
+            Some(scores) if SCORE_LAYOUT.try_get().is_ok() => {
                 Self::output_text_logprobs(
                     request_id,
                     &events,
@@ -613,7 +662,7 @@ impl ResponseProcessor {
 
             // Arrival order, not `complete.index()`: SGLang non-streaming
             // Complete frames carry index 0 for every choice.
-            for (i, complete) in all_responses.into_iter().enumerate() {
+            for (i, mut complete) in all_responses.into_iter().enumerate() {
                 let decoded = decode_complete(
                     stop_decoder,
                     complete.output_ids(),
@@ -659,6 +708,9 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
+                if let Some(count) = completion_req.logprobs {
+                    trim_completion_ranks(&mut complete, count as usize);
+                }
                 let scored = completion_req.logprobs.and_then(|top_logprobs| {
                     complete
                         .output_logprobs()

@@ -3,13 +3,12 @@
 //! This module implements the conversion approach where:
 //! 1. ResponsesRequest → ChatCompletionRequest (for backend processing)
 //! 2. ChatCompletionResponse → ResponsesResponse (for client response)
-//!
-//! This allows the gRPC router to reuse the existing chat pipeline infrastructure
-//! without requiring Python backend changes.
 
-use std::{cell::Cell, collections::HashSet, ops::Range, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::HashSet, ops::Range, sync::Arc};
 
-use llm_tokenizer::{CachedTokenizer, HuggingFaceTokenizer, Sequence, TokenizerTrait};
+use llm_tokenizer::{
+    traits::DecoderChain, CachedTokenizer, HuggingFaceTokenizer, Sequence, TokenizerTrait,
+};
 use openai_protocol::{
     chat::{
         AssistantReasoning, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
@@ -30,7 +29,6 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use symphony::{DropReason, Event, Events};
-use tokio::task::LocalKey;
 use tracing::{debug, warn};
 
 use crate::routers::{
@@ -46,7 +44,7 @@ use crate::routers::{
             },
         },
         proto_wrapper::ProtoOutputLogProbs,
-        regular::processor::ResponseProcessor,
+        regular::processor::{RankLayout, ResponseProcessor, SCORE_LAYOUT},
         spec::ChatResponseSpec,
         utils::{in_chunks, requested_alternatives},
     },
@@ -1085,15 +1083,6 @@ fn scores_cover_text(rows: &[ChatLogProbsContent], text: &str) -> bool {
 }
 
 impl ResponseProcessor {
-    /// Responses turns, including tool loops, score only visible text. Track which
-    /// wire puts the sample first because every ZMQ engine returns the vLLM shape.
-    pub(in crate::routers::grpc) fn responses_turn() -> &'static LocalKey<Cell<bool>> {
-        tokio::task_local! {
-            static TURN: Cell<bool>;
-        }
-        &TURN
-    }
-
     /// Each generated ID needs one finite sample in order, even when hidden.
     /// Whole visible tokens must spell the answer, with alternatives decoded at the same positions.
     pub(in super::super) async fn output_text_logprobs(
@@ -1121,25 +1110,28 @@ impl ResponseProcessor {
             return Ok(None);
         };
         let sequence = Sequence::new_with_options(Arc::clone(tokenizer), skip_special_tokens);
-        let (text, mut ends, decoder) = token_boundaries(ids, sequence, &spans, last.end).await?;
+        let source = events.text();
+        let (text, mut ends, windows) = token_boundaries(ids, sequence, &source, last.end).await?;
         let Some(prefix) = text.get(..last.end) else {
             return Ok(None);
         };
-        if !events.text().starts_with(prefix) {
+        if !source.starts_with(prefix) {
             return Ok(None);
         }
-        let Some(mut decoder) = decoder.prepare_windows(ids).await? else {
-            return Ok(None);
+        let decoder = ScoreDecoder {
+            windows: windows.prepare(tokenizer).await?,
+            tokenizer: tokenizer.as_ref(),
+            skip_special_tokens,
+            chain: decoder_chain(tokenizer.as_ref()),
         };
-        let Some(positions) =
-            visible_positions(ids, &text, &mut ends, &spans, &mut decoder).await?
+        let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &decoder).await?
         else {
             return Ok(None);
         };
         let mut rows = Vec::with_capacity(positions.len());
         let mut first_invalid = None;
         let mut ranked = Vec::new();
-        let sample_first = Self::responses_turn().with(Cell::get);
+        let layout = SCORE_LAYOUT.with(Cell::get);
         let incomplete = in_chunks(positions.len(), |chunk| {
             for &index in &positions[chunk] {
                 let Some(score) = scores.position(index) else {
@@ -1151,7 +1143,8 @@ impl ResponseProcessor {
                     &mut ranked,
                     score.top_logprobs.iter(),
                     alternatives_at(index),
-                    sample_first.then_some(score.token_id),
+                    layout,
+                    score.token_id,
                 );
                 let mut top_logprobs = Vec::with_capacity(candidates.len());
                 for &(id, logprob) in candidates {
@@ -1159,8 +1152,7 @@ impl ResponseProcessor {
                         (token.clone(), bytes.to_vec())
                     } else {
                         let bytes = match decoder.bytes_at(index, ScoredToken::Alternative(id)) {
-                            Ok(Some(bytes)) => bytes,
-                            Ok(None) => continue,
+                            Ok(bytes) => bytes,
                             Err(_) => {
                                 first_invalid.get_or_insert(id);
                                 continue;
@@ -1201,16 +1193,17 @@ fn ranked_alternatives(
     ranked: &mut Vec<(u32, f32)>,
     entries: impl Iterator<Item = (u32, f32)>,
     limit: usize,
-    vllm_sample: Option<u32>,
+    layout: RankLayout,
+    sampled_id: u32,
 ) -> &[(u32, f32)] {
     ranked.clear();
     if limit == 0 {
         return ranked;
     }
-    // Some servicers return the sample in addition to all K ranked tokens.
-    let slots = limit.saturating_add(usize::from(vllm_sample.is_some()));
+    let slots = layout.columns(limit);
     ranked.extend(entries.take(slots).filter(|(_, p)| p.is_finite()));
-    let sample_first = ranked.len() > 1 && Some(ranked[0].0) == vllm_sample;
+    let sample_first =
+        layout == RankLayout::SampleFirst && ranked.len() > 1 && ranked[0].0 == sampled_id;
     if sample_first {
         // In a tie the engine's ranked candidates come first.
         ranked.rotate_left(1);
@@ -1295,59 +1288,12 @@ fn checked_alternative_limits(
     })
 }
 
-fn uncached(mut tokenizer: &dyn TokenizerTrait) -> &dyn TokenizerTrait {
+fn decoder_chain(mut tokenizer: &dyn TokenizerTrait) -> Option<DecoderChain<'_>> {
     while let Some(cached) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
         tokenizer = cached.inner().as_ref();
     }
-    tokenizer
-}
-
-fn decoder_config(tokenizer: &dyn TokenizerTrait) -> Option<serde_json::Value> {
-    let hf = uncached(tokenizer)
-        .as_any()
-        .downcast_ref::<HuggingFaceTokenizer>()?;
-    serde_json::to_value(hf.tokenizers_pipeline().get_decoder()?).ok()
-}
-
-// Only a ByteLevel decoder followed by byte-preserving joins has a fixed
-// inverse alphabet. A text replacement can write U+FFFD for the same piece.
-fn is_byte_level(tokenizer: &dyn TokenizerTrait) -> bool {
-    fn preserves_bytes(step: &serde_json::Value, seen: &mut bool) -> bool {
-        match step["type"].as_str() {
-            Some("ByteLevel") => !std::mem::replace(seen, true),
-            Some("Fuse") => *seen,
-            Some("Sequence") => step["decoders"]
-                .as_array()
-                .is_some_and(|steps| steps.iter().all(|s| preserves_bytes(s, seen))),
-            _ => false,
-        }
-    }
-
-    let mut seen = false;
-    !tokenizer.uses_byte_fallback()
-        && decoder_config(tokenizer)
-            .is_some_and(|config| preserves_bytes(&config, &mut seen) && seen)
-}
-
-// WordPiece and Metaspace distinguish the first kept token from later ones.
-// CTC compares neighbours. After Fuse a replacement can rewrite any prefix.
-fn needs_only_previous_piece(tokenizer: &dyn TokenizerTrait) -> bool {
-    use serde_json::json;
-
-    let Some(config) = decoder_config(tokenizer) else {
-        return false;
-    };
-    let Some(steps) = config["decoders"].as_array() else {
-        return matches!(
-            config["type"].as_str(),
-            Some("WordPiece" | "Metaspace" | "CTC" | "ByteFallback")
-        );
-    };
-    let marker = json!({"type": "Replace", "pattern": {"String": "▁"}, "content": " "});
-    let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
-    let steps = steps.strip_prefix(&[marker]).unwrap_or(steps);
-    let steps = steps.strip_suffix(&[strip]).unwrap_or(steps);
-    matches!(steps, [bytes, fuse] if bytes["type"] == "ByteFallback" && fuse["type"] == "Fuse")
+    let hf = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>()?;
+    DecoderChain::new(hf.tokenizers_pipeline())
 }
 
 fn decode_at(
@@ -1383,88 +1329,87 @@ fn decode_at(
         .into_text())
 }
 
-struct ScoreDecoder {
-    sequence: Sequence,
-    byte_level: bool,
+#[derive(Default)]
+struct DecoderWindows {
     context: Vec<u32>,
-    windows: Vec<Range<usize>>,
+    ranges: Vec<Range<usize>>,
     skipped: HashSet<u32>,
 }
 
-enum ScoredToken {
-    Sampled(u32),
-    Alternative(u32),
-}
-
-impl ScoreDecoder {
-    async fn prepare_windows(mut self, ids: &[u32]) -> Result<Option<Self>, String> {
+impl DecoderWindows {
+    async fn prepare(mut self, tokenizer: &Arc<dyn TokenizerTrait>) -> Result<Self, String> {
         use std::panic::resume_unwind;
 
         use tokio_util::task::AbortOnDropHandle;
 
-        // Replaying one previous and one pending UTF-8 character per position
-        // is linear. A longer hold needs a decoder that can forget earlier pieces.
-        let budget = self.windows.len().saturating_mul(2 * char::MAX.len_utf8());
-        if self
-            .windows
-            .iter()
-            .zip(ids)
-            .filter(|&(_, id)| !self.skipped.contains(id))
-            .try_fold(budget, |left, (window, _)| left.checked_sub(window.len()))
-            .is_some()
-        {
-            return Ok(Some(self));
+        if !tokenizer.uses_byte_fallback() && !self.ranges.iter().any(|range| range.len() > 1) {
+            return Ok(self);
         }
-
-        // Asking for the decoder chain can load a deferred tokenizer model.
+        // Inspecting a decoder chain can load a deferred tokenizer model.
+        let tokenizer = Arc::clone(tokenizer);
         let task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            let tokenizer = self.sequence.tokenizer();
-            if !needs_only_previous_piece(tokenizer.as_ref()) {
-                return None;
-            }
-            for window in &mut self.windows {
-                if window.len() <= 1 {
+            let Some(chain) = decoder_chain(tokenizer.as_ref()) else {
+                return self;
+            };
+            let mut start = 0;
+            for range in &mut self.ranges {
+                if range.len() <= 1 {
                     continue;
                 }
-                let first = window.start;
-                window.start = window.end - 1;
-                // Keep the lead byte with its continuations, even for literal U+FFFD.
-                while tokenizer.uses_byte_fallback()
-                    && window.start > first
-                    && window.len() < char::MAX.len_utf8()
-                {
-                    let piece = tokenizer.id_to_token(self.context[window.start]);
-                    if !matches!(piece.as_deref().and_then(fallback_byte), Some(0x80..=0xbf)) {
-                        break;
-                    }
-                    window.start -= 1;
+                let last = range.end - 1;
+                if chain.can_restart_at(self.context[last]) {
+                    start = last;
                 }
+                range.start = range.start.max(start);
             }
-            Some(self)
+            self
         }));
         task.await.map_err(|error| match error.try_into_panic() {
             Ok(payload) => resume_unwind(payload),
             Err(error) => format!("Failed to prepare logprob decoder windows: {error}"),
         })
     }
+}
 
-    fn bytes_at(&mut self, index: usize, source: ScoredToken) -> Result<Option<Vec<u8>>, String> {
-        let (id, kind) = match source {
-            ScoredToken::Sampled(id) if self.skipped.contains(&id) => return Ok(Some(Vec::new())),
-            ScoredToken::Sampled(id) => (id, "scored"),
-            ScoredToken::Alternative(id) => (id, "alternative"),
+struct ScoreDecoder<'a> {
+    windows: DecoderWindows,
+    tokenizer: &'a dyn TokenizerTrait,
+    skip_special_tokens: bool,
+    chain: Option<DecoderChain<'a>>,
+}
+
+enum ScoredToken<'a> {
+    Sampled(u32, &'a [u8]),
+    Alternative(u32),
+}
+
+impl ScoreDecoder<'_> {
+    fn bytes_at(&self, index: usize, source: ScoredToken<'_>) -> Result<Vec<u8>, String> {
+        let (id, kind, emitted) = match source {
+            ScoredToken::Sampled(id, _) if self.windows.skipped.contains(&id) => {
+                return Ok(Vec::new())
+            }
+            ScoredToken::Sampled(id, bytes) => (id, "scored", bytes),
+            ScoredToken::Alternative(id) => (id, "alternative", &[][..]),
         };
 
-        let tokenizer = self.sequence.tokenizer().as_ref();
-        // A byte-string vocabulary knows what each rank adds in any context.
+        let tokenizer = self.tokenizer;
         if let Some(bytes) = tokenizer.token_bytes(id) {
-            return Ok(Some(bytes));
+            return Ok(bytes);
         }
-        let skip = self.sequence.skip_special_tokens();
+        let skip = self.skip_special_tokens;
         let window = self
             .windows
+            .ranges
             .get(index)
-            .map_or(&[][..], |range| &self.context[range.clone()]);
+            .map_or(&[][..], |range| &self.windows.context[range.clone()]);
+        if let Some(bytes) = self
+            .chain
+            .as_ref()
+            .and_then(|chain| chain.token_bytes(window, id, emitted))
+        {
+            return Ok(bytes);
+        }
         let mut token = decode_at(tokenizer, window, id, skip)
             .map_err(|error| format!("Failed to decode {kind} token {id}: {error}"))?;
         if matches!(source, ScoredToken::Alternative(_)) && token.is_empty() {
@@ -1481,13 +1426,7 @@ impl ScoreDecoder {
                     decode_at(tokenizer, window, id, false).map_err(|error| error.to_string())?;
             }
         }
-        Ok(vocabulary_bytes(
-            tokenizer,
-            window,
-            id,
-            &token,
-            self.byte_level,
-        ))
+        Ok(token.into_bytes())
     }
 }
 
@@ -1531,29 +1470,46 @@ fn answer_spans(events: &Events<'_>) -> Vec<Range<usize>> {
 }
 
 /// The stop decoder can release several tokens at once or just the prefix of one.
-/// Decode the same IDs in sequence before stop filtering, up to the last visible byte.
-async fn token_boundaries(
+/// Exact ranks can be checked against the parser text without replaying the decoder.
+async fn token_boundaries<'a>(
     ids: &[u32],
     mut sequence: Sequence,
-    spans: &[Range<usize>],
+    source: &'a str,
     last_byte: usize,
-) -> Result<(String, Vec<usize>, ScoreDecoder), String> {
-    let byte_level = is_byte_level(sequence.tokenizer().as_ref());
-    let mut text = String::with_capacity(last_byte);
+) -> Result<(Cow<'a, str>, Vec<usize>, DecoderWindows), String> {
     let mut ends = Vec::with_capacity(ids.len() + 1);
-    let mut windows = Vec::new();
-    let mut context = Vec::new();
-    let mut start = 0;
-    let mut skipped = HashSet::new();
-    let mut visible = spans.iter().peekable();
-    let mut group_start = 0;
     ends.push(0);
+    let mut end = 0;
+    in_chunks(ids.len(), |chunk| {
+        for &id in &ids[chunk] {
+            let Some(bytes) = sequence.tokenizer().token_bytes(id) else {
+                return Ok::<_, String>(true);
+            };
+            if !source.as_bytes()[end..].starts_with(&bytes) {
+                return Ok(true);
+            }
+            end += bytes.len();
+            ends.push(end);
+            if end >= last_byte {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if end >= last_byte {
+        return Ok((Cow::Borrowed(source), ends, DecoderWindows::default()));
+    }
+    ends.truncate(1);
+    let mut text = String::with_capacity(last_byte);
+    let mut windows = DecoderWindows::default();
+    let mut start = 0;
     in_chunks(ids.len(), |chunk| {
         for index in chunk {
             let id = ids[index];
-            if start < context.len() {
-                windows.resize(index, 0..0);
-                windows.push(start..context.len());
+            if start < windows.context.len() {
+                windows.ranges.resize(index, 0..0);
+                windows.ranges.push(start..windows.context.len());
             }
             let rewrites = sequence.prefix_mismatches();
             let emitted = sequence
@@ -1563,31 +1519,32 @@ async fn token_boundaries(
             if text.len() >= last_byte {
                 return Ok::<_, String>(true);
             }
-            if emitted {
-                while visible.next_if(|span| span.end <= ends[index]).is_some() {}
-                if visible.peek().is_some_and(|span| text.len() <= span.start) {
-                    windows[group_start..].fill(0..0);
-                }
-                group_start = windows.len();
-            }
-            if byte_level {
-                continue;
-            }
             let retained = sequence.token_ids();
             if retained.is_empty() {
-                if !emitted && sequence.tokenizer().uses_byte_fallback() {
-                    skipped.insert(id);
+                if !emitted
+                    && sequence.skip_special_tokens()
+                    && sequence
+                        .tokenizer()
+                        .decode(&[id], true)
+                        .is_ok_and(|piece| piece.is_empty())
+                {
+                    windows.skipped.insert(id);
                 }
                 continue;
             }
             if emitted || sequence.prefix_mismatches() != rewrites {
                 // A rewrite can drain the window even when its remainder
                 // is empty. Share the retained IDs across the next holds.
-                start = context.len();
-                context.extend(retained.iter().copied().filter(|id| !skipped.contains(id)));
+                start = windows.context.len();
+                windows.context.extend(
+                    retained
+                        .iter()
+                        .copied()
+                        .filter(|id| !windows.skipped.contains(id)),
+                );
                 continue;
             }
-            if skipped.contains(&id) {
+            if windows.skipped.contains(&id) {
                 continue;
             }
             // An empty first WordPiece or Metaspace token still takes a
@@ -1602,10 +1559,10 @@ async fn token_boundaries(
                 sequence.skip_special_tokens(),
             );
             if matches!(step, Ok(None)) && single.is_empty() {
-                skipped.insert(id);
+                windows.skipped.insert(id);
                 continue;
             }
-            context.push(id);
+            windows.context.push(id);
         }
         Ok(false)
     })
@@ -1619,78 +1576,7 @@ async fn token_boundaries(
             *end = text.len();
         }
     }
-    let decoder = ScoreDecoder {
-        sequence,
-        byte_level,
-        context,
-        windows,
-        skipped,
-    };
-    Ok((text, ends, decoder))
-}
-
-fn fallback_byte(piece: &str) -> Option<u8> {
-    let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
-    if hex.len() != 2 {
-        return None;
-    }
-    u8::from_str_radix(hex, 16).ok()
-}
-
-/// A partial character's display string has already lost its bytes. Recover
-/// them from the byte fallback or ByteLevel spelling, never from U+FFFD.
-fn vocabulary_bytes(
-    tokenizer: &dyn TokenizerTrait,
-    window: &[u32],
-    id: u32,
-    decoded: &str,
-    byte_level: bool,
-) -> Option<Vec<u8>> {
-    let lossy = decoded.contains(char::REPLACEMENT_CHARACTER);
-    if tokenizer.uses_byte_fallback() {
-        let piece = tokenizer.id_to_token(id)?;
-        if let Some(byte) = fallback_byte(&piece) {
-            // A broken run masks even ASCII. After a complete run, only
-            // a text rewrite can turn an ASCII byte into U+FFFD.
-            if lossy && byte.is_ascii() {
-                let mut run: Vec<_> = window
-                    .iter()
-                    .rev()
-                    .map_while(|&id| fallback_byte(&tokenizer.id_to_token(id)?))
-                    .collect();
-                run.reverse();
-                if std::str::from_utf8(&run).is_ok() {
-                    return Some(decoded.as_bytes().to_vec());
-                }
-            }
-            if lossy
-                || (!byte.is_ascii()
-                    && (decoded.is_empty() || decoded.as_bytes().last() == Some(&byte)))
-            {
-                return Some(vec![byte]);
-            }
-        }
-        return Some(decoded.as_bytes().to_vec());
-    }
-    if !lossy {
-        return Some(decoded.as_bytes().to_vec());
-    }
-    let piece = tokenizer.id_to_token(id)?;
-    if !byte_level {
-        return Some(decoded.as_bytes().to_vec());
-    }
-    let bytes = piece
-        .chars()
-        .map(|ch| match u32::from(ch) {
-            n @ (0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) => Some(n as u8),
-            n @ 0x100..=0x120 => Some((n - 0x100) as u8),
-            n @ 0x121..=0x142 => Some((n - 0x121 + 0x7f) as u8),
-            0x143 => Some(0xad),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_else(|| piece.into_bytes());
-    (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
+    Ok((Cow::Owned(text), ends, windows))
 }
 
 /// One emission can finish several tokens, or only a prefix of one at the
@@ -1700,7 +1586,7 @@ async fn visible_positions(
     text: &str,
     ends: &mut [usize],
     spans: &[Range<usize>],
-    decoder: &mut ScoreDecoder,
+    decoder: &ScoreDecoder<'_>,
 ) -> Result<Option<Vec<usize>>, String> {
     let mut visible = spans.iter().peekable();
     let mut positions = Vec::new();
@@ -1723,16 +1609,17 @@ async fn visible_positions(
                 split = byte_end > span.start
                     && (held > 0
                         || group_end == ends.len() - 1
-                        || text[start..byte_end].contains(char::REPLACEMENT_CHARACTER));
+                        || text
+                            .get(start..byte_end)
+                            .is_some_and(|part| part.contains(char::REPLACEMENT_CHARACTER)));
             }
             if split {
                 let mut end = start;
                 if start < byte_end {
-                    let sampled = ScoredToken::Sampled(ids[index]);
-                    let Some(bytes) = decoder.bytes_at(index, sampled)? else {
-                        return Ok(true);
-                    };
-                    if !text.as_bytes()[start..byte_end].starts_with(&bytes) {
+                    let emitted = &text.as_bytes()[start..byte_end];
+                    let sampled = ScoredToken::Sampled(ids[index], emitted);
+                    let bytes = decoder.bytes_at(index, sampled)?;
+                    if !emitted.starts_with(&bytes) {
                         return Ok(true);
                     }
                     end += bytes.len();
