@@ -580,7 +580,7 @@ cmd_notes() {
   local version=${1:-} since=${2:-}
   [ -n "$version" ] || die "usage: release.sh notes <version> [<since>], or notes --check <file>"
   version_ok "$version" || die "not a version: '$version' (X.Y.Z or X.Y.Z-rc.N)"
-  local release tagname ref subject count picked full original unknown line path seen=' ' scratch slug compare chart rust contributors
+  local release tagname ref subject count picked full original unknown line row path seen=' ' scratch slug compare chart rust contributors
   local lines=() subjects=() refresh=()
   [ "${NOTES_REFRESH:-0}" = 0 ] || refresh=(--refresh)
   release=$(release_of "$version"); tagname="v$version"
@@ -610,7 +610,7 @@ cmd_notes() {
   count=0
   while read -r full subject; do
     case "$picked" in *" $full "*) continue ;; esac
-    mapfile -t lines < <({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
+    lines=(); while IFS= read -r row || [ -n "$row" ]; do lines+=("$row"); done < <({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
     subjects=(); unknown=0
     for line in ${lines[@]+"${lines[@]}"}; do
       original=${line%% *}
@@ -1482,7 +1482,7 @@ dispatched() { # <dispatch line> <its workflow's runs>: 0 when a run of this dis
 }
 
 ship_publish() { # the publish plan's dispatches against the tag, each once; then the runs on the tag
-  local ref=$ship_tag plan cache line words file failed=0 id workflow status conclusion title table
+  local ref=$ship_tag plan cache line row words file failed=0 id workflow status conclusion title table
   local lines=()
   if ! has_ref "refs/tags/$ship_tag"; then
     [ "$ship_dry" -eq 1 ] || die "the tag $ship_tag does not exist: the dispatches run against it (release.sh ship $ship_version --from tag)"
@@ -1495,7 +1495,7 @@ ship_publish() { # the publish plan's dispatches against the tag, each once; the
   if ! (publish_plan "$ship_version" "$ref") > "$plan"; then
     die "the publish plan of v$ship_version could not be read (its message is above): nothing is dispatched"
   fi
-  mapfile -t lines < <(sed -n 's/^ *\(gh workflow run .*\)$/\1/p' "$plan" | sed 's/ *#.*$//')
+  lines=(); while IFS= read -r row || [ -n "$row" ]; do lines+=("$row"); done < <(sed -n 's/^ *\(gh workflow run .*\)$/\1/p' "$plan" | sed 's/ *#.*$//')
   [ ${#lines[@]} -gt 0 ] || die "the publish plan of v$ship_version names no dispatch"
   cache=$(mktemp -d)
   for line in ${lines[@]+"${lines[@]}"}; do
