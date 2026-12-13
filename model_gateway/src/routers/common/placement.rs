@@ -40,9 +40,10 @@ pub(crate) use smg_grand_central::tracking::{
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, InProcess,
-        IssuedSession, LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists,
-        PairSide, Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        IssuedSession, LentList, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
+        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
+        Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{KeyRead, Placement, PlacementSide},
@@ -918,6 +919,9 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                 }),
                 |miss| keep_miss(request, inputs.hold, engine, miss),
             )
+            // A realtime set-up writes no selection row, but its fallback
+            // to an overloaded worker is counted, as classic counts it.
+            .inspect(|_| count_fallback(request.lifted_veto()))
         }
     };
     // The answer says the session id the call was issued, off the value the
@@ -1005,6 +1009,7 @@ fn with_single_request<const REALTIME: bool, R>(
     }
     let lacking = Cell::new(None);
     let block = Cell::new(None);
+    let lifted = Cell::new(LiftedVeto::None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -1019,6 +1024,7 @@ fn with_single_request<const REALTIME: bool, R>(
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
+    request.lifted_veto_kept = Some(&lifted);
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     // The value lives in the arm that lends it, and that arm hands it on
@@ -3137,6 +3143,55 @@ pub(crate) fn select_pair(
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    let picked = select_pair_with_veto(
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        answer,
+    )?;
+    Ok(accept_pair(picked, prefill_capacity))
+}
+
+fn count_fallback(lifted: LiftedVeto) {
+    if lifted == LiftedVeto::Overload {
+        Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+    }
+}
+
+/// Takes the pair a placement picked and counts its overload fallback.
+/// Under the prefill admission the pair is counted only when the admission
+/// takes its prefill ([`PrefillSelectionContext::select`] asks the same
+/// question under the same lock): a pick it refuses is picked again, and
+/// counting each would count one request many times.
+pub(crate) fn accept_pair(
+    (pair, lifted): (PlacedPair, LiftedVeto),
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+) -> PlacedPair {
+    if prefill_capacity.is_none_or(|capacity| capacity.has_capacity(pair.prefill.worker())) {
+        count_fallback(lifted);
+    }
+    pair
+}
+
+/// An encode request can ask for a pair just to diagnose a failure.
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "the arguments of select_pair")]
+pub(crate) fn select_pair_with_veto(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         // Two callers of the pair's one body, each out of line. A pair no
         // answer is held for runs the engine's own, the code it was: an
@@ -3183,7 +3238,7 @@ pub(crate) fn select_pair(
         prefill_capacity,
         inputs,
     )
-    .map(PlacedPair::from)
+    .map(|pair| (PlacedPair::from(pair), LiftedVeto::None))
 }
 
 /// The wait for a controller's answer to one pair ([`Asking::ask_pair`]).
@@ -3688,6 +3743,7 @@ fn with_pair_request<'e, R>(
     let ring;
     let lacking = Cell::new(None);
     let block = Cell::new(None);
+    let lifted = Cell::new(LiftedVeto::None);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3729,6 +3785,7 @@ fn with_pair_request<'e, R>(
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
+    request.lifted_veto_kept = Some(&lifted);
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -3851,7 +3908,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
         registry,
@@ -3921,7 +3978,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     let fail =
         |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
     // No refusal of an encode request is named here: its stage's classic
@@ -3940,6 +3997,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
     let headers = inputs.headers;
     let mut details = None;
+    let mut lifted = LiftedVeto::None;
     // Whether the call is a pair's own, with no items, whose route holds
     // no controller's answer, or holds one that states why the controller
     // gave none. A controller's refusal is the request's answer, and a
@@ -4000,6 +4058,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 details = keep_miss(request, inputs.hold, engine, miss);
             });
             let placement = answered?;
+            lifted = request.lifted_veto();
             Ok({
                 let labels = (
                     placement.profile,
@@ -4175,7 +4234,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // nothing more.
     count_key_read(keys[0]);
     count_key_read(keys[1]);
-    Ok(pair)
+    Ok((pair, lifted))
 }
 
 /// Whether a pair that the gateway's own engine shed is asked of it once
@@ -4516,7 +4575,7 @@ fn decode_taken(
         // `ahead` counts the request on its first decode across this
         // decision: the engine reads that decode without it.
         request.counted_on_decode = true;
-        taking(request)
+        taking(request).inspect(|_| count_fallback(request.lifted_veto()))
     });
     match taken {
         Ok(worker) => Some(worker),

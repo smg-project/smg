@@ -4221,7 +4221,8 @@ impl WorkerSelectionStage {
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
                     answer.take(),
-                )?;
+                )
+                .map(|picked| placement::accept_pair(picked, prefill_capacity))?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
                     Metrics::record_worker_selection(
@@ -4624,7 +4625,7 @@ impl WorkerSelectionStage {
                 Err(_) => {}
             }
         }
-        let pair = placement::select_pair(
+        let picked = placement::select_pair_with_veto(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -4654,6 +4655,7 @@ impl WorkerSelectionStage {
             // these lines places them: the pair is let go.
             return Err(EpdSelectionFailure::Unavailable);
         }
+        let pair = placement::accept_pair(picked, prefill_capacity);
         let handoff = PdProtocol::encode_handoff(pair.runtime);
         // The encoders that pair with the chosen prefill side: its runtime,
         // EC roles/connector under Push, and compatible prepared contract under PreparedInput.
@@ -5410,7 +5412,7 @@ mod tests {
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
-                placement::tests::Refusing,
+                placement::tests::{overload_fallbacks, Refusing},
                 prefill_admission::{
                     test_support::select_worker, PrefillLoadGuard, PrefillReservation,
                 },
@@ -14858,27 +14860,11 @@ mod tests {
         }
     }
 
-    /// Every encoder of the model over its overload thresholds, for a request
-    /// that carries an item. Under `--worker-overload-shed` a client reads
-    /// one answer whichever places the request, by its status, its code and
-    /// its retry hint: the 503 of a shed. Without it both send the item to
-    /// one of those encoders, and each item to the same one: the classic
-    /// lines by their fallback, and Grand Central at its first ask, where
-    /// its encode pass lifts the overload veto that left no encoder open.
-    /// Under the engine no classic policy is asked either way.
+    /// Both paths shed alike or place each request on the same encoder and count it once.
     #[tokio::test]
     async fn encoders_all_over_their_thresholds_are_shed_alike_and_take_an_item_under_both() {
         let model = "epd-saturated";
-        let demand = EpdDemands {
-            wire: None,
-            encode: MediaDemands {
-                vision: true,
-                ..MediaDemands::NONE
-            },
-            decode_vision: false,
-            image_fanout: true,
-            partition: CachePartitionDemand::default(),
-        };
+        let demand = one_image(false);
         let mut shed_answers = Vec::new();
         // The encoder each of eight items is sent to where nothing sheds:
         // the classic lines' first, then the engine's.
@@ -14906,6 +14892,8 @@ mod tests {
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             for item in 0u8..8 {
                 let admitted = stage
                     .admit_encode_prefill_decode_workers(
@@ -14952,6 +14940,8 @@ mod tests {
                     shed_answers.push(answer);
                 }
             }
+            let count = overload_fallbacks(&recorder.handle().render());
+            assert_eq!(count, if shed { 0 } else { 8 }, "engine={engine}");
         }
         assert_eq!(shed_answers.len(), 2);
         assert_eq!(shed_answers[0], shed_answers[1], "one answer under shed");
