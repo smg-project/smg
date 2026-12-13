@@ -978,24 +978,31 @@ impl LoadLimits {
             if !rule.reads_sends() || !over && sized.is_none() {
                 return true;
             }
-            let (held, cap) = stated.read();
+            let (whole, cap) = stated.read();
             let marks = rule.marks(entries, level, cap);
             let (held, credit) = match &stated.before_end {
                 Some(before) if rest != (0, 0, 0) => before.without(rest, |n| rule.weighed(n)),
-                _ => (held, 0.0),
+                _ => (whole, 0.0),
             };
             let added = rule.added(stays);
             let back = self.is_back(marks, held, added, self.each() * credit);
-            // The arrival's turn tests its part as `takes` does, with this request's end off.
+            let ends_free = rule.ends_free();
+            // The arrival's turn tests its part as `takes` does, with this request's end off
+            // where the rule lets an end go: one that keeps its sends to their expiry keeps it.
             let takes = sized.is_none_or(|part| {
                 let part = rule.added(self.counted(pool, part));
+                let (held, added, credit) = if ends_free {
+                    (held, added, credit)
+                } else {
+                    (whole, rule.added(on), 0.0)
+                };
                 if fits(part, cap, 0.0) {
                     fits(held.0 + added + part, marks.0, credit)
                 } else {
-                    back
+                    self.is_back(marks, held, added, self.each() * credit)
                 }
             });
-            (!over || rule.ends_free() && back) && takes
+            (!over || ends_free && back) && takes
         });
         // A restate that ran inside the reads moved its sends between them.
         frees && load.restating.load(SeqCst) == turn
@@ -1112,17 +1119,24 @@ impl LoadLimits {
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return None;
         }
-        let untaken = arrival.map_or(0, |(part, pools)| {
-            let open = pools & self.ruled & !lacking;
-            let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
-            let untaken = pools.filter(|&pool| !self.taken_on(pool, level, part));
-            untaken.fold(0, |untaken, pool| untaken | 1 << pool)
-        });
-        let serves = |listed: &Listed| self.gives(listed, (lacking, untaken), level, arrival);
+        // The open pools the arrival books where no steady worker takes its part, read
+        // anew at each look: a dispatch between the two can take the room it saw.
+        let untaken = || {
+            arrival.map_or(0, |(part, pools)| {
+                let open = pools & self.ruled & !lacking;
+                let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
+                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), true));
+                untaken.fold(0, |untaken, pool| untaken | 1 << pool)
+            })
+        };
+        let first = untaken();
+        let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
-            !self.waiting_for_count() && self.lacking(level) == lacking && serves(listed)
+            !self.waiting_for_count()
+                && self.lacking(level) == lacking
+                && self.gives(listed, (lacking, untaken()), level, arrival)
         };
         let out = list.put_out_held(floor, band, serves, holds)?;
         if out.named.is_none() {

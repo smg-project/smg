@@ -422,13 +422,24 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    fn takes(&self, load: &WorkerLoad, pool: usize, level: usize, part: Part) -> bool {
-        if !has_room(load.over.load(SeqCst), level) {
+    /// Whether the worker of `load` takes `part` now. Where `steady`, it
+    /// says yes only of a worker no restate moved inside the reads: a
+    /// restate under way holds its sends in neither the tally nor what it
+    /// states.
+    fn takes(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        (level, part): (usize, Part),
+        steady: bool,
+    ) -> bool {
+        let turn = load.restating.load(SeqCst);
+        if steady && turn & 1 != 0 || !has_room(load.over.load(SeqCst), level) {
             return false;
         }
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        rules.all(|(rule, stated)| {
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool || !rule.reads_sends() {
                 return true;
             }
@@ -441,7 +452,8 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        })
+        });
+        takes && (!steady || load.restating.load(SeqCst) == turn)
     }
 
     /// What `part` adds on a worker of `pool`: one request, its tokens, and
@@ -515,18 +527,19 @@ impl LoadLimits {
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, part.level(), part.whole()))
+                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
     }
 
-    /// Whether a member of `pool` takes `part` now: true of a pool whose
-    /// members no sized order consults.
-    pub(super) fn taken_on(&self, pool: usize, level: usize, part: Part) -> bool {
+    /// Whether a member of `pool` takes `part` of `level` now: true of a
+    /// pool whose members no sized order consults. Where `steady`, a member
+    /// that a restate moved inside the reads takes nothing ([`Self::takes`]).
+    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), steady: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         let members = sizing.lock();
         let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, level, part))
+        members.any(|member| self.takes(&member, pool, asked, steady))
     }
 }
 

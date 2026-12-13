@@ -1356,6 +1356,9 @@ struct WorkerLoad {
     /// Odd while the worker's restate holds its sends in neither [`Self::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
+    /// Set by a recheck that met a restate under way and left the worker
+    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    rejudge: AtomicBool,
 }
 
 /// One pool a worker stands in: the load limits that count it, its sends since
@@ -1532,6 +1535,9 @@ impl Held {
             }
             since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
+            if load.rejudge.swap(false, SeqCst) {
+                since.rejudged();
+            }
         }
     }
 
@@ -1568,6 +1574,7 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
+                rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
