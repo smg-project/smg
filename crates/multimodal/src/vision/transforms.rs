@@ -5868,12 +5868,34 @@ struct StridedTaps {
 
 impl StridedTaps {
     /// The longest such run of `axis` (the first of equal length), or `None`
-    /// where no entry's taps are four neighbors.
+    /// where no entry's taps are four neighbors. The tests hold
+    /// [`StridedTaps::leading`] to it.
+    #[cfg(test)]
     fn of(axis: &[([usize; 4], [f32; 4])]) -> Option<Self> {
+        Self::longest_from(axis, axis.len())
+    }
+
+    /// The longest run of `axis` where it is a run [`cubic_whole_stride`] accepts,
+    /// found without scanning an axis that has none: such a run covers all
+    /// but at most four entries, so it starts within the first five, and the
+    /// search stops at the first run that starts past them. An axis whose
+    /// ratio is not whole stops a few entries in, and one of fewer than two
+    /// entries at once. Elsewhere it is some shorter run, which the path
+    /// refuses as it refuses the longest run.
+    fn leading(axis: &[([usize; 4], [f32; 4])]) -> Option<Self> {
+        if axis.len() < 2 {
+            return None;
+        }
+        Self::longest_from(axis, 5)
+    }
+
+    /// The longest run (the first of equal length) among those the search
+    /// starts before entry `starts`.
+    fn longest_from(axis: &[([usize; 4], [f32; 4])], starts: usize) -> Option<Self> {
         let neighbors = |taps: &[usize; 4]| taps.windows(2).all(|pair| pair[1] == pair[0] + 1);
         let mut longest: Option<Self> = None;
         let mut start = 0;
-        while start < axis.len() {
+        while start < axis.len().min(starts) {
             let (taps, weights) = &axis[start];
             if !neighbors(taps) {
                 start += 1;
@@ -6124,7 +6146,7 @@ enum CubicPath {
     Kept { stride: usize },
 }
 
-/// The stride of `run`, the strided run of `axis` ([`StridedTaps::of`]),
+/// The stride of `run`, the strided run of `axis` ([`StridedTaps::leading`]),
 /// where it has two entries or more and covers every entry of the axis but
 /// at most four clamped at the edges (a whole ratio); `None` otherwise, and
 /// then [`torch_cubic_path`] takes the nesting. A run of one entry has no
@@ -6138,7 +6160,7 @@ fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>
 
 /// The path of a resize of a tensor in standard layout with the axes
 /// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
-/// ([`StridedTaps::of`]). The width dots are kept only where the resize has
+/// ([`StridedTaps::leading`]). The width dots are kept only where the resize has
 /// at least [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
 /// stride ([`cubic_whole_stride`]: a strided run of two entries or more),
 /// and where the width stride is at most
@@ -6197,14 +6219,27 @@ fn torch_cubic_passes(
 ) -> Array3<f32> {
     // The tests the path makes, cheapest first, so that a resize the path
     // gives to the nesting stops at the first that refuses it: the fewest
-    // values before either axis is scanned, the height axis (a few entries
-    // where the width has thousands) before the width axis. The nesting
-    // stays the one early return below: reached any other way it compiled to
-    // more instructions.
-    let y_run = (x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES)
-        .then(|| StridedTaps::of(y_axis))
-        .flatten();
-    let x_run = cubic_whole_stride(y_axis, y_run.as_ref()).and_then(|_| StridedTaps::of(x_axis));
+    // values before either axis is scanned, the shorter axis before the
+    // longer, and each scan stopped where no run it finds could be accepted
+    // ([`StridedTaps::leading`]). A thin output (one column of thousands of
+    // rows, or a ratio that is not whole on its short side) then pays a few
+    // entries, not the long axis. The nesting stays the one early return
+    // below: reached any other way it compiled to more instructions.
+    let enough = x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
+    let height_first = y_axis.len() <= x_axis.len();
+    let (short, long) = if height_first {
+        (y_axis, x_axis)
+    } else {
+        (x_axis, y_axis)
+    };
+    let short_run = enough.then(|| StridedTaps::leading(short)).flatten();
+    let long_run =
+        cubic_whole_stride(short, short_run.as_ref()).and_then(|_| StridedTaps::leading(long));
+    let (x_run, y_run) = if height_first {
+        (long_run, short_run)
+    } else {
+        (short_run, long_run)
+    };
     let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
     let (Some(source), CubicPath::Kept { stride }) = (tensor.as_slice(), path) else {
         return torch_cubic_passes_nested(tensor, x_axis, y_axis);
@@ -7097,6 +7132,10 @@ mod tests {
             (2 * 4096, 3000, 4096, 1),
             (4, 2 * 4096, 1, 4096),
             (7, 2 * 4096, 2, 4096),
+            (3, 65_536, 1, 65_536),
+            (11, 2 * 8192, 5, 8192),
+            (2 * 8192, 7, 8192, 2),
+            (65_536, 3, 65_536, 1),
         ] {
             assert_eq!(
                 cubic_path_of(w, h, out_w, out_h),
@@ -7162,6 +7201,76 @@ mod tests {
                 differing, None,
                 "{w}x{h} -> {out_w}x{out_h}: the first value that differs"
             );
+        }
+    }
+
+    /// The scan the path takes ([`StridedTaps::leading`]) and the whole scan
+    /// ([`StridedTaps::of`]) agree on the stride [`cubic_whole_stride`]
+    /// accepts, and on the run where one is accepted: over axes of a whole
+    /// stride from 1 to 12 with 0 to 4 entries off the run at each end and
+    /// runs of 0 to 12 entries, a change of stride inside the run, cubic axes
+    /// of ratios that are not whole, upscales, and axes of 0 to 6 entries. It
+    /// fails where the bounded scan stops before a run the path accepts or
+    /// reports another one.
+    #[test]
+    fn the_bounded_strided_scan_agrees_with_the_whole_scan() {
+        type Axis = Vec<([usize; 4], [f32; 4])>;
+        let off = |first: usize| {
+            (
+                [first, first, first + 1, first + 2],
+                [0.5, 0.25, 0.125, 0.125],
+            )
+        };
+        let mut axes: Vec<Axis> = Vec::new();
+        for stride in 1..=12 {
+            for head in 0..=4 {
+                for tail in 0..=4 {
+                    for len in 0..=12 {
+                        let mut axis: Axis = (0..head).map(off).collect();
+                        let base = head;
+                        axis.extend((0..len).map(|k| {
+                            let first = base + k * stride;
+                            ([first, first + 1, first + 2, first + 3], [0.25; 4])
+                        }));
+                        axis.extend((0..tail).map(|k| off(base + len * stride + k)));
+                        axes.push(axis.clone());
+                        if len > 3 {
+                            // The stride changes after the third entry.
+                            for (k, entry) in axis[head + 3..head + len].iter_mut().enumerate() {
+                                entry.0 = entry.0.map(|tap| tap + k + 1);
+                            }
+                            axes.push(axis);
+                        }
+                    }
+                }
+            }
+        }
+        for out in 0..=6 {
+            for input in 1..=40 {
+                axes.push(torch_cubic_axis(input, out));
+            }
+        }
+        for (input, out) in [
+            (4096, 1001),
+            (8192, 3000),
+            (1001, 4),
+            (7, 2),
+            (999, 333),
+            (5000, 4096),
+        ] {
+            axes.push(torch_cubic_axis(input, out));
+        }
+        for axis in &axes {
+            let (whole, leading) = (StridedTaps::of(axis), StridedTaps::leading(axis));
+            let accepted = cubic_whole_stride(axis, whole.as_ref());
+            assert_eq!(
+                cubic_whole_stride(axis, leading.as_ref()),
+                accepted,
+                "{axis:?}"
+            );
+            if accepted.is_some() {
+                assert_eq!(leading, whole, "{axis:?}");
+            }
         }
     }
 
