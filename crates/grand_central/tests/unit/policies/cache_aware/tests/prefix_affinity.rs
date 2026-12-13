@@ -782,3 +782,89 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
     // The rounds reach every score.
     assert!(reached.iter().all(|&rounds| rounds > 300), "{reached:?}");
 }
+
+#[test]
+fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
+    let stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    assert_eq!(stage.spread(), ScoreSpread::Any);
+    assert!(stage.weighs_every_holder());
+
+    // Under the spill gate: deepest=10 -> 1.0, runner-up=8 -> 0.9, runner-up=5 -> 0.75, cold=0 -> 0.5.
+    let pool = [
+        candidate(0, 0, 10),
+        candidate(1, 0, 8),
+        candidate(2, 0, 5),
+        candidate(3, 0, 0),
+    ];
+    let scored = scores(&stage, &facts(16), &pool);
+    assert_eq!(scored, vec![1.0, 0.9, 0.75, 0.5]);
+
+    // When the deepest holder spills over the gate, the runner-up beats the cold worker
+    // instead of tying at 0.5.
+    let mut spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
+    let spill_scored = scores(&stage, &facts(16), &spill_pool);
+    assert_eq!(spill_scored, vec![0.0, 0.9, 0.5]);
+
+    // `rank_drawn` behind a draw matches the full-pool pass identically.
+    let spill_candidates: Vec<Candidate> = spill_pool.iter().map(|(c, _)| *c).collect();
+    let holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 10,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+    ];
+    let order = [0u32, 1, 2];
+    let drawn = AffinityRows {
+        holders: &holders,
+        mean_in_flight: Some(mean_in_flight(
+            &RequestFacts::default(),
+            &spill_candidates,
+            &order,
+        )),
+        ..AffinityRows::default()
+    };
+    let drawn_req = RequestFacts {
+        named: Some(drawn),
+        ..facts(16)
+    };
+    let mut drawn_out = vec![0.0; 3];
+    let (_, front) = stage.score_front(
+        &drawn_req,
+        &spill_candidates,
+        &order,
+        &order,
+        &mut drawn_out,
+    );
+    assert_eq!(front, ScoreFront::Unsaid);
+    assert_eq!(drawn_out, spill_scored);
+
+    // Runner-up respects its own prefix-priced spill margin when priced.
+    let priced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            prefix_margin_tokens: 64,
+            ..Gates::default()
+        },
+    );
+    spill_pool[1].0.in_flight = 14;
+    let priced_scored = scores(&priced_stage, &facts(16), &spill_pool);
+    assert!(
+        priced_scored[1] == 0.9 && priced_scored[2] == 0.5,
+        "runner-up kept under its own prefix-priced margin: {priced_scored:?}"
+    );
+}

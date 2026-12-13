@@ -185,6 +185,11 @@ pub struct PrefixAffinityParams {
     /// The spill gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillParams>,
+    /// Score runner-up prefix holders proportionally between `0.5` and `1.0`
+    /// (`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest
+    /// holders to `0.5` (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proportional: Option<bool>,
 }
 
 impl Default for PrefixAffinityParams {
@@ -197,6 +202,7 @@ impl Default for PrefixAffinityParams {
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+            proportional: None,
         }
     }
 }

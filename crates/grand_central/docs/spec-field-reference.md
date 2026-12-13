@@ -150,6 +150,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.rel` | number | 1 or above | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | integer | 0 or above | `0` | Raises a holder's margin to one request for every N tokens of its match, N being this setting; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
+| `prefix-affinity` | `proportional` | boolean | | `false` | Whether runner-up prefix holders (`0 < matched < best`) are scored proportionally in `(0.5, 1.0)` (`0.5 + 0.5 * matched / best`) instead of collapsing to `0.5`. |
 | `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
 | `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
 | `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |

@@ -437,21 +437,35 @@ fn neutral(out: &mut [f32]) -> TieBand {
     TieBand(0.0)
 }
 
+/// Score for a runner-up holder (`0 < matched < best`) under proportional mode.
+#[inline(always)]
+fn runner_up_score(matched: u32, best: u32) -> f32 {
+    0.5 + 0.5 * (matched.min(best) as f32 / best as f32)
+}
+
 /// The prefix stage's scores where no row is over the spill gate, from the matches the first pass
 /// of [`PrefixAffinity::rank`] left in the slots: `1.0` where a slot holds `best` bit for bit (the
-/// deepest match, or the one a tempered stage drew), else `0.5`; every row `0.5` where `best` is
-/// zero. It reads every slot handed and no row, so the caller hands one slot a kept row. Returns
+/// deepest match, or the one a tempered stage drew), else `0.5` (or proportionally between `0.5`
+/// and `1.0` for runner-up holders when `proportional` is enabled); every row `0.5` where `best`
+/// is zero. It reads every slot handed and no row, so the caller hands one slot a kept row. Returns
 /// the count of rows written `1.0`.
-fn under_gate(out: &mut [f32], best: u32) -> u32 {
+fn under_gate(out: &mut [f32], best: u32, proportional: bool) -> u32 {
     if best == 0 {
         out.fill(0.5);
         return 0;
     }
     let mut ceilings = 0u32;
     for o in out.iter_mut() {
-        let deepest = o.to_bits() == best;
+        let matched = o.to_bits();
+        let deepest = matched == best;
         ceilings += u32::from(deepest);
-        *o = if deepest { 1.0 } else { 0.5 };
+        *o = if deepest {
+            1.0
+        } else if proportional && matched > 0 {
+            runner_up_score(matched, best)
+        } else {
+            0.5
+        };
     }
     ceilings
 }
@@ -482,6 +496,8 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     /// Whether the params write an accounting time above zero: read under `TEMPERED` alone. The
     /// time itself is the engine's to read ([`PrefixAffinityParams::accounting_time`]).
     accounts: bool,
+    /// Whether runner-up holders (`0 < matched < best`) are scored proportionally in `(0.5, 1.0)`.
+    proportional: bool,
 }
 
 impl PrefixAffinity {
@@ -525,6 +541,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // division then stays a number for a holder at the floor.
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
             accounts: params.accounting_time() != 0,
+            proportional: params.proportional.unwrap_or(false),
         }
     }
 
@@ -686,19 +703,32 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         // ([`Gates::margin`]): where the most loaded row is not over the gate at no held prefix,
         // no row is over it at any. Other pools read the counts again.
         if !self.gates.over(most as f32, avg, 0.0) {
-            return (TieBand(0.0), under_gate(out, best));
+            return (TieBand(0.0), under_gate(out, best, self.proportional));
         }
+        let priced = self.priced(facts);
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
             let load = facts.in_flight(c) as f32;
             // Where the deepest match is above zero, the pass above wrote
             // this row's match into its slot.
-            *o = if best > 0 && o.to_bits() == best && !self.gates.over(load, avg, held) {
+            let matched = if best > 0 { o.to_bits() } else { 0 };
+            *o = if best > 0 && matched == best && !self.gates.over(load, avg, held) {
                 // Counted where it is written: a row under the ceiling
                 // adds nothing to the pass.
                 ceilings += 1;
                 1.0
+            } else if self.proportional && best > 0 && matched > 0 {
+                let runner_held = if priced {
+                    self.gates.tokens_of(matched, facts)
+                } else {
+                    0.0
+                };
+                if !self.gates.over(load, avg, runner_held) {
+                    runner_up_score(matched, best)
+                } else {
+                    0.0
+                }
             } else if !self.gates.over(load, avg, 0.0) {
                 0.5
             } else {
@@ -752,16 +782,35 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             0.0
         };
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
+        let priced = self.priced(facts);
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let load = facts.in_flight(&candidates[i as usize]) as f32;
             // A match above zero was read into this slot.
-            let deepest = (best > 0) & (o.to_bits() == best);
-            let own = deepest & !holder.over(load);
+            let matched = if best > 0 { o.to_bits() } else { 0 };
+            let deepest = best > 0 && matched == best;
+            let own = deepest && !holder.over(load);
             if FRONT {
                 ceilings += u32::from(own);
             }
-            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
+            *o = if own {
+                1.0
+            } else if self.proportional && best > 0 && matched > 0 {
+                let runner_held = if priced {
+                    self.gates.tokens_of(matched, facts)
+                } else {
+                    0.0
+                };
+                if !self.gates.over(load, avg, runner_held) {
+                    runner_up_score(matched, best)
+                } else {
+                    0.0
+                }
+            } else if !anyone.over(load) {
+                0.5
+            } else {
+                0.0
+            };
         }
         (TieBand(0.0), ceilings)
     }
@@ -1022,7 +1071,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         } else {
             self.rank_rows::<true>(facts, candidates, kept, out, named)
         };
-        let said = if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
+        let said = if self.proportional {
+            ScoreFront::Unsaid
+        } else if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
             ScoreFront::At(ceilings)
         } else {
             ScoreFront::Unsaid
@@ -1068,12 +1119,20 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     /// than any the cap names. Under the fleet's KV gate the profile reads the pool whole whatever
     /// is said here ([`Self::row_wise`]).
     fn weighs_every_holder(&self) -> bool {
-        (TEMPERED && (self.temperature > 0.0 || self.accounts)) || self.decays()
+        self.proportional
+            || (TEMPERED && (self.temperature > 0.0 || self.accounts))
+            || self.decays()
     }
 
-    /// A holder of the deepest match, a row under the gate, a row over it.
+    /// A holder of the deepest match, a row under the gate, a row over it
+    /// (or continuous scores in `(0.5, 1.0)` for runner-up holders when
+    /// proportional mode is enabled).
     fn spread(&self) -> ScoreSpread {
-        ScoreSpread::Levels(0.5)
+        if self.proportional {
+            ScoreSpread::Any
+        } else {
+            ScoreSpread::Levels(0.5)
+        }
     }
 
     fn states_overlap(&self) -> bool {
@@ -1197,7 +1256,9 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         };
         // The values are the ceiling, a half and nothing: every row not
         // counted stands a level or more under the rows that are.
-        let said = if ceilings as usize == out.len() {
+        let said = if self.proportional {
+            ScoreFront::Unsaid
+        } else if ceilings as usize == out.len() {
             ScoreFront::Alike
         } else {
             ScoreFront::At(ceilings)
