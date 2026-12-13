@@ -61,6 +61,8 @@
 //! [`merge`]), and a file whose ranks or pattern do not fit keeps its own
 //! encoder.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::{Borrow, Cow},
     cell::{RefCell, RefMut},
@@ -799,17 +801,95 @@ struct PieceCache {
     /// When the thread's last long text started, and its bytes
     /// (`Self::reads_back`); none when it ran with a processor to spare.
     last_long: Option<(Instant, usize)>,
-    /// The walk running: 0 for none, 1 for the uncased block walk, 2 for
-    /// the cased one, 3 for the chain, 4 for `encode_single_stage`; the
-    /// units each encoded and the pieces asked by the folded key read and
-    /// probe (`NativeEncoder::tokenize_piece_at_folded`) while each ran. The
-    /// tests hold that only the uncased walks ask by the folded form.
-    #[cfg(test)]
+}
+
+/// In test builds, which walk asks by the folded key read and compare: the
+/// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
+/// the units it took, the keys read by `ShortPieceKey::at_folded` and the
+/// probes that compared by `Entry::holds` (`ShortPieceTable::probe_folded`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct Walks {
     walk: usize,
-    #[cfg(test)]
-    block_units: [usize; 5],
-    #[cfg(test)]
-    folded_pieces: [usize; 5],
+    units: [usize; Walks::COUNT],
+    folded_reads: [usize; Walks::COUNT],
+    folded_probes: [usize; Walks::COUNT],
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
+}
+
+#[cfg(test)]
+impl Walks {
+    /// No walk tagged.
+    const NONE: usize = 0;
+    const UNCASED_BLOCKS: usize = 1;
+    const CASED_BLOCKS: usize = 2;
+    const CHAIN: usize = 3;
+    const SINGLE_STAGE: usize = 4;
+    const UNCASED_ASKED_AHEAD: usize = 5;
+    const CASED_ASKED_AHEAD: usize = 6;
+    const COUNT: usize = 7;
+    const NONE_YET: Self = Self {
+        walk: Self::NONE,
+        units: [0; Self::COUNT],
+        folded_reads: [0; Self::COUNT],
+        folded_probes: [0; Self::COUNT],
+    };
+
+    fn update(change: impl FnOnce(&mut Self)) {
+        WALKS.with(|walks| {
+            let mut counted = walks.get();
+            change(&mut counted);
+            walks.set(counted);
+        });
+    }
+
+    /// This thread's counts.
+    fn counted() -> Self {
+        WALKS.get()
+    }
+
+    /// Clears this thread's counts.
+    fn reset() {
+        WALKS.set(Self::NONE_YET);
+    }
+
+    /// Tags `walk` as running on this thread until the tag drops, when the
+    /// walk that ran before is tagged again, and counts its unit.
+    fn enter(walk: usize) -> WalkTag {
+        let mut before = Self::NONE;
+        Self::update(|walks| {
+            before = walks.walk;
+            walks.walk = walk;
+            walks.units[walk] += 1;
+        });
+        WalkTag(before)
+    }
+
+    /// Counts a key read by `ShortPieceKey::at_folded` for the walk running.
+    fn count_folded_read() {
+        Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    /// Counts a probe by `Entry::holds` for the walk running.
+    fn count_folded_probe() {
+        Self::update(|walks| walks.folded_probes[walks.walk] += 1);
+    }
+}
+
+/// The walk [`Walks::enter`] tagged, until it drops; holds the walk before.
+#[cfg(test)]
+struct WalkTag(usize);
+
+#[cfg(test)]
+impl Drop for WalkTag {
+    fn drop(&mut self) {
+        let before = self.0;
+        Walks::update(|walks| walks.walk = before);
+    }
 }
 
 impl PieceCache {
@@ -838,12 +918,6 @@ impl PieceCache {
             asks_from: 0,
             mapped: String::new(),
             last_long: None,
-            #[cfg(test)]
-            walk: 0,
-            #[cfg(test)]
-            block_units: [0; 5],
-            #[cfg(test)]
-            folded_pieces: [0; 5],
         }
     }
 
@@ -4076,10 +4150,7 @@ impl NativeEncoder {
                 // as a `&mut` to the local: the option is `Copy`, and a moved
                 // copy would lose the result read behind the match.
                 #[cfg(test)]
-                {
-                    cache.walk = 3;
-                    cache.block_units[3] += 1;
-                }
+                let _walk = Walks::enter(Walks::CHAIN);
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
                 let fallback = &mut fallback;
                 chain.pieces(
@@ -4497,10 +4568,7 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         #[cfg(test)]
-        {
-            cache.walk = 4;
-            cache.block_units[4] += 1;
-        }
+        let _walk = Walks::enter(Walks::SINGLE_STAGE);
         if ASCII && !stage.pattern.has_lean_scan() {
             // No lean scan: the block pass where the pattern gives that
             // reader (the cased-letter template), else the walk as it was.
@@ -4587,6 +4655,12 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(if CASED {
+            Walks::CASED_BLOCKS
+        } else {
+            Walks::UNCASED_BLOCKS
+        });
         let mut fallback = None;
         blocks.for_each_match(
             text,
@@ -4617,21 +4691,11 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        #[cfg(test)]
-        {
-            cache.walk = 1 + usize::from(CASED);
-            cache.block_units[cache.walk] += 1;
-        }
-        let encoded = if cache.packed.slots() > ASK_AHEAD_SLOTS {
+        if cache.packed.slots() > ASK_AHEAD_SLOTS {
             self.encode_single_stage_asked_ahead(model, blocks, text, words, mapped, ids, cache)
         } else {
             self.encode_single_stage_by_blocks(model, blocks, text, words, mapped, ids, cache)
-        };
-        #[cfg(test)]
-        {
-            cache.walk = 0;
         }
-        encoded
     }
 
     /// [`Self::encode_single_stage_by_blocks`] for a table past
@@ -4648,6 +4712,12 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(if CASED {
+            Walks::CASED_ASKED_AHEAD
+        } else {
+            Walks::UNCASED_ASKED_AHEAD
+        });
         let mut fallback = None;
         let bytes = text.as_bytes();
         let mut held = [Asked {
@@ -4796,10 +4866,6 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        #[cfg(test)]
-        {
-            cache.folded_pieces[cache.walk] += 1;
-        }
         let vacancy = match ShortPieceKey::at_folded(text.as_bytes(), piece.start, piece.end) {
             Some(key) => match cache.packed.lookup_folded(key, ids) {
                 None => return Ok(()),

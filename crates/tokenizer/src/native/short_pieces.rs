@@ -172,6 +172,8 @@ impl ShortPieceKey {
     /// that read free of a loop behind the one range test.
     #[inline(always)]
     pub(super) fn at_folded(text: &[u8], start: usize, end: usize) -> Option<Self> {
+        #[cfg(test)]
+        super::Walks::count_folded_read();
         let len = Self::len_between(start, end)?;
         match Self::window(text, start) {
             Some(window) => Some(Self::of_window(window, len)),
@@ -564,6 +566,8 @@ impl ShortPieceTable {
     /// uncased single-stage walks (see [`ShortPieceKey::at_folded`]).
     #[inline(always)]
     pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
+        #[cfg(test)]
+        super::Walks::count_folded_probe();
         let (mut slot, tag) = self.first_slot(key);
         loop {
             let found = self.tags[slot];
