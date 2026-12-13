@@ -202,6 +202,20 @@ fn roles_ready(
     }
 }
 
+/// Whether every one of the `healthy` workers that rides the gRPC pipeline
+/// has its tokenizer registered, or the gateway manages no tokenizers.
+fn tokenizers_ready(
+    router_config: &RouterConfig,
+    healthy: &[&Arc<dyn Worker>],
+    tokenizer_registered: &impl Fn(&str) -> bool,
+) -> bool {
+    router_config.disable_tokenizer_autoload
+        || healthy
+            .iter()
+            .filter(|w| w.connection_mode().uses_grpc_pipeline())
+            .all(|w| tokenizer_registered(w.model_id()))
+}
+
 /// The reason `/readiness` gives while a gateway under a controller has
 /// taken no first snapshot of the controller's worker list.
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
@@ -273,6 +287,11 @@ impl ModelReadiness {
     /// pipeline is judged under them, so a model reads ready where its
     /// pairs are placed. With no policy spec they are the gateway's two
     /// settings. Under a spec they are the spec's own.
+    ///
+    /// `healthy` says which workers count as healthy: each worker's own
+    /// status for the live entry, the status at an earlier moment for
+    /// [`batch_left_readiness`]. The pipeline check takes only those, and
+    /// reads the rest of their availability live.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
@@ -280,12 +299,14 @@ impl ModelReadiness {
         pairing: PdPairingMode,
         shed: bool,
         tokenizer_registered: &impl Fn(&str) -> bool,
+        healthy: &impl Fn(&dyn Worker) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
             workers
                 .iter()
                 .filter(|worker| {
-                    worker.is_healthy() && role.is_none_or(|role| *worker.worker_type() == role)
+                    healthy(worker.as_ref())
+                        && role.is_none_or(|role| *worker.worker_type() == role)
                 })
                 .count()
         };
@@ -332,14 +353,22 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(workers, pairing, shed)
+            && !prepared_pipeline_ready(
+                &workers
+                    .iter()
+                    .filter(|worker| healthy(worker.as_ref()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                pairing,
+                shed,
+            )
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
             && !workers
                 .iter()
                 .filter(|worker| {
-                    worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
+                    healthy(worker.as_ref()) && worker.connection_mode().uses_grpc_pipeline()
                 })
                 .all(|worker| tokenizer_registered(worker.model_id()))
         {
@@ -533,28 +562,30 @@ impl ProbeState {
         self.readiness.load_full()
     }
 
-    /// Restart the bound on first load reports when a batch of events may
-    /// have taken the workers out of readiness, or when events were lost.
-    /// The maintainer folds a batch into one recompute, which sees only the
-    /// batch's end, so an outage inside the batch would otherwise keep the
-    /// old start. The batch is taken to have caused one when the workers it
-    /// names not counted leave too few healthy workers: any of them may have
-    /// been out at the same moment. The model check of a SGLang EPD gateway
-    /// is left to the recompute.
+    /// Restart the bound on first load reports when the fleet was out of
+    /// readiness at some moment inside a batch of events, or when events
+    /// were lost. The maintainer folds a batch into one recompute, which sees
+    /// only the batch's end, so an outage inside the batch would otherwise
+    /// keep the old start ([`batch_left_readiness`]). Nothing to do once
+    /// startup completed: the bound is read only before.
     fn restart_first_report_bound(
         &self,
-        batch: &BatchWorkers,
+        batch: &EventBatch,
         worker_registry: &WorkerRegistry,
         router_config: &RouterConfig,
+        tokenizer_registered: impl Fn(&str) -> bool,
     ) {
-        let outage = batch.lagged || {
-            let workers = worker_registry.get_routing_workers();
-            let steady: Vec<_> = workers
-                .iter()
-                .filter(|w| w.is_healthy() && !batch.workers.contains(&Arc::as_ptr(w).addr()))
-                .collect();
-            !roles_ready(router_config, &workers, &steady).0
-        };
+        if self.readiness.load().startup_complete {
+            return;
+        }
+        let outage = batch.lagged
+            || batch_left_readiness(
+                &batch.events,
+                worker_registry,
+                router_config,
+                self.pairing_in_force(router_config),
+                &tokenizer_registered,
+            );
         if outage {
             *self.ready_since.lock() = None;
         }
@@ -616,11 +647,8 @@ impl ProbeState {
         // wire. HTTP/proxy workers never autoload a local tokenizer and are
         // exempt; when autoload is disabled the gateway does not manage
         // tokenizers at all.
-        let tokenizers_ready = router_config.disable_tokenizer_autoload
-            || healthy_workers
-                .iter()
-                .filter(|w| w.connection_mode().uses_grpc_pipeline())
-                .all(|w| tokenizer_registered(w.model_id()));
+        let tokenizers_ready =
+            tokenizers_ready(router_config, &healthy_workers, &tokenizer_registered);
 
         // Under worker-side media placement, a model whose workers report a
         // vision encoder and none of which processes media references refuses
@@ -682,6 +710,7 @@ impl ProbeState {
                         pairing,
                         shed,
                         &tokenizer_registered,
+                        &|worker: &dyn Worker| worker.is_healthy(),
                     )
                 })
             })
@@ -866,14 +895,18 @@ pub fn spawn_readiness_maintainer(
                 event = rx.recv() => {
                     match event {
                         Ok(event) => {
-                            let mut workers = BatchWorkers::default();
-                            workers.note(&event);
-                            drain_pending(&mut rx, &mut workers);
-                            batch = Some(workers);
+                            let mut events = EventBatch::keeping(
+                                !probe_state.readiness.load().startup_complete,
+                            );
+                            events.note(event);
+                            drain_pending(&mut rx, &mut events);
+                            batch = Some(events);
                         }
                         Err(RecvError::Lagged(n)) => {
                             warn!("readiness maintainer lagged by {n} worker events, recomputing");
-                            batch = Some(BatchWorkers { workers: Vec::new(), lagged: true });
+                            let mut events = EventBatch::keeping(false);
+                            events.lagged = true;
+                            batch = Some(events);
                         }
                         Err(RecvError::Closed) => {
                             debug!("worker broadcast closed, readiness maintainer stopping");
@@ -896,49 +929,156 @@ pub fn spawn_readiness_maintainer(
                 break;
             };
             if let Some(batch) = &batch {
-                probe_state.restart_first_report_bound(batch, &workers, &router_config);
+                probe_state.restart_first_report_bound(batch, &workers, &router_config, |model| {
+                    tokenizers.get(model).is_some()
+                });
             }
             probe_state.recompute(&workers, &tokenizers, &router_config);
         }
     })
 }
 
-/// The workers, by address, that a batch of events names, any of which may
-/// have been out of readiness at some moment inside the batch, or `lagged`
-/// when events were lost.
-#[derive(Debug, Default)]
-struct BatchWorkers {
-    workers: Vec<usize>,
+/// The events of one batch, in order, kept only while startup is
+/// incomplete, or `lagged` when events were lost.
+#[derive(Debug)]
+struct EventBatch {
+    keep: bool,
+    events: Vec<WorkerEvent>,
     lagged: bool,
 }
 
-impl BatchWorkers {
-    /// Note every worker the event names: a worker that joined, left or
-    /// changed status inside the batch was not healthy all through it.
-    fn note(&mut self, event: &WorkerEvent) {
-        match event {
-            WorkerEvent::Registered { worker, .. }
-            | WorkerEvent::Removed { worker, .. }
-            | WorkerEvent::StatusChanged { worker, .. } => {
-                self.workers.push(Arc::as_ptr(worker).addr());
-            }
-            WorkerEvent::Replaced { old, new, .. } => {
-                self.workers.push(Arc::as_ptr(old).addr());
-                self.workers.push(Arc::as_ptr(new).addr());
-            }
+impl EventBatch {
+    fn keeping(keep: bool) -> Self {
+        Self {
+            keep,
+            events: Vec::new(),
+            lagged: false,
+        }
+    }
+
+    fn note(&mut self, event: WorkerEvent) {
+        if self.keep {
+            self.events.push(event);
         }
     }
 }
 
+/// Whether the fleet was out of readiness at some moment inside the batch of
+/// `events`. The registry holds the batch's end, which the recompute judges;
+/// undoing the events from the last back gives each earlier moment, and
+/// each is judged by the recompute's rule: the role thresholds, the
+/// tokenizers, and under SGLang EPD a model that holds a compatible
+/// pipeline. A worker counts as healthy at a moment when its status then was
+/// Ready. The pipeline check reads the rest of a worker's availability live,
+/// so a worker that was healthy at a moment and is not now counts as down
+/// there.
+fn batch_left_readiness(
+    events: &[WorkerEvent],
+    worker_registry: &WorkerRegistry,
+    router_config: &RouterConfig,
+    pairing: PdPairingMode,
+    tokenizer_registered: &impl Fn(&str) -> bool,
+) -> bool {
+    let live = worker_registry.get_routing_workers();
+    let live_addrs: HashSet<usize> = live.iter().map(|w| Arc::as_ptr(w).addr()).collect();
+    // Each member at the moment, by address, and whether it was healthy then.
+    let mut fleet: HashMap<usize, (Arc<dyn Worker>, bool)> = live
+        .iter()
+        .map(|w| (Arc::as_ptr(w).addr(), (Arc::clone(w), w.is_healthy())))
+        .collect();
+    let models: Vec<_> = if router_config.is_sglang_epd() {
+        worker_registry
+            .get_models()
+            .into_iter()
+            .filter(|model| model != UNKNOWN_MODEL_ID)
+            .map(|model| {
+                let of_model = worker_registry.get_by_model(&model);
+                (model, of_model)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shed = worker_registry.overload_shed_enabled();
+    let enter = |fleet: &mut HashMap<_, _>, worker: &Arc<dyn Worker>| {
+        fleet.insert(
+            Arc::as_ptr(worker).addr(),
+            (Arc::clone(worker), worker.is_healthy()),
+        );
+    };
+    for event in events.iter().rev() {
+        match event {
+            WorkerEvent::Registered { worker, .. } => {
+                fleet.remove(&Arc::as_ptr(worker).addr());
+            }
+            WorkerEvent::Removed { worker, .. } => enter(&mut fleet, worker),
+            WorkerEvent::Replaced { old, new, .. } => {
+                fleet.remove(&Arc::as_ptr(new).addr());
+                enter(&mut fleet, old);
+            }
+            WorkerEvent::StatusChanged {
+                worker, old_status, ..
+            } => {
+                if let Some((_, healthy)) = fleet.get_mut(&Arc::as_ptr(worker).addr()) {
+                    *healthy = *old_status == WorkerStatus::Ready;
+                }
+            }
+        }
+        let workers: Vec<_> = fleet.values().map(|(w, _)| Arc::clone(w)).collect();
+        let healthy: Vec<_> = fleet.values().filter(|(_, h)| *h).map(|(w, _)| w).collect();
+        let ready = roles_ready(router_config, &workers, &healthy).0
+            && tokenizers_ready(router_config, &healthy, tokenizer_registered)
+            && (!router_config.is_sglang_epd() || {
+                let healthy_then = |worker: &dyn Worker| {
+                    fleet
+                        .get(&std::ptr::from_ref(worker).addr())
+                        .is_some_and(|(_, healthy)| *healthy)
+                };
+                models.iter().any(|(model, of_model)| {
+                    let members: Vec<_> = of_model
+                        .iter()
+                        .filter(|w| fleet.contains_key(&Arc::as_ptr(w).addr()))
+                        .cloned()
+                        .chain(
+                            fleet
+                                .values()
+                                .map(|(w, _)| w)
+                                .filter(|w| {
+                                    !live_addrs.contains(&Arc::as_ptr(w).addr())
+                                        && w.supports_model(model)
+                                })
+                                .cloned(),
+                        )
+                        .collect();
+                    !members.is_empty()
+                        && ModelReadiness::derive(
+                            model.clone(),
+                            &members,
+                            router_config,
+                            pairing,
+                            shed,
+                            tokenizer_registered,
+                            &healthy_then,
+                        )
+                        .ready
+                })
+            });
+        if !ready {
+            return true;
+        }
+    }
+    false
+}
+
 /// Drain every event already queued behind the one just received so a burst
 /// collapses into a single recompute. The recompute reads live registry
-/// state, which shows only the burst's end, so the drain notes each worker a
-/// drained event names (or that events were lost to lag), for
+/// state, which shows only the burst's end, so the drain keeps each drained
+/// event (or notes that events were lost to lag), for
 /// [`ProbeState::restart_first_report_bound`].
-fn drain_pending(rx: &mut Receiver<WorkerEvent>, batch: &mut BatchWorkers) {
+fn drain_pending(rx: &mut Receiver<WorkerEvent>, batch: &mut EventBatch) {
     loop {
         match rx.try_recv() {
-            Ok(event) => batch.note(&event),
+            Ok(event) => batch.note(event),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(n)) => {
                 warn!("readiness maintainer lagged by {n} worker events while draining");

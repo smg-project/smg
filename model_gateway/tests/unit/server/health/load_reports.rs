@@ -742,3 +742,114 @@ async fn a_batch_that_hides_a_fleet_outage_restarts_every_wait() {
     assert_eq!(state.readiness_response().status(), StatusCode::OK);
     handle.abort();
 }
+
+/// Two decode workers that leave and come back one after the other inside
+/// one batch never take the decode role below its threshold, so the bound
+/// keeps its start and the prefill worker is named late on time.
+#[tokio::test(start_paused = true)]
+async fn workers_that_flap_in_turn_inside_a_batch_keep_the_bound() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let mut decodes = Vec::new();
+    for (url, role) in [
+        ("http://prefill:8080", WorkerType::Prefill),
+        ("http://decode-a:8080", WorkerType::Decode),
+        ("http://decode-b:8080", WorkerType::Decode),
+    ] {
+        let member = worker(url, "m", role, ConnectionMode::Http, WorkerStatus::Ready);
+        let id = registry.register(member).expect("register side");
+        if role == WorkerType::Decode {
+            decodes.push(id);
+        }
+    }
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
+    let limit = json!({ "prefill": [running_and_sent()] });
+    let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
+    let (policies, _) = engine_under(&document);
+    let state = probe(&policies);
+    let pd = config(RoutingMode::PrefillDecode {
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        prefill_policy: None,
+        decode_policy: None,
+    });
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        pd,
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    advance(Duration::from_millis(29_500)).await;
+    for decode in &decodes {
+        registry.transition_status(decode, WorkerStatus::NotReady);
+        registry.transition_status(decode, WorkerStatus::Ready);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::OK,
+        "one decode worker was ready at every moment"
+    );
+    handle.abort();
+}
+
+/// Under SGLang EPD the only compatible decode worker leaving and coming back
+/// inside one batch restarts the bound, though an incompatible decode worker
+/// kept the decode role's count all along.
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_hides_the_only_compatible_pipeline_restarts_the_bound() {
+    let registry = Arc::new(prepared_pool("mooncake"));
+    let mut cap = test_capability(WorkerType::Decode, 1);
+    cap.kv_backend = "nixl".into();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9504")
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                .build(),
+        ))
+        .expect("register the incompatible decode worker");
+    let decode = registry
+        .get_id_by_url(PREPARED_DECODE)
+        .expect("the compatible decode worker");
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let limit = json!({ "prefill": [running_and_sent()] });
+    let document = limited(presets.expect("presets"), "enforce", limit);
+    let (policies, _) = engine_under(&document);
+    let state = probe(&policies);
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        prepared_config(),
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&decode, WorkerStatus::NotReady);
+    registry.transition_status(&decode, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the bound restarted when the pipeline was lost"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    handle.abort();
+}
