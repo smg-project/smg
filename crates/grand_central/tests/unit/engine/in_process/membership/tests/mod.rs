@@ -46,6 +46,8 @@ use crate::{
     },
 };
 
+#[cfg(debug_assertions)]
+mod counts;
 pub(in crate::engine::in_process) mod fills;
 mod left;
 
