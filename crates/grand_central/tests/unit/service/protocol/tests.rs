@@ -40,20 +40,23 @@ fn settings_digest_distinguishes_build_protocol_and_each_breaker_setting() {
 
     use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 
-    use super::{digest_for, settings_digest, BUILD};
+    use super::{digest_for, settings_digest, SpecState::Unapplied, BUILD};
 
     let stock = CircuitBreakerConfig::default();
-    let digest = settings_digest(None, &stock, &[]);
+    let digest = settings_digest(Unapplied, &stock, &[]);
     assert_eq!(digest.len(), 32);
     assert_eq!(
         digest,
-        digest_for(BUILD, PROTOCOL_VERSION, None, &stock, &[])
+        digest_for(BUILD, PROTOCOL_VERSION, Unapplied, &stock, &[])
     );
     assert_ne!(
         digest,
-        digest_for("other", PROTOCOL_VERSION, None, &stock, &[])
+        digest_for("other", PROTOCOL_VERSION, Unapplied, &stock, &[])
     );
-    assert_ne!(digest, digest_for(BUILD, PROTOCOL_FLOOR, None, &stock, &[]));
+    assert_ne!(
+        digest,
+        digest_for(BUILD, PROTOCOL_FLOOR, Unapplied, &stock, &[])
+    );
     for changed in [
         CircuitBreakerConfig {
             failure_threshold: stock.failure_threshold + 1,
@@ -72,8 +75,35 @@ fn settings_digest_distinguishes_build_protocol_and_each_breaker_setting() {
             ..stock
         },
     ] {
-        assert_ne!(digest, settings_digest(None, &changed, &[]), "{changed:?}");
+        assert_ne!(
+            digest,
+            settings_digest(Unapplied, &changed, &[]),
+            "{changed:?}"
+        );
     }
+}
+
+/// A peer that applied nothing, one that runs no spec and one that runs a spec state three digests.
+#[cfg(any(feature = "controller", feature = "follower"))]
+#[test]
+fn settings_digest_tells_an_unapplied_spec_from_an_unbound_one() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    use super::{settings_digest, SpecState};
+    use crate::document::operator::{test_support::RANDOM, Format};
+
+    let stock = CircuitBreakerConfig::default();
+    let spec = Format::Yaml
+        .read(RANDOM.as_bytes())
+        .expect("the fixture reads")
+        .digest()
+        .expect("a digest");
+    let unapplied = settings_digest(SpecState::Unapplied, &stock, &[]);
+    let unbound = settings_digest(SpecState::Running(None), &stock, &[]);
+    let running = settings_digest(SpecState::Running(Some(spec)), &stock, &[]);
+    assert_ne!(unapplied, unbound);
+    assert_ne!(unapplied, running);
+    assert_ne!(unbound, running);
 }
 
 /// `message` through the codec: its bytes, read back as its own type.

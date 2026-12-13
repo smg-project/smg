@@ -298,7 +298,8 @@ async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_
     let mut peer = Peer::new(1);
     peer.read_hello().await;
     let link = peer.link.clone();
-    link.read_spec_from(Box::leak(Box::new(InProcess::new(AppliedSpec::unbound()))));
+    link.read_spec_from(InProcess::new(AppliedSpec::unbound()).digest_in_force());
+    link.state_breaker_settings(Default::default());
     link.veto(WorkerId(8), BREAKER, HALF_MINUTE)
         .expect("a host's veto");
     link.veto(WorkerId(9), LIVENESS, HALF_MINUTE)

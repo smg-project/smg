@@ -68,7 +68,7 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::{frame_ranges::VETOES_MAX, settings_digest, PAGE_NAMED},
+        protocol::{frame_ranges::VETOES_MAX, settings_digest, SpecState, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
     tests::logs::CapturedLogs,
@@ -876,10 +876,10 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
     let logs = CapturedLogs::start();
     let metrics = bed.shared.metrics();
     let breaker = Default::default();
-    let before = settings_digest(None, &breaker, &[]);
+    let before = settings_digest(SpecState::Unapplied, &breaker, &[]);
     applied(&bed, &spec(false));
     let (generation, spec) = bed.shared.generations.standing();
-    let matching = settings_digest(spec, &breaker, &[]);
+    let matching = settings_digest(SpecState::Running(spec), &breaker, &[]);
     assert_ne!(generation, 0);
     assert_ne!(before, matching);
     // A gateway that accepted no push yet states no spec, and the push behind the Welcome

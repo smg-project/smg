@@ -1155,7 +1155,13 @@ impl InProcess {
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
+        #[cfg(feature = "follower")]
+        let digest = next.spec.digest();
         self.document.store(next);
+        #[cfg(feature = "follower")]
+        {
+            *self.digest.0.lock() = digest;
+        }
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();

@@ -156,6 +156,8 @@ use super::{
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
+#[cfg(feature = "follower")]
+use crate::document::spec::Digest;
 // `Lifecycle` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::stages::Lifecycle;
@@ -230,6 +232,18 @@ pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 /// bound here, and so does the read of the name a host's header states
 /// ([`InProcess::named_profile`]).
 pub(crate) const MAX_NAMED_PROFILE: usize = 256;
+
+/// The digest of the document an engine has in force, kept current by the engine.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct DigestInForce(Mutex<Option<Digest>>);
+
+#[cfg(feature = "follower")]
+impl DigestInForce {
+    pub(crate) fn get(&self) -> Option<Digest> {
+        *self.0.lock()
+    }
+}
 
 /// The engine that decides in its host's own process.
 ///
@@ -347,6 +361,9 @@ pub struct InProcess {
     /// The requests placed in the controller's stead, for the engine's life.
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
+    /// The digest of the document in force, for a link that states it in each hello.
+    #[cfg(feature = "follower")]
+    digest: Arc<DigestInForce>,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -1236,6 +1253,8 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
+        #[cfg(feature = "follower")]
+        let digest = Arc::new(DigestInForce(Mutex::new(document.spec.digest())));
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
@@ -1258,6 +1277,8 @@ impl InProcess {
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            digest,
             sheds: sheds::Sheds::new(),
         }
     }
@@ -1792,6 +1813,12 @@ impl InProcess {
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
+    }
+
+    /// The digest of the document in force, kept current by each [`Self::apply`].
+    #[cfg(feature = "follower")]
+    pub(crate) fn digest_in_force(&self) -> Arc<DigestInForce> {
+        Arc::clone(&self.digest)
     }
 
     /// The pairing of the document in force, its `plans.pd-pair.pairing`

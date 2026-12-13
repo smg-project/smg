@@ -25,10 +25,9 @@ use super::{
     Watch, ANSWER_WAIT,
 };
 use crate::{
-    document::spec::Digest,
     engine::{
         framework::admission::put_out::Mark,
-        in_process::Waiter,
+        in_process::{DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -93,27 +92,6 @@ const KEYS_LEFT: usize = 4_096;
 const SESSION_ENDED: &str = "the session ended";
 const DECIDE_ENDED: &str = "the decide stream ended";
 
-pub(crate) trait RunningSpec: std::fmt::Debug + Send + Sync {
-    fn spec_digest(&self) -> Option<Digest>;
-}
-
-/// Where a hello reads the host's running spec: an engine read at each hello, or the digest
-/// a push reader stated after its last push.
-#[derive(Clone, Copy, Debug)]
-enum SpecSource {
-    Engine(&'static dyn RunningSpec),
-    Stated(Option<Digest>),
-}
-
-impl SpecSource {
-    fn digest(self) -> Option<Digest> {
-        match self {
-            Self::Engine(engine) => engine.spec_digest(),
-            Self::Stated(digest) => digest,
-        }
-    }
-}
-
 /// A host's session and decide stream, shared by its requests through clones. A redial opens
 /// the next session in the same state; a report goes over the session open when it is made, or
 /// waits for the next. Each hello states the accepted spec generation and the vetoes in force,
@@ -173,25 +151,21 @@ impl Link {
 
     /// A link with no session yet: asks return [`DecisionUnavailable::Ended`], reports wait.
     pub(crate) fn idle() -> Self {
-        Self::with_breaker(CircuitBreakerConfig::default())
-    }
-
-    pub(crate) fn with_breaker(breaker: CircuitBreakerConfig) -> Self {
         Self {
-            shared: Shared::new(breaker),
+            shared: Shared::new(),
         }
     }
 
-    pub(crate) fn read_spec_from(&self, source: &'static dyn RunningSpec) {
-        self.shared.state().running = Some(SpecSource::Engine(source));
+    /// Names the circuit-breaker settings this host's workers run under, for the settings digest
+    /// each later hello states. A hello states no digest until both these settings and the
+    /// engine are known ([`apply_pushes`](super::apply_pushes) names the engine).
+    pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
+        self.shared.state().breaker = Some(settings);
     }
 
-    /// States the digest of the spec its host runs, unless the link reads an engine.
-    pub(crate) fn state_running_spec(&self, digest: Option<Digest>) {
-        let mut state = self.shared.state();
-        if !matches!(state.running, Some(SpecSource::Engine(_))) {
-            state.running = Some(SpecSource::Stated(digest));
-        }
+    /// Reads the spec its engine runs, from the engine's digest handle, at each later hello.
+    pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
+        self.shared.state().running = Some(running);
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -607,7 +581,10 @@ struct State {
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
     generation: u64,
-    running: Option<SpecSource>,
+    // Whether the last push answered was refused: the host runs its own spec then.
+    refused: bool,
+    running: Option<Arc<DigestInForce>>,
+    breaker: Option<CircuitBreakerConfig>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     unanswered: Unanswered,
     // Each lease an asker took, by id: a single's or a pair's prefill side.

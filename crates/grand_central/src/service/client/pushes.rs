@@ -133,7 +133,7 @@ pub async fn apply_pushes(
     let mut counts = link.gateways();
     // The count that a frame stated ahead of this reader's start.
     state_hosts(engine, *counts.borrow_and_update());
-    link.state_running_spec(engine.spec().digest());
+    link.read_spec_from(engine.digest_in_force());
     loop {
         let push = tokio::select! {
             // The push's arm first: the count that stands beside a push is
@@ -167,7 +167,6 @@ pub async fn apply_pushes(
                 Err(refused.to_string())
             }
         };
-        link.state_running_spec(engine.spec().digest());
         link.spec_ack(generation, answer);
         // A turn for a signal the future is raced against: a push that
         // arrived under this one is not read in the poll that answered it.

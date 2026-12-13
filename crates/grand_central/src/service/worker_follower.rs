@@ -41,10 +41,10 @@ use tracing::warn;
 
 use super::{client::PushReader, with_sources};
 use crate::{
-    document::spec::{AppliedSpec, Digest, PolicySpec},
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{view::fingerprint, InProcess},
     service::{
-        client::{plain, Error, Link, RunningSpec},
+        client::{plain, Error, Link},
         protocol::{SESSION_REPLACED, WATCH_LEAD_LOST},
         watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
@@ -240,12 +240,6 @@ async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {
         })
 }
 
-impl RunningSpec for InProcess {
-    fn spec_digest(&self) -> Option<Digest> {
-        self.spec().digest()
-    }
-}
-
 impl WorkerFollowerSettings {
     /// The settings of a keeper that dials `address` under `tls` and
     /// states `gateway_id`. It takes all three fields: a TLS left out by
@@ -407,9 +401,10 @@ impl LinkKeeper {
         objects: Arc<Objects<G>>,
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let link = Link::with_breaker(objects.breaker_settings());
+        let link = Link::idle();
+        link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
-            link.read_spec_from(engine);
+            link.read_spec_from(engine.digest_in_force());
         }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
@@ -447,7 +442,7 @@ impl LinkKeeper {
             warn!("The link's keeper reads its pushes already: a second reader is not started");
             return;
         }
-        self.link.read_spec_from(engine);
+        self.link.read_spec_from(engine.digest_in_force());
         let reader = PushReader::start(self.link.clone(), engine, catalog, denied_headers, put);
         self.reader = Some(reader);
     }
