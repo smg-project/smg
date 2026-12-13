@@ -174,22 +174,30 @@ async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body(
     }
 }
 
-/// An all-overloaded shed the streamed route carried back is the answer only
-/// to a body that names the model it was decided under: that chat is shed and
-/// counted once at selection, and is not placed again. A chat of another
-/// model is answered by its own model, with no shed counted.
+/// A carried shed counts only for its model. Only a different model with workers is placed.
 #[tokio::test]
 async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
     let (first, first_taken, first_go) = holding_worker().await;
     let (second, second_taken, second_go) = holding_worker().await;
+    let (other, other_taken, other_go) = holding_worker().await;
     first_go.notify_one();
     second_go.notify_one();
-    let workers = vec![worker_of(&first, "m"), worker_of(&second, "m")];
+    other_go.notify_one();
+    let workers = vec![
+        worker_of(&first, "m"),
+        worker_of(&second, "m"),
+        worker_of(&other, "other"),
+    ];
     // Every worker is free: only the carried shed refuses a chat of `m`.
-    let router = under_spec(workers, true, &health_only()).await;
-    let taken = [first_taken, second_taken];
+    let spec = PolicySpec::preset("round_robin").expect("a stock preset");
+    let router = under_spec(workers, true, &spec).await;
+    let taken_by_m = [first_taken, second_taken];
     let family = "smg_worker_overload_shed_total{";
-    for model in ["m", "other"] {
+    for (model, status, placements, shed) in [
+        ("m", SHED.0, 0, Some(SELECTION_SHED)),
+        ("other", StatusCode::OK, 1, None),
+        ("unserved", StatusCode::NOT_FOUND, 0, None),
+    ] {
         let mut chat = asking("hello", false);
         chat.model = model.to_owned();
         let mut request = streamed(&chat);
@@ -201,16 +209,15 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
             (answer, cache_trace::captured_selections())
         });
         let ((answer, decisions), rows) = with_rows(family, send).await;
-        assert!(decisions.is_empty(), "{model}: not placed again");
-        if model == "m" {
+        assert_eq!(answer.status(), status, "{model}");
+        assert_eq!(decisions.len(), placements, "{model}");
+        assert_eq!(other_taken.swap(0, Ordering::SeqCst), placements, "{model}");
+        assert_eq!(rows, shed.as_slice(), "{model}");
+        if shed.is_some() {
             assert_eq!(told(&answer), SHED);
-            assert_eq!(rows_of(&rows, family), [SELECTION_SHED]);
-        } else {
-            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
-            assert!(rows.is_empty(), "no shed counted: {rows:?}");
         }
     }
-    assert_eq!(at_workers(&taken), 0);
+    assert_eq!(at_workers(&taken_by_m), 0);
 }
 
 #[tokio::test]
