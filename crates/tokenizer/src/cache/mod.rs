@@ -427,6 +427,10 @@ impl Decoder for CachedTokenizer {
         self.inner.uses_byte_fallback()
     }
 
+    fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
+        self.inner.token_bytes(token_id)
+    }
+
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
         // Decoding is not cached (it's fast enough and rarely repeated)
         self.inner.decode(token_ids, skip_special_tokens)

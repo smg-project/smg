@@ -270,6 +270,13 @@ pub trait Decoder: Send + Sync {
         false
     }
 
+    /// The exact bytes an ordinary token adds to decoded output, for a
+    /// vocabulary of byte strings. `None` for a special or added token, an
+    /// unknown id, or a vocabulary whose pieces are not raw bytes.
+    fn token_bytes(&self, _token_id: TokenIdType) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Release text buffered by incremental decoding at end of input. A
     /// decoder whose final text no longer starts with what it emitted reports
     /// `prefix_mismatch` and returns the remainder instead of failing. The

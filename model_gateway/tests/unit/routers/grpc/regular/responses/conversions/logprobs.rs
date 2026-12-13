@@ -1016,6 +1016,20 @@ fn rank_tokenizer_with_skip(ranks: &[&[u8]], skipped: u32) -> Arc<dyn TokenizerT
     Arc::new(TiktokenTokenizer::from_file(&file).expect("byte tokenizer"))
 }
 
+#[test]
+fn a_byte_vocabulary_gives_each_rank_its_own_bytes() {
+    let ranks: &[&[u8]] = &[b"a", b"\xff", b"\xa9\xc3"];
+    let dense = rank_tokenizer(ranks);
+    let sparse = rank_tokenizer_with_skip(ranks, 100_000_000);
+    for (tokenizer, skipped) in [(dense, 3), (sparse, 100_000_000)] {
+        for (id, &bytes) in ranks.iter().enumerate() {
+            assert_eq!(tokenizer.token_bytes(id as u32).as_deref(), Some(bytes));
+        }
+        assert_eq!(tokenizer.id_to_token(1), None, "not text");
+        assert_eq!(tokenizer.token_bytes(skipped), None, "a special token");
+    }
+}
+
 #[tokio::test]
 async fn byte_ranks_keep_their_scores_with_or_without_a_vocabulary_spelling() {
     use llm_tokenizer::CachedTokenizer;

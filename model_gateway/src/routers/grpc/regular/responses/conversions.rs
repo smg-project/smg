@@ -7,16 +7,9 @@
 //! This allows the gRPC router to reuse the existing chat pipeline infrastructure
 //! without requiring Python backend changes.
 
-use std::{
-    cell::Cell,
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-};
+use std::{cell::Cell, collections::HashSet, ops::Range, sync::Arc};
 
-use llm_tokenizer::{
-    CachedTokenizer, HuggingFaceTokenizer, IncrementalDecoder, Sequence, TokenizerTrait,
-};
+use llm_tokenizer::{CachedTokenizer, HuggingFaceTokenizer, Sequence, TokenizerTrait};
 use openai_protocol::{
     chat::{
         AssistantReasoning, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
@@ -1396,15 +1389,10 @@ struct ScoreDecoder {
     context: Vec<u32>,
     windows: Vec<Range<usize>>,
     skipped: HashSet<u32>,
-    fragments: HashMap<u32, Option<Vec<u8>>>,
 }
 
-enum ScoredToken<'a> {
-    Sampled {
-        ids: &'a [u32],
-        text: &'a str,
-        start: usize,
-    },
+enum ScoredToken {
+    Sampled(u32),
     Alternative(u32),
 }
 
@@ -1460,27 +1448,18 @@ impl ScoreDecoder {
         })
     }
 
-    fn bytes_at(
-        &mut self,
-        index: usize,
-        source: ScoredToken<'_>,
-    ) -> Result<Option<Vec<u8>>, String> {
+    fn bytes_at(&mut self, index: usize, source: ScoredToken) -> Result<Option<Vec<u8>>, String> {
         let (id, kind) = match source {
-            ScoredToken::Sampled { ids, .. } => {
-                if self.skipped.contains(&ids[0]) {
-                    return Ok(Some(Vec::new()));
-                }
-                (ids[0], "scored")
-            }
-            ScoredToken::Alternative(id) => {
-                if let Some(bytes) = self.fragments.get(&id) {
-                    return Ok(bytes.clone());
-                }
-                (id, "alternative")
-            }
+            ScoredToken::Sampled(id) if self.skipped.contains(&id) => return Ok(Some(Vec::new())),
+            ScoredToken::Sampled(id) => (id, "scored"),
+            ScoredToken::Alternative(id) => (id, "alternative"),
         };
 
         let tokenizer = self.sequence.tokenizer().as_ref();
+        // A byte-string vocabulary knows what each rank adds in any context.
+        if let Some(bytes) = tokenizer.token_bytes(id) {
+            return Ok(Some(bytes));
+        }
         let skip = self.sequence.skip_special_tokens();
         let window = self
             .windows
@@ -1502,21 +1481,13 @@ impl ScoreDecoder {
                     decode_at(tokenizer, window, id, false).map_err(|error| error.to_string())?;
             }
         }
-        if let Some(bytes) = vocabulary_bytes(tokenizer, window, id, &token, self.byte_level) {
-            return Ok(Some(bytes));
-        }
-
-        // Candidates can reuse a rank's bytes. A sample must also fit the
-        // current emission, which can end partway through a repeated rank.
-        let bytes = match source {
-            ScoredToken::Sampled { ids, text, start } => {
-                let known = self.fragments.get(&id).and_then(Option::as_deref);
-                sampled_rank(&self.sequence, ids, &token, text, start, known)
-            }
-            ScoredToken::Alternative(_) => complete_rank(tokenizer, id, &token),
-        };
-        self.fragments.insert(id, bytes.clone());
-        Ok(bytes)
+        Ok(vocabulary_bytes(
+            tokenizer,
+            window,
+            id,
+            &token,
+            self.byte_level,
+        ))
     }
 }
 
@@ -1654,22 +1625,8 @@ async fn token_boundaries(
         context,
         windows,
         skipped,
-        fragments: HashMap::new(),
     };
     Ok((text, ends, decoder))
-}
-
-fn decode_for_alignment(sequence: &Sequence, ids: &[u32]) -> Option<String> {
-    match sequence
-        .tokenizer()
-        .decode(ids, sequence.skip_special_tokens())
-    {
-        Ok(text) => Some(text),
-        Err(error) => {
-            warn!(%error, "Could not align logprobs with the output text");
-            None
-        }
-    }
 }
 
 fn fallback_byte(piece: &str) -> Option<u8> {
@@ -1736,134 +1693,6 @@ fn vocabulary_bytes(
     (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
 }
 
-/// A rank with no spelling can begin or end inside a character. Only a
-/// complete, lossless join with other byte ranks reveals those bytes.
-fn complete_rank(tokenizer: &dyn TokenizerTrait, id: u32, decoded: &str) -> Option<Vec<u8>> {
-    fn flushed(decoder: &mut dyn IncrementalDecoder, ids: &[u32]) -> Option<String> {
-        decoder.reset();
-        let mut text = String::new();
-        for &id in ids {
-            decoder.step_into(id, &mut text).ok()?;
-        }
-        decoder.finish_into(&mut text).ok()?;
-        Some(text)
-    }
-
-    let mut decoder = tokenizer.incremental_decoder(false)?;
-    let decoder = decoder.as_mut();
-    let kept = flushed(decoder, &[id])?;
-    let body = kept.trim_start_matches(char::REPLACEMENT_CHARACTER);
-    let leading = (kept.len() - body.len()) / char::REPLACEMENT_CHARACTER.len_utf8();
-    if leading >= char::MAX.len_utf8() || body.contains(char::REPLACEMENT_CHARACTER) {
-        return None;
-    }
-
-    // Byte ranks cluster with the ASCII ranks, sometimes after reserved IDs.
-    let anchor = tokenizer.token_to_id("a").unwrap_or_default();
-    let radius = u32::from(u8::MAX);
-    let mut peers = anchor.saturating_sub(radius)
-        ..=anchor.saturating_add(radius).min(tokenizer.max_token_id()?);
-    let (prefix, joined, start) = if leading == 0 {
-        (None, kept.clone(), 0)
-    } else {
-        peers.clone().find_map(|peer| {
-            if !flushed(decoder, &[peer])?.is_empty() {
-                return None;
-            }
-            let joined = flushed(decoder, &[peer, id])?;
-            let head = joined.strip_suffix(body)?;
-            let ch = head.chars().next()?;
-            if ch == char::REPLACEMENT_CHARACTER
-                || head.len() != ch.len_utf8()
-                || head.len() <= leading
-            {
-                return None;
-            }
-            Some((Some(peer), joined, ch.len_utf8() - leading))
-        })?
-    };
-    let bytes = if kept == decoded {
-        joined.as_bytes()[start..].to_vec()
-    } else {
-        let mut trial = Vec::with_capacity(1 + char::MAX.len_utf8());
-        trial.extend(prefix);
-        trial.push(id);
-        let before = trial.len();
-        peers.find_map(|peer| {
-            let alone = flushed(decoder, &[peer])?;
-            if alone.is_empty()
-                || !alone
-                    .trim_start_matches(char::REPLACEMENT_CHARACTER)
-                    .is_empty()
-            {
-                return None;
-            }
-            let width = alone.len() / char::REPLACEMENT_CHARACTER.len_utf8();
-            trial.truncate(before);
-            for n in 1..=(char::MAX.len_utf8() - 1) / width {
-                trial.push(peer);
-                let whole = flushed(decoder, &trial)?;
-                let tail = whole.strip_prefix(joined.as_str())?;
-                if tail.is_empty() {
-                    continue;
-                }
-                let count = n * width;
-                if tail.chars().count() != 1
-                    || tail.len() <= count
-                    || (tail == "�" && tokenizer.decode(&[peer], false).ok()? != alone)
-                {
-                    return None;
-                }
-                return Some(whole.as_bytes()[start..whole.len() - count].to_vec());
-            }
-            None
-        })?
-    };
-    (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
-}
-
-/// For a rank with no text spelling, joining its next bytes removes one
-/// replacement per orphan continuation. Literal U+FFFDs cancel in the count.
-fn sampled_rank(
-    sequence: &Sequence,
-    ids: &[u32],
-    decoded: &str,
-    text: &str,
-    start: usize,
-    known: Option<&[u8]>,
-) -> Option<Vec<u8>> {
-    // A character can need three more bytes. Skipped IDs supply none.
-    let mut end = ids.len().min(char::MAX.len_utf8());
-    let suffix = loop {
-        let suffix = decode_for_alignment(sequence, &ids[1..end])?;
-        if end == ids.len() || suffix.chars().count() >= char::MAX.len_utf8() - 1 {
-            break suffix;
-        }
-        end = ids.len().min(end * 2);
-    };
-    let joined = decode_for_alignment(sequence, &ids[..end])?;
-    let chars = decoded.chars().count();
-    let leading = chars.min(text.ceil_char_boundary(start) - start);
-    let trailing = (chars + suffix.chars().count()).checked_sub(joined.chars().count())?;
-    let extra = char::REPLACEMENT_CHARACTER.len_utf8() - 1;
-    let width = (joined.len() + trailing * extra).checked_sub(suffix.len() + leading * extra)?;
-    let bytes = text.as_bytes()[start..].get(..width)?;
-    if let Some(previous) = known {
-        return (previous == bytes).then(|| bytes.to_vec());
-    }
-    let rendered = &text[text.ceil_char_boundary(start)..text.ceil_char_boundary(start + width)];
-    if String::from_utf8_lossy(bytes) != decoded {
-        return None;
-    }
-    // A malformed sequence can render as the same character across a different split.
-    if rendered.contains(char::REPLACEMENT_CHARACTER)
-        && complete_rank(sequence.tokenizer().as_ref(), ids[0], decoded).as_deref() != Some(bytes)
-    {
-        return None;
-    }
-    Some(bytes.to_vec())
-}
-
 /// One emission can finish several tokens, or only a prefix of one at the
 /// end of input. Split it in token-sized steps so even a long hold yields.
 async fn visible_positions(
@@ -1899,11 +1728,7 @@ async fn visible_positions(
             if split {
                 let mut end = start;
                 if start < byte_end {
-                    let sampled = ScoredToken::Sampled {
-                        ids: &ids[index..group_end],
-                        text: &text[..byte_end],
-                        start,
-                    };
+                    let sampled = ScoredToken::Sampled(ids[index]);
                     let Some(bytes) = decoder.bytes_at(index, sampled)? else {
                         return Ok(true);
                     };
