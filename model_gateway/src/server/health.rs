@@ -101,7 +101,8 @@ use serde_json::json;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     pd::prepared_input,
-    registry::event::WorkerEvent,
+    registry::{event::WorkerEvent, worker_model_ids},
+    runtime::RoutingState,
 };
 use tokio::{
     sync::broadcast::{
@@ -122,10 +123,7 @@ use crate::{
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
     routers::{
-        common::{
-            overload,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
-        },
+        common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
@@ -290,8 +288,8 @@ impl ModelReadiness {
     ///
     /// `healthy` says which workers count as healthy: each worker's own
     /// status for the live entry, the status at an earlier moment for
-    /// [`batch_left_readiness`]. The pipeline check takes only those, and
-    /// reads the rest of their availability live.
+    /// [`batch_left_readiness`]. The pipeline check takes it in place of the
+    /// worker's status, and reads the other routing vetoes live.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
@@ -353,15 +351,7 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(
-                &workers
-                    .iter()
-                    .filter(|worker| healthy(worker.as_ref()))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                pairing,
-                shed,
-            )
+            && !pipeline_ready_judging_health_by(workers, pairing, shed, healthy)
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
@@ -567,7 +557,8 @@ impl ProbeState {
     /// were lost. The maintainer folds a batch into one recompute, which sees
     /// only the batch's end, so an outage inside the batch would otherwise
     /// keep the old start ([`batch_left_readiness`]). Nothing to do once
-    /// startup completed: the bound is read only before.
+    /// startup completed (the bound is read only before), nor before the
+    /// bound has started (a restart only clears it).
     fn restart_first_report_bound(
         &self,
         batch: &EventBatch,
@@ -575,7 +566,7 @@ impl ProbeState {
         router_config: &RouterConfig,
         tokenizer_registered: impl Fn(&str) -> bool,
     ) {
-        if self.readiness.load().startup_complete {
+        if self.readiness.load().startup_complete || self.ready_since.lock().is_none() {
             return;
         }
         let outage = batch.lagged
@@ -968,10 +959,19 @@ impl EventBatch {
 /// undoing the events from the last back gives each earlier moment, and
 /// each is judged by the recompute's rule: the role thresholds, the
 /// tokenizers, and under SGLang EPD a model that holds a compatible
-/// pipeline. A worker counts as healthy at a moment when its status then was
-/// Ready. The pipeline check reads the rest of a worker's availability live,
-/// so a worker that was healthy at a moment and is not now counts as down
-/// there.
+/// pipeline.
+///
+/// Each member carries what it had at the moment: whether its status was
+/// Ready, and the models it was indexed under (the live index for a member
+/// of the end, its own model list for one that left). A replacement shares
+/// its status with the worker it replaced, so the replaced worker counts as
+/// healthy just before as the replacement did just after. Where the registry
+/// changed a status without an event the replay errs toward an outage:
+/// a replacement registered anew reads Pending, and a removal demotes a
+/// Ready worker first, so the worker it replaced or removed counts as down
+/// at every moment before, unless an earlier event in the batch names its
+/// status. The pipeline check reads the circuit breaker, overload and
+/// liveness vetoes live.
 fn batch_left_readiness(
     events: &[WorkerEvent],
     worker_registry: &WorkerRegistry,
@@ -979,88 +979,107 @@ fn batch_left_readiness(
     pairing: PdPairingMode,
     tokenizer_registered: &impl Fn(&str) -> bool,
 ) -> bool {
-    let live = worker_registry.get_routing_workers();
-    let live_addrs: HashSet<usize> = live.iter().map(|w| Arc::as_ptr(w).addr()).collect();
-    // Each member at the moment, by address, and whether it was healthy then.
-    let mut fleet: HashMap<usize, (Arc<dyn Worker>, bool)> = live
+    struct Member {
+        worker: Arc<dyn Worker>,
+        healthy: bool,
+        models: Vec<String>,
+    }
+    let epd = router_config.is_sglang_epd();
+    let mut indexed: HashMap<usize, Vec<String>> = HashMap::new();
+    if epd {
+        for model in worker_registry.get_models() {
+            for worker in worker_registry.get_by_model(&model).iter() {
+                indexed
+                    .entry(Arc::as_ptr(worker).addr())
+                    .or_default()
+                    .push(model.clone());
+            }
+        }
+    }
+    let mut fleet: HashMap<usize, Member> = worker_registry
+        .get_routing_workers()
         .iter()
-        .map(|w| (Arc::as_ptr(w).addr(), (Arc::clone(w), w.is_healthy())))
+        .map(|w| {
+            let addr = Arc::as_ptr(w).addr();
+            let member = Member {
+                worker: Arc::clone(w),
+                healthy: w.is_healthy(),
+                models: indexed.remove(&addr).unwrap_or_default(),
+            };
+            (addr, member)
+        })
         .collect();
-    let models: Vec<_> = if router_config.is_sglang_epd() {
-        worker_registry
-            .get_models()
-            .into_iter()
-            .filter(|model| model != UNKNOWN_MODEL_ID)
-            .map(|model| {
-                let of_model = worker_registry.get_by_model(&model);
-                (model, of_model)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let shed = worker_registry.overload_shed_enabled();
-    let enter = |fleet: &mut HashMap<_, _>, worker: &Arc<dyn Worker>| {
+    let enter = |fleet: &mut HashMap<usize, Member>, worker: &Arc<dyn Worker>, healthy: bool| {
+        let models = if epd {
+            worker_model_ids(worker)
+        } else {
+            Vec::new()
+        };
         fleet.insert(
             Arc::as_ptr(worker).addr(),
-            (Arc::clone(worker), worker.is_healthy()),
+            Member {
+                worker: Arc::clone(worker),
+                healthy,
+                models,
+            },
         );
     };
+    let shed = worker_registry.overload_shed_enabled();
     for event in events.iter().rev() {
         match event {
             WorkerEvent::Registered { worker, .. } => {
                 fleet.remove(&Arc::as_ptr(worker).addr());
             }
-            WorkerEvent::Removed { worker, .. } => enter(&mut fleet, worker),
+            WorkerEvent::Removed { worker, .. } => enter(&mut fleet, worker, worker.is_healthy()),
             WorkerEvent::Replaced { old, new, .. } => {
-                fleet.remove(&Arc::as_ptr(new).addr());
-                enter(&mut fleet, old);
+                let healthy = fleet
+                    .remove(&Arc::as_ptr(new).addr())
+                    .is_some_and(|member| member.healthy);
+                enter(&mut fleet, old, healthy);
             }
             WorkerEvent::StatusChanged {
                 worker, old_status, ..
             } => {
-                if let Some((_, healthy)) = fleet.get_mut(&Arc::as_ptr(worker).addr()) {
-                    *healthy = *old_status == WorkerStatus::Ready;
+                if let Some(member) = fleet.get_mut(&Arc::as_ptr(worker).addr()) {
+                    member.healthy = *old_status == WorkerStatus::Ready;
                 }
             }
         }
-        let workers: Vec<_> = fleet.values().map(|(w, _)| Arc::clone(w)).collect();
-        let healthy: Vec<_> = fleet.values().filter(|(_, h)| *h).map(|(w, _)| w).collect();
+        let workers: Vec<_> = fleet.values().map(|m| Arc::clone(&m.worker)).collect();
+        let healthy: Vec<_> = fleet
+            .values()
+            .filter(|m| m.healthy)
+            .map(|m| &m.worker)
+            .collect();
         let ready = roles_ready(router_config, &workers, &healthy).0
             && tokenizers_ready(router_config, &healthy, tokenizer_registered)
-            && (!router_config.is_sglang_epd() || {
+            && (!epd || {
                 let healthy_then = |worker: &dyn Worker| {
                     fleet
                         .get(&std::ptr::from_ref(worker).addr())
-                        .is_some_and(|(_, healthy)| *healthy)
+                        .is_some_and(|m| m.healthy)
                 };
-                models.iter().any(|(model, of_model)| {
-                    let members: Vec<_> = of_model
-                        .iter()
-                        .filter(|w| fleet.contains_key(&Arc::as_ptr(w).addr()))
-                        .cloned()
-                        .chain(
-                            fleet
-                                .values()
-                                .map(|(w, _)| w)
-                                .filter(|w| {
-                                    !live_addrs.contains(&Arc::as_ptr(w).addr())
-                                        && w.supports_model(model)
-                                })
-                                .cloned(),
-                        )
+                let models: HashSet<&str> = fleet
+                    .values()
+                    .flat_map(|m| m.models.iter().map(String::as_str))
+                    .filter(|model| *model != UNKNOWN_MODEL_ID)
+                    .collect();
+                models.into_iter().any(|model| {
+                    let members: Vec<_> = fleet
+                        .values()
+                        .filter(|m| m.models.iter().any(|of| of == model))
+                        .map(|m| Arc::clone(&m.worker))
                         .collect();
-                    !members.is_empty()
-                        && ModelReadiness::derive(
-                            model.clone(),
-                            &members,
-                            router_config,
-                            pairing,
-                            shed,
-                            tokenizer_registered,
-                            &healthy_then,
-                        )
-                        .ready
+                    ModelReadiness::derive(
+                        model.to_owned(),
+                        &members,
+                        router_config,
+                        pairing,
+                        shed,
+                        tokenizer_registered,
+                        &healthy_then,
+                    )
+                    .ready
                 })
             });
         if !ready {
@@ -1237,18 +1256,42 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
-/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
-/// and a decode under the contracts, the pairing rule and the overload fallback that
-/// request placement applies.
+/// [`pipeline_ready_judging_health_by`] with each worker judged by its own
+/// status: the form the placement tests ask.
+#[cfg(test)]
 pub(crate) fn prepared_pipeline_ready(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
     overload_shed: bool,
 ) -> bool {
+    pipeline_ready_judging_health_by(workers, mode, overload_shed, &|w: &dyn Worker| {
+        w.is_healthy()
+    })
+}
+
+/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
+/// and a decode under the contracts, the pairing rule and the overload fallback that
+/// request placement applies. `healthy` is read in place of each worker's status, so a
+/// moment inside an event batch is judged by the status the worker had then
+/// ([`batch_left_readiness`]); the circuit breaker, the overload veto and the liveness
+/// veto are read live.
+fn pipeline_ready_judging_health_by(
+    workers: &[Arc<dyn Worker>],
+    mode: PdPairingMode,
+    overload_shed: bool,
+    healthy: &impl Fn(&dyn Worker) -> bool,
+) -> bool {
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| {
+            let state = RoutingState {
+                healthy: healthy(*w),
+                ..w.routing_state()
+            };
+            state.eligible()
+                || (!overload_shed && state.overloaded && state.eligible_ignoring_overload())
+        })
         .filter(|w| w.prepared_input().is_some())
         .collect();
     let of = |pool: RoutingPool| -> Vec<&dyn Worker> {

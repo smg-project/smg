@@ -853,3 +853,269 @@ async fn a_batch_that_hides_the_only_compatible_pipeline_restarts_the_bound() {
     assert_eq!(state.readiness_response().status(), StatusCode::OK);
     handle.abort();
 }
+
+/// A worker of the prepared-input pipeline at `url` serving `model` (any
+/// model, indexed under the wildcard, for `None`), stating `role`'s prepared
+/// input with `kv` as its KV backend.
+fn prepared_worker(
+    url: &str,
+    model: Option<&str>,
+    role: WorkerType,
+    kv: &str,
+    status: WorkerStatus,
+) -> Arc<dyn Worker> {
+    let mut cap = test_capability(role, 1);
+    cap.kv_backend = kv.into();
+    let builder = BasicWorkerBuilder::new(url);
+    let builder = match model {
+        Some(model) => builder.model(ModelCard::new(model)),
+        None => builder,
+    };
+    Arc::new(
+        builder
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(status)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+            .build(),
+    )
+}
+
+/// An encode-prefill-decode gateway's maintainer over a registry, with a
+/// limit that waits for every prefill worker's report. It holds the policy
+/// and tokenizer registries, which the maintainer reads through weak
+/// handles: a test binds both fields by name to keep them alive.
+struct PreparedGateway {
+    state: Arc<ProbeState>,
+    handle: JoinHandle<()>,
+    _policies: Arc<PolicyRegistry>,
+    _tokenizers: Arc<TokenizerRegistry>,
+}
+
+fn prepared_gateway(registry: &Arc<WorkerRegistry>) -> PreparedGateway {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let limit = json!({ "prefill": [running_and_sent()] });
+    let document = limited(presets.expect("presets"), "enforce", limit);
+    let (policies, _) = engine_under(&document);
+    let state = probe(&policies);
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(registry),
+        Arc::clone(&tokenizers),
+        prepared_config(),
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the prefill worker's report is awaited"
+    );
+    PreparedGateway {
+        state,
+        handle,
+        _policies: policies,
+        _tokenizers: tokenizers,
+    }
+}
+
+/// A replacement shares its status with the worker it replaced, so the
+/// replaced worker counts as it was before, not as the replacement turned
+/// later in the batch: here the sole ready decode worker goes down and
+/// comes back while the pending one is replaced and promoted.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_worker_counts_as_it_was_before_the_replacement() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let mut ids = Vec::new();
+    for (url, role, status) in [
+        (
+            "http://prefill:8080",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        ),
+        (
+            "http://decode-a:8080",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+        ),
+        (
+            "http://decode-b:8080",
+            WorkerType::Decode,
+            WorkerStatus::Pending,
+        ),
+    ] {
+        let member = worker(url, "m", role, ConnectionMode::Http, status);
+        ids.push(registry.register(member).expect("register side"));
+    }
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
+    let limit = json!({ "prefill": [running_and_sent()] });
+    let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
+    let (policies, _) = engine_under(&document);
+    let state = probe(&policies);
+    let pd = config(RoutingMode::PrefillDecode {
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        prefill_policy: None,
+        decode_policy: None,
+    });
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        pd,
+    );
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&ids[1], WorkerStatus::NotReady);
+    registry.transition_status(&ids[1], WorkerStatus::Ready);
+    let replacement = worker(
+        "http://decode-b:8080",
+        "m",
+        WorkerType::Decode,
+        ConnectionMode::Http,
+        WorkerStatus::Pending,
+    );
+    assert!(registry.replace(&ids[2], replacement));
+    registry.transition_status(&ids[2], WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no decode worker was ready while the first was down"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    handle.abort();
+}
+
+/// Under SGLang EPD a handoff between two compatible decode workers, the
+/// second ready before the first goes down, keeps the bound: the first
+/// counts in the pipeline by the status it had then, not its status now.
+#[tokio::test(start_paused = true)]
+async fn a_handoff_between_compatible_decoders_keeps_the_bound() {
+    let registry = Arc::new(prepared_pool("mooncake"));
+    let second = registry
+        .register(prepared_worker(
+            "grpc://127.0.0.1:9505",
+            Some(PREPARED_MODEL),
+            WorkerType::Decode,
+            "mooncake",
+            WorkerStatus::Pending,
+        ))
+        .expect("register the second decode worker");
+    let first = registry
+        .get_id_by_url(PREPARED_DECODE)
+        .expect("the first decode worker");
+    let PreparedGateway {
+        state,
+        handle,
+        _policies,
+        _tokenizers,
+    } = prepared_gateway(&registry);
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&second, WorkerStatus::Ready);
+    registry.transition_status(&first, WorkerStatus::NotReady);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::OK,
+        "a compatible pipeline was ready at every moment"
+    );
+    handle.abort();
+}
+
+/// Under SGLang EPD a model whose workers all move to another model, after
+/// that model's own pipeline came up, served all along: the moved workers
+/// count under the model they were indexed under before the move.
+#[tokio::test(start_paused = true)]
+async fn workers_that_move_to_a_ready_model_keep_the_bound() {
+    const OTHER: &str = "other-qwen";
+    let registry = Arc::new(prepared_pool("mooncake"));
+    let roles = [
+        ("grpc://127.0.0.1:9501", WorkerType::Encode),
+        ("grpc://127.0.0.1:9502", WorkerType::Prefill),
+        (PREPARED_DECODE, WorkerType::Decode),
+    ];
+    let mut others = Vec::new();
+    for (url, role) in [
+        ("grpc://127.0.0.1:9511", WorkerType::Encode),
+        ("grpc://127.0.0.1:9512", WorkerType::Prefill),
+        ("grpc://127.0.0.1:9513", WorkerType::Decode),
+    ] {
+        let member = prepared_worker(url, Some(OTHER), role, "mooncake", WorkerStatus::Pending);
+        others.push(registry.register(member).expect("register the other model"));
+    }
+    let PreparedGateway {
+        state,
+        handle,
+        _policies,
+        _tokenizers,
+    } = prepared_gateway(&registry);
+    advance(Duration::from_millis(29_500)).await;
+    for id in &others {
+        registry.transition_status(id, WorkerStatus::Ready);
+    }
+    for (url, role) in roles {
+        let id = registry.get_id_by_url(url).expect("a worker of the model");
+        let moved = prepared_worker(url, Some(OTHER), role, "mooncake", WorkerStatus::Ready);
+        assert!(registry.replace(&id, moved));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::OK,
+        "one model held a compatible pipeline at every moment"
+    );
+    handle.abort();
+}
+
+/// Under SGLang EPD a decode worker indexed under the wildcard counts for a
+/// named model only once it is registered for that model: the model's only
+/// decode worker going down before the wildcard one joins restarts the
+/// bound.
+#[tokio::test(start_paused = true)]
+async fn a_wildcard_decoder_counts_for_a_model_only_once_it_joins() {
+    const WILDCARD_DECODE: &str = "grpc://127.0.0.1:9505";
+    let registry = Arc::new(prepared_pool("mooncake"));
+    let wildcard = registry
+        .register(prepared_worker(
+            WILDCARD_DECODE,
+            None,
+            WorkerType::Decode,
+            "mooncake",
+            WorkerStatus::Ready,
+        ))
+        .expect("register the wildcard decode worker");
+    let decode = registry
+        .get_id_by_url(PREPARED_DECODE)
+        .expect("the model's decode worker");
+    let PreparedGateway {
+        state,
+        handle,
+        _policies,
+        _tokenizers,
+    } = prepared_gateway(&registry);
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&decode, WorkerStatus::NotReady);
+    let joined = prepared_worker(
+        WILDCARD_DECODE,
+        Some(PREPARED_MODEL),
+        WorkerType::Decode,
+        "mooncake",
+        WorkerStatus::Ready,
+    );
+    assert!(registry.replace(&wildcard, joined));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the model had no decode worker between the two events"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    handle.abort();
+}
