@@ -185,7 +185,7 @@ To preserve counters on reload, change the spelling without renaming the admissi
   Its `scheduler` holds its hold's words: they switch no rate limit, and the table below refuses a scheduler with no load limit.
 
 - **With no load limit, a hold's rules fall away.**
-  The admission writes no `scheduler`, and the spec then needs neither a band from its host nor a load limit of a `sent.` term.
+  The admission needs neither a `scheduler` nor a `sent.` term.
 
 - **No public field is re-typed.**
   `load_limits` defaults to empty, and a `scheduler` is written only beside a load limit.

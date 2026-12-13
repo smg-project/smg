@@ -178,6 +178,19 @@ pub(crate) fn settings_for_runtime(
     )
 }
 
+/// [`settings_for_runtime`] without its warning, for a check that only compares caps.
+pub(crate) fn settings_skipping_unreachable_keys(
+    rc: &RouterConfig,
+) -> Result<SchedulerSettings, SchedulerConfigError> {
+    read_settings(
+        &rc.priority_scheduler_default_max_class,
+        rc.priority_scheduler_config.as_deref(),
+        rc.priority_scheduler_tenant_metric_top_n,
+        rc.tenant_resolution.trust_tenant_header,
+        |_| Ok(()),
+    )
+}
+
 fn read_settings(
     default_class: &str,
     path: Option<&str>,

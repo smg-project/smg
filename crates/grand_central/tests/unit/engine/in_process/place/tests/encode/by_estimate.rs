@@ -68,14 +68,12 @@ fn cold_pairs_document() -> PolicySpec {
     document
 }
 
-/// The engine of `document` in a host of the placing calls that holds a
-/// binding's labels, states a request's priority band, hands a request's
-/// name and hands its index of cache events, and that index.
+/// The engine of `document` and its index of cache events. Its host uses
+/// the placing calls, holds a binding's labels and hands a request's name.
 fn over_an_index(document: &PolicySpec) -> (&'static InProcess, Arc<ChainIndex>) {
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()
         .holding_labels()
-        .stating_priorities()
         .naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     let engine = InProcess::new(spec.expect("the document validates"));
@@ -337,9 +335,9 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
 /// that the lookup of its name's binding took. Here the first binding lets
 /// a request name its profile and the stock binding is locked. A prefill's
 /// events store the prompt between the lookup of the name's binding and
-/// the placing behind it, at the second read of the request's headers. The
-/// request is decided by `decode`, the profile it names, under the first
-/// binding. A placing that took an estimate of its own would read the
+/// the placing behind it, at the second read of `x-tier`. The request is
+/// decided by `decode`, the profile it names, under the first binding.
+/// A placing that took an estimate of its own would read the
 /// prompt as held and decide under the stock binding, which takes no name.
 /// The next call of the same prompt is the stock binding's. A request that
 /// states no item goes by its one estimate the same way. So it does where
