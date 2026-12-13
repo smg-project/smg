@@ -1,0 +1,3 @@
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-review
+runnerScaleSetName: smg-org-review

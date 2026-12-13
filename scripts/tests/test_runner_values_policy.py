@@ -250,7 +250,50 @@ def test_the_review_set_runs_the_cpu_sets_key_proxy_without_the_xai_key():
     assert volume == next(v for v in cpu["volumes"] if v["name"] == "codex-github-app")
 
 
-def test_the_gpu_render_check_leaves_the_review_set_alone():
-    # check-runner-values.sh renders every other values file over the GPU base
-    script = (RESOURCES / "check-runner-values.sh").read_text()
-    assert "*-review.yaml" in script
+def test_render_layers_for_every_set_against_an_empty_tree(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    helm = tmp_path / "helm"
+    helm.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.$2"\n')
+    helm.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("CHART", str(tmp_path))
+    empty = subprocess.check_output(
+        ["git", "hash-object", "-t", "tree", "--stdin"], input="", text=True
+    ).strip()
+    output = subprocess.check_output(
+        [RESOURCES / "check-runner-values.sh", "--against", empty], text=True
+    )
+
+    layers = {
+        "k8s-runner-cpu": ["cpu"],
+        "k8s-runner-review": ["review"],
+        "smg-org-ci-cpu": ["cpu", "smg-org-ci-cpu"],
+        "smg-org-runner-cpu": ["cpu", "smg-org-runner-cpu"],
+        "smg-org-review": ["review", "smg-org-review"],
+    }
+    overrides = {
+        "smg-org-ci-cpu": {"runnerGroup": "smg-ci-cpu"},
+        "smg-org-runner-cpu": {"runnerGroup": "smg-cpu", "minRunners": 2, "maxRunners": 10},
+        "smg-org-review": {"runnerGroup": "smg-review"},
+    }
+    for size in (1, 2, 4):
+        name = f"{size}-gpu-h100"
+        layers[name] = ["gpu-base", name]
+        layers[f"smg-org-{name}"] = [*layers[name], f"smg-org-{name}"]
+        overrides[f"smg-org-{name}"] = {"runnerGroup": "smg-gpu"}
+    overrides["smg-org-4-gpu-h100"]["maxRunners"] = 5
+    assert set(output.splitlines()) == {f"{name}: rendered (new since {empty})" for name in layers}
+    for name, files in layers.items():
+        args = (tmp_path / f"helm.{name}").read_text().splitlines()
+        paths = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-f"]
+        assert paths == [RESOURCES / f"runner-values-{file}.yaml" for file in files]
+        values = yaml.safe_load(paths[-1].read_text())
+        assert values["runnerScaleSetName"] == name
+        if name in overrides:
+            assert values == {
+                "githubConfigUrl": "https://github.com/smg-project",
+                "runnerScaleSetName": name,
+                **overrides[name],
+            }

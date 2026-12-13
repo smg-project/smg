@@ -4,10 +4,13 @@ import base64
 import json
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 import yaml
+
+from scripts import ci_node_health
 
 MANIFEST = Path(__file__).resolve().parents[1] / "k8s-runner-resources/ci-node-health-trigger.yaml"
 pytestmark = pytest.mark.skipif(
@@ -68,8 +71,32 @@ def test_summary_counts_all_failures_but_bounds_examples_and_omits_credentials(t
     assert pools[0]["failed"] == 7
     assert [e["name"] for e in pools[0]["examples"]] == ["runner-0", "runner-1", "runner-2"]
     assert len(pools[0]["examples"][0]["message"]) == 500
-    assert [p["failed"] for p in pools[1:]] == [0, 0, 0]
+    assert all(p["failed"] == 0 for p in pools[1:])
     assert "must-not-be-forwarded" not in json.dumps(pools)
+
+
+def test_summary_counts_only_the_matching_registration_and_keeps_shared_errors_private(trigger):
+    shared = "smg-org-2-gpu-h100"
+    failed = _runner("shared", pool=shared)
+    del failed["metadata"]["labels"]["actions.github.com/repository"]
+    foreign = _runner("foreign", pool=shared, repo="")
+    foreign["metadata"]["labels"]["actions.github.com/organization"] = "other"
+    items = [
+        failed,
+        _runner("shared-cpu", pool="smg-org-ci-cpu", repo=""),
+        _runner("old", pool="2-gpu-h100"),
+        _runner("wrong-repo", pool=shared, repo="other"),
+        _runner("repository-copy", pool=shared),
+        _runner("wrong-scope", pool="2-gpu-h100", repo=""),
+        foreign,
+    ]
+    pools = trigger('puts JSON.generate(summarize_runners(input.fetch("items")))', items=items)
+    assert {p["name"]: p["failed"] for p in pools if p["failed"]} == {
+        "2-gpu-h100": 1,
+        shared: 1,
+        "smg-org-ci-cpu": 1,
+    }
+    assert all(not p["examples"] for p in pools if p["name"].startswith("smg-org-"))
 
 
 def test_snapshot_reads_all_pages_before_reporting_clean_pools(trigger):
@@ -195,9 +222,18 @@ def test_dispatch_failure_still_revokes_installation_token(trigger):
     assert result["requests"][-1]["path"] == "/installation/token"
 
 
-def test_snapshot_input_stays_bounded_with_unicode_in_every_example(trigger):
-    pools = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100", "k8s-runner-cpu")
-    items = [_runner(f"runner-{pool}-{i}", pool=pool) for pool in pools for i in range(3)]
+def test_monitor_accepts_a_bounded_snapshot_with_unicode_errors_in_every_pool(trigger):
+    pools = {}
+    for path in MANIFEST.parent.glob("runner-values-*.yaml"):
+        values = yaml.safe_load(path.read_text())
+        name = values.get("runnerScaleSetName")
+        if name and name not in {"bellwether-record", "smg-org-runner-cpu"}:
+            pools[name] = "" if values.get("runnerGroup") else "smg"
+    items = [
+        _runner(f"{pool}-{i}", pool=pool, repo=repo)
+        for pool, repo in pools.items()
+        for i in range(3)
+    ]
     for item in items:
         item["status"]["message"] = "😀" * 500
     serialized = trigger(
@@ -209,8 +245,12 @@ def test_snapshot_input_stays_bounded_with_unicode_in_every_example(trigger):
     )
     assert len(serialized.encode()) <= 48000
     snapshot = json.loads(serialized)
-    assert [p["failed"] for p in snapshot["pools"]] == [3, 3, 3, 3]
+    assert all(p["failed"] == 3 for p in snapshot["pools"])
     assert snapshot["pools"][0]["examples"][0]["message"] == "😀" * 500
+    now = datetime.fromisoformat(snapshot["checked_at"])
+    findings, evaluated = ci_node_health.runner_failure_findings(serialized, now)
+    assert {f.scope for f in findings if f.check.key == "runner_failed"} == pools.keys()
+    assert evaluated == {"runner_failed", "runner_monitor_blind"}
 
 
 def test_oversize_snapshot_reports_blindness_without_blocking_dispatch(trigger):

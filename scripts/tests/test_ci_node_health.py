@@ -205,7 +205,8 @@ def test_parse_ts_reads_github_timestamps(mod):
     assert mod.parse_ts("2026-09-20T05:22:31Z") == datetime(2026, 9, 20, 5, 22, 31, tzinfo=UTC)
 
 
-def test_queue_wait_uses_job_created_to_started(mod):
+@pytest.mark.parametrize("prefix", ["", "smg-org-"])
+def test_queue_wait_uses_job_created_to_started(mod, prefix):
     gh = FakeGitHub(
         {
             "actions/runs": {"workflow_runs": [_run(1, NOW)]},
@@ -213,13 +214,13 @@ def test_queue_wait_uses_job_created_to_started(mod):
                 "jobs": [
                     _job(
                         "e2e-4gpu / run",
-                        "4-gpu-h100",
+                        f"{prefix}4-gpu-h100",
                         NOW - timedelta(minutes=90),
                         NOW - timedelta(minutes=20),
                     ),
                     _job(
                         "e2e-1gpu / run",
-                        "1-gpu-h100",
+                        f"{prefix}1-gpu-h100",
                         NOW - timedelta(minutes=60),
                         NOW - timedelta(minutes=10),
                     ),
@@ -260,7 +261,8 @@ def test_skipped_jobs_do_not_dilute_queue_wait(mod):
     assert stats.waits_min == [60.0]
 
 
-def test_queued_h100_job_in_old_in_progress_run_is_starved(mod):
+@pytest.mark.parametrize("label", ["4-gpu-h100", "smg-org-2-gpu-h100"])
+def test_queued_h100_job_in_old_in_progress_run_is_starved(mod, label):
     # The run started 5h ago (outside the 2h wait-statistics window) and one
     # H100 job has been queued for 3h: the starvation check must still see it.
     old = NOW - timedelta(hours=5)
@@ -272,7 +274,7 @@ def test_queued_h100_job_in_old_in_progress_run_is_starved(mod):
             "actions/runs/1/jobs": {
                 "jobs": [
                     _job("build", "k8s-runner-cpu", old, old, status="completed"),
-                    _job("e2e-4gpu / run", "4-gpu-h100", NOW - timedelta(hours=3), status="queued"),
+                    _job("e2e / run", label, NOW - timedelta(hours=3), status="queued"),
                     _job(
                         "e2e-1gpu / run", "1-gpu-h100", NOW - timedelta(minutes=5), status="queued"
                     ),
@@ -283,7 +285,7 @@ def test_queued_h100_job_in_old_in_progress_run_is_starved(mod):
     findings, stats = mod.github_findings(gh, NOW)
     assert stats.queued_h100 == 2  # both queued H100 jobs are counted
     assert stats.active_runs == 1
-    assert [(f.check.key, f.scope) for f in findings] == [("runner_starved", "4-gpu-h100")]
+    assert [(f.check.key, f.scope) for f in findings] == [("runner_starved", label)]
     assert "queued 180 min" in findings[0].detail
 
 
@@ -736,7 +738,7 @@ def _runner_snapshot(pools=None, checked_at=None):
     )
 
 
-def test_failed_runner_snapshot_reports_pool_count_and_error(mod):
+def test_legacy_snapshot_reports_failures_and_only_covers_its_four_pools(mod):
     pools = json.loads(_runner_snapshot())["pools"]
     pools[0] = {
         "name": "1-gpu-h100",
@@ -749,13 +751,63 @@ def test_failed_runner_snapshot_reports_pool_count_and_error(mod):
     assert [(f.check.key, f.scope) for f in findings] == [("runner_failed", "1-gpu-h100")]
     assert "3 Failed runner(s)" in findings[0].detail
     assert "runner-old" in findings[0].detail and "connection refused" in findings[0].detail
-    assert evaluated == {"runner_failed", "runner_monitor_blind"}
+    assert "runner_monitor_blind" in evaluated
+    assert "runner_failed" not in evaluated
 
 
 def test_clean_runner_snapshot_evaluates_both_checks_without_alerting(mod):
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(), NOW)
+    pools = [{"name": name, "failed": 0, "examples": []} for name in mod.RUNNER_POOLS]
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
     assert findings == []
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
+
+
+def test_clean_legacy_snapshot_can_only_close_failures_in_the_pools_it_checked(mod):
+    old = NOW - timedelta(hours=2)
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(), NOW)
+    assert not findings
+    for pool in sorted(mod.RUNNER_POOLS):
+        issue = mod.IssueState(7, "runner_failed", old, old, None, {pool: old})
+        ops = mod.plan_ops([issue], {}, NOW, "run", evaluated=evaluated)
+        expected = ["close"] if pool in mod.LEGACY_POOLS else []
+        assert [op.kind for op in ops] == expected, pool
+
+
+def test_legacy_failure_keeps_unchecked_pools_in_the_issue_until_a_full_snapshot(mod):
+    old = NOW - timedelta(hours=2)
+    unchecked = mod.RUNNER_POOLS - mod.LEGACY_POOLS
+    issue = mod.IssueState(7, "runner_failed", old, old, None, dict.fromkeys(unchecked, old))
+    pools = json.loads(_runner_snapshot())["pools"]
+    pools[3].update(failed=1, examples=[{"name": "cpu", "reason": "InvalidPod", "message": ""}])
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    ops = mod.plan_ops([issue], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
+    assert [op.kind for op in ops] == ["update"]
+    updated = mod.parse_issue({"number": 7, "body": ops[0].body})
+    assert updated.nodes == {**dict.fromkeys(unchecked, old), "k8s-runner-cpu": NOW}
+    for pool in unchecked:
+        assert pool in ops[0].title and f"| {pool} | Previously failed." in ops[0].body
+    assert "| k8s-runner-cpu | 1 Failed runner" in ops[0].body
+
+    pools.extend({"name": name, "failed": 0, "examples": []} for name in unchecked)
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    ops = mod.plan_ops([updated], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
+    assert mod.parse_issue({"number": 7, "body": ops[0].body}).nodes == {"k8s-runner-cpu": NOW}
+
+
+def test_incomplete_shared_snapshot_or_private_error_text_cannot_clear_alerts(mod):
+    pools = [
+        {"name": name, "failed": 0, "examples": []}
+        for name in mod.RUNNER_POOLS
+        if name != "smg-org-review"
+    ]
+    _, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    assert evaluated == {"runner_monitor_blind"}
+
+    example = {"name": "shared", "reason": "InvalidPod", "message": "private error"}
+    pools.append({"name": "smg-org-review", "failed": 1, "examples": [example]})
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    assert evaluated == {"runner_monitor_blind"}
+    assert "private error" not in findings[0].detail
 
 
 def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):

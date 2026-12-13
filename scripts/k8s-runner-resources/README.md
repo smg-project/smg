@@ -1,13 +1,13 @@
 # ARC (Actions Runner Controller) Deployment Guide
 
-This directory configures the `smg-project/smg` runner scale sets. The shared ARC
-controller and listener pods run in `org-actions-runner`; runner scale-set objects,
-credentials, and runner pods run in `actions-runner-system`.
+This directory configures repository and organization runner scale sets for `smg-project`.
+The shared ARC controller and listeners run in `org-actions-runner`. Runner scale-set
+objects, credentials, and runner pods run in `actions-runner-system`.
 
 The controller and runner scale-set charts are pinned to `0.14.2`. The runner
-image is `fra.ocir.io/idqj093njucb/action-runner:2.337.0` for both the runner and
-the `init-dind-externals` container in every active values file. Chart versions
-and the runner software version are independent.
+image is `fra.ocir.io/idqj093njucb/action-runner:2.337.0` for the runner and, where
+present, the `init-dind-externals` container. Chart versions and the runner software
+version are independent.
 
 ## Prerequisites
 
@@ -157,7 +157,7 @@ kubectl patch crd ephemeralrunnersets.actions.github.com \
 
 ## 4. Install or upgrade runner scale sets
 
-Each values file explicitly references the shared controller service account in
+Each set uses the shared controller service account in
 `org-actions-runner`. Install the required scale sets into `actions-runner-system`:
 
 The three accelerator scale sets share `runner-values-gpu-base.yaml` (the pod template:
@@ -165,9 +165,9 @@ the init containers, the volumes, the node selector and tolerations); each
 `runner-values-<set>.yaml` is an overlay with the scale-set name, the runner bounds and the
 runner container, and Helm reads the base first, then the overlay. Helm replaces lists whole
 when it merges values files, which is why the whole runner container sits in the overlay.
-`check-runner-values.sh --against <rev>` renders each set from the base and its overlay and
-compares the render, byte for byte, with the files at `<rev>` (`CHART=<path>` renders from a
-local chart archive).
+`check-runner-values.sh --against <rev>` renders the SMG repository and organization sets.
+It compares existing sets byte for byte with `<rev>` and reports new sets separately.
+Set `CHART=<path>` to render from a local chart archive.
 
 ```bash
 helm upgrade --install k8s-runner-cpu \
@@ -253,6 +253,77 @@ Each scale set should have a listener pod in `Running` state. Runner pods are cr
 on demand when a workflow uses the corresponding `runnerScaleSetName` as its
 `runs-on` label.
 
+## Move to organization-level runner scale sets
+
+If a group admits public and private repositories, one pool serves both.
+**A job from a public repository's pull request runs on the same nodes as a private
+repository's job.** GPU jobs share the host network and model cache and inherit the
+model download credential. CPU and review jobs can use the local API proxy.
+
+| Repository set | New release and `runs-on` label | Runner group | Repository variable | Min / max |
+|---|---|---|---|---|
+| `1-gpu-h100` | `smg-org-1-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_1` | 4 / 20 |
+| `2-gpu-h100` | `smg-org-2-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_2` | 4 / 8 |
+| `4-gpu-h100` | `smg-org-4-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_4` | 2 / 5 |
+| `k8s-runner-cpu` | `smg-org-ci-cpu` | `smg-ci-cpu` | `SMG_RUNNER_CPU` | 4 / 80 |
+| `k8s-runner-review` | `smg-org-review` | `smg-review` | `SMG_RUNNER_REVIEW` | 4 / 32 |
+
+The four-GPU overlay keeps the live cap of 5 observed on 2026-12-13. The repository file still sets 8.
+Leave the existing `smg-org-runner-cpu` release in `smg-cpu` alone. Its overlay records the
+observed registration and bounds (2 / 10) over `runner-values-cpu.yaml`. Its original pod settings are unverified.
+
+1. **Create the groups.** In `smg-project` under **Settings → Actions → Runner groups**,
+   create `smg-gpu`, `smg-ci-cpu` and `smg-review`. For each, choose **All repositories**
+   or **Selected repositories** and include `smg` and any other approved repositories.
+   Decide separately whether to **Allow public repositories**. Confirm that `smg` has
+   access. To roll back, delete only the new empty groups.
+
+2. **Install beside the old sets.** Check capacity for 20 additional H100s, four CPU
+   runners and four review runners at the new minimums. From the repository root,
+   pass the organization overlay last.
+
+   ```bash
+   values=scripts/k8s-runner-resources
+   chart=oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
+   for n in 1 2 4; do
+     helm install "smg-org-$n-gpu-h100" "$chart" --namespace actions-runner-system --version 0.14.2 \
+       -f "$values/runner-values-gpu-base.yaml" -f "$values/runner-values-$n-gpu-h100.yaml" \
+       -f "$values/runner-values-smg-org-$n-gpu-h100.yaml"
+   done
+   helm install smg-org-ci-cpu "$chart" --namespace actions-runner-system --version 0.14.2 \
+     -f "$values/runner-values-cpu.yaml" -f "$values/runner-values-smg-org-ci-cpu.yaml"
+   helm install smg-org-review "$chart" --namespace actions-runner-system --version 0.14.2 \
+     -f "$values/runner-values-review.yaml" -f "$values/runner-values-smg-org-review.yaml"
+   ```
+
+   Verify all five new listeners as in [step 5](#5-verify). The old trigger misses
+   failures on the new sets. Once `WORKFLOW_REF` includes the updated `scripts/ci_node_health.py`,
+   [deploy and test the hourly trigger](#deploy-the-hourly-trigger). Check that its
+   snapshot lists all ten sets in the table and the health workflow succeeds.
+
+   To roll back, run `helm uninstall <new-release> --namespace actions-runner-system`
+   only for the new releases. The updated trigger still covers the old sets.
+   If the trigger itself fails, restore the previous manifest.
+
+3. **Try one workflow.** In `smg`, record the current value of the repository variable
+   `SMG_RUNNER_GPU_2`, then set it to `smg-org-2-gpu-h100`. Only `pr-test-rust.yml` uses it.
+   In Actions, watch a new two-GPU job such as `e2e-2gpu-pd` leave the queue, confirm
+   the runner name and check that the job passes. To roll back, restore the value
+   or delete the variable if previously unset. Keep both sets available for queued and running jobs.
+
+4. **Switch remaining variables** individually, saving each value and checking each run.
+   `SMG_RUNNER_REVIEW` moves both reviews and defaults to `k8s-runner-cpu`.
+   Check the health workflow after changing `SMG_RUNNER_CPU`. Before switching
+   `SMG_RUNNER_GPU_4`, update the two nightly matrices in a separate change.
+   `nightly-bfcl.yml` and `nightly-tau2.yml` must read that variable with `4-gpu-h100`
+   as the fallback. To roll back, restore each variable's previous value or unset state.
+
+5. **Remove the old sets last.** Once nothing selects the old names, let queued and
+   running jobs finish. Uninstall only the five repository releases in the table.
+   To roll back, use the [Helm commands in step 4](#4-install-or-upgrade-runner-scale-sets)
+   with the previous bounds (`--set maxRunners=5` for `4-gpu-h100`). Verify the
+   listeners before restoring the variables.
+
 ## Maintaining the runner image
 
 Mirror the [official GitHub Actions runner image](https://github.com/actions/runner/pkgs/container/actions-runner)
@@ -276,11 +347,12 @@ docker run --rm --platform linux/amd64 --network none \
 docker push fra.ocir.io/idqj093njucb/action-runner:2.337.0
 ```
 
-For a future runner release, substitute its version in the commands above and
-update the image references in the six files: the runner image in the three accelerator
-overlays, the runner and dind images in `runner-values-gpu-base.yaml`, both in
-`runner-values-cpu.yaml`, and the runner image in `runner-values-bellwether-record.yaml`
-after publishing the image. Redeploy the scale sets using step 4.
+After publishing a new runner image, update the three GPU overlays, the GPU base
+and the CPU, review and recording values. The organization overlays inherit the image.
+Upgrade only installed releases. Use the values order in [step 4](#4-install-or-upgrade-runner-scale-sets)
+for repository sets and in the [migration](#move-to-organization-level-runner-scale-sets)
+for their organization counterparts. Verify the deployed pod settings before upgrading
+`smg-org-runner-cpu` from its reconstructed values.
 
 If runners report `Runner version ... is deprecated and cannot receive messages`,
 refresh the image and redeploy the scale sets. If GPU pods remain pending despite
@@ -320,23 +392,33 @@ and must not be applied alongside the active runner scale sets.
 `.github/workflows/ci-node-health.yml` at minute 17 of every hour (UTC) from a Kubernetes
 CronJob in `actions-runner-system`. GitHub's native schedule is disabled to avoid duplicate
 checks; the workflow can still be dispatched manually, including with `dry_run: true`.
-The workflow runs `scripts/ci_node_health.py` on the `k8s-runner-cpu` scale set.
+The workflow runs `scripts/ci_node_health.py` on `SMG_RUNNER_CPU` (default `k8s-runner-cpu`).
 It reads Prometheus (node-problem-detector, DCGM, node-exporter,
 kube-state-metrics) over the ClusterIP and the GitHub Actions API, and keeps **one GitHub
 issue per active problem** under the `ci-node-health` label. The workflow itself needs no
-kubeconfig and no secret beyond `GITHUB_TOKEN`. The cluster trigger also supplies a bounded
-snapshot of Failed runner counts and up to three error examples per repository pool.
-The monitor reports these as `Failed runners occupy pool capacity`, covering all three H100
-pools and `k8s-runner-cpu`, even when GPU capacity remains available. It only alerts;
-it never deletes or patches runner records. The existing issue is updated while failures
-persist and closes after the normal two clean hourly runs.
+kubeconfig and no secret beyond `GITHUB_TOKEN`. Queue waits and starvation cover both
+sets of H100 labels for jobs in `smg`.
+
+The [migration table](#move-to-organization-level-runner-scale-sets) lists the five
+repository pools and their organization counterparts. The trigger counts Failed
+runners in all ten pools. It includes up to three examples per repository pool.
+Shared pools report counts only, so private job errors stay out of public issues.
+The monitor reports `Failed runners occupy pool capacity` even when GPUs are free.
+It never deletes or patches runner records. A clean snapshot can close the issue
+90 minutes after the last failure if it covers every affected pool.
+
+During the rollout, the old trigger still reports the three repository GPU pools
+and `k8s-runner-cpu`. It can only clear failures in those four pools. If another
+pool already has an alert, the issue stays open. Updates mark that pool as unchecked
+until a snapshot covers it again.
 
 The trigger has a dedicated service account with only `list` permission on
-`EphemeralRunners` in `actions-runner-system`. It forwards names, reasons, counts and
-bounded error messages, never raw runner objects or JIT configuration. A failed read or
-snapshot older than two hours raises `Monitor cannot read runner status` and cannot
-clear an existing Failed-runner alert. A manual dispatch without a snapshot skips the
-runner-status check and preserves its existing issues.
+`EphemeralRunners` in `actions-runner-system`. Each repository example contains a name,
+reason and bounded error message. The trigger never forwards raw runner objects or JIT
+configuration. A failed read or snapshot older than two hours raises
+`Monitor cannot read runner status` and cannot clear an existing Failed-runner alert.
+A manual dispatch without a snapshot skips the runner-status check and preserves
+its existing issues.
 
 - Slack: `/github subscribe smg-project/smg issues +label:"ci-node-health"` in the channel.
   Only "opened" and "closed" reach Slack; body updates while a problem persists do not.
@@ -362,10 +444,10 @@ installation token limited to the `smg` repository and Actions write permission,
 the workflow, and revokes the token. No personal access token is needed. The App private key
 is mounted read-only; neither it nor the generated token is printed in logs.
 
-The workflow extension must be present at `WORKFLOW_REF` before applying this trigger.
-It defaults to `main`. For validation before merge, set it to the feature branch:
-`kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=codex/runner-failure-alerts`.
-After merging, set `WORKFLOW_REF=main` again; keep the branch until then.
+Before applying this trigger, confirm that `scripts/ci_node_health.py` at
+`WORKFLOW_REF` accepts all ten pools. The default is `main`. For validation
+before merge, set `WORKFLOW_REF` in the manifest to the branch with the updated
+monitor. Restore `main` after merging, before deleting the branch.
 
 With `kubectl` pointed at the CI runner cluster:
 

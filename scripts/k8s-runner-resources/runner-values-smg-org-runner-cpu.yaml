@@ -1,0 +1,6 @@
+# Reconstructed from the running set on 2026-12-13. Its original Helm values were unavailable.
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-cpu
+runnerScaleSetName: smg-org-runner-cpu
+minRunners: 2
+maxRunners: 10

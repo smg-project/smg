@@ -1,0 +1,3 @@
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-ci-cpu
+runnerScaleSetName: smg-org-ci-cpu

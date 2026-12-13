@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Renders each accelerator runner scale set from runner-values-gpu-base.yaml plus its overlay with the
-# runner scale-set chart, and with --against <git rev> compares the render, byte for byte, with the one
-# of that revision's runner-values-<set>.yaml (the files before the base/overlay split, or any later
-# state). The chart comes from CHART (a chart path or archive) or the registry at the pinned version.
+# Render the SMG repository and organization sets. With --against, compare sets present
+# at both revisions byte for byte. Set CHART to a local chart path or archive to run offline.
 #
 #   scripts/k8s-runner-resources/check-runner-values.sh [--against <rev>] [<set>...]
 #
@@ -13,29 +11,53 @@ version=${CHART_VERSION:-0.14.2}
 against=""
 if [ "${1:-}" = "--against" ]; then against=$2; shift 2; fi
 sets=("$@")
-if [ ${#sets[@]} -eq 0 ]; then  # every overlay beside the base: the values files that are not the base, the CPU, the review or the recording set
+if [ ${#sets[@]} -eq 0 ]; then
   for f in "$here"/runner-values-*.yaml; do
-    case "$f" in *-gpu-base.yaml|*-cpu.yaml|*-review.yaml|*-bellwether-record.yaml) continue ;; esac
+    case "$f" in *-gpu-base.yaml|*-bellwether-record.yaml) continue ;; esac
     f=${f##*/runner-values-}; sets+=("${f%.yaml}")
   done
 fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+if [ -n "$against" ]; then
+  mkdir "$tmp/rev"
+  git -C "$here" ls-tree --name-only "$against" -- . > "$tmp/files"
+  if grep -q '^runner-values-.*\.yaml$' "$tmp/files"; then
+    git -C "$here" archive "$against" 'runner-values-*.yaml' | tar -xf - -C "$tmp/rev"
+  fi
+fi
 version_flag=(); case "$chart" in oci://*) version_flag=(--version "$version");; esac
-render() { helm template "$1" "$chart" ${version_flag[@]+"${version_flag[@]}"} --namespace actions-runner-system "${@:2}"; }
+render() {
+  local dir=$1 set=$2 file=$3 repo_values
+  local values=()
+  case "$file" in
+    *-cpu.yaml|*-review.yaml) repo_values="runner-values-${set##*-}.yaml" ;;
+    *)
+      # Revisions before the GPU base split have standalone values.
+      if [[ $dir == "$here" || -f "$dir/runner-values-gpu-base.yaml" ]]; then
+        values+=(-f "$dir/runner-values-gpu-base.yaml")
+      fi
+      repo_values="runner-values-${set#smg-org-}.yaml"
+      ;;
+  esac
+  if [[ $set == smg-org-* ]]; then
+    values+=(-f "$dir/$repo_values")
+  fi
+  values+=(-f "$dir/$file")
+  helm template "$set" "$chart" ${version_flag[@]+"${version_flag[@]}"} --namespace actions-runner-system "${values[@]}"
+}
 rc=0
 for set in "${sets[@]}"; do
-  render "$set" -f "$here/runner-values-gpu-base.yaml" -f "$here/runner-values-$set.yaml" > "$tmp/$set.new.yaml"
+  case "$set" in cpu|review) set="k8s-runner-$set" ;; esac
+  file="runner-values-${set#k8s-runner-}.yaml"
+  render "$here" "$set" "$file" > "$tmp/$set.new.yaml"
   if [ -z "$against" ]; then
-    echo "$set: rendered from the base and its overlay ($(wc -l < "$tmp/$set.new.yaml") lines)"
+    echo "$set: rendered ($(wc -l < "$tmp/$set.new.yaml") lines)"
+    continue
+  elif [ ! -f "$tmp/rev/$file" ]; then
+    echo "$set: rendered (new since $against)"
     continue
   fi
-  git -C "$here" show "$against:scripts/k8s-runner-resources/runner-values-$set.yaml" > "$tmp/$set.rev.yaml"
-  if git -C "$here" cat-file -e "$against:scripts/k8s-runner-resources/runner-values-gpu-base.yaml" 2>/dev/null; then
-    git -C "$here" show "$against:scripts/k8s-runner-resources/runner-values-gpu-base.yaml" > "$tmp/base.rev.yaml"
-    render "$set" -f "$tmp/base.rev.yaml" -f "$tmp/$set.rev.yaml" > "$tmp/$set.old.yaml"
-  else
-    render "$set" -f "$tmp/$set.rev.yaml" > "$tmp/$set.old.yaml"
-  fi
+  render "$tmp/rev" "$set" "$file" > "$tmp/$set.old.yaml"
   if cmp -s "$tmp/$set.old.yaml" "$tmp/$set.new.yaml"; then
     echo "$set: renders byte-equal to $against ($(wc -l < "$tmp/$set.new.yaml") lines)"
   else

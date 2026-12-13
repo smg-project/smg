@@ -8,7 +8,7 @@ keeps one GitHub issue per active check under the ``ci-node-health`` label. Slac
 the GitHub Slack app subscribed to that label, so the only notifications are
 "issue opened" and "issue closed".
 
-Runs on the in-cluster ``k8s-runner-cpu`` runner, which reaches Prometheus over
+The in-cluster CPU runner selected by ``SMG_RUNNER_CPU`` reaches Prometheus over
 its ClusterIP without auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
 
 Usage:
@@ -33,13 +33,17 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 ISSUE_LABEL = "ci-node-health"
-H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
-RUNNER_POOLS = (*H100_LABELS, "k8s-runner-cpu")
+REPO_H100_LABELS = {"1-gpu-h100", "2-gpu-h100", "4-gpu-h100"}
+ORG_H100_LABELS = {f"smg-org-{label}" for label in REPO_H100_LABELS}
+H100_LABELS = REPO_H100_LABELS | ORG_H100_LABELS
+LEGACY_POOLS = REPO_H100_LABELS | {"k8s-runner-cpu"}
+ORG_POOLS = ORG_H100_LABELS | {"smg-org-ci-cpu", "smg-org-review"}
+RUNNER_POOLS = LEGACY_POOLS | {"k8s-runner-review"} | ORG_POOLS
 RUNNER_FAILURE_CHECKS = {"runner_failed", "runner_monitor_blind"}
 CLOSE_AFTER = timedelta(minutes=90)
 COMMENT_EVERY = timedelta(hours=24)
@@ -337,7 +341,10 @@ def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
 # --- runner status supplied by the read-only cluster trigger -----------------
 
 
-def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding], set[str]]:
+CheckCoverage = Set[str | tuple[str, str]]
+
+
+def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding], CheckCoverage]:
     """Missing/error/stale data cannot clear a previously reported runner failure."""
     if not snapshot:
         return [], set()  # manual runs without a snapshot skip this check
@@ -353,9 +360,11 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
         ):
             raise ValueError("runner snapshot is stale or has an invalid timestamp")
         pools = data["pools"]
-        if not isinstance(pools, list) or len(pools) != len(RUNNER_POOLS):
-            raise ValueError("runner snapshot must cover all repository pools")
-        if {p["name"] for p in pools} != set(RUNNER_POOLS):
+        if not isinstance(pools, list):
+            raise ValueError("runner snapshot must list the pools")
+        names = {p["name"] for p in pools}
+        # The hourly trigger sends the original four pools until it is redeployed.
+        if len(names) != len(pools) or names not in (LEGACY_POOLS, RUNNER_POOLS):
             raise ValueError("runner snapshot contains missing, duplicate, or unknown pools")
         findings = []
         for pool in pools:
@@ -363,8 +372,13 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             if type(count) is not int or count < 0:
                 raise ValueError("failed runner count must be a nonnegative integer")
             examples = pool["examples"]
-            if not isinstance(examples, list) or len(examples) > 3 or (count and not examples):
-                raise ValueError("runner error examples are missing or invalid")
+            if not isinstance(examples, list) or len(examples) > 3:
+                raise ValueError("runner error examples are invalid")
+            shared = pool["name"] in ORG_POOLS
+            if shared and examples:
+                raise ValueError("shared pools must report counts only")
+            if not shared and count and not examples:
+                raise ValueError("runner error examples are missing")
             details = []
             for example in examples:
                 if not all(isinstance(example[k], str) for k in ("name", "reason", "message")):
@@ -374,14 +388,12 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
                     f"{' '.join(example['message'].split())[:500]}"
                 )
             if count:
-                findings.append(
-                    Finding(
-                        CHECKS["runner_failed"],
-                        pool["name"],
-                        f"{count} Failed runner(s) occupy pool slots; " + "; ".join(details),
-                    )
-                )
-        return findings, RUNNER_FAILURE_CHECKS.copy()
+                detail = "; ".join([f"{count} Failed runner(s) occupy pool slots", *details])
+                findings.append(Finding(CHECKS["runner_failed"], pool["name"], detail))
+        if names == RUNNER_POOLS:
+            return findings, RUNNER_FAILURE_CHECKS.copy()
+        checked = {("runner_failed", name) for name in names}
+        return findings, {"runner_monitor_blind", *checked}
     except (ValueError, KeyError, TypeError) as exc:
         return [Finding(CHECKS["runner_monitor_blind"], "runner-status", str(exc)[:200])], {
             "runner_monitor_blind"
@@ -690,15 +702,15 @@ def plan_ops(
     now: datetime,
     run_url: str,
     docs_url: str = "",
-    evaluated: set[str] | None = None,
+    evaluated: CheckCoverage | None = None,
     recently_closed: dict[str, dict[str, datetime]] | None = None,
 ) -> list[Op]:
     """Diff active findings against open issues and return the issue operations.
 
-    ``evaluated`` lists the check keys that actually ran this time; issues for
-    other keys are left alone rather than closed (a Prometheus outage must not
-    "resolve" a disk-full issue). ``recently_closed`` maps a check key to the
-    scopes of its closed issues and when each was closed; an event finding for
+    ``evaluated`` contains a check key for a complete check or (key, scope)
+    pairs for partial coverage. Only checked scopes can clear.
+    ``recently_closed`` maps a check key to the scopes of its closed issues
+    and when each was closed. An event finding for
     a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
     lookback still sees the same event. A new scope always opens an issue.
     """
@@ -731,6 +743,12 @@ def plan_ops(
                 )
             )
             continue
+        if key == "runner_failed" and evaluated is not None and key not in evaluated:
+            findings = findings + [
+                Finding(check, pool, "Previously failed. This snapshot did not check the pool.")
+                for pool in state.nodes
+                if (key, pool) not in evaluated
+            ]
         state.last_seen = now
         state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(findings)}
         comment = check.event and (
@@ -764,7 +782,8 @@ def plan_ops(
         if state.key in active or check is None or check.event:
             continue
         if evaluated is not None and state.key not in evaluated:
-            continue
+            if not state.nodes or any((state.key, scope) not in evaluated for scope in state.nodes):
+                continue
         if now - state.last_seen >= CLOSE_AFTER:
             body = (
                 f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
@@ -987,7 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
 
     findings: list[Finding] = []
     rows: list[dict] = []
-    evaluated = set(CHECKS) - RUNNER_FAILURE_CHECKS
+    evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS
     runner_findings, runner_evaluated = runner_failure_findings(
         os.environ.get("RUNNER_FAILURES_JSON", ""), now
     )

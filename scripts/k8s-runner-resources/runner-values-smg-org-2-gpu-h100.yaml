@@ -1,0 +1,3 @@
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-gpu
+runnerScaleSetName: smg-org-2-gpu-h100
