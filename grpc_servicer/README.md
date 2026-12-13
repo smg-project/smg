@@ -1903,6 +1903,14 @@ Under TLS:
   flow. SGLang 0.5.23 and later bind such an address with `"bind": true`
   in `--kv-events-config`, and it is taken then. A `replay_endpoint` is
   bound whatever it names: an `ipc://` path or a loopback `tcp://` address.
+- With several data-parallel ranks, each rank has a publisher of its own,
+  and an `ipc://` path reaches the first rank's alone: it is refused, for
+  the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later
+  take a loopback `tcp://` endpoint with `"bind": true`, and each rank
+  publishes on the port after its predecessor's. vLLM and TokenSpeed have
+  no `endpoint` left for several ranks under TLS: such a worker runs
+  without `--kv-events-config`, and a cache-aware router gets no events
+  from it.
 - The planned warm-up does not run: it dials the servicer's own listener with
   no certificate. The launcher logs one warning, and the first use of a prompt
   length during serving compiles then.

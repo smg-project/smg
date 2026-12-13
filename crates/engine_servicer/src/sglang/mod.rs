@@ -439,6 +439,7 @@ impl SglangServicerServer {
         config.servicer.validate_with_publisher(&Publisher {
             endpoint: &config.model.kv_events_endpoint,
             replay_endpoint: &config.model.kv_events_replay_endpoint,
+            ranks: u32::try_from(config.model.data_parallel_size).unwrap_or(1),
             one_address: OneAddress::BindsWhenTold {
                 told: publisher_told_to_bind(&config.model),
             },

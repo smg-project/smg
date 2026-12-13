@@ -203,7 +203,9 @@ impl ServicerConfig {
     /// text, to any subscriber: an address another host reaches would hand
     /// them to a peer the listener's rules never saw. And it is an address
     /// the engine binds ([`OneAddress`]): the servicer would relay nothing
-    /// from any other, and no error would say so.
+    /// from any other, and no error would say so. Nor is it an `ipc://`
+    /// path for several data-parallel ranks, which reaches the first rank
+    /// alone ([`Publisher::ranks`]).
     pub(crate) fn validate_with_publisher(
         &self,
         publisher: &Publisher<'_>,
@@ -224,6 +226,13 @@ pub(crate) struct Publisher<'a> {
     /// Where it answers a request for past events: empty when it answers
     /// none. Every engine binds this one, whatever it names.
     pub(crate) replay_endpoint: &'a str,
+    /// How many data-parallel ranks the engine runs. Each has a publisher
+    /// of its own, laid out from the two addresses: a `tcp://` address
+    /// gives rank `r` the port `r` after its own. An `ipc://` path has no
+    /// such layout here. vLLM and TokenSpeed refuse a rank past the first
+    /// on one, SGLang gives it a path of its own, and the servicer's relay
+    /// reads the first rank's path for every rank.
+    pub(crate) ranks: u32,
     /// What the engine does with a `tcp://` `endpoint` of one address.
     pub(crate) one_address: OneAddress,
 }
@@ -256,6 +265,7 @@ impl Publisher<'_> {
     fn under_tls(&self) -> Result<(), String> {
         const ON_THIS_HOST: &str = "ipc://<path> or a loopback tcp:// address";
         const UNDER_TLS: &str = "when the servicer serves under TLS";
+        const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
         // What the refusals of `endpoint` name: the addresses that work.
         let bound = match self.one_address {
             OneAddress::Binds => ON_THIS_HOST,
@@ -279,30 +289,54 @@ impl Publisher<'_> {
                 ));
             }
         }
-        if !self.endpoint.starts_with("tcp://") {
-            return Ok(());
-        }
         // Every engine's rule binds an address with `::` in it, which
         // `tcp://[::1]:5557` has.
+        let bound_by_its_form =
+            !self.endpoint.starts_with("tcp://") || self.endpoint.contains("::");
         let connects = match self.one_address {
-            _ if self.endpoint.contains("::") => None,
-            OneAddress::Binds | OneAddress::BindsWhenTold { told: true } => None,
-            OneAddress::Connects(engine) => Some(format!(
+            OneAddress::Connects(engine) if !bound_by_its_form => Some(format!(
                 "{engine}'s publisher connects to a tcp:// address of one host"
             )),
-            OneAddress::BindsWhenTold { told: false } => Some(
+            OneAddress::BindsWhenTold { told: false } if !bound_by_its_form => Some(
                 "SGLang's publisher connects to a tcp:// address of one host, unless told to \
                  bind (0.5.23 and later)"
                     .to_string(),
             ),
+            _ => None,
         };
-        match connects {
-            Some(connects) => Err(format!(
+        if let Some(connects) = connects {
+            return Err(format!(
                 "kv_events_endpoint must be {bound} {UNDER_TLS}: {connects}, and binds \
                  nothing there, so no KV event would reach the servicer"
-            )),
-            None => Ok(()),
+            ));
         }
+        if self.ranks < 2 {
+            return Ok(());
+        }
+        // What is left on this host for several ranks. Without TLS an
+        // address of every interface serves them, as before.
+        let endpoint_instead = match self.one_address {
+            OneAddress::Binds => NEXT_PORT,
+            OneAddress::Connects(_) => "leave --kv-events-config out to serve without KV events",
+            OneAddress::BindsWhenTold { .. } => {
+                "use a loopback tcp:// address with \"bind\": true (SGLang 0.5.23 and later): \
+                 each rank takes the next port"
+            }
+        };
+        for (field, address, instead) in [
+            ("kv_events_endpoint", self.endpoint, endpoint_instead),
+            ("kv_events_replay_endpoint", self.replay_endpoint, NEXT_PORT),
+        ] {
+            if address.starts_with("ipc://") {
+                return Err(format!(
+                    "{field} cannot be an ipc:// path {UNDER_TLS} with {ranks} data-parallel \
+                     ranks: each rank has a publisher of its own, and the servicer reaches \
+                     the first alone on an ipc:// path; {instead}",
+                    ranks = self.ranks
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

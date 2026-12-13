@@ -4822,6 +4822,30 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
     );
 }
 
+/// Under TLS an `ipc://` path is refused as the publisher's when the
+/// launcher runs several data-parallel ranks: the servicer would reach the
+/// first rank's publisher alone (`Publisher::ranks`).
+#[test]
+fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "ipc:///tmp/kv-events.sock".to_string();
+    model.data_parallel_size = 2;
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a servicer under TLS starts with one ipc:// publisher path for two ranks");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint cannot be an ipc:// path when the servicer"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("each rank takes the next port"),
+        "{reason}"
+    );
+}
+
 /// Under TLS a `tcp://` address of one host is refused as the publisher's,
 /// unless the launcher wrote that SGLang binds it
 /// (`kv_events_publisher_binds`: `"bind": true` on a release that reads

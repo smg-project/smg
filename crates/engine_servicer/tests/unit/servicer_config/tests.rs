@@ -264,8 +264,93 @@ fn bound<'a>(endpoint: &'a str, replay_endpoint: &'a str) -> Publisher<'a> {
     Publisher {
         endpoint,
         replay_endpoint,
+        ranks: 1,
         one_address: OneAddress::Binds,
     }
+}
+
+/// With several data-parallel ranks each rank has a publisher of its own.
+/// On an `ipc://` path the servicer reaches the first rank's alone: vLLM
+/// and TokenSpeed refuse a later rank there, SGLang moves it to a path the
+/// relay does not read. Under TLS, where an `ipc://` path is what the
+/// other refusals name, such a path is refused for several ranks, and the
+/// refusal says what is left for the engine. One rank keeps its path.
+/// Without TLS nothing changes.
+#[test]
+fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
+    const SAID: &str = "cannot be an ipc:// path when the servicer serves under TLS with 2 \
+                        data-parallel ranks: each rank has a publisher of its own, and the \
+                        servicer reaches the first alone on an ipc:// path;";
+    const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
+    let vllm = OneAddress::Connects("vLLM");
+    let told = OneAddress::BindsWhenTold { told: true };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |config: &ServicerConfig, endpoint, replay_endpoint, ranks, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks,
+            one_address,
+        })
+    };
+
+    for (endpoint, replay_endpoint, ranks, one_address) in [
+        ("ipc:///tmp/kv.sock", "ipc:///tmp/kv-replay.sock", 1, vllm),
+        ("", "", 2, vllm),
+        // A rank takes the port after its predecessor's.
+        ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5567", 2, told),
+        ("tcp://127.0.0.1:5557", "", 4, OneAddress::Binds),
+    ] {
+        check(&config, endpoint, replay_endpoint, ranks, one_address).unwrap_or_else(|error| {
+            panic!("{endpoint} with {replay_endpoint} for {ranks} ranks is refused: {error}")
+        });
+    }
+
+    for (endpoint, replay_endpoint, one_address, field, instead) in [
+        (
+            "ipc:///tmp/kv.sock",
+            "",
+            vllm,
+            "kv_events_endpoint",
+            "leave --kv-events-config out to serve without KV events",
+        ),
+        (
+            "ipc:///tmp/kv.sock",
+            "",
+            OneAddress::BindsWhenTold { told: false },
+            "kv_events_endpoint",
+            "use a loopback tcp:// address with \"bind\": true (SGLang 0.5.23 and later): each \
+             rank takes the next port",
+        ),
+        (
+            "ipc:///tmp/kv.sock",
+            "",
+            OneAddress::Binds,
+            "kv_events_endpoint",
+            NEXT_PORT,
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            "ipc:///tmp/kv-replay.sock",
+            told,
+            "kv_events_replay_endpoint",
+            NEXT_PORT,
+        ),
+    ] {
+        match check(&config, endpoint, replay_endpoint, 2, one_address) {
+            Err(ServicerError::InvalidConfig(message)) => {
+                assert_eq!(message, format!("{field} {SAID} {instead}"));
+            }
+            other => panic!("{endpoint} with {replay_endpoint} of {one_address:?}: {other:?}"),
+        }
+    }
+
+    config.tls = None;
+    check(&config, "ipc:///tmp/kv.sock", "", 2, vllm).unwrap();
 }
 
 /// An engine's publisher connects to a `tcp://` address of one host, and
@@ -291,6 +376,7 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
         config.validate_with_publisher(&Publisher {
             endpoint,
             replay_endpoint,
+            ranks: 1,
             one_address,
         })
     };
