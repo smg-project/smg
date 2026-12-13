@@ -1347,8 +1347,11 @@ impl Router {
                 let shedding = registry.overload_shed_enabled();
                 // A model no plan binds is a verdict on the spec, which was
                 // searched under the model the placement drew from.
-                let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
-                let named = if miss == unbound { drew_from } else { model_id };
+                let named = if miss.is_unbound() {
+                    drew_from
+                } else {
+                    model_id
+                };
                 let failure = placement::miss_failure(miss, candidates, named, shedding);
                 let refusal = match failure {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
@@ -3855,12 +3858,9 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    let typed = matches!(
-                        selected,
-                        Err(placement::SingleMiss::Unnamed(placement::Unnamed::Typed(
-                            ..
-                        )))
-                    );
+                    let typed = selected
+                        .as_ref()
+                        .is_err_and(placement::SingleMiss::is_typed);
                     if !waited && !typed {
                         break selected.map_err(|_| None);
                     }

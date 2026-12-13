@@ -1,7 +1,7 @@
 //! A route's hold for an admission of the policy spec, over the gateway's
 //! own engine. A request that an admission holds waits on its ticket and
-//! is asked again at its turn. A wait that runs out and a full hold answer
-//! 429, each under its own code, and the close answers the shutdown's 503.
+//! is asked again at its turn. Timeouts and full queues default to 429.
+//! The scheduler can change their status and headers. Shutdown still returns 503.
 //! Every ticket here is the engine's own: its spec holds the bands up to
 //! zero behind one load limit of one send a worker.
 //!
@@ -395,23 +395,70 @@ async fn a_full_hold_answers_429_under_its_own_code() {
     assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("3")));
 }
 
+fn with_scheduler_refusal(wait_ms: u32, pair: bool) -> PolicySpec {
+    let mut spec = serde_json::to_value(holding_spec(wait_ms, pair)).expect("a holding spec");
+    spec["admissions"]["batch"]["scheduler"]["refusal"] =
+        serde_json::json!({ "status": 502, "headers": { "x-busy": "queue" } });
+    serde_json::from_value(spec).expect("a scheduler with a refusal block")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_and_a_timeout_use_the_schedulers_refusal_block() {
+    let spec = with_scheduler_refusal(50, true);
+    let registry = Arc::new(one_pair());
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &spec));
+    let pairs = pairs_of(&registry, &policies);
+    let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
+    let _first = ask(None).expect("one pair fits");
+    let hold = RequestHold::default();
+    assert!(ask(Some(&hold)).is_err());
+    let wait = turn(hold, &policies).expect("the second pair waits");
+    let full = ask(None).err().expect("the queue is full");
+    let PlacementFailure::Refused(full) = full.verdict else {
+        panic!("the third pair should be refused");
+    };
+    let late = wait.await.err().expect("the second pair times out");
+    for (reply, code, message) in [
+        (
+            full,
+            "policy_hold_full",
+            "The hold this request would wait in is full",
+        ),
+        (
+            late,
+            "policy_hold_timeout",
+            "The request waited its longest for a turn and got none",
+        ),
+    ] {
+        assert_eq!(read(&reply), (StatusCode::BAD_GATEWAY, code, Some("3")));
+        assert_eq!(reply.headers()["x-busy"], "queue");
+        let body = json_of(reply).await;
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["message"], message);
+    }
+}
+
 /// The close of the step, a shutdown's first act, ends a wait: the route
 /// answers the shutdown's 503 with the hint. A request that would take a
 /// ticket behind the close is refused by the engine's typed word, and
 /// answered the same.
 #[tokio::test(start_paused = true)]
 async fn the_close_answers_the_shutdowns_503_to_a_wait_and_behind_it() {
-    let (registry, policies) = single(60_000);
+    let (registry, policies) = single_under(&with_scheduler_refusal(60_000, false));
     let (_first, wait) = held_behind(&registry, &policies);
     policies.engine().expect("an engine").close_admission();
     let down = StatusCode::SERVICE_UNAVAILABLE;
     let refusal = wait.await.err().expect("the step is closed");
     assert_eq!(read(&refusal), (down, SERVER_SHUTTING_DOWN_CODE, Some("3")));
+    assert!(!refusal.headers().contains_key("x-busy"));
     let hold = RequestHold::default();
     let miss = ask(&registry, &policies, Some(&hold)).expect_err("the step is closed");
     assert!(!hold.waits(), "a refusal is no ticket");
     let refusal = judged(&registry, miss);
     assert_eq!(read(&refusal), (down, SERVER_SHUTTING_DOWN_CODE, Some("3")));
+    assert!(!refusal.headers().contains_key("x-busy"));
 }
 
 /// A ticket that no hold takes is given up where the answer is read: a
@@ -934,18 +981,61 @@ async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
 /// a queue of two tickets: a controller's ticket waits at the same place
 /// of a route.
 fn bounded_at_two(registry: &Arc<WorkerRegistry>, pair: bool) -> PolicyRegistry {
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some("127.0.0.1:9".to_owned()),
-        max_concurrent_requests: 2,
-        ..RouterConfig::default()
-    };
-    let policies = PolicyRegistry::of_config(&config);
+    let policies = one_wait_place();
     let mut text = serde_json::to_value(holding_spec(60_000, pair)).expect("the spec's text");
     text["admissions"]["batch"]["scheduler"]["queues"][0]["size"] = 2.into();
     let document: PolicySpec = serde_json::from_value(text).expect("a spec of two tickets");
     policies.set_engine(engine_under(registry, &document));
     policies
+}
+
+fn one_wait_place() -> PolicyRegistry {
+    PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        max_concurrent_requests: 2,
+        ..RouterConfig::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_gateway_wait_cap_uses_the_tickets_refusal_block_and_a_one_second_hint() {
+    let (registry, policies) = single_under(&with_scheduler_refusal(60_000, false));
+    let _first = ask(&registry, &policies, None).expect("one request fits");
+    let bounded = one_wait_place();
+    let _taken = bounded.wait_place().expect("one place").expect("bounded");
+    for _ in 0..2 {
+        let hold = RequestHold::default();
+        assert!(ask(&registry, &policies, Some(&hold)).is_err());
+        let wait = turn(hold, &bounded).expect("the engine issued a ticket");
+        let reply = wait.await.err().expect("the gateway is full");
+        assert_eq!(
+            read(&reply),
+            (StatusCode::BAD_GATEWAY, HOLD_FULL_CODE, Some("1"))
+        );
+        assert_eq!(reply.headers()["x-busy"], "queue");
+        assert_eq!(json_of(reply).await["error"]["code"], HOLD_FULL_CODE);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_block_follows_the_same_ticket_across_turns() {
+    let (registry, policies) = single_under(&with_scheduler_refusal(60_000, false));
+    let (first, wait) = held_behind(&registry, &policies);
+    drop(first);
+    let hold = wait.await.expect("the turn comes");
+    let engine = policies.engine().expect("an engine");
+    let ticket = hold.stated().expect("the ticket is stated");
+    RequestHold::keep(Some(&hold), engine, ticket, None);
+    let bounded = one_wait_place();
+    let _taken = bounded.wait_place().expect("one place").expect("bounded");
+    let again = turn(hold, &bounded).expect("the request waits again");
+    let reply = again.await.err().expect("the gateway is full");
+    assert_eq!(
+        read(&reply),
+        (StatusCode::BAD_GATEWAY, HOLD_FULL_CODE, Some("1"))
+    );
+    assert_eq!(reply.headers()["x-busy"], "queue");
 }
 
 /// What a route awaits for one more request that the engine holds.
@@ -1019,7 +1109,7 @@ async fn a_request_held_again_waits_on_the_place_it_took() {
     drop(futures::poll!(&mut between));
     let ticket = hold.stated().expect("the ticket is stated");
     let engine = policies.engine().expect("an engine");
-    RequestHold::keep(Some(&hold), engine, &Unplaced::Held(ticket));
+    RequestHold::keep(Some(&hold), engine, ticket, None);
     assert!(hold.waits(), "the request is held again");
     let mut again = turn(hold, &policies).expect("the request waits again");
     if let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut again) {
