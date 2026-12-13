@@ -74,7 +74,7 @@ use smg_worker::{
 };
 use tracing::warn;
 
-use super::{leave_whole, Objects, OldLife};
+use super::{leave_whole, same_thresholds, Objects, OldLife};
 use crate::{
     engine::view::WorkerId,
     store::{
@@ -446,6 +446,8 @@ impl<G: Generation> Objects<G> {
         } else {
             self.build(&row)
         };
+        let standing = self.object_of(row.id);
+        let rethresholded = standing.is_some_and(|old| !same_thresholds(&old, &built));
         // A key's next life takes its old life's row out with the store's
         // write, and the put lays its object in the place of that life's,
         // with its running state: the write is counted from the one to the
@@ -490,7 +492,7 @@ impl<G: Generation> Objects<G> {
         // is laid on it once more: a probe's outcome can have moved the
         // standing object between the store's write and the registry's.
         if in_place {
-            self.tell_row(store, row.id, row.revision, term);
+            self.tell_row(store, row.id, row.revision, term, rethresholded);
         } else if next_life {
             self.copy_status(store, row.id);
         }
