@@ -443,7 +443,8 @@ See [Name a plugin in a spec](extending.md#name-a-plugin-in-a-spec).
 
 ## Admissions
 
-An *admission* is a hold, a list of rate limits, or both, and bindings name it.
+An *admission* lists load limits, rate limits or both.
+A binding names the admission.
 `admissions` lists up to 16 of them, each under a name written as a signal's name is.
 The validator checks each one's shape.
 One that a binding names is on, and one that no binding names does nothing.
@@ -452,11 +453,10 @@ One that is on, with its scheduler in `count-only`, runs in an SMG gateway, in t
 The engine judges each request of a held band against the load limits and counts it as `passed` or `would-hold`.
 It places the request at once.
 
-A load limit is read on each worker by itself.
-A worker is *overloaded* once its load reaches its ceiling, the `limit` less its headroom, and *has capacity* again once the load falls to the `reopen_at_percent` mark.
-A request of a held band passes while each pool on its road has a worker with capacity.
-An arriving request takes no turn, so requests that arrive together can pick one worker and stand over its ceiling.
-The word is a load limit's here: the filter `not-overloaded` reads a worker's overload verdict, and no load limit.
+Each worker is overloaded if any limit for its role closes at the request's priority.
+At every priority, `has-capacity` and `not-overloaded` read that verdict.
+Only limits with a `sent.` metric affect the queue.
+Each required pool needs a worker with room under all such limits.
 
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
@@ -581,7 +581,7 @@ admissions:                          # at most 16
         refusal:                     # how the limit's refusal is answered
           status: 429                # 400 to 599
           headers: {}                # at most 64, each added to the answer as written
-    load_limits:                     # at most 4 over all roles; what the workers can hold
+    load_limits:                     # at most 6 over all roles
       single:                        # single | prefill | decode | encode
         - limit: 4                   # required; an example: the most for one worker, signal.<name> or load.max_running
           metrics:                   # required; the two metrics are an example
@@ -591,7 +591,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # required with a load limit, and written only with one
+    scheduler:                       # required when a limit counts sends
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -613,8 +613,8 @@ admissions:                          # at most 16
 
 | Field | What it holds | Default |
 |---|---|---|
-| `load_limits` | The load limits by role, at most 4 over all roles. With none, the admission holds no request and writes no `scheduler`. | None |
-| `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
+| `load_limits` | Up to six load limits across all roles. | None |
+| `scheduler` | Queues for limits that count sends. | Required exactly when a load limit names a `sent.` metric |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -646,7 +646,7 @@ A limit is a budget for a minute:
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
-A scheduler holds requests for the admission's load limits:
+A scheduler holds requests for the limits that count sends.
 
 | Field | What it holds | Default |
 |---|---|---|
@@ -705,7 +705,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
-- Where an admission has load limits, one at least names a `sent.` metric.
+- With only reports or signals, leave out `scheduler`.
 
 - A load limit that reads a `load.` name needs `view.max_report_age_ms`.
   One that reads a signal needs that signal's `max_age_ms`.
@@ -715,8 +715,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
 
-- A load limit and a scheduler come together.
-  A spec that writes one without the other is refused.
+- A scheduler requires at least one limit with a `sent.` metric, and such a limit requires a scheduler.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -783,7 +782,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   `fifo`, `smallest-first` and `tenant-fair` ask no more of a ticket.
 
 - `order: first-fit` and `order: best-fit` also set the ticket's part against one worker's remaining capacity, in each pool on its road.
-  The same worker must have room under every load limit of its role.
+  The same worker must have room under every limit that counts sends.
   The ticket order checks current loads, including picks awaiting dispatch.
 
 - Under `order: first-fit` a queue's turn reads on where its first ticket does not fit.
@@ -867,8 +866,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - The room is not kept for the arrival: the end of the request put out hands the room to the first waiting ticket.
 
-- Under a load limit that reads a `load.` metric that room can come late: the worker's last report can still state the request put out.
-  The room then goes on behind that worker's next report.
+- A limit that sums `load.` and `sent.` metrics can still count the evicted request in the worker's last report.
+  The next report can then free room.
 
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
 
@@ -884,8 +883,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under load limits of `sent.` metrics alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
 
-- Under a load limit with no `sent.` metric a request put out frees nothing at once: room comes at its worker's next report at the earliest.
-  A `sent.` metric beside the `load.` metric lets the room of a request sent behind the last report come at once.
+- A limit with no `sent.` metric never causes preemption.
 
 - A request put out whose worker the load limit counts no more frees no room.
 
@@ -902,15 +900,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A load limit of the `encode` role reads what the encoders of an `epd` binding report, and names no `sent.` metric.
 
-- Such a load limit only gates: no request adds a part to it.
-
-- Every request of the bands the admission holds reads it, with an item or with none.
-
-- It counts the encoders that a request's host lends with its pair's lists.
-  Until a request lends them it counts no worker, and closes nothing.
-
-- An SMG gateway and the standalone service lend the encoders only with a request that states an item.
-  Behind each new list of the encoders the load limit closes nothing again, until the next such request.
+- Encoder limits steer selection without holding tickets.
+  The gateway and standalone service supply encoder lists for requests with items.
 
 - Under a model with no encoder such a load limit closes nothing.
   Its requests with no item are judged by their pair's load limits alone.
@@ -1811,7 +1802,7 @@ It also says what a decision does when the overload veto refuses every usable wo
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
 **The block needs the filter.**
-The decision's overload veto runs only in the `not-overloaded` filter.
+An explicit `overload` block still checks for the `not-overloaded` filter.
 A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
 Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
 
@@ -1824,8 +1815,9 @@ Fix such specs before upgrading: a gateway refuses to start from one, and a cont
 A standby on the new build stops following a leader's generation that holds one.
 An older gateway under such a spec with `shed_when_all_vetoed: true` still shed a request at dispatch when its picked worker was overloaded.
 
-**No threshold in a spec.**
-The block names no threshold.
+**Where to write a threshold.**
+Put limits under `admissions`.
+They take precedence over worker flags for the roles they cover.
 A spec that names a number under `waiting_requests` or `token_usage` is refused when it is applied, by the field's path.
 
 **Where a worker's thresholds come from.**

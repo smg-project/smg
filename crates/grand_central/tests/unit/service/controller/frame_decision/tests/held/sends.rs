@@ -15,6 +15,14 @@ use crate::service::controller::hello_pages::{
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
+fn two_sends_per_worker() -> Bed {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits =
+        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    bed_of(holding_with(document, limits, StageRegistry::builtin()))
+}
+
 /// The lease of request `id`, filed and then dispatched by its gateway's
 /// frame: a request in flight.
 fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
@@ -95,7 +103,7 @@ fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
 /// its request, and the send another request holds on its worker stays.
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let release = |lease: &Lease| {
@@ -126,7 +134,7 @@ fn a_release_ends_a_send_only_behind_its_dispatch() {
 /// ends none, and the send another request holds on its worker stays.
 #[test]
 fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
@@ -163,7 +171,7 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
 /// stays.
 #[test]
 fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
