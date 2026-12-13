@@ -56,12 +56,15 @@ fn reaching(document: PolicySpec, reach: &str) -> PolicySpec {
     queued(document, queues)
 }
 
+fn one_per_worker() -> Value {
+    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] })
+}
+
 /// The engine of an admission whose load limit counts two requests, over
 /// two workers of one send each, under entries that may put a request out
 /// ([`putting_out`]): it holds `queue_size` tickets at the most.
 fn engine_of_two(queue_size: u16) -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let document = holding(stock("round_robin"), 1, load_limits, queue_size);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), queue_size);
     hosted(&putting_out(document))
 }
 
@@ -172,6 +175,138 @@ async fn an_arrival_with_the_right_puts_out_the_request_placed_last_and_takes_it
     drop((first, placed, first_wait));
 }
 
+/// Ten bounds of 3 less 20 percent sum to 23.999999999999996, a step under 24.
+#[test]
+fn an_arrival_puts_a_request_out_of_a_pool_whose_sum_reads_a_step_under() {
+    let load_limits = json!({
+        "single": [{ "limit": 3, "metrics": [{ "name": "sent.requests" }], "headroom_percent": 20 }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let engine = hosted(&putting_out(document));
+    let members = PublishedList::new(pool(10));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let placed: Vec<_> = (0..24)
+        .map(|_| {
+            let (placed, wait) = place(-100);
+            let wait = wait.expect("a band under the queue is listed");
+            (placed.expect("under the ceiling of 24"), wait)
+        })
+        .collect();
+    assert_eq!(counted_out(engine), None, "nobody was put out yet");
+    let (arrival, _) = place(-5);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the pool is full: the arrival takes a ticket"
+    );
+    assert_eq!(counted_out(engine), Some(1), "a request of one serves");
+    drop(placed);
+}
+
+/// No side of the test subtracts: the sum less the freed part reads a step over 0.1.
+#[test]
+fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
+    let load_limits = json!({
+        "single": [{ "limit": 0.1, "metrics": [{ "name": "sent.tokens", "multiplier": 0.1 }] }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let engine = hosted(&putting_out(document));
+    let members = PublishedList::new(pool(1));
+    let ids = vec![7_u32; 40_960];
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let (large, wait) = place(-100, 40_960);
+    let large = large.expect("a part over the whole ceiling, on a quiet pool");
+    let wait = wait.expect("a band under the queue is listed");
+    assert_eq!(counted_out(engine), None, "nobody was put out yet");
+    let (arrival, _) = place(-5, 1);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the pool is full: the arrival takes a ticket"
+    );
+    assert_eq!(counted_out(engine), Some(1), "its end frees the pool");
+    assert!(put_out(&wait).is_some(), "the request is put out");
+    drop((large, wait));
+}
+
+/// The one-token request's end would leave 0.3, at the ceiling, so that request stands.
+#[test]
+fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 0.3,
+            "metrics": [
+                { "name": "load.queued", "multiplier": 0.1 },
+                { "name": "sent.tokens", "multiplier": 0.1 },
+            ],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
+    // A spec whose load limit reads a report states a report's oldest age.
+    document.view.max_report_age_ms = Some(15_000);
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    // The worker's report, sampled now, of `waiting` requests in its queue.
+    let report = |waiting: i32| {
+        thread::sleep(Duration::from_millis(2));
+        let sampled = Instant::now();
+        let stated = list.iter().map(|worker| {
+            let mut load = one_rank_load_reqs_only(waiting, 0.0, 0.0);
+            load.sampled_at = Some(sampled);
+            (worker.url().to_owned(), load)
+        });
+        let loads = LoadSnapshot::from_loads_for_test(stated.collect());
+        engine.admitted_loads(&loads, sampled);
+        thread::sleep(Duration::from_millis(2));
+    };
+    let ids = [7_u32; 4];
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    // The first ask enters the worker in the load limits, given up unsent.
+    drop(place(0, 1).0.expect("a placement"));
+    report(0);
+    let (small, wait) = place(-100, 1);
+    let small = small.expect("one token under a ceiling of three");
+    let wait = wait.expect("a band under the queue is listed");
+    report(3);
+    let (arrival, _) = place(-5, 4);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the load limit is crossed: the arrival takes a ticket"
+    );
+    assert_eq!(
+        counted_out(engine),
+        None,
+        "its end leaves the ceiling reached"
+    );
+    assert!(put_out(&wait).is_none(), "the request stands");
+    drop((small, wait));
+}
+
 /// A request that an arrival puts out ahead of its first byte is put back:
 /// its wait ends with a ticket, and with no refusal. Its host takes the
 /// ticket's turn and ends the placement, whose end hands the room to the
@@ -236,8 +371,7 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
 /// The engine of [`engine_of_two`], whose lower queue is `under`: the
 /// queue with the right holds four tickets, which is the cap of both.
 fn engine_over(under: &Value) -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true },
         under,
@@ -518,8 +652,7 @@ fn a_give_up_of_an_untaken_ticket_that_is_lent_an_earlier_document_says_so() {
     };
 
     // The same document under the next number is put in force.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let next = putting_out(holding(stock("round_robin"), 2, load_limits, 4));
+    let next = putting_out(holding(stock("round_robin"), 2, one_per_worker(), 4));
     engine
         .apply(validated(&next))
         .expect("a number above the standing one");
@@ -567,8 +700,7 @@ fn a_put_back_that_two_pushes_meet_is_filed_at_the_third_ask() {
     assert!(matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))));
 
     let push = move |number| {
-        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-        let next = putting_out(holding(stock("round_robin"), number, load_limits, 4));
+        let next = putting_out(holding(stock("round_robin"), number, one_per_worker(), 4));
         engine
             .apply(validated(&next))
             .expect("a number above the standing one");
@@ -708,8 +840,7 @@ fn a_filings_second_hold_under_an_earlier_document_gives_the_ticket_no_turn() {
     let engine = engine_of_two(4);
     let earlier = engine.in_force();
     // The same document under the next number is put in force.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let next = putting_out(holding(stock("round_robin"), 2, load_limits, 4));
+    let next = putting_out(holding(stock("round_robin"), 2, one_per_worker(), 4));
     engine
         .apply(validated(&next))
         .expect("a number above the standing one");
@@ -755,7 +886,8 @@ fn a_filings_second_hold_under_an_earlier_document_gives_the_ticket_no_turn() {
 #[tokio::test]
 async fn a_bands_pass_follows_a_put_backs_turn_in_the_same_call() {
     let ids = [7_u32; 150];
-    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true },
         {
@@ -887,8 +1019,7 @@ fn a_put_backs_ticket_states_the_document_that_charged_its_request() {
 #[test]
 fn a_request_of_a_queue_that_says_never_is_handed_no_wait() {
     for never in [json!({}), json!({ "preemptible": "never" })] {
-        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-        let document = holding(stock("round_robin"), 1, load_limits, 4);
+        let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
         let mut middle = json!({ "priority": -11, "size": 4, "timeout_ms": 1000 });
         if let Some(word) = never.get("preemptible") {
             middle["preemptible"] = word.clone();
@@ -934,8 +1065,7 @@ fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
         let ours = |line: &&str| line.contains("so the word has no effect");
         said.lines().filter(ours).count()
     };
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 1000 },
         { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "always" },
@@ -968,8 +1098,7 @@ fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
 /// The latest stream still watching is evicted even if a newer one committed and kept its wait.
 #[tokio::test]
 async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let engine = hosted(&reaching(document, "always"));
     let members = PublishedList::new(pool(3));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -1013,8 +1142,7 @@ async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
 /// back, and the other streams on.
 #[test]
 fn under_always_a_request_that_sent_nothing_is_put_out_first() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let engine = hosted(&reaching(document, "always"));
     let members = PublishedList::new(pool(2));
     let place = |priority: i32| {
@@ -1044,9 +1172,9 @@ fn under_always_a_request_that_sent_nothing_is_put_out_first() {
 #[tokio::test]
 async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
     for wait_first in [false, true] {
-        let load_limits = json!([
-            { "used": { "sent.requests": 1 }, "capacity_per_worker": 1, "reopen": 0.25 },
-        ]);
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 25 }],
+        });
         let document = holding(stock("round_robin"), 1, load_limits, 4);
         let engine = hosted(&putting_out(document));
         let members = PublishedList::new(pool(2));
@@ -1104,7 +1232,8 @@ async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
 /// while nobody was put out.
 #[test]
 fn a_pair_of_named_bands_is_told_at_zero() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let queues = json!([
         { "priority": 0, "size": 4, "timeout_ms": 1000, "can_preempt": true },
@@ -1279,14 +1408,14 @@ fn an_arrival_that_the_cap_refuses_puts_nobody_out() {
     drop(fitted);
 }
 
-/// The engine of an admission over a pair's two pools, under entries that
+/// The engine of an admission over a pair's two roles, under entries that
 /// may put a request out ([`putting_out`]): each prefill counts `prefills`
 /// requests and each decode `decodes`, over two workers a side.
 fn engine_of_pairs(prefills: u32, decodes: u32) -> &'static InProcess {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": prefills },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": decodes },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": prefills, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": decodes, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     hosted(&putting_out(holding(presets, 1, load_limits, 8)))
 }
@@ -1366,7 +1495,8 @@ fn a_listed_pair_answers_for_a_lack_on_its_decodes_pool() {
 /// placed: none is listed, nobody is put out, and no pair of bands is told.
 #[test]
 fn under_count_only_the_word_lists_no_request() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let batch = document.admissions.get_mut("batch");
     let scheduler = batch.expect("the admission").scheduler.as_mut();
@@ -1388,9 +1518,9 @@ fn under_count_only_the_word_lists_no_request() {
 #[cfg(feature = "follower")]
 #[test]
 fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
-    let load_limits = json!([
-        { "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 1 },
-    ]);
+    let load_limits = json!({
+        "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
+    });
     let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     // A spec whose load limit reads a report states a report's oldest age.
     document.view.max_report_age_ms = Some(15_000);
@@ -1669,7 +1799,8 @@ impl Picker for SweepsAtAnEnd {
 /// and a picker that runs the upkeep inside each completion
 /// ([`SweepsAtAnEnd`]).
 fn engine_sweeping_at_an_end() -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     for profile in document.profiles.values_mut() {
         profile.pick = "sweeps-at-an-end".into();
@@ -1789,7 +1920,8 @@ impl Picker for ReportsAtAnEnd {
 /// that tells the engine `loads` inside each completion
 /// ([`ReportsAtAnEnd`]).
 fn engine_reporting_at_an_end(loads: &Arc<LoadSnapshot>) -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     for profile in document.profiles.values_mut() {
         profile.pick = "reports-at-an-end".into();
@@ -2355,9 +2487,9 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
 async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
     // Two workers of fifty tokens each: the load limit's ceiling is a
     // hundred, and it clears at twenty-five.
-    let load_limits = json!([
-        { "used": { "sent.tokens": 1 }, "capacity_per_worker": 50, "reopen": 0.25 },
-    ]);
+    let load_limits = json!({
+        "single": [{ "limit": 50, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 25 }],
+    });
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     // Three queues: -4 to -1, -10 to -5 (which may put out), and the rest.
     let queues = json!([
@@ -2435,7 +2567,7 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
 
 /// A worker may leave its pool between the word that puts its request out
 /// and that request's end: its host's next list names it no more, and the
-/// upkeep's pass takes its part and its capacity out of the load limit.
+/// upkeep's pass takes its part and its limit out of the load limit.
 /// The request's end then frees no room of the pool that stands, and hands
 /// none on. The worker that stays is full of the first request's send: no
 /// booking is judged in the place of a part that left with its worker, and
@@ -2471,7 +2603,7 @@ fn a_request_put_out_whose_worker_left_hands_no_room_on_at_its_end() {
     // The second request's worker leaves. Its host's next list names the
     // first request's worker alone, and the arrival asks it. The list that
     // held both falls, and the upkeep's pass takes the worker that left out
-    // of the load limit, with its send and its capacity.
+    // of the load limit, with its send and its limit.
     let stays: Arc<[Arc<dyn Worker>]> = [Arc::clone(&first.worker)].into();
     let next = PublishedList::new(stays);
     let (again, _) = place(&next, -5, Some(ticket));
@@ -2635,7 +2767,8 @@ impl Picker for PlacesWithin {
 /// picker that places one request from inside each pick ([`PlacesWithin`]):
 /// through the call that takes a host's wait, under `waits`.
 fn engine_placing_within(waits: bool) -> (&'static InProcess, Arc<Within>) {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     for profile in document.profiles.values_mut() {
         profile.pick = "places-within".into();
@@ -2709,7 +2842,8 @@ fn a_call_that_takes_the_wait_within_another_keeps_the_outer_calls_word() {
 /// may put a placed request out. The word turns with the document.
 #[test]
 fn a_host_reads_whether_an_admission_may_put_a_request_out() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let plain = |number| holding(stock("round_robin"), number, load_limits.clone(), 4);
     let engine = hosted(&plain(1));
     assert!(!engine.can_preempt(), "no queue states the right");
@@ -2748,7 +2882,7 @@ fn no_listing_outlives_its_wait_and_its_placement() {
     assert_eq!(engine.listings.kept(), 0);
 }
 
-/// The engine of an admission over a pair's two pools, under entries that
+/// The engine of an admission over a pair's two roles, under entries that
 /// may put a request out ([`putting_out`]), whose pool of the side `short`
 /// runs short: its two workers hold two sends each, and the other pool's
 /// two hold eight. Each load limit clears at a quarter of its ceiling. So
@@ -2756,19 +2890,18 @@ fn no_listing_outlives_its_wait_and_its_placement() {
 /// one pair is left, and no pass gives a ticket a turn there by the order's
 /// own rule.
 fn engine_of_pairs_short_on(short: Side) -> &'static InProcess {
-    let load_limit = |pool: &str, side: Side| {
+    let load_limit = |side: Side| {
         let held = if side == short { 2 } else { 8 };
         json!({
-            "pool": pool,
-            "used": { "sent.requests": 1 },
-            "capacity_per_worker": held,
-            "reopen": 0.25,
+            "limit": held,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 25,
         })
     };
-    let load_limits = json!([
-        load_limit("prefill", Side::Prefill),
-        load_limit("decode", Side::Decode),
-    ]);
+    let load_limits = json!({
+        "prefill": [load_limit(Side::Prefill)],
+        "decode": [load_limit(Side::Decode)],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     hosted(&putting_out(holding(presets, 1, load_limits, 8)))
 }
@@ -2959,7 +3092,7 @@ async fn a_room_owed_at_a_pairs_prefills_end_is_the_upkeeps_behind_a_pass_or_the
 }
 
 /// A worker that turns not ready leaves the sums at the upkeep's pass, its
-/// part and its capacity both: a request that was sent to it leaves the
+/// part and its limit both: a request that was sent to it leaves the
 /// load limit there, ahead of its end. Where that request was put out, its
 /// end hands on no room that the load limit lacks: the pool's one worker
 /// left holds its one send, so the ticket waits on, and the load limit
@@ -3050,11 +3183,13 @@ fn stating_queued(queued: [i32; 2]) -> Arc<LoadSnapshot> {
 /// pass behind it hands the owed room on.
 #[tokio::test]
 async fn a_request_put_out_that_a_report_states_hands_its_room_on_behind_the_next_report() {
-    let load_limits = json!([{
-        "used": { "load.queued": 1, "sent.requests": 1 },
-        "capacity_per_worker": 1,
-        "reopen": 0.25,
-    }]);
+    let load_limits = json!({
+        "single": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+            "reopen_at_percent": 25,
+        }],
+    });
     let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     // A spec whose load limit reads a report states a report's oldest age.
     document.view.max_report_age_ms = Some(15_000);
@@ -3125,6 +3260,67 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_behind_the_nex
     drop(stays);
 }
 
+/// 0.31 less 40 percent reads a step over 0.186; three queued at 0.062 are 0.186 and close it.
+#[test]
+fn a_gate_that_reads_a_report_closes_at_its_ceiling() {
+    gates_close(&[(4.0, 1.0, 75, 0, 1), (0.31, 0.062, 40, 2, 3)]);
+}
+
+/// Three queued at 0.99 read a step under 2.97, a limit of 3 less 1 percent: the gate is full.
+#[test]
+fn a_report_of_three_closes_the_gate() {
+    gates_close(&[(3.0, 0.99, 1, 2, 3)]);
+}
+
+/// Rows: limit, multiplier, headroom percent, a queue leaving the gate open, one closing it.
+fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
+    for &(limit, multiplier, headroom, open, full) in rows {
+        let load_limits = json!({
+            "single": [
+                { "limit": 8, "metrics": [{ "name": "sent.requests" }] },
+                {
+                    "limit": limit,
+                    "metrics": [{ "name": "load.queued", "multiplier": multiplier }],
+                    "headroom_percent": headroom,
+                },
+            ],
+        });
+        let mut document = holding(stock("round_robin"), 1, load_limits, 4);
+        // A spec whose load limit reads a report states a report's oldest age.
+        document.view.max_report_age_ms = Some(15_000);
+        let engine = hosted(&document);
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        // The worker's report, sampled now, of `waiting` requests in its queue.
+        let report = |waiting: i32| {
+            thread::sleep(Duration::from_millis(2));
+            let sampled = Instant::now();
+            let stated = list.iter().map(|worker| {
+                let mut load = one_rank_load_reqs_only(waiting, 0.0, 0.0);
+                load.sampled_at = Some(sampled);
+                (worker.url().to_owned(), load)
+            });
+            let loads = LoadSnapshot::from_loads_for_test(stated.collect());
+            engine.admitted_loads(&loads, sampled);
+            thread::sleep(Duration::from_millis(2));
+        };
+        let place = |priority: i32| {
+            let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request)
+        };
+        // The first ask enters the worker in the load limits, given up unsent.
+        drop(place(0).expect("a placement"));
+        report(open);
+        drop(place(-100).expect("the gate is open"));
+        report(full);
+        let arrival = place(-100).map(|_| ());
+        assert!(
+            matches!(arrival, Err(Unplaced::Held(_))),
+            "{limit} less {headroom} percent: the gate is full at a queue of {full}: {arrival:?}"
+        );
+    }
+}
+
 /// A load limit that reads a report alone gates: no request's end moves
 /// its use, and its workers' next report does. Where such a gate stands
 /// full, an arrival takes a ticket and puts a placed request out. That
@@ -3138,10 +3334,9 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_behind_the_nex
 fn a_gate_that_reads_a_report_stays_shut_to_the_ticket_until_its_next_report() {
     // Two workers: four requests sent at the most, and two requests in the
     // workers' queues by their own reports.
-    let load_limits = json!([
-        { "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-        { "used": { "load.queued": 1 }, "capacity_per_worker": 1 },
-    ]);
+    let load_limits = json!({
+        "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }, { "limit": 1, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     // A spec whose load limit reads a report states a report's oldest age.
     document.view.max_report_age_ms = Some(15_000);
@@ -3236,7 +3431,8 @@ fn an_arrival_that_lacks_room_under_a_time_limit_puts_nobody_out() {
     // of a second, and a load limit of one request a worker.
     let limit_ms = 800;
     let engine_of = |workers: usize| {
-        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        let load_limits =
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
         let mut document = stock("least_load");
         let profile = document.profiles.get_mut("least_load");
         profile.expect("the preset's profile").sent_ttl_ms = Some(limit_ms);

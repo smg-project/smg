@@ -264,7 +264,7 @@ fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
           "warm":{"filter":["healthy"],"pick":"round-robin"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"batch":{
-          "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+          "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
           "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
             "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "tenants":{"acme":{"max_priority":-100}},

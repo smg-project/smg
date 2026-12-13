@@ -148,6 +148,10 @@ pub struct Qwen3AudioProcessor {
     /// [`validate_params`](Self::validate_params) to refuse by key and value:
     /// a silent 0 would serve every short clip unpadded.
     invalid_min_length: Option<Value>,
+    /// Pads each clip with zeros to a whole hop ahead of its features, so a
+    /// clip reads `ceil(samples / hop)` frames, the last over the pad; off,
+    /// it reads `floor(samples / hop)`, as the feature extractor alone.
+    whole_hop_pad: bool,
     /// The window, the filter bank and the FFT plan of these parameters, built on the first clip
     /// (after the parameters are validated) and kept for every clip after it.
     frontend: OnceLock<Arc<MelFrontend>>,
@@ -168,7 +172,18 @@ impl Qwen3AudioProcessor {
         Self {
             params,
             invalid_min_length: None,
+            whole_hop_pad: false,
             frontend: OnceLock::new(),
+        }
+    }
+
+    /// The processor of a family whose reference pads every clip with zeros
+    /// to a whole hop ahead of its one feature call: a clip of 16001 samples
+    /// then reads 101 frames, not 100.
+    pub(crate) fn with_whole_hop_pad(self) -> Self {
+        Self {
+            whole_hop_pad: true,
+            ..self
         }
     }
 
@@ -240,7 +255,7 @@ impl Qwen3AudioProcessor {
             if let Some(max_samples) = self.params.max_samples {
                 len = len.min(max_samples);
             }
-            widest = widest.max(len.max(pad_to));
+            widest = widest.max(self.padded_len(len.max(pad_to)));
         }
         ensure_padded_features_within(
             clips.len(),
@@ -276,26 +291,7 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples after truncation".to_string(),
                 ));
             }
-            if samples.len() < pad_to {
-                let pad_error =
-                    |error| reserve_refused("failed to allocate the Qwen3 audio pad", error);
-                let mut padded = match samples {
-                    Cow::Borrowed(borrowed) => {
-                        let mut padded = Vec::new();
-                        padded.try_reserve_exact(pad_to).map_err(pad_error)?;
-                        padded.extend_from_slice(borrowed);
-                        padded
-                    }
-                    Cow::Owned(mut owned) => {
-                        owned
-                            .try_reserve_exact(pad_to - owned.len())
-                            .map_err(pad_error)?;
-                        owned
-                    }
-                };
-                padded.resize(pad_to, 0.0);
-                samples = Cow::Owned(padded);
-            }
+            samples = pad_with_zeros(samples, pad_to)?;
             if samples.len() < self.params.hop_length {
                 return Err(TransformError::ShapeError(format!(
                     "Qwen3 audio clip at batch index {clip_index} has {} samples after resampling and truncation; at least {} are required",
@@ -303,6 +299,8 @@ impl Qwen3AudioProcessor {
                     self.params.hop_length
                 )));
             }
+            let padded_len = self.padded_len(samples.len());
+            samples = pad_with_zeros(samples, padded_len)?;
             waveforms.push(samples);
         }
 
@@ -401,6 +399,19 @@ impl Qwen3AudioProcessor {
             .map_err(|error| TransformError::ShapeError(error.to_string()))
     }
 
+    /// The samples a clip of `samples` takes ahead of its features: the next
+    /// whole hop where the whole-hop pad is on, held to `max_samples` as the
+    /// reference cuts the padded clip.
+    fn padded_len(&self, samples: usize) -> usize {
+        if self.whole_hop_pad {
+            samples
+                .next_multiple_of(self.params.hop_length)
+                .min(self.params.max_samples.unwrap_or(usize::MAX))
+        } else {
+            samples
+        }
+    }
+
     fn validate_params(&self) -> Result<(), TransformError> {
         if self.params.sample_rate == 0
             || self.params.n_mels == 0
@@ -471,6 +482,31 @@ fn all_samples_finite(samples: &[f32]) -> bool {
     samples
         .chunks(256)
         .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
+}
+
+/// `samples` with zeros appended up to `len` samples; a clip as long already
+/// is handed back as it is.
+fn pad_with_zeros(samples: Cow<'_, [f32]>, len: usize) -> Result<Cow<'_, [f32]>, TransformError> {
+    if samples.len() >= len {
+        return Ok(samples);
+    }
+    let pad_error = |error| reserve_refused("failed to allocate the Qwen3 audio pad", error);
+    let mut padded = match samples {
+        Cow::Borrowed(borrowed) => {
+            let mut padded = Vec::new();
+            padded.try_reserve_exact(len).map_err(pad_error)?;
+            padded.extend_from_slice(borrowed);
+            padded
+        }
+        Cow::Owned(mut owned) => {
+            owned
+                .try_reserve_exact(len - owned.len())
+                .map_err(pad_error)?;
+            owned
+        }
+    };
+    padded.resize(len, 0.0);
+    Ok(Cow::Owned(padded))
 }
 
 /// Refuses a batch whose padded `f32` features would take more than
@@ -947,6 +983,65 @@ mod tests {
                 "clip {index} reads more than padding past its frames"
             );
         }
+    }
+
+    #[test]
+    fn whole_hop_pad_reads_the_clip_padded_with_zeros() {
+        let tone = |samples: usize| DecodedAudio {
+            samples: (0..samples)
+                .map(|index| {
+                    (index as f32 * 0.07).sin() * 0.5 + ((index % 23) as f32 - 11.0) / 64.0
+                })
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let clips = [tone(16_001), tone(9_000), tone(1_360)];
+        let padded = Qwen3AudioProcessor::new().with_whole_hop_pad();
+        let mut expected = Vec::new();
+        for clip in &clips {
+            let mut zero_padded = clip.clone();
+            zero_padded
+                .samples
+                .resize(clip.samples.len().next_multiple_of(160), 0.0);
+            let alone = Qwen3AudioProcessor::new()
+                .preprocess_decoded(zero_padded)
+                .unwrap();
+            let features = padded.preprocess_decoded(clip.clone()).unwrap();
+            assert_eq!(features.shape(), alone.shape());
+            assert!(
+                features
+                    .iter()
+                    .zip(&alone)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{} samples differ from the clip padded with zeros",
+                clip.samples.len()
+            );
+            expected.push(alone);
+        }
+
+        let output = padded
+            .preprocess_decoded_clips(&[&clips[0], &clips[1], &clips[2]])
+            .unwrap();
+        assert_eq!(output.item_sizes, vec![(128, 101), (128, 57), (128, 9)]);
+        assert_eq!(output.feature_token_counts, vec![14, 8, 2]);
+        let batch = output.encoder_input.as_f32();
+        for (index, alone) in expected.iter().enumerate() {
+            let beside = batch.slice(ndarray::s![index, .., ..alone.shape()[1]]);
+            assert!(
+                beside
+                    .iter()
+                    .zip(alone)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "clip {index} differs in the batch"
+            );
+        }
+
+        // Without the pad the same clips read one frame less.
+        let unpadded = Qwen3AudioProcessor::new()
+            .preprocess_decoded_clips(&[&clips[0], &clips[1], &clips[2]])
+            .unwrap();
+        assert_eq!(unpadded.item_sizes, vec![(128, 100), (128, 56), (128, 8)]);
+        assert_eq!(unpadded.feature_token_counts, vec![13, 7, 1]);
     }
 
     #[test]
@@ -1550,6 +1645,20 @@ mod tests {
             ..Qwen3AudioParams::default()
         })
         .preprocess_decoded_clips(&[&decoded(100)])
+        .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
+        assert_eq!(output.item_sizes, vec![(128, 2)]);
+    }
+
+    #[test]
+    fn the_whole_hop_pad_stops_at_max_samples() {
+        let output = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            max_samples: Some(330),
+            ..Qwen3AudioParams::default()
+        })
+        .with_whole_hop_pad()
+        .preprocess_decoded_clips(&[&decoded(1000)])
         .unwrap();
 
         assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);

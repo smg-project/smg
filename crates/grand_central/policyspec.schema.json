@@ -555,7 +555,7 @@
           }
         },
         "capacity_per_worker": {
-          "description": "What one worker can hold, in the units of `used`: a number above\nzero, or a signal the document declares, written `signal.<name>`. A\nworker whose capacity reads zero or less has no room. A rule that\nleaves the word out is refused. An admission's load limit states\nits capacity by the same word.",
+          "description": "What one worker can hold, in the units of `used`: a number above\nzero, or a signal the document declares, written `signal.<name>`. A\nworker whose capacity reads zero or less has no room. A rule that\nleaves the word out is refused. An admission's load limit writes\nthe same two forms in its `limit`.",
           "$ref": "#/$defs/Capacity"
         },
         "headroom": {
@@ -1591,12 +1591,24 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "The load limits of the hold: at most 4. An admission with a load\nlimit states a `scheduler`. One with none holds no request, and\nstates a rate limit where a binding names it.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/AdmissionLoadLimit"
+          "description": "The load limits of the hold, by the role whose workers each list\nmeasures: `single`, `prefill`, `decode` or `encode`. A role that is\nwritten lists one load limit or more, and the roles list 4 together\nat the most: the reader counts them over the roles, where the schema\nbounds each role's list alone. An admission with a load limit states\na `scheduler`. One with none holds no request, and states a rate\nlimit where a binding names it.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "$ref": "#/$defs/AdmissionLoadLimit"
+            }
           },
-          "maxItems": 4
+          "propertyNames": {
+            "enum": [
+              "single",
+              "prefill",
+              "decode",
+              "encode"
+            ]
+          }
         },
         "scheduler": {
           "description": "The scheduler of the hold: written where the admission has a load\nlimit, and only there.",
@@ -1762,55 +1774,96 @@
       "additionalProperties": false
     },
     "AdmissionLoadLimit": {
-      "description": "One load limit of an admission: what one side's pool holds against what\nit can hold. The load limit's ceiling is the capacity less the headroom,\nsummed over the pool's workers. A crossed load limit clears where the\npool's use is back at `reopen` of that ceiling.",
+      "description": "One load limit of an admission: what the workers of one role carry\nagainst what they can carry. A worker's load is each metric times its\nmultiplier, added up. The load limit's ceiling is the limit less the\nheadroom, summed over the role's workers. A crossed load limit clears\nwhere the role's load is back at `reopen_at_percent` of that ceiling.",
       "type": "object",
       "properties": {
-        "pool": {
-          "description": "The side whose pool the load limit reads: a side of the plan of each\nbinding that names the admission. Left out, it is the one side of\n`single`.",
-          "type": [
-            "string",
-            "null"
+        "limit": {
+          "description": "The most for one worker, in the units of `metrics`: a number from\n1e-12 to 1e12, a declared signal written `signal.<name>` (a value\nabove zero reads within those bounds), or `load.max_running`, the most\nrequests the worker runs at once, by its fresh report, else by its\nregistration's label. A worker that states neither has no ceiling,\nand a role that counts it holds nobody under the limit. Required.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Capacity",
+              "minimum": 1e-12,
+              "maximum": 1000000000000.0
+            },
+            {
+              "const": "load.max_running"
+            }
           ]
         },
-        "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that. A load limit of the\n`prefill` or `decode` side takes it too in a host's own process,\nwhere `pd-pair` and `epd` bindings alone name its admission: the\nstandalone service refuses it there. A decode worker prefills\nnothing, so the name reads whole tokens on that side.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "number",
-            "format": "double",
-            "not": {
-              "const": 0
-            }
+        "metrics": {
+          "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No value\nof a request or of a candidate is read, and no value is named twice.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoadLimitMetric"
           },
-          "minProperties": 1
+          "minItems": 1
         },
-        "capacity_per_worker": {
-          "description": "One worker's capacity in the units of `used`: a number above zero,\nor a signal the document declares, written `signal.<name>`. A load\nlimit that leaves it out is refused.",
-          "$ref": "#/$defs/Capacity"
+        "reopen_at_percent": {
+          "description": "The percent of the ceiling at which a crossed load limit clears: a\nwhole number from 1 to 100 (default 90).",
+          "type": "number",
+          "format": "double",
+          "minimum": 1,
+          "maximum": 100,
+          "multipleOf": 1
         },
-        "headroom": {
-          "description": "The share of the capacity kept free: from 0 to under 1.",
+        "headroom_percent": {
+          "description": "The percent of the limit kept free: a whole number from 0 to 99.",
           "type": "number",
           "format": "double",
           "minimum": 0,
-          "exclusiveMaximum": 1
+          "maximum": 99,
+          "multipleOf": 1
         },
-        "reopen": {
-          "description": "The share of the ceiling at which a crossed load limit clears: above\n0, at most 1 (default 0.9).",
-          "type": "number",
-          "format": "double",
-          "exclusiveMinimum": 0,
-          "maximum": 1
+        "pool": {
+          "description": "The word left the layout: a load limit stands under its role's key. A load limit that\nstill writes it is refused by this path.",
+          "type": "null"
+        },
+        "used": {
+          "description": "The word left the layout: it is written `metrics`. A load limit that still writes it is\nrefused by this path.",
+          "type": "null"
+        },
+        "capacity_per_worker": {
+          "description": "The word left the layout: it is written `limit`. A load limit that still writes it is\nrefused by this path.",
+          "type": "null"
         },
         "capacity": {
-          "description": "The word left the layout: it is written `capacity_per_worker`. A\nload limit that still writes it is refused by this path.",
+          "description": "The word left the layout: it is written `limit`. A load limit that still writes it is\nrefused by this path.",
+          "type": "null"
+        },
+        "headroom": {
+          "description": "The word left the layout: it is written `headroom_percent`. A load limit that still\nwrites it is refused by this path.",
+          "type": "null"
+        },
+        "reopen": {
+          "description": "The word left the layout: it is written `reopen_at_percent`. A load limit that still\nwrites it is refused by this path.",
           "type": "null"
         }
       },
       "additionalProperties": false,
       "required": [
-        "used",
-        "capacity_per_worker"
+        "limit",
+        "metrics"
+      ]
+    },
+    "LoadLimitMetric": {
+      "description": "One metric of a load limit: one value of a worker, and what one unit of\nit counts.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` role takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that. A load limit of the\n`prefill` or `decode` role takes it too in a host's own process,\nwhere `pd-pair` and `epd` bindings alone name its admission: the\nstandalone service refuses it there. A decode worker prefills\nnothing, so the name reads whole tokens in that role.",
+          "type": "string"
+        },
+        "multiplier": {
+          "description": "What one unit of the value counts: a number above zero, at most\n1e15 (default 1).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000000.0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
       ]
     },
     "AdmissionScheduler": {

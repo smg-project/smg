@@ -41,7 +41,7 @@ fn engine(admitting: bool) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     if admitting {
         let written = json!({
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
@@ -74,7 +74,7 @@ fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
 fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -265,7 +265,7 @@ fn a_page_shows_what_the_engine_counted() {
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Single);
     let told = appended(engine);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",load_limit="0"}}"#);
+    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     for row in [
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 1"#,
         &format!("smg_policy_admission_load_limit_use_ratio{labels} 0.25"),

@@ -180,15 +180,18 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         }
     }
 
+    /// The family's processor pads every clip with zeros to a whole hop ahead
+    /// of its one feature call and holds the prompt to the frames of the
+    /// padded clip: 16001 samples read 101 frames and 14 tokens.
     fn audio_processor(
         &self,
         model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Option<Box<dyn AudioPreProcessor>>> {
-        Ok(Some(Box::new(Qwen3AudioProcessor::from_configs(
-            model_config,
-            preprocessor_config,
-        ))))
+        Ok(Some(Box::new(
+            Qwen3AudioProcessor::from_configs(model_config, preprocessor_config)
+                .with_whole_hop_pad(),
+        )))
     }
 
     /// The family's video loader is the Qwen2-VL line's: a clip is sampled
@@ -521,5 +524,64 @@ mod tests {
         ));
         let result = processor.preprocess(&[clip]).unwrap();
         assert_eq!(result.encoder_input.shape(), &[1, 16, 5]);
+    }
+
+    /// The family's processor pads each clip with zeros to a whole hop ahead
+    /// of its feature call: a clip whose length is no whole number of hops
+    /// reads one frame more than the feature extractor alone gives it, and
+    /// for some lengths one token more.
+    #[test]
+    fn omni_audio_pads_each_clip_to_a_whole_hop() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use crate::{
+            audio::DecodedAudio,
+            types::{AudioClip, AudioSource},
+        };
+
+        let tokenizer = omni_tokenizer();
+        let config = json!({"model_type": "qwen3_omni_moe"});
+        let metadata = ModelMetadata {
+            model_id: "Qwen/Qwen3-Omni-30B-A3B-Thinking",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let preprocessor_config = PreProcessorConfig::from_json(
+            r#"{"feature_size": 16, "sampling_rate": 16000, "n_fft": 400, "hop_length": 160}"#,
+        )
+        .unwrap();
+        let processor = registry
+            .lookup(&metadata)
+            .unwrap()
+            .audio_processor(&config, &preprocessor_config)
+            .unwrap()
+            .expect("qwen3_omni spec must provide an audio processor");
+
+        for (samples, frames, tokens) in [
+            (16_001, 101, 14),
+            (9_000, 57, 8),
+            (1_360, 9, 2),
+            (16_000, 100, 13),
+        ] {
+            let clip = Arc::new(AudioClip::new(
+                Bytes::from_static(b"audio"),
+                DecodedAudio {
+                    samples: vec![0.25; samples],
+                    sample_rate: 16_000,
+                },
+                AudioSource::InlineBytes,
+                format!("audio-{samples}"),
+            ));
+            let result = processor.preprocess(&[clip]).unwrap();
+            assert_eq!(
+                result.encoder_input.shape(),
+                &[1, 16, frames],
+                "{samples} samples"
+            );
+            assert_eq!(result.feature_token_counts, [tokens], "{samples} samples");
+        }
     }
 }
