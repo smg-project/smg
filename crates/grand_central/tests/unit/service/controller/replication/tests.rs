@@ -426,8 +426,8 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
         replica_id: replica.to_owned(),
         last_applied_seq: place.seq,
         term_seen: seen,
-        max_backlog: 0,
         last_applied_term: place.term,
+        ..Default::default()
     };
     // No election listens here: a term above the leader's is said nowhere.
     let floors = Floors::default();
@@ -545,8 +545,8 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: place.seq,
         term_seen: seen,
-        max_backlog: 0,
         last_applied_term: place.term,
+        ..Default::default()
     };
     let joins = |hello: &proto::ReplicaHello| {
         replication
@@ -606,8 +606,8 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: held.seq,
         term_seen: last,
-        max_backlog: 0,
         last_applied_term: held.term,
+        ..Default::default()
     };
     let refused = replication
         .joins(&floors, term, &standby_identity(), &hello, leader.at)
@@ -651,8 +651,8 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: 0,
         term_seen: 4,
-        max_backlog: 0,
         last_applied_term: 0,
+        ..Default::default()
     };
     let refused = replication
         .joins(&floors, 1, &standby_identity(), &hello, Instant::now())

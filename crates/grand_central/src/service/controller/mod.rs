@@ -59,6 +59,7 @@ mod replication;
 mod run;
 mod service;
 mod session;
+mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
@@ -783,7 +784,7 @@ impl Controller {
             config.decide_shards,
         )
         .map_err(Error::DecisionThreads)?
-        .polling(config.load_poll_interval);
+        .configured(config.load_poll_interval, config.replica_flags());
         let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
@@ -818,7 +819,7 @@ impl Controller {
             catalog,
             phase,
             readiness,
-            metrics: Arc::new(metrics::Metrics::new()),
+            metrics: Arc::new(shared.metrics()),
             fence: elector.fence(),
             elector,
             standing,
