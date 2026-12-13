@@ -71,6 +71,18 @@ impl Progress {
         }
     }
 
+    /// A cut at `at` from a leader that runs no policy: every limit of
+    /// `spec` stands current under the cut's term, as no copy is owed.
+    pub(crate) fn nothing_counted(&mut self, at: Position, spec: &AppliedSpec) -> bool {
+        *self = Self {
+            term: at.term,
+            generation: spec.generation(),
+            through: at.seq,
+            waiting: vec![Some(0); limits(spec).count()],
+        };
+        true
+    }
+
     pub(crate) fn apply(
         &mut self,
         copy: &RateLimitCopy,
@@ -139,6 +151,10 @@ impl Progress {
 pub(crate) struct Incoming(Vec<(RateLimitCopy, Instant)>);
 
 impl Incoming {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn take(
         &mut self,
         part: &ReplicationSnapshot,

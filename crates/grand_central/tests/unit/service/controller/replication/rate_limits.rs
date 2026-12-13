@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     engine::framework::limits::{judge, TENANTS},
     service::controller::{
+        decision_slots::tests::preset,
         policy::generations::Format,
         replication::standby::{Follower, Halt, Lag},
         Controller,
@@ -44,7 +45,13 @@ fn follows_from(source: &Replication, leader: &Leader, place: Position, copies: 
         ..proto::ReplicaHello::default()
     };
     source
-        .joins(&Floors::default(), leader.term, STANDBY, &hello, leader.at)
+        .joins(
+            &Floors::default(),
+            leader.term,
+            &standby_identity(),
+            &hello,
+            leader.at,
+        )
         .expect("the leader accepts the hello")
 }
 
@@ -437,6 +444,16 @@ fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
     let latest = earlier.events.pop().expect("the replacing value");
     let next = copies(&earlier)[0].replacement_seq;
     assert_eq!(next, earlier.head_seq);
+    // A pointer's acknowledgement is no spending: a StepDown waits for
+    // the copy it points to.
+    let pointer = copies(&earlier)[0].source_seq;
+    feed.ack(pointer);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, pointer),
+        Some(false)
+    );
+    feed.ack(next);
+    assert_eq!(source.standing.said(leader.term, STANDBY, next), Some(true));
     let (store, follower) = standby();
     let (writer, lag) = Lag::new(3 * BEAT);
     writer.follow();
@@ -450,9 +467,17 @@ fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
     drop(feed);
     let mut resumed = follows_from(&source, &leader, follower.place(), true);
     follower.expect_copies(true);
+    let place = follower.place().seq;
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, place),
+        Some(false),
+        "a redial behind the set's last copy vouches for no spending"
+    );
     let last = batch(resumed.look(leader.at));
     assert_eq!(last.first_seq, next);
     assert_eq!(last.events, [latest]);
+    resumed.ack(next);
+    assert_eq!(source.standing.said(leader.term, STANDBY, next), Some(true));
     follower
         .apply(&last, leader.at)
         .expect("the replacement landed");
@@ -680,4 +705,50 @@ fn a_partial_or_mismatched_snapshot_changes_neither_the_policy_nor_the_cut() {
     assert!(follower.restore(cut, policy.as_ref(), received).is_err());
     assert_eq!(follower.place(), START);
     assert_eq!(store.snapshot().spec().generation(), 0);
+}
+
+#[test]
+fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
+    let leader = Leader::leading();
+    let source = leader.replication().telling(policies(&leader.store));
+    // A policy with no limit, applied past the door: no document to send.
+    leader
+        .store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    assert!(batch(feed.look(leader.at)).resync_required);
+    let (parts, cut) = source
+        .restore(leader.term, leader.at, true)
+        .expect("the leader's cut")
+        .expect("a cut with no copy pages");
+    let first = batch(feed.part(parts, leader.at));
+    let part = first.snapshot.as_ref().expect("part zero");
+    assert!(part.last && part.rate_limits.is_none() && part.generation.is_none());
+
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let own = policies(&store);
+    own.apply(POLICY.into(), Format::Yaml)
+        .expect("the standby's own limits");
+    let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(own);
+    follower.expect_copies(true);
+    let (stored, policy, spending) = follower
+        .staging()
+        .take(&first, leader.at)
+        .expect("one part")
+        .expect("the whole snapshot");
+    assert_eq!(stored.at, cut.at);
+    assert!(policy.is_none());
+    assert!(follower
+        .restore(stored, None, spending)
+        .expect("no copy is owed"));
+    let (writer, lag) = Lag::new(3 * BEAT);
+    writer.follow();
+    writer.of_one_take();
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(
+        !lag.unsynced_at(leader.at),
+        "its own limits wait for no copy"
+    );
+    assert_eq!(store.snapshot().spec().generation(), 1);
 }

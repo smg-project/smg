@@ -103,6 +103,26 @@ fn a_refusals_code_says_which_wait_follows() {
 }
 
 #[test]
+fn a_tls_alert_on_the_first_rpc_keeps_its_cause_in_the_warning() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("transport error")]
+    struct TransportError(#[source] io::Error);
+
+    let mut status = Status::unavailable("connection closed");
+    status.set_source(Arc::new(TransportError(io::Error::other(
+        "received fatal alert: BadCertificate",
+    ))));
+    let ended = Ended::refused(&status, false);
+    assert_eq!(ended.next, Next::Wait);
+    assert_eq!(
+        ended.why.as_deref(),
+        Some(
+            "Unavailable: connection closed: transport error: received fatal alert: BadCertificate"
+        )
+    );
+}
+
+#[test]
 fn a_standby_is_synced_under_one_load_poll_interval_and_never_under_two_beats() {
     assert_eq!(
         synced_within(Duration::from_secs(10)),
@@ -341,7 +361,7 @@ fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, 
     let (side, writer) = written(stood);
     let shared =
         Shared::new(id, address, &elector, side, journal, source, 1).expect("the deciders start");
-    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), writer);
+    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
     // The build says that a standby writes the lag.
     assert!(standby.lag.lag().follows());
     // The bound a replica runs with: three of its leader's heartbeats,
@@ -388,6 +408,18 @@ pub(super) fn heartbeat(place: Position) -> proto::ReplicationBatch {
 }
 
 #[tokio::test]
+async fn a_tls_standby_dials_the_replication_port_without_stating_a_principal() {
+    let bed = Bed::new().await;
+    let (_elector, _standing, mut standby) = standing_by(&bed, FIVE);
+    standby.tls = Some(ClientTlsConfig::new());
+    assert_eq!(
+        standby.target("[2001:db8::1]:30100"),
+        format!("https://[2001:db8::1]:{}", bed.addr.port())
+    );
+    assert!(standby.request(()).metadata().get(ENTRY).is_none());
+}
+
+#[tokio::test]
 async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowledged_there() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
@@ -409,6 +441,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: 1,
+            settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
@@ -608,8 +641,10 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: 0,
+            settings_digest: standby.shared.replica_digest(0),
             rate_limit_copies: true,
         };
+        assert_eq!(hello.settings_digest.len(), 32);
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's log from its first write, a term's start at the
         // position after the place the leader's run drew.
@@ -689,12 +724,27 @@ async fn a_standby_refuses_a_rate_limit_page_among_worker_rows() {
     follow(&standby.follower, &leader.1, lag.origin);
     let before = held_by(&standby.follower);
     a_page_and_one(&leader.0);
-    let mut parts = snapshot(&leader, lag.origin);
-    assert_eq!(parts.len(), 2);
+    let whole = snapshot(&leader, lag.origin);
+    assert_eq!(whole.len(), 2);
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
-    while let Some(mut batch) = parts.pop() {
-        batch.snapshot.as_mut().expect("a part").rate_limits = Some(Box::default());
+    // Each position twice: a copy beside the part's rows, and an otherwise
+    // valid part that holds the copy alone.
+    let cases = (0..whole.len()).flat_map(|at| [(at, false), (at, true)]);
+    for (at, alone) in cases {
+        let mut parts = whole[..=at].to_vec();
+        let mut batch = parts.pop().expect("the part under test");
+        let part = batch.snapshot.as_mut().expect("a part");
+        part.rate_limits = Some(Box::new(proto::RateLimitCopy {
+            source_seq: 1,
+            amount_mask: 1,
+            last_page: true,
+            ..proto::RateLimitCopy::default()
+        }));
+        if alone {
+            part.workers.clear();
+            part.loads.clear();
+        }
         let applied = AtomicBool::new(false);
         let script = async {
             let mut opened = bed.opened().await;
@@ -1023,6 +1073,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: term,
+            settings_digest: standby.shared.replica_digest(seq),
             rate_limit_copies: true,
         }))
     };
@@ -1190,6 +1241,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             term_seen: 9,
             max_backlog: 0,
             last_applied_term: 0,
+            settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
@@ -1216,6 +1268,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: place.term,
+            settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
         }))
     };
@@ -1476,6 +1529,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     use crate::service::controller::{
         decision_slots::tests::holder,
         floor::Floors,
+        principal::ReplicaIdentity,
         replication::{election::taken, Feed, Replication, Step, Wakes, BEAT},
     };
     let far = Duration::from_secs(60);
@@ -1511,10 +1565,11 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     );
     follow(&standby.follower, &leader.1, lag.origin);
     let floors = Floors::default();
+    let peer = ReplicaIdentity::Stated("standby-0".to_owned());
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
         replication.serves(term).expect("the log leads the term");
         replication
-            .joins(&floors, term, "standby-0", &hello, at)
+            .joins(&floors, term, &peer, &hello, at)
             .expect("the hello is admitted")
     };
     let next = |feed: &mut Feed, at| match feed.look(at) {
@@ -1910,63 +1965,4 @@ async fn a_leader_that_says_nothing_is_left_at_the_quiet_bound() {
     assert_eq!((ended.next, ended.applied), (Next::Wait, false));
     let why = format!("the leader opened no stream for {quiet:?}");
     assert_eq!(ended.why.as_deref(), Some(why.as_str()));
-}
-
-/// The lines a case's subscriber kept.
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Logged {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_one_that_did() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-    // The message between the mark that ends the line's head and the name
-    // of its first field: a word more behind its last is no match.
-    let line = ": this standby does not follow its leader: it lost its stream controller_id=";
-    let said = || {
-        let kept = lines.0.lock();
-        let text = String::from_utf8_lossy(&kept);
-        text.matches(line).count()
-    };
-    let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let (stop, stopped) = watch::channel(false);
-    standing.send_replace(bed.holds("leader-1", 1));
-    let mut running = JoinSet::new();
-    running.spawn(standby.run(stopped));
-    // Three streams the leader refuses: one line.
-    for _ in 0..3 {
-        let opened = bed.opened().await;
-        opened.refuses(Status::unavailable("not yet")).await;
-    }
-    // A stream that applies a frame ends the streak: the reason of the
-    // next one is said anew.
-    let opened = bed.opened().await;
-    assert_eq!(said(), 1);
-    opened.says(proto::ReplicationBatch::default()).await;
-    opened.refuses(Status::unavailable("not yet")).await;
-    let _next = bed.opened().await;
-    assert_eq!(said(), 2);
-    stop.send_replace(true);
-    let ended = timeout(FIVE, running.join_next()).await;
-    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }

@@ -40,8 +40,9 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -117,6 +118,14 @@ def test_the_print_is_the_document_alone(printed):
     document = yaml.safe_load(printed)
     assert document["apiVersion"] == "smg.policy/v1"
     assert document["profiles"] and document["bindings"]
+
+
+def test_the_print_holds_the_schedulers_default_cap():
+    # A start caps every tenant at the default class: the print states that cap.
+    line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]
+    answer = launcher(*line, "interactive", "--print-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert yaml.safe_load(answer.stdout)["tenants"]["*"]["max_priority"] == 100
 
 
 def test_the_printed_document_passes_the_check_of_a_start_line(printed, spec):

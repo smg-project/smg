@@ -268,14 +268,13 @@ message Hello {
   // worker: a Hello past either is refused RESOURCE_EXHAUSTED and makes no
   // session.
   repeated VetoAssertion vetoes = 17;
-  // The gateway says it where it reads each frame of its session behind
-  // the Welcome, and its own engine parts by the count of gateways
-  // (ControllerFrame.gateways). The leader tells such a session each count
-  // that moves, by a frame that states no member. A gateway that says no
-  // such word is sent no frame for a count alone: every frame that goes to
-  // it anyway states the count. A controller of a build before this word
-  // reads past it, and states no count.
+  // A gateway that reads every frame after Welcome and divides its limits
+  // by ControllerFrame.gateways sets this to receive each count change in
+  // a frame with no member. Others see the count only on frames already
+  // due. Older controllers ignore this flag and send no count.
   bool reads_counts = 18;
+  // SHA-256 of the spec, build, protocol and breaker settings. Empty skips comparison.
+  bytes settings_digest = 19;
   // Never assigned; kept out of use so a later field takes a fresh number.
   reserved 12 to 15;
 }
@@ -884,7 +883,7 @@ message DecideRequest {
   // it was.
   //
   // A stated demand is read on every frame. A worker is held by its role:
-  // - a single worker, a decode and a decode call's decode: to every part
+  // - a single worker and a decode: to every part its side receives
   // - a prefill, in a pair or alone: to every part but output_window and
   //   decoding
   // - an encoder that takes an encode request's items: to runtime, vision
@@ -948,17 +947,9 @@ message DecideRequest {
   bool holds_requests = 13;
 }
 
-// What a request demands of the worker that takes it. A worker meets a
-// demand by what its registration states (DemandFacts). The two numbers
-// are the asking party's own: the controller compares each with a worker's
-// and reads no more of it. A runtime number of 16,777,216 or above is no
-// party's own: it is the number a controller gave a row
-// (WorkerRow.wire_number), which no build writes yet.
-//
-// Whether a worker takes images is its row's own bit, which its
-// registration states (WorkerSpec.vision), read for a decode as that field
-// says. A list the demands leave nobody is shed with no endpoint, under
-// the stage of the demand that took its last worker.
+// The controller checks the request against each worker's registration.
+// WorkerSpec.vision describes how each runtime handles images on decode.
+// A list left empty is shed under the demand that removed its last worker.
 message Demands {
   // Where a request's media by reference may be processed.
   enum References {
@@ -991,14 +982,27 @@ message Demands {
   // out of range above, by this field. Only a worker that states the same
   // number takes it. 0 demands none.
   uint32 decoding = 6;
-  // The request is a realtime session's set-up: only a worker that takes
-  // such a session takes it. No field of DemandFacts states that of a
-  // worker. Its registration's labels do (WorkerSpec.labels): the label
-  // `realtime` with the value `true`. False demands none. A controller
-  // built before the field reads none of it, and may answer a worker that
-  // takes no such session: the asking party checks the worker it is
-  // answered.
+  // Realtime set-up requires a worker with the label `realtime=true`.
+  // The caller checks the answer when an older controller skips a field.
   bool realtime = 7;
+  // Each required field must reach the engine. Values stay with the caller.
+  // A worker meets one where its label `cache_partition_fields` names it and
+  // its runtime's wire carries it (vLLM: cache_salt; SGLang: both).
+  bool cache_salt = 8;
+  bool extra_key = 9;
+  // The prefill alone must take images; vision holds every side. A field
+  // that only adds a demand: a controller built before it is looser, and
+  // the caller checks the answer.
+  bool prefill_vision = 10;
+  // References for every worker but a stripped decode: a vLLM decode with
+  // `supports_vision=false` on `kv_connector=NixlConnector`, which takes the
+  // prefill's media identity. Stated in place of references, never beside it.
+  References references_unless_stripped = 11;
+  // Options the worker must apply to media by reference: the labels
+  // `mm_item_hints` and `mm_item_detail` (vLLM only; detail also on an
+  // encoder that takes prepared input).
+  bool media_hints = 12;
+  bool media_detail = 13;
 }
 
 // The encode items of a request and what it asks for them.
@@ -2249,14 +2253,23 @@ message ReplicaHello {
   // Maximum unacknowledged events, capped at the leader's limit. Zero
   // selects that limit. A full backlog for one second forces a resync.
   uint32 max_backlog = 4;
-  // Resume only if the log holds last_applied_seq under this write term.
-  // Otherwise the leader sends resync_required. A restored standby names
-  // the snapshot's position and term. After a gap, a nonzero sequence
-  // under term zero requests a full restore. Two zeros request the first
-  // write while the log retains the whole history.
+  // The term the event at `last_applied_seq` was written under. A leader
+  // continues a standby only when its log holds `last_applied_seq` under
+  // `last_applied_term`; on another term, a position past its head, or one
+  // older than it retains, it answers a resync_required batch, never a
+  // continuation: two replicas that agree on a position and its term share
+  // the prefix before it. A standby restored from a snapshot stands at the
+  // snapshot's place under its term. A non-zero `last_applied_seq` with a
+  // zero term is answered resync_required as well: a standby on which its
+  // leader's event did not land states its head's number under no term, and
+  // is restored whole. A standby with nothing applied states two zeros.
+  // It continues from the leader's first write, just after the run's
+  // starting position, while the log retains all writes since then.
   uint64 last_applied_term = 5;
+  // As in Hello, also covering load polling, overload thresholds and discovery.
+  bytes settings_digest = 6;
   // Only true permits rate_limits in events or snapshot parts.
-  bool rate_limit_copies = 6;
+  bool rate_limit_copies = 7;
 }
 
 message ReplicationAck {

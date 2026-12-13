@@ -110,6 +110,9 @@ A controller built with worker discovery also accepts the gateway's discovery fl
 ## What the gateway answers
 
 With a policy spec or a controller, an SMG gateway can also answer a request in these ways.
+When the gateway decides locally, a `refusal` block can change the status and add headers for the three responses that default to 429.
+The JSON `error.type` follows the status.
+The error code and retry hint stay the same.
 
 | Status | Code | When |
 |---|---|---|
@@ -162,8 +165,9 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `ec-compatible` | No registered encoder can hand its output to a prefill worker of a pair. |
 | `wires` | No worker serves a protocol that the gateway speaks, or none has the runtime that the request needs. |
 | `vision` | The request has an image or a video, and no worker accepts images. |
-| `references` | The request needs a worker that processes media by reference, and none does. |
+| `references` | No worker processes the media references with the requested options. |
 | `pipeline` | The workers that process media by reference all use another pipeline than the request needs. |
+| `cache-partition` | No worker passes every required cache partition field to its engine. |
 | `context-window` | Every worker's context window is smaller than the request's input or its completion needs. |
 | `decoding` | A retry with an output constraint found no worker that handles the constraint as its first worker did. |
 | `realtime` | The request sets up a realtime session, and no worker accepts one. |
@@ -198,7 +202,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The specs that a spec store keeps | The newest 8 |
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
-| The tenant ids that a spec's `tenants` lists | 1,024, and the key `"*"` beside them |
+| The tenant ids that a spec's `tenants` lists | 65,536, and the key `"*"` beside them |
 | The decisions a second through one counter of a rate limit: one tenant's, or the one of a limit `by: admission` | No faster with more threads: a counter stands under one lock |
 | The turns a second out of an engine's holds | One lock keeps the order of an engine's tickets, so their turns are handed out one at a time |
 

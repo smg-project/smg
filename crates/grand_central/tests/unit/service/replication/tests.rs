@@ -103,10 +103,16 @@ fn status(entry: &Entry) -> (MembershipChange, &[String], u64) {
             id,
             from,
             to,
+            overloaded,
             models,
         } => {
             let (id, from, to) = (*id, *from, *to);
-            let change = MembershipChange::StatusChanged { id, from, to };
+            let change = MembershipChange::StatusChanged {
+                id,
+                from,
+                to,
+                overloaded: *overloaded,
+            };
             (change, models, *epoch)
         }
         other => panic!("a status event, not {other:?}"),
@@ -191,7 +197,8 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         MembershipChange::StatusChanged {
             id: a,
             from: WorkerStatus::Pending,
-            to: WorkerStatus::Ready
+            to: WorkerStatus::Ready,
+            overloaded: false
         }
     );
     assert_eq!((models, epoch), (&["m".to_owned()][..], 2));
@@ -226,7 +233,8 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         MembershipChange::StatusChanged {
             id: b,
             from: WorkerStatus::Ready,
-            to: WorkerStatus::NotReady
+            to: WorkerStatus::NotReady,
+            overloaded: false
         }
     );
     assert_eq!(models, ["m".to_owned()]);
@@ -237,7 +245,8 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         MembershipChange::StatusChanged {
             id: b,
             from: WorkerStatus::NotReady,
-            to: WorkerStatus::Ready
+            to: WorkerStatus::Ready,
+            overloaded: false
         }
     );
     assert_eq!(models, ["m".to_owned()]);
@@ -386,6 +395,7 @@ impl Journal for Told {
         _: WorkerId,
         _: WorkerStatus,
         _: WorkerStatus,
+        _: bool,
         _: Arc<[String]>,
     ) -> bool {
         true
@@ -486,6 +496,7 @@ impl Twin {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
                 ..
             } => {
@@ -493,6 +504,7 @@ impl Twin {
                 assert_eq!(row.status, *from, "the status the row left");
                 assert_eq!(row.facts.models[..], models[..], "the models it serves");
                 row.status = *to;
+                row.overloaded = *overloaded;
             }
             Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => {}
         }
@@ -681,10 +693,16 @@ fn applies(standby: &MemoryStore, entry: &Entry) {
             id,
             from,
             to,
+            overloaded,
             ..
         } => {
             let (id, from, to) = (*id, *from, *to);
-            let change = MembershipChange::StatusChanged { id, from, to };
+            let change = MembershipChange::StatusChanged {
+                id,
+                from,
+                to,
+                overloaded: *overloaded,
+            };
             standby.follow(entry.at, *epoch, change, None);
         }
         Event::Term => standby.follow_term(entry.at),
@@ -1175,6 +1193,7 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
                 id: b,
                 from: pending,
                 to: ready,
+                overloaded: false,
             },
             None,
         ),
@@ -1185,6 +1204,7 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
                 id: a,
                 from: ready,
                 to: pending,
+                overloaded: false,
             },
             None,
         ),
@@ -1250,7 +1270,16 @@ fn a_change_over_a_member_that_comes_with_no_row_before_is_not_written() {
         ("a change in place", Relabelled { id: a }, Some(relabelled)),
         ("a key's next life", replaced, Some(next_life)),
         ("a removal", Removed { id: a }, None),
-        ("a status", StatusChanged { id: a, from, to }, None),
+        (
+            "a status",
+            StatusChanged {
+                id: a,
+                from,
+                to,
+                overloaded: false,
+            },
+            None,
+        ),
     ];
     let stands = |standby: &MemoryStore| {
         let cut = standby.checkpoint();
@@ -1330,6 +1359,7 @@ fn a_bare_change_over_a_member_the_handed_entry_wrote_is_not_written() {
         id: identity("http://a:8000", 1),
         facts: facts("http://a:8000", 1),
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Default::default(),
@@ -1365,7 +1395,16 @@ fn a_bare_change_over_a_member_the_handed_entry_wrote_is_not_written() {
         ),
         ("a key's next life", replaced, Some(next_life)),
         ("a removal", Removed { id: a }, None),
-        ("a status", StatusChanged { id: a, from, to }, None),
+        (
+            "a status",
+            StatusChanged {
+                id: a,
+                from,
+                to,
+                overloaded: false,
+            },
+            None,
+        ),
     ];
     let stands = |standby: &MemoryStore| {
         let words = standby.revision_and_status(a);
@@ -1397,6 +1436,7 @@ fn a_bare_status_of_a_member_the_handed_entry_wrote_lands_where_no_log_is_told()
         id: identity("http://a:8000", 1),
         facts: facts("http://a:8000", 1),
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Default::default(),
@@ -1406,7 +1446,12 @@ fn a_bare_status_of_a_member_the_handed_entry_wrote_lands_where_no_log_is_told()
     store.follow_handed(Position::default(), 1, registered, Some(row), None);
     assert_eq!(store.epoch(), 1, "the handed registration landed");
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id: a, from, to };
+    let status = MembershipChange::StatusChanged {
+        id: a,
+        from,
+        to,
+        overloaded: false,
+    };
     store.follow(Position::default(), 2, status, None);
     assert_eq!(store.epoch(), 2, "the status landed");
     assert_eq!(store.revision_and_status(a), Some((1, to)));
@@ -1428,6 +1473,7 @@ fn a_told_status_with_no_models_of_a_member_the_handed_entry_wrote_is_not_writte
         id: identity("http://a:8000", 1),
         facts: facts("http://a:8000", 1),
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Default::default(),
@@ -1465,6 +1511,7 @@ fn a_followed_row_keeps_the_instant_it_was_admitted_at() {
         id: identity("http://a:8000", 1),
         facts: facts("http://a:8000", 1),
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Default::default(),
@@ -1511,6 +1558,7 @@ fn a_followed_row_keeps_the_maker_its_leader_wrote() {
         id: identity("http://a:8000", 1),
         facts: facts("http://a:8000", 1),
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: found.clone(),

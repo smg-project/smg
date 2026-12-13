@@ -18,12 +18,8 @@
 //! refused:
 //! `PERMISSION_DENIED` where the listener mounts none of the call's scopes
 //! (the contract: the scope does not cover the RPC), `UNAUTHENTICATED`
-//! where it does and the listener's layer placed no principal on the call
-//! ([`principal`]), and `UNIMPLEMENTED` where one stands, the call is a
-//! spec call and the controller was started with no spec source. A served
-//! call runs behind [`Service::admit`], acts for the principal it hands
-//! back and for no other peer, and adds what it reads to [`Shared`], which
-//! [`Shared::new`] alone builds.
+//! for a missing or mismatched principal ([`principal`]), and
+//! `UNIMPLEMENTED` for a spec call with a principal but no spec source.
 //!
 //! The leader serves `WatchRegime` on the control scope too
 //! ([`watch_regime`]): the overload word of each model and zone, for an
@@ -63,17 +59,18 @@ use tracing::info;
 #[cfg(feature = "discovery")]
 use super::workers::membership::ReplicaMembershipWriter;
 use super::{
-    config::{self, Scope},
+    config::Scope,
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
+    metrics::Metrics,
     policy::generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    principal::{self, Layer, Principal},
+    principal::{self, names_a_standby, Layer, Principal, ReplicaIdentity},
     replication::{
         election::{
             self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
@@ -83,6 +80,7 @@ use super::{
         Batches, Replication, Wakes,
     },
     session,
+    settings::{Mismatch, Mismatches},
     snapshot::{self, SnapshotQuery},
     wire,
     workers::{
@@ -104,6 +102,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
+        protocol::{settings_digest, spec_once_applied, SpecState},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -161,14 +160,6 @@ const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 /// state ([`names_a_standby`]). It does not say the name back.
 const SUCCESSOR_FORM: &str = "successor: a standby's controller id holds letters, digits, '.', '_' and '-' alone, in 253 bytes at most";
 
-/// Whether `name` can be a standing standby's. A standby's stream stands
-/// under its principal, which its hello states again as its controller
-/// id. So the name has a controller id's form ([`config::id_formed`])
-/// and a principal's length at the most ([`principal::NAME_MAX`]).
-fn names_a_standby(name: &str) -> bool {
-    name.len() <= principal::NAME_MAX && config::id_formed(name)
-}
-
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
 
@@ -213,6 +204,8 @@ impl<S: NamedService> NamedService for ByCall<S> {
 /// What every listener's instance of the service reads. A step that serves
 /// a call adds its state here.
 pub(crate) struct Shared {
+    mismatches: Mismatches,
+    replica_flags: Vec<u8>,
     /// This controller's id.
     pub(crate) controller_id: String,
     /// Who leads: the controller's one fence, the identity it elects under,
@@ -389,6 +382,8 @@ impl Shared {
             lag,
         });
         Ok(Self {
+            mismatches: Mismatches::default(),
+            replica_flags: Vec::new(),
             lead,
             controller_id,
             generations: Arc::clone(&generations),
@@ -433,13 +428,54 @@ impl Shared {
         })
     }
 
-    /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
-    /// says it once, ahead of the first listener.
+    /// Regime streams send no faster than the load monitor polls.
     #[must_use]
-    pub(crate) fn polling(mut self, every: Duration) -> Self {
+    pub(super) fn configured(mut self, every: Duration, replica_flags: Vec<u8>) -> Self {
         self.regimes.polled_every(every);
+        self.replica_flags = replica_flags;
         self
+    }
+
+    pub(super) fn metrics(&self) -> Metrics {
+        Metrics::observing(self.mismatches.clone())
+    }
+
+    pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
+        let (generation, spec) = self.generations.standing();
+        let breaker = self.objects.breaker_settings();
+        // A gateway that accepted no push may still run this controller's spec: one that refused
+        // a push keeps its own, and the controller may have come back to it.
+        let running = settings_digest(SpecState::Running(spec), &breaker, &[]);
+        let digest = if hello.generation == 0 && hello.settings_digest != running {
+            settings_digest(SpecState::Unapplied, &breaker, &[])
+        } else {
+            running
+        };
+        let mismatch = self.mismatches.compare(
+            "gateway",
+            &hello.gateway_id,
+            &hello.settings_digest,
+            &digest,
+        );
+        (generation, mismatch)
+    }
+
+    /// The digest of a standby that has applied its leader's log up to `applied_seq`.
+    pub(super) fn replica_digest(&self, applied_seq: u64) -> Vec<u8> {
+        settings_digest(
+            spec_once_applied(applied_seq, self.generations.applied_or_file_digest()),
+            &self.objects.breaker_settings(),
+            &self.replica_flags,
+        )
+    }
+
+    pub(super) fn compare_replica(&self, hello: &proto::ReplicaHello) -> Option<Mismatch> {
+        self.mismatches.compare(
+            "replica",
+            &hello.replica_id,
+            &hello.settings_digest,
+            &self.replica_digest(hello.last_applied_seq),
+        )
     }
 
     /// Starts the election thread over `elector` for this state: the term
@@ -1242,17 +1278,16 @@ impl Service {
         }
     }
 
-    /// Admits `call` on this listener and hands back the peer it is from,
-    /// or refuses it. A listener answers the calls of the scopes it mounts
-    /// (`PERMISSION_DENIED` off them, whoever asks), to a caller its layer
-    /// placed a principal on (`UNAUTHENTICATED` with none). The first line
-    /// of every served call's body and the one place a body learns its
-    /// peer: a body holds no check of its own.
     pub(crate) fn admit<'a, T>(
         &self,
         call: Call,
         request: &'a Request<T>,
     ) -> Result<&'a Principal, Status> {
+        self.check_scope(call)?;
+        principal::principal(request)
+    }
+
+    fn check_scope(&self, call: Call) -> Result<(), Status> {
         if !call
             .scopes()
             .iter()
@@ -1263,7 +1298,7 @@ impl Service {
                 call.name()
             )));
         }
-        principal::principal(request)
+        Ok(())
     }
 
     /// The answer to a spec call on a controller that was given no spec
@@ -1929,12 +1964,15 @@ impl GrandCentral for Service {
         &self,
         request: Request<Streaming<proto::ReplicaFrame>>,
     ) -> Result<Response<Self::ReplicateStream>, Status> {
-        let standby = self.admit(Call::Replicate, &request)?.subject.clone();
+        self.check_scope(Call::Replicate)?;
+        let standby = ReplicaIdentity::from_request(&request)?;
         let term = self.leading(Instant::now())?;
         let inbound = request.into_inner();
         self.shared
             .replication
-            .replicate(&self.shared.floors, term, &standby, inbound)
+            .replicate(&self.shared.floors, term, &standby, inbound, |hello| {
+                self.shared.compare_replica(hello)
+            })
             .await
     }
 }

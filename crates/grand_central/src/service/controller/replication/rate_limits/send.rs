@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tonic::Status;
 
@@ -79,12 +82,15 @@ impl Replication {
         let mut samples = Vec::new();
         let mut changed = Vec::new();
         for (index, (admission, place, limit)) in limits(spec).enumerate() {
-            let (keys, spent, refund_mask) = spending::sample(limit, micros)
+            let (keys, spent, refund_mask, projected) = spending::sample(limit, micros)
                 .ok_or_else(|| Status::unavailable("the tenant table changed during the sample"))?;
+            // A charge during the scan can date the sample past `now`: the
+            // copy's age counts from there, so no interval is paid twice.
+            let sampled = now + Duration::from_micros(projected - micros);
             if let Some(last) = before
                 .and_then(|set| set.samples.get(index))
                 .filter(|last| {
-                    let elapsed = micros.saturating_sub(clock.micros(last.at));
+                    let elapsed = projected.saturating_sub(clock.micros(last.at));
                     last.keys.as_ref() == keys.as_slice()
                         && last.header.refund_mask == refund_mask
                         && limit.refilled_to(&last.spent, elapsed, &spent)
@@ -107,7 +113,7 @@ impl Replication {
                 ..RateLimitCopy::default()
             };
             samples.push(Sample {
-                at: now,
+                at: sampled,
                 header,
                 keys: keys.into(),
                 spent: spent.into(),
@@ -153,6 +159,16 @@ impl Replication {
 impl Samples {
     pub(crate) fn current(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    /// The last position this set's copies were journaled at: a standby
+    /// holds its spending once it holds that position.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.samples
+            .iter()
+            .map(|sample| sample.header.source_seq)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn wake(&self, heartbeat: Instant) -> Instant {
@@ -203,10 +219,18 @@ impl Pages {
         let number = generation
             .as_ref()
             .and_then(|event| event.status.as_ref())
-            .map_or(0, |status| status.generation);
-        if samples.as_ref().is_some_and(|set| !set.current(number)) {
-            return None;
-        }
+            .map(|status| status.generation);
+        // A set with no limit copies nothing, whatever the door says. With
+        // no document to send, a standby cannot run the policy the copies
+        // count, and the snapshot carries none. A document of another
+        // generation is a policy applied meanwhile: the cut waits for the
+        // next sample.
+        let samples = samples.filter(|set| !set.samples.is_empty());
+        let samples = match (number, samples) {
+            (None, _) => None,
+            (Some(number), Some(set)) if !set.current(number) => return None,
+            (Some(_), samples) => samples,
+        };
         Some(Self {
             generation: generation.map(Box::new),
             samples,

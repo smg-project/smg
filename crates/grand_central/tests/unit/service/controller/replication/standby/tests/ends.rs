@@ -1,6 +1,7 @@
 //! The name a stream's end says, and the take it binds to: the one the
 //! leader states it left, whatever the frames before it said, or the
-//! holder dialed for a leader of an older build.
+//! holder dialed for a leader of an older build; and the line a streak of
+//! ended streams says.
 
 use std::sync::atomic::AtomicBool;
 
@@ -351,4 +352,63 @@ async fn a_name_binds_to_the_take_its_leader_left_wherever_it_comes_on_the_strea
         wrong.is_empty(),
         "cells that differ (expected shown): {wrong:?}"
     );
+}
+
+/// The lines a case's subscriber kept.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_one_that_did() {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second subscriber stays registered beside it: with one alone a
+    // line is on or off by the thread that reaches it first.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    // The message between the mark that ends the line's head and the name
+    // of its first field: a word more behind its last is no match.
+    let line = ": this standby does not follow its leader: it lost its stream controller_id=";
+    let said = || {
+        let kept = lines.0.lock();
+        let text = String::from_utf8_lossy(&kept);
+        text.matches(line).count()
+    };
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    // Three streams the leader refuses: one line.
+    for _ in 0..3 {
+        let opened = bed.opened().await;
+        opened.refuses(Status::unavailable("not yet")).await;
+    }
+    // A stream that applies a frame ends the streak: the reason of the
+    // next one is said anew.
+    let opened = bed.opened().await;
+    assert_eq!(said(), 1);
+    opened.says(proto::ReplicationBatch::default()).await;
+    opened.refuses(Status::unavailable("not yet")).await;
+    let _next = bed.opened().await;
+    assert_eq!(said(), 2);
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }

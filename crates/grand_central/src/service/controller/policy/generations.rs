@@ -1019,6 +1019,12 @@ impl Generations {
         });
     }
 
+    pub(crate) fn applied_or_file_digest(&self) -> Option<Digest> {
+        self.standing()
+            .1
+            .or_else(|| self.file.lock().map(|(digest, _)| digest))
+    }
+
     /// Whether a synced replica that runs its leader line's generation holds a file that differs.
     pub(crate) fn file_differs(&self, synced: bool) -> bool {
         if !synced || self.file.lock().is_none() {

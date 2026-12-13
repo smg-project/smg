@@ -76,7 +76,11 @@ impl Limit {
 }
 
 /// Read each shard separately. A sweep and new charges can cross a scan.
-pub(crate) fn sample(limit: &Limit, now: u64) -> Option<(Vec<u64>, Vec<f64>, u32)> {
+/// Every counter is projected to one instant, last: `now`, or the latest
+/// refill the scan found where a charge refilled a counter after `now`. A
+/// counter dated earlier than its own refill would be paid that interval
+/// twice by the copy's age.
+pub(crate) fn sample(limit: &Limit, now: u64) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
     match &limit.state().counters {
         Slot::Plain(counters) => sample_from(counters, limit, now),
         Slot::ByKind(counters) => sample_from(counters, limit, now),
@@ -87,13 +91,14 @@ fn sample_from<const N: usize>(
     counters: &Counters<N>,
     limit: &Limit,
     now: u64,
-) -> Option<(Vec<u64>, Vec<f64>, u32)> {
+) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
     let mut spent = Vec::new();
     let tenants = match counters {
         Counters::Admission(whole) => {
             let counter = whole.lock().0;
-            limit.pack(counter, now, &mut spent);
-            return Some((Vec::new(), spent, 0));
+            let at = now.max(counter.refilled_at);
+            limit.pack(counter, at, &mut spent);
+            return Some((Vec::new(), spent, 0, at));
         }
         Counters::Tenants(tenants) => tenants,
     };
@@ -110,14 +115,17 @@ fn sample_from<const N: usize>(
         rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
     }
     rows.sort_unstable_by_key(|&(key, _)| key);
+    let at = rows
+        .iter()
+        .fold(now, |at, (_, counter)| at.max(counter.refilled_at));
     let mut keys = Vec::with_capacity(rows.len());
     spent.reserve(rows.len() * limit.amount_mask().count_ones() as usize);
     for (key, counter) in rows {
-        if limit.pack(counter, now, &mut spent) {
+        if limit.pack(counter, at, &mut spent) {
             keys.push(key);
         }
     }
-    Some((keys, spent, blocked))
+    Some((keys, spent, blocked, at))
 }
 
 impl<const N: usize> Counters<N> {

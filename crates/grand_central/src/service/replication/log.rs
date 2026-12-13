@@ -1,6 +1,8 @@
 //! The log: the last replicated writes of one store, each at its position
 //! and under its term, in one ring and one order of positions.
 
+#[cfg(feature = "controller")]
+use std::thread::{self, ThreadId};
 use std::{
     collections::{vec_deque, VecDeque},
     fmt, mem,
@@ -26,23 +28,20 @@ pub enum Event {
         /// The membership epoch the write made.
         epoch: u64,
         change: MembershipChange,
-        /// The row the change is about, as the write leaves it; `None` for
-        /// a removal.
+        /// The committed row, absent on removal.
         row: Option<Arc<WorkerRow>>,
-        /// The row the write took out: a removal's row, a replacement's old
-        /// incarnation.
+        /// The old incarnation on removal or replacement.
         left: Option<Arc<WorkerRow>>,
     },
-    /// A status write: the row `id` left `from` and took `to`. It holds no
-    /// row.
+    /// The worker's status and overload veto, without a copy of the row.
     Status {
         /// The membership epoch the write made.
         epoch: u64,
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
-        /// The models the row serves at the write: the one fact of its row
-        /// a reader of a status reads, a watch that asked for some.
+        overloaded: bool,
+        /// Watches filter on the models served at the time of the write.
         models: Arc<[String]>,
     },
     /// The first position of a term (no row): a follower learns the term before the leader's
@@ -198,19 +197,20 @@ fn first_after(len: usize, mut before: impl FnMut(usize) -> bool) -> usize {
 }
 
 struct Ring {
-    /// The retained writes: membership and status writes, starts of terms,
-    /// generations applied.
+    /// Retained membership, status, term and generation events.
     watched: Kept,
+    // The door writes synchronously, one call at a time. A probe on another
+    // thread can evict its entry before the call returns.
+    #[cfg(feature = "controller")]
+    reply: Option<(ThreadId, Option<Entry>)>,
     /// The last write, with its term.
     head: Position,
-    /// The leader's place for the next write, while a standby applies the
-    /// leader's event.
+    /// The leader's position reserved for a standby's next write.
     adopting: Option<Position>,
     /// Count of adoptions, wrapping: a guard gives up the pending place only while its own was the
     /// last; a guard lives one apply, never 2^32 more. Beside `leads`, a `u32` adds no size.
     adoptions: u32,
-    /// Whether the store leads the log's term: from its take until it
-    /// follows another history.
+    /// The store leads from takeover until it follows another history.
     leads: bool,
     /// Whether no standby can follow the log ([`Log::kept_alone`]).
     alone: bool,
@@ -338,6 +338,8 @@ impl Log {
         Self {
             ring: Mutex::new(Ring {
                 watched: Kept::of(watched),
+                #[cfg(feature = "controller")]
+                reply: None,
                 head: Position::default(),
                 adopting: None,
                 adoptions: 0,
@@ -605,8 +607,6 @@ impl Log {
     /// write, so no term ends between test and stamp: where the store does not lead it, nothing is
     /// appended, no hold ends, and the answer is no. Every other write answers yes, one let go too.
     fn push(&self, by: Option<Position>, under: Option<u64>, event: Event) -> bool {
-        // An applier's write goes by its leader's place: it names no term
-        // of the store's own.
         debug_assert!(
             by.is_none() || under.is_none(),
             "a write names an applier's place or a term, never both"
@@ -630,8 +630,7 @@ impl Log {
                 self.follow(&mut ring, at);
                 at
             }
-            // The term is read and written under the log's lock: the terms
-            // of two positions a leader wrote are in the positions' order.
+            // The log lock keeps a leader's terms in position order.
             None => {
                 let term = self.own(&ring);
                 let mut seq = ring.head.seq + 1;
@@ -648,8 +647,25 @@ impl Log {
                 Position { seq, term }
             }
         };
+        #[cfg(feature = "controller")]
+        if let Some((writer, reply)) = &mut ring.reply {
+            if under.is_some() && reply.is_none() && *writer == thread::current().id() {
+                *reply = Some(Entry {
+                    at,
+                    event: event.clone(),
+                });
+            }
+        }
         self.append(&mut ring, at, event);
         true
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn recorded<T>(&self, write: impl FnOnce() -> Option<T>) -> Option<(T, Entry)> {
+        self.ring.lock().reply = Some((thread::current().id(), None));
+        let result = write();
+        let (_, entry) = self.ring.lock().reply.take()?;
+        Some((result?, entry?))
     }
 
     /// The term of a write of the store's own: the log's while the store
@@ -949,6 +965,7 @@ impl Journal for Log {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
         // The list is shared as it was handed: no row is copied here.
@@ -960,6 +977,7 @@ impl Journal for Log {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
             },
         )

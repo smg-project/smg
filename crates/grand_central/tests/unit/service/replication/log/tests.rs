@@ -39,7 +39,16 @@ fn status_at(log: &Log, at: Position, epoch: u32) {
 fn drains(log: &Log, at: Option<Position>, term: Option<u64>, epoch: u32) -> bool {
     let id = WorkerId(u64::from(epoch));
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    log.status(at, term, u64::from(epoch), id, from, to, Arc::default())
+    log.status(
+        at,
+        term,
+        u64::from(epoch),
+        id,
+        from,
+        to,
+        false,
+        Arc::default(),
+    )
 }
 
 /// A membership write of the store's own, marked by its epoch above
@@ -152,10 +161,20 @@ fn applies(follower: &Log, led: &[Entry]) {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
             } => {
                 let models = Arc::clone(models);
-                assert!(follower.status(Some(entry.at), None, *epoch, *id, *from, *to, models));
+                assert!(follower.status(
+                    Some(entry.at),
+                    None,
+                    *epoch,
+                    *id,
+                    *from,
+                    *to,
+                    *overloaded,
+                    models
+                ));
             }
         }
         assert!(adopting.landed());
@@ -1637,6 +1656,32 @@ fn a_copy_is_journaled_under_its_leading_term_and_never_installed_after_a_take()
     assert_eq!(standby.head(), at(4, 4));
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
+    let log = Log::new(1);
+    log.term_rose(3);
+    for (term, accepted) in [(2, false), (3, true), (4, false), (3, true)] {
+        let start = log.head();
+        let recorded = log.recorded(|| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(log.member(None, Some(3), 1, relabel(1), None, None));
+                });
+            });
+            let took = log.member(None, Some(term), 2, relabel(1), None, None);
+            assert!(drains(&log, None, Some(3), 3));
+            took.then_some(())
+        });
+        assert_eq!(recorded.is_some(), accepted);
+        if let Some(((), written)) = recorded {
+            assert_eq!(written.at, at(start.seq + 2, 3));
+            assert_eq!(marks(&[written]), [MEMBER + 2]);
+            assert_eq!(log.head(), at(start.seq + 3, 3));
+        }
+    }
+}
+
 /// A write refused for its term ends no applier's hold: the leader's
 /// event behind it still lands at its place.
 #[test]
@@ -1675,11 +1720,17 @@ fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     log.term_rose(3);
     log.released();
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     let record = WorkerRow {
         id,
         facts: WorkerFacts::default(),
         status: to,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::default(),
@@ -1744,7 +1795,12 @@ fn a_status_refused_at_the_membership_call_tells_nothing_inside_it() {
     log.term_rose(3);
     assert_eq!(told.load(Ordering::Relaxed), 0, "told at the term's start");
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     assert!(!log.member(None, Some(3), 1, change, None, None));
     assert_eq!(told.load(Ordering::Relaxed), 0, "told inside the call");
     log.released();
@@ -1758,7 +1814,16 @@ fn a_status_entry_shares_the_list_of_models_it_was_handed() {
     let log = Log::new(4);
     let handed: Arc<[String]> = ["m".to_owned(), "n".to_owned()].into();
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    assert!(log.status(None, None, 1, WorkerId(1), from, to, Arc::clone(&handed)));
+    assert!(log.status(
+        None,
+        None,
+        1,
+        WorkerId(1),
+        from,
+        to,
+        false,
+        Arc::clone(&handed)
+    ));
     let told = all(&log);
     let [Entry {
         event: Event::Status { models, .. },

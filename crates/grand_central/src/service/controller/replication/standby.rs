@@ -15,6 +15,7 @@
 //! write: a standby's objects stand at the place its log stands at too.
 
 use std::{
+    error::Error as _,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -28,7 +29,9 @@ use tokio::{
     time::{sleep_until, timeout},
 };
 use tonic::{
-    codegen::tokio_stream::wrappers::ReceiverStream, transport::Channel, Code, Request, Status,
+    codegen::tokio_stream::wrappers::ReceiverStream,
+    transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
+    Code, Request, Status,
 };
 use tracing::{info, warn};
 
@@ -52,6 +55,7 @@ use crate::{
             replication_event::Event as Sent,
         },
         replication::{Log, LogPositionLost},
+        with_sources,
     },
     store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
@@ -215,21 +219,28 @@ impl Follower {
             _ => None,
         };
         let at = cut.at;
+        let without_policy = Refused {
+            path: "batch.snapshot.rate_limits",
+            why: "a copy without the policy it counts",
+        };
+        // A leader that states no policy counts nothing: the copies it owes
+        // follow its policy, never the one this replica keeps.
+        if told.is_none() && !incoming.is_empty() {
+            return Err(without_policy);
+        }
         let prepared = {
             let world = self.store.snapshot();
             let standing = world.spec();
             let spec = following
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
-            incoming.prepare(spec, world.front().clock(), spending.is_some())?
+            let owed = spending.is_some() && told.is_some();
+            incoming.prepare(spec, world.front().clock(), owed)?
         };
         if prepared.is_some()
             && (following.is_none() || told.is_none_or(|event| event.document.is_none()))
         {
-            return Err(Refused {
-                path: "batch.snapshot.rate_limits",
-                why: "a copy without the policy it counts",
-            });
+            return Err(without_policy);
         }
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
@@ -239,10 +250,20 @@ impl Follower {
             (None, Some(generations)) => generations.restored_without_generation(at.term),
             (None, None) => {}
         }
-        let (Some(prepared), Some(progress)) = (prepared, spending.as_mut()) else {
+        let Some(progress) = spending.as_mut() else {
             return Ok(true);
         };
         let world = self.store.snapshot();
+        if told.is_none() {
+            // The baseline of a leader with no policy is empty: the limits
+            // this replica keeps wait for no copy under the cut's term.
+            return Ok(self
+                .log
+                .restore_limits(at, || progress.nothing_counted(at, world.spec())));
+        }
+        let Some(prepared) = prepared else {
+            return Ok(true);
+        };
         Ok(self
             .log
             .restore_limits(at, || prepared.install(world.spec(), at, progress)))
@@ -514,8 +535,6 @@ impl Takes {
 /// bound, which leaves the standby behind. tonic gives such a status no
 /// source; a reset stream (`Internal` too) carries its HTTP/2 error.
 fn unread_message(status: &Status) -> bool {
-    use std::error::Error;
-
     matches!(status.code(), Code::Internal | Code::OutOfRange) && status.source().is_none()
 }
 
@@ -1099,6 +1118,7 @@ pub(crate) struct Standby {
     /// dialed at its advertised host under this port: replicas are
     /// configured alike.
     port: u16,
+    tls: Option<ClientTlsConfig>,
     /// How long a stream may bring no frame: [`QUIET_BEATS`] of the
     /// leader's heartbeats.
     quiet: Duration,
@@ -1117,7 +1137,12 @@ impl Standby {
     /// The build says through it that a standby writes that lag
     /// ([`LagWriter::follow`]): from here the replica is ready as a
     /// follower only while it is synced.
-    pub(crate) fn new(shared: Arc<Shared>, port: u16, lag: LagWriter) -> Self {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        port: u16,
+        tls: Option<ClientTlsConfig>,
+        lag: LagWriter,
+    ) -> Self {
         lag.follow();
         let follower = shared.follower().through(Arc::clone(&shared.generations));
         Self {
@@ -1125,6 +1150,7 @@ impl Standby {
             follower,
             lag,
             port,
+            tls,
             quiet: QUIET_BEATS * BEAT,
             pace: Pace::new(RESYNC),
             asks: AtomicBool::new(false),
@@ -1237,12 +1263,31 @@ impl Standby {
     /// this replica's own replication port.
     fn target(&self, address: &str) -> String {
         let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
-        format!("http://{host}:{}", self.port)
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        format!("{scheme}://{host}:{}", self.port)
     }
 
-    /// `message` as a call that states this replica's name.
-    fn stated<T>(&self, message: T) -> Request<T> {
+    async fn dial(&self, address: &str) -> Result<Channel, DialError> {
+        let mut endpoint = Endpoint::from_shared(self.target(address))?;
+        if let Some(tls) = &self.tls {
+            let mut tls = tls.clone().timeout(DIAL);
+            if let Some(host) = endpoint.uri().host() {
+                tls = tls.domain_name(host.trim_matches(['[', ']']));
+            }
+            endpoint = endpoint.tls_config(tls)?;
+        }
+        endpoint
+            .connect_timeout(DIAL)
+            .tcp_nodelay(true)
+            .connect()
+            .await
+    }
+
+    fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
+        if self.tls.is_some() {
+            return request;
+        }
         if let Ok(name) = self.shared.controller_id.parse() {
             request.metadata_mut().insert(ENTRY, name);
         }
@@ -1267,10 +1312,15 @@ impl Ended {
             Code::FailedPrecondition | Code::Aborted => Next::Lease,
             _ => Next::Wait,
         };
+        let mut why = format!("{:?}: {}", status.code(), status.message());
+        if let Some(cause) = status.source() {
+            why.push_str(": ");
+            why.push_str(&with_sources(cause));
+        }
         Self {
             next,
             applied,
-            why: Some(format!("{:?}: {}", status.code(), status.message())),
+            why: Some(why),
         }
     }
 
@@ -1360,18 +1410,12 @@ impl Standby {
                 return Ended::leads(false);
             }
         }
-        let dialed = match Channel::from_shared(self.target(&leader.address)) {
-            Ok(endpoint) => endpoint
-                .connect_timeout(DIAL)
-                .tcp_nodelay(true)
-                .connect()
-                .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-        let mut client = match dialed {
+        let mut client = match self.dial(&leader.address).await {
             Ok(channel) => GrandCentralClient::new(channel),
-            Err(error) => return Ended::waits(false, format!("the dial failed: {error}")),
+            Err(error) => {
+                let why = with_sources(&error);
+                return Ended::waits(false, format!("the dial failed: {why}"));
+            }
         };
         let place = if asks {
             self.follower.asking()
@@ -1388,12 +1432,13 @@ impl Standby {
             term_seen: leader.term.max(self.shared.store_term()),
             max_backlog: 0,
             last_applied_term: place.term,
+            settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
         };
         let (frames, sent) = mpsc::channel(FRAMES);
         // The hello is in the channel before the call opens.
         let _ = frames.try_send(frame(Frame::Hello(hello)));
-        let opened = client.replicate(self.stated(ReceiverStream::new(sent)));
+        let opened = client.replicate(self.request(ReceiverStream::new(sent)));
         let mut batches = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 self.follower.expect_copies(

@@ -63,7 +63,9 @@ use self::{
 use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     policy::generations::Generations,
+    principal::ReplicaIdentity,
     service::{names_successor, not_leader},
+    settings::Mismatch,
     workers::{watch_workers, worker_wire},
 };
 use crate::{
@@ -326,12 +328,13 @@ impl Replication {
     /// is `FAILED_PRECONDITION`; a frame of no kind is `INVALID_ARGUMENT`.
     /// A hello that states a term above `term` is refused, and its term is
     /// said to the election through `floors` ([`said`]).
-    pub(crate) async fn replicate(
+    pub(super) async fn replicate(
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         mut inbound: Streaming<proto::ReplicaFrame>,
+        compare: impl FnOnce(&proto::ReplicaHello) -> Option<Mismatch>,
     ) -> Result<Response<Batches>, Status> {
         self.serves(term)?;
         let hello = match inbound.message().await?.map(|first| first.frame) {
@@ -354,6 +357,7 @@ impl Replication {
         // wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
+            mismatch: compare(&hello),
             feed,
             inbound,
             clock: Box::pin(tokio::time::sleep(BEAT)),
@@ -375,15 +379,16 @@ impl Replication {
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         hello: &proto::ReplicaHello,
         now: Instant,
     ) -> Result<Feed, Status> {
-        if hello.replica_id != standby {
+        if !standby.matches(&hello.replica_id) {
             return Err(Status::unauthenticated(
                 "the hello's replica_id is not the principal the call is from",
             ));
         }
+        let standby = hello.replica_id.as_str();
         // The call was admitted before its hello was awaited: a replica
         // deposed inside that wait joins no feed and restores no standby.
         let take = leads(&self.fence, term, now)?;
@@ -412,8 +417,15 @@ impl Replication {
         // The hello can only acknowledge positions that predate its own sample.
         let mut feed = Feed::join(self, standby, term, take, place, hello.max_backlog, now);
         if hello.rate_limit_copies {
-            self.sample(term, now, true)?;
+            let set = self.sample(term, now, true)?;
             feed.rate_limit_copies = true;
+            // Pointers an earlier stream sent leave no trace here: a standby
+            // behind the set's last copy holds no spending it can vouch for.
+            let last = set.last_seq();
+            if last > feed.place.seq {
+                feed.owed = Some((1, last));
+                feed.said.store(0, Ordering::Relaxed);
+            }
         }
         Ok(feed)
     }
@@ -455,6 +467,13 @@ impl Replication {
             // Refused as its cut would be, where the term is not served.
             return self.serves(term).map(|()| None);
         };
+        // The set the parts copy follows the policy in force: a cut that
+        // found it behind a policy apply waits for no other stream's look.
+        // A sample that fails leaves the last set, and the cut refuses it
+        // where it no longer counts the policy.
+        if copies {
+            let _refreshed = self.sample(term, now, false);
+        }
         // A cut that is refused gives the room back: the reservation
         // leaves its room where it is dropped.
         let published = copies.then(|| self.samples.lock());
@@ -1030,6 +1049,11 @@ struct Feed {
     /// hello's, where the log held it, then its acknowledgements outside a
     /// restore. A place sent and not acknowledged is not here.
     said: Arc<AtomicU64>,
+    /// Spending the standby acknowledged without holding it: from the
+    /// first position whose copy was sent as a pointer to a later one,
+    /// through the last position pointed to. Its mark stops before the
+    /// first until it acknowledges the last.
+    owed: Option<(u64, u64)>,
 }
 
 impl Feed {
@@ -1083,7 +1107,16 @@ impl Feed {
             said: source
                 .standing
                 .stand(term, standby, if held { place.seq } else { 0 }),
+            owed: None,
         }
+    }
+
+    /// Spending sent at `at` that lands at `through` alone.
+    fn owe(&mut self, at: u64, through: u64) {
+        self.owed = Some(match self.owed {
+            Some((from, last)) => (from, last.max(through)),
+            None => (at, through),
+        });
     }
 
     const fn idle_until(&mut self, at: Instant) -> Step {
@@ -1098,8 +1131,12 @@ impl Feed {
     fn ack(&mut self, seq: u64) {
         let seq = seq.min(self.place.seq);
         self.acked = self.acked.max(seq);
+        if self.owed.is_some_and(|(_, through)| self.acked >= through) {
+            self.owed = None;
+        }
         if matches!(self.restore, Restore::No) {
-            self.said.fetch_max(seq, Ordering::Relaxed);
+            let landed = self.owed.map_or(seq, |(from, _)| seq.min(from - 1));
+            self.said.fetch_max(landed, Ordering::Relaxed);
         }
     }
 
@@ -1190,6 +1227,8 @@ impl Feed {
         if let Some(at) = ends {
             self.place = at;
             self.acked = at.seq;
+            // The parts carried the spending of the set at the cut.
+            self.owed = None;
             self.restored = Some(now);
         } else {
             self.restore = Restore::Parts(parts);
@@ -1337,6 +1376,13 @@ impl Feed {
                 return self.idle_until(now + RECHECK);
             }
         }
+        for (event, seq) in events.iter().zip(first.seq..) {
+            if let Some(Sent::RateLimits(copy)) = &event.event {
+                if copy.replacement_seq != 0 {
+                    self.owe(seq, copy.replacement_seq);
+                }
+            }
+        }
         self.place = last;
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1431,6 +1477,7 @@ fn fitting(
 /// store a part each, then the log from the cut's place, so no gap stands
 /// between a snapshot and what follows it ([`Feed::look`]).
 pub(crate) struct Batches {
+    mismatch: Option<Mismatch>,
     feed: Feed,
     inbound: Streaming<proto::ReplicaFrame>,
     clock: Pin<Box<Sleep>>,
@@ -1444,9 +1491,14 @@ pub(crate) struct Batches {
 type Item = Result<proto::ReplicationBatch, Status>;
 
 impl Batches {
+    fn finish(&mut self) {
+        self.closed = true;
+        self.mismatch = None;
+    }
+
     /// `status` now, and nothing after it.
     fn close(&mut self, status: Status) -> Poll<Option<Item>> {
-        self.closed = true;
+        self.finish();
         Poll::Ready(Some(Err(status)))
     }
 }
@@ -1482,7 +1534,7 @@ impl Stream for Batches {
                 Poll::Ready(Some(Err(status))) => return this.close(status),
                 // The standby closed its half.
                 Poll::Ready(None) => {
-                    this.closed = true;
+                    this.finish();
                     return Poll::Ready(None);
                 }
                 Poll::Pending => break,

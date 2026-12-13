@@ -9,7 +9,7 @@ fn a_copy_pays_the_age_once_and_keeps_only_the_receivers_totals() {
     let leader = make();
     assert_eq!(leader.passes(241, MINUTE), 240);
     let before = leader.tally();
-    let (keys, spent, blocked) = sample(&leader, MINUTE + SECOND).expect("one admission");
+    let (keys, spent, blocked, _) = sample(&leader, MINUTE + SECOND).expect("one admission");
     assert!(keys.is_empty());
     assert_eq!(blocked, 0);
     assert_eq!(spent, [236.0]);
@@ -29,13 +29,28 @@ fn a_copy_pays_the_age_once_and_keeps_only_the_receivers_totals() {
 }
 
 #[test]
+fn a_charge_during_the_scan_dates_the_whole_sample_at_its_refill() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
+    assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
+    // A scan that began at one second reads a tenant charged at two.
+    assert_eq!(limit.charge(9, 0, 2 * SECOND, |_| ()), Answer::Passed);
+    let (keys, spent, blocked, at) = sample(&limit, SECOND).expect("two tenants");
+    assert_eq!(at, 2 * SECOND);
+    assert_eq!(
+        Some((keys, spent, blocked, at)),
+        sample(&limit, 2 * SECOND),
+        "every counter is projected to the charge's refill"
+    );
+}
+
+#[test]
 fn refilling_in_two_steps_does_not_look_like_a_new_charge_or_a_refund() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
-    let (_, first, _) = sample(&limit, SECOND).expect("one tenant");
+    let (_, first, ..) = sample(&limit, SECOND).expect("one tenant");
     for second in 2..60 {
         let at = second * SECOND;
-        let (_, next, _) = sample(&limit, at).expect("one tenant");
+        let (_, next, ..) = sample(&limit, at).expect("one tenant");
         assert!(
             limit.refilled_to(&first, at - SECOND, &next),
             "second {second}"
@@ -55,7 +70,7 @@ fn a_tenants_copy_keeps_debt_and_blocks_unsafe_refunds_even_after_a_second_take(
         Replacement::prepare(&limit, &[key], &[90.5], 1 << 3, 0, SECOND).expect("a debt");
     assert!(replacement.install(&limit));
     limit.true_up(key, -60.0, SECOND, true);
-    let (keys, spent, blocked) = sample(&limit, 2 * SECOND).expect("one tenant");
+    let (keys, spent, blocked, _) = sample(&limit, 2 * SECOND).expect("one tenant");
     assert_eq!(blocked, 1 << 3);
     assert_eq!(keys, [key]);
     assert_eq!(spent, [89.5]);
@@ -85,7 +100,7 @@ fn a_copy_keeps_the_configured_amounts_in_order_and_drops_a_refilled_tenant() {
         .expect("a sparse row")
         .install(&limit));
     for (at, expected) in [(0, row.as_slice()), (MINUTE, &[][..])] {
-        let (keys, spent, blocked) = sample(&limit, at).expect("a tenant table");
+        let (keys, spent, blocked, _) = sample(&limit, at).expect("a tenant table");
         assert_eq!(blocked, 0);
         assert_eq!(spent, expected);
         assert_eq!(keys.len(), usize::from(at == 0));
@@ -102,7 +117,7 @@ fn a_tenant_refilled_in_transit_gives_its_place_back() {
         .expect("one counter has refilled");
     assert!(ready.install(&limit));
     assert_eq!(limit.held(), 1);
-    assert_eq!(sample(&limit, 50), Some((vec![8], vec![0.5], 0)));
+    assert_eq!(sample(&limit, 50), Some((vec![8], vec![0.5], 0, 50)));
     assert!(Replacement::prepare(&limit, &[7, 7], &[0.5, 0.5], 0, SECOND, 50).is_none());
 }
 
