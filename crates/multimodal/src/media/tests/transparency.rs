@@ -181,6 +181,99 @@ fn assert_each_blend(pixels: &[[u8; 4]]) {
     }
 }
 
+/// Every channel value at every alpha, 65,536 pixels, with the alpha of
+/// each pixel apart from both its neighbors': value `i % 256`, alpha
+/// `(i / 256 + 97 * value) % 256`. Red is the value and green its
+/// complement, so each pixel has a channel at 127 or under, which a blend at
+/// a neighbor's alpha moves by 48 or more.
+#[cfg(target_arch = "x86_64")]
+fn every_value_at_every_alpha_neighbors_apart() -> Vec<[u8; 4]> {
+    (0..65_536_usize)
+        .map(|i| {
+            let value = (i % 256) as u8;
+            let alpha = ((i / 256 + 97 * usize::from(value)) % 256) as u8;
+            [value, !value, value ^ 0x5a, alpha]
+        })
+        .collect()
+}
+
+/// `want` blends `pixels` as `got` does, pixel by pixel, the first one apart
+/// named with its place in its group of eight.
+#[cfg(target_arch = "x86_64")]
+fn assert_blended_alike(pixels: &[[u8; 4]], got: &[u8], want: &[u8], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let pairs = got.as_chunks::<3>().0.iter().zip(want.as_chunks::<3>().0);
+    for (i, ((got, want), px)) in pairs.zip(pixels).enumerate() {
+        assert_eq!(got, want, "{px:?} at {i} (place {} of 8), {what}", i % 8);
+    }
+}
+
+/// The 256-bit words of eight pixels: on a core with AVX2 (and a build
+/// without it on for all of its code) they take every whole group of eight
+/// and write the reference's blend of each of its pixels, and nothing behind
+/// the last group; elsewhere they take none and write nothing. Every length
+/// up to two groups and a tail from pixel 12,345 on, and two lengths that
+/// hold every channel value at every alpha; neighbors' alphas differ
+/// throughout.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_words_of_eight_pixels_blend_every_whole_group() {
+    let pixels = every_value_at_every_alpha_neighbors_apart();
+    let kernel = std::arch::is_x86_feature_detected!("avx2") && !cfg!(target_feature = "avx2");
+    for len in (0..=23).chain([pixels.len() - 5, pixels.len()]) {
+        let start = (pixels.len() - len).min(12_345);
+        let pixels = &pixels[start..start + len];
+        let mut out = vec![0x5a; 3 * len];
+        let done = blend_avx2::in_eights(pixels, &mut out);
+        assert_eq!(done, if kernel { len / 8 * 8 } else { 0 }, "of {len}");
+        let (blended, behind) = out.split_at(3 * done);
+        let want: Vec<u8> = pixels[..done].iter().flat_map(|px| blend(*px)).collect();
+        assert_blended_alike(pixels, blended, &want, &format!("of {len}"));
+        assert!(
+            behind.iter().all(|&byte| byte == 0x5a),
+            "behind the groups of {len}"
+        );
+    }
+}
+
+/// The two forms of the blend are held equal on any core: the table, which
+/// the clone without AVX2 reads, called directly, against the AVX2 clone's
+/// form, the words of eight pixels and the arithmetic behind them (on a core
+/// without AVX2 the words take no pixel, and the arithmetic alone is held to
+/// the table). Every channel value at every alpha in each of the eight
+/// places of a group, and every length from 0 to 40 from each place.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_table_and_the_words_blend_alike_in_every_place() {
+    let by_words = |pixels: &[[u8; 4]]| {
+        let mut out = vec![0; 3 * pixels.len()];
+        let done = blend_avx2::in_eights(pixels, &mut out);
+        let (_, rest) = pixels.split_at(done);
+        let (_, rest_out) = out.split_at_mut(3 * done);
+        blend_over_white_by_arithmetic(rest, rest_out);
+        out
+    };
+    let by_table = |pixels: &[[u8; 4]]| {
+        let mut out = vec![0; 3 * pixels.len()];
+        blend_over_white_by_table(pixels, &mut out);
+        out
+    };
+    let mut pixels = every_value_at_every_alpha_neighbors_apart();
+    for place in 0..8 {
+        let (got, want) = (by_words(&pixels), by_table(&pixels));
+        assert_blended_alike(&pixels, &got, &want, &format!("moved by {place}"));
+        // Each pixel one place on in its group (65,536 is a multiple of 8).
+        pixels.rotate_right(1);
+    }
+    for start in 0..8 {
+        for len in 0..=40 {
+            let pixels = &pixels[start..start + len];
+            let what = format!("{len} from place {start}");
+            assert_blended_alike(pixels, &by_words(pixels), &by_table(pixels), &what);
+        }
+    }
+}
+
 /// Every channel value at every alpha, 65,536 pixels: the composite and each
 /// loop of the blend are the reference's blend.
 #[test]
