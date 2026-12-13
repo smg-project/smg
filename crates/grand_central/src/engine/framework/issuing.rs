@@ -310,10 +310,8 @@ impl Engine {
         }
     }
 
-    /// The load limits' part of a send, behind its count: their sums take it by its worker as a
-    /// count of sends names it and by the size one counts, and a part its request booked ends on
-    /// the pool of the side that went. The one road of [`Self::credit_admitted`] and
-    /// [`Self::credit_untold`], in line at both.
+    /// Every admission counting this worker takes the dispatch at its stated size.
+    /// Only the member holding the booking converts it into a send.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn load_limits_take(
@@ -325,27 +323,24 @@ impl Engine {
         held: Option<u32>,
     ) {
         let (worker, rank) = counted_on(target, side);
+        // A decode worker prefills nothing, so its dispatch counts the whole prompt.
         let part = super::admission::Part {
             tokens: lease.prompt_size(),
             uncached: 0,
         };
-        match held {
-            // A decode's send counts whole in every count: a decode
-            // worker prefills nothing. Load limits that read no tokens left to
-            // prefill take the send whole, behind one test.
-            Some(held) if admitted.sized() => {
-                let held = if side == Side::Decode { 0 } else { held };
-                admitted.sent_left(worker, rank, part, held);
-            }
-            _ => admitted.sent(worker, rank, part),
-        }
-        // The word of a booked part is asked behind the admissions' own
-        // word that one of them keeps a booking: under any other document
-        // the pick is not read for it.
+        let whole = side == Side::Decode;
+        let held = held.filter(|_| admitted.sized());
+        let held = held.map(|held| if whole { 0 } else { held });
         if admitted.holds() {
             if let Some(key) = stated.booked() {
-                admitted.unbook(key, pool_of(side));
+                if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
+                    return;
+                }
             }
+        }
+        match held {
+            Some(held) => admitted.sent_left(worker, rank, part, held),
+            None => admitted.sent(worker, rank, part),
         }
     }
 

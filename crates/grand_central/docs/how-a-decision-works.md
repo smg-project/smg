@@ -200,7 +200,7 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | turn | The moment a held request may go on to its profile. |
 | priority band | The request's [priority after its tenant's cap](policy-spec.md#tenants), used to match a binding and choose a queue. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
+| `load_limits` | An admission's load limits: each compares how busy each worker on one side of a plan is with that worker's capacity, which the spec states or the worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |

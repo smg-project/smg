@@ -253,15 +253,15 @@ async fn a_second_list_cannot_reopen_a_busy_pool_with_an_older_report() {
         request.request.facts.priority = -100;
         let answer = engine.decide_at(&request, || now).expect("a decision");
         let (outcome, _) = answer.whole().expect("held band");
-        let Decision::Queue(queue) = &outcome.decision else {
-            panic!("the second list must still see the busy worker");
-        };
+        assert!(
+            matches!(outcome.decision, Decision::Queue(_)),
+            "the second list must still see the busy worker"
+        );
         engine.reported(&idle, now);
         assert_eq!(used(), [10.0], "the old publication arrived again");
+        // A turn books on its worker only where it is placed.
         engine.reported(&snapshot(0, now), now);
-        assert_eq!(used(), [1.0], "the waiting request booked its turn");
-        engine.given_up(queue.ticket);
-        assert_eq!(used(), [0.0], "giving up the turn releases its booking");
+        assert_eq!(used(), [0.0], "a newer publication is read");
     }
 }
 

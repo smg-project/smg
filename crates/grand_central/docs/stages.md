@@ -326,6 +326,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
 | `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
+| `proportional` | `false` | `true` scores non-leading holders proportionally by match ratio, or decayed standing ratio under `decay`, under their own spill margin. Refused when `temperature` is above zero. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
@@ -676,19 +677,19 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
   The scores are normalized over the drawn rows.
 
-- Under a `temperature` or a `decay` above zero `prefix-affinity` weighs every holder, and the host names every holder and every warming row.
+- Under `proportional: true`, a `temperature` or a `decay` above zero, `prefix-affinity` weighs every holder, and the host names every holder and every warming row.
   Where neither list is longer than the sample, both join the draw.
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
 
-- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+- Without `proportional`, a `temperature`, or a `decay`, the host names a sample of holders at most, the deepest first.
   A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
   Those that pass are named, a sample at most.
 
 - A profile that names `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 
 - The rows a profile is named follow its path.
-  On its sample it is named the sample's rows, and every holder under a `temperature` or a `decay`.
+  On its sample it is named the sample's rows, and every holder under `proportional`, a `temperature` or a `decay`.
   On the full path it is named every holder, or none where it holds a plugin stage.
 
 - A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
