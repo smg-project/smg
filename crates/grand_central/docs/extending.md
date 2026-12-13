@@ -88,12 +88,12 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
-It does not say `answering_refusal_blocks`, so its start refuses a spec whose admission that is on writes a `refusal` block.
+It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
 
 The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
-It answers no request itself and does not say `answering_refusal_blocks`: it refuses a spec that writes such a block too.
-A call that asks it hands no block of its answer.
+The standalone controller does not declare `answering_refusal_blocks`.
+It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
 
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.

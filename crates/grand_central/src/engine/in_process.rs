@@ -141,6 +141,7 @@ use self::{
     with_shadow::Beside,
 };
 use super::{
+    decision::{LiftedVeto, Target},
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
         Plain, Request, RequestMaker,
@@ -409,7 +410,7 @@ pub enum WorkerLists<'a> {
 pub trait LendsLists: RequestMaker {
     /// The workers the request may be sent to, where its host holds them:
     /// the lists the decision's targets name by position
-    /// ([`Target::position`](super::decision::Target::position),
+    /// ([`Target::position`](Target::position),
     /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
     /// The engine decides over these and refuses a request that hands
     /// none.
@@ -3108,7 +3109,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn decide_decode_without_lease(
         self,
         maker: &impl LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3142,7 +3143,7 @@ impl Loaded<'_, '_> {
         self,
         #[cfg(not(test))] maker: &impl LendsLists,
         #[cfg(test)] maker: &dyn LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3525,7 +3526,7 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3542,7 +3543,7 @@ impl Loaded<'_, '_> {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
             if let Some(target) = target {
-                return Ok(target);
+                return Ok((target, LiftedVeto::None));
             }
         }
         self.first_decided(records, workers, live, facts)
@@ -3574,7 +3575,7 @@ impl Loaded<'_, '_> {
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
         takes: &impl Fn(&dyn Worker) -> bool,
-    ) -> Option<super::decision::Target> {
+    ) -> Option<Target> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3590,14 +3591,9 @@ impl Loaded<'_, '_> {
         super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
     }
 
-    /// The first target of the whole decision of `facts` over `records`,
-    /// the records of `workers`, read as `live` says
-    /// ([`records::decide`](super::records::decide)): what the decision
-    /// over a request's bare facts names first ([`Self::decide_bare_at`]),
-    /// by its whole pass or by its own draw. The decision is told what the
-    /// call's first ask of a request that states no rule tells it: nobody
-    /// reads its best rows where the document keeps none, and its first
-    /// target alone is read ([`single::decide`]).
+    /// The first target and any veto lifted by the full pass. As on a first
+    /// attempt without a route rule, skip the top scores when no stage or
+    /// sample reads them.
     ///
     /// Out of line: a draw that names its worker runs none of it.
     ///
@@ -3612,7 +3608,7 @@ impl Loaded<'_, '_> {
         workers: &[Arc<dyn Worker>],
         live: super::records::Live<'_>,
         facts: &mut super::view::RequestFacts<'_>,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let document = self.document;
         let live = live
             .unread(!document.reads_best_rows())
@@ -3620,8 +3616,9 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let first = place::picked(&decision)?.targets.as_slice().first();
-        first.copied().ok_or(unplaced::Unplaced::NoWorkers)
+        let pick = place::picked(&decision)?;
+        let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
+        Ok((*target, pick.trace.lifted))
     }
 
     /// The decision's pass: the place it answers, or its whole decision

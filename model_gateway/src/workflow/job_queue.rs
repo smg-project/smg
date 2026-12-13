@@ -900,7 +900,6 @@ impl JobHost for AppContext {
                 .await
             }
             Job::InitializeWorkersFromConfig { router_config } => {
-                let api_key = router_config.api_key.clone();
                 let mut worker_count = 0;
 
                 // Create iterator of (url, worker_type, bootstrap_port) tuples based on mode
@@ -978,7 +977,7 @@ impl JobHost for AppContext {
                     };
                     let mut spec = WorkerSpec::new(url);
                     spec.worker_type = proto_worker_type;
-                    spec.api_key.clone_from(&api_key);
+                    spec.api_key = router_config.worker_key_for(&spec.url);
                     spec.bootstrap_port = bootstrap_port;
                     apply_startup_worker_config(&mut spec, router_config);
                     let config = spec;

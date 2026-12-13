@@ -31,7 +31,7 @@ use crate::{
         AppliedSpec,
     },
     engine::{
-        decision::LimitAmount,
+        decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::EncodeItems,
@@ -752,6 +752,9 @@ pub struct PlaceRequest<'a> {
     /// the engine takes it at that ticket's turn. The crate's own word:
     /// a caller states none, and [`Self::of`] leaves it unset.
     pub(crate) unjudged: bool,
+    /// A host may lend a fresh cell to read the veto lifted for the accepted
+    /// target. A later decode reports only a new fallback.
+    pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
     /// call writes there at such a refusal alone, so a request that no
@@ -845,6 +848,7 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             ticket: None,
             unjudged: false,
+            lifted_veto_kept: None,
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
@@ -923,6 +927,27 @@ impl<'a> PlaceRequest<'a> {
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
+    }
+
+    /// The accepted placement's fallback, if the host lent a cell for it.
+    #[must_use]
+    pub fn lifted_veto(&self) -> LiftedVeto {
+        self.lifted_veto_kept.map_or(LiftedVeto::None, Cell::get)
+    }
+
+    #[inline]
+    pub(super) fn note_lifted(&self, lifted: LiftedVeto) {
+        if lifted != LiftedVeto::None {
+            if let Some(kept) = self.lifted_veto_kept {
+                kept.set(lifted);
+            }
+        }
+    }
+
+    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
+        if decode != first {
+            self.note_lifted(decode);
+        }
     }
 
     /// Writes in the cell the host lends ([`Self::would_refuse_kept`]) that

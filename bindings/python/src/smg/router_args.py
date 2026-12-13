@@ -1,17 +1,8 @@
-"""The Python launcher's side of the gateway's command line.
+"""The Python gateway launcher mirrors the Rust CLI's flags, aliases and defaults.
 
-``RouterArgs`` carries the router settings the launcher exposes: three
-positional fields (``worker_urls``, ``host``, ``port``), then every other one
-keyword-only, in alphabetical order (a new field goes at its place in the list,
-never at the tail, so two additions do not touch the same lines). ``add_cli_args``
-is the argparse mapping of those settings, one option per Rust CLI flag with the
-same name, default and second spelling, grouped as the CLI's help headings;
-``from_cli_args`` reads a parsed namespace back into ``RouterArgs`` (with the
-``--router-`` prefixed spellings taking precedence over the backend's when
-the launcher is embedded in a serving command); the ``_parse_*`` helpers
-mirror the Rust parsers of the flags whose values have a shape.
-``tests/test_cli_parity.py`` reads the Rust CLI's flags from its source and
-pins the option set, second spellings included, against them.
+``add_cli_args`` registers the options and ``from_cli_args`` builds ``RouterArgs``.
+In a serving command, ``--router-`` options take precedence over backend flags.
+``tests/test_cli_parity.py`` checks the option set against the Rust source.
 """
 
 from __future__ import annotations
@@ -46,10 +37,7 @@ PREFILL_POLICY_CHOICES = [*COMMON_POLICY_CHOICES, "bucket"]
 ENCODE_POLICY_CHOICES = ["random", "round_robin", "consistent_hashing"]
 # Worker discovery providers --discovery-provider accepts.
 DISCOVERY_PROVIDER_CHOICES = ["kubernetes", "file", "slurm", "consul"]
-# The routing options a policy document replaces: the command line's
-# DOCUMENT_REPLACES (model_gateway/src/cli/mod.rs) under this launcher's
-# names. Beside a document, one that is not at its default is refused by its
-# name.
+# Keep this list in sync with DOCUMENT_REPLACES in model_gateway/src/cli/mod.rs.
 DOCUMENT_REPLACES = (
     "policy",
     "cache_threshold",
@@ -128,6 +116,17 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
     return number
+
+
+def _controller_answer_wait_ms(value: str) -> int:
+    message = f"expected an integer from 1 to 50 milliseconds, got {value!r}"
+    try:
+        wait = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not 1 <= wait <= 50 or not re.fullmatch(r"\+?[0-9]+", value):
+        raise argparse.ArgumentTypeError(message)
+    return wait
 
 
 def _power_of_two_load_metric(value: str) -> str:
@@ -344,11 +343,7 @@ class _ExtendAccessLogFields(argparse.Action):
 
 @dataclasses.dataclass
 class RouterArgs:
-    # The three positional fields, in this order. Every other field is keyword-only
-    # (enforced from Python 3.10 on) and the keyword-only fields are kept in
-    # alphabetical order: a new field goes at its place in the list, never at the
-    # tail, so two additions do not touch the same lines (tests/test_arg_parser.py
-    # pins the prefix and the order).
+    # Keep the three positional fields first and the keywords in alphabetical order.
     worker_urls: list[str] = dataclasses.field(default_factory=list)
     host: str = "0.0.0.0"
     port: int = 30000
@@ -477,11 +472,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
-    # The gateway listener (HOST:PORT) of the Grand Central controller this
-    # gateway is under; it then follows the controller's worker list
+    # Follow the worker list at the controller's gateway listener (HOST:PORT).
     grand_central_address: str | None = None
-    # The PEM file of the root that proves that controller's certificate;
-    # with it the gateway dials its controller under TLS
+    grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
@@ -1100,6 +1093,13 @@ class RouterArgs:
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-answer-wait-ms",
+            type=_controller_answer_wait_ms,
+            metavar="1 to 50",
+            default=RouterArgs.grand_central_answer_wait_ms,
+            help="Milliseconds to wait for each controller reply. A ticket can extend the wait.",
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-ca-cert-path",

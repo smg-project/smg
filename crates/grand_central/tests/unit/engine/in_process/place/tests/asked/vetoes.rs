@@ -1,8 +1,89 @@
-//! Cases of the host's veto said to a controller: for a target, a pair's
-//! side, a decode or an encoder its breaker refuses, and the causes that
-//! say none.
+//! Breaker vetoes the host reports and overload fallbacks it accepts.
 
 use super::*;
+use crate::engine::LiftedVeto;
+
+fn overload_fallback(mut answer: Answer) -> Answer {
+    let Answer::Decision(decision) = &mut answer else {
+        panic!("a pick is a decision");
+    };
+    decision.trace = Some(proto::Trace {
+        lifted: proto::LiftedVeto::Overload.into(),
+        ..proto::Trace::default()
+    });
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_overload_fallback_reaches_the_host_only_when_accepted() {
+    let cases = [
+        (2, None, LiftedVeto::Overload),
+        (1, Some(GivenUp::NoTargetHeld), LiftedVeto::None),
+    ];
+    for leased in [true, false] {
+        for (targets, expected_reason, expected_veto) in cases {
+            let mut peer = Peer::new(1);
+            peer.read_hello().await;
+            let host = Host::new(2, &peer);
+            let mut answer = overload_fallback(pick_of(&host.rows[..targets]));
+            if let (false, Answer::Decision(pick)) = (leased, &mut answer) {
+                pick.leases.clear();
+            }
+            let lifted = Cell::default();
+            let request = PlaceRequest {
+                lifted_veto_kept: Some(&lifted),
+                ..host.request()
+            };
+            let (_, asked) = host.asked(&mut peer, &request, answer).await;
+            host.workers[0].set_status(WorkerStatus::NotReady);
+            let (placed, gave_up) = asked.place_saying(&request);
+            assert_eq!(gave_up, expected_reason);
+            let placement = placed.expect("a placement");
+            assert_eq!(placement.id(), worker_id(host.workers[1].as_ref()));
+            assert_eq!(
+                lifted.get(),
+                expected_veto,
+                "leased={leased}, targets={targets}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_decode_reports_only_a_new_accepted_overload_fallback() {
+    for (initial, accept) in [(false, true), (true, true), (false, false)] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 1, 0, &peer);
+        let host = &pair.host;
+        let lifted = Cell::default();
+        let request = PlaceRequest {
+            lifted_veto_kept: Some(&lifted),
+            ..again(&pair)
+        };
+        let first = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let first = if initial {
+            overload_fallback(first)
+        } else {
+            first
+        };
+        let (_, asked) = host.asked(&mut peer, &request, first).await;
+        let mut placement = asked.place(&request).expect("a pair");
+        assert_eq!(lifted.take() == LiftedVeto::Overload, initial);
+        placement.sent(Side::Prefill);
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        let ask = placement.decode_asked(&host.objects, &request, WAIT);
+        let second = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+        let (_, asked) = host
+            .answered(&mut peer, ask, overload_fallback(second), None)
+            .await;
+        if !accept {
+            pair.workers(0).1.set_status(WorkerStatus::NotReady);
+        }
+        assert_eq!(placement.decode_placed(asked, &request).is_ok(), accept);
+        assert_eq!(lifted.get() == LiftedVeto::Overload, accept && !initial);
+    }
+}
 
 /// The length in microseconds of the veto of the breaker's kind the link
 /// says next, under the record `row`: no other frame comes ahead of it.
