@@ -68,9 +68,10 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
+        protocol::{frame_ranges::VETOES_MAX, settings_digest, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
+    tests::logs::CapturedLogs,
     tracking::lease::LeaseId,
 };
 
@@ -866,6 +867,47 @@ impl Driven {
             other => panic!("run {run}: the deadline's word was not said: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let logs = CapturedLogs::start();
+    let metrics = bed.shared.metrics();
+    let breaker = Default::default();
+    let before = settings_digest(None, &breaker, &[]);
+    applied(&bed, &spec(false));
+    let (generation, spec) = bed.shared.generations.standing();
+    let matching = settings_digest(spec, &breaker, &[]);
+    assert_ne!(generation, 0);
+    assert_ne!(before, matching);
+    for (digest, count) in [(Vec::new(), 0), (matching, 0), (before, 1)] {
+        let mut frame = hello(GATEWAY);
+        let Some(Frame::Hello(said)) = frame.frame.as_mut() else {
+            panic!("the first frame is a Hello");
+        };
+        said.settings_digest = digest;
+        let mut stream = Driven::over(&bed.shared);
+        stream.hand(&frame);
+        assert!(matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(welcome)),
+                ..
+            }))) if welcome.generation == generation
+        ));
+        assert_eq!(metrics.settings_mismatches(), count);
+        drop(stream);
+        assert_eq!(metrics.settings_mismatches(), 0);
+    }
+    let text = logs.text();
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("settings differ"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(warnings[0].contains(GATEWAY) && warnings[0].contains("WARN"));
 }
 
 /// How many times a case of a late poll runs its sessions. A wait that

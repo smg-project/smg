@@ -55,6 +55,107 @@ fn config(args: &[&str]) -> Result<Config, ConfigError> {
     parse(args).config_with(|_| None)
 }
 
+#[test]
+fn replica_settings_compare_effective_poll_and_overload_flags() {
+    let flags = |args: &[&str]| config(args).expect("valid flags").replica_flags();
+    let stock = flags(&[]);
+    for pair in [
+        ["--load-monitor-interval-ms", "500"],
+        ["--worker-overload-waiting-requests", "4"],
+        ["--worker-overload-token-usage", "0.625"],
+    ] {
+        assert_ne!(stock, flags(&pair), "{pair:?}");
+    }
+    assert_eq!(stock, flags(&["--load-monitor-interval-ms", "10000"]));
+    assert_eq!(stock, flags(&["--shutdown-settle-secs", "1"]));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_selectors_independent_of_order() {
+    let flags = |a, b| {
+        config(&["--service-discovery", "--selector", a, b])
+            .expect("Kubernetes discovery")
+            .replica_flags()
+    };
+    let selected = flags("app=chat", "env=dev");
+    assert_eq!(selected, flags("env=dev", "app=chat"));
+    assert_ne!(selected, flags("env=prod", "app=chat"));
+    assert_ne!(selected, config(&[]).expect("no discovery").replica_flags());
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_the_resolved_consul_catalog() {
+    use std::{env, process::Command};
+
+    const NAME: &str =
+        "service::controller::run::tests::replica_settings_compare_the_resolved_consul_catalog";
+    const ALONE: &str = "SMG_TEST_CONSUL_CATALOG";
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env(ALONE, "1")
+            .env("CONSUL_HTTP_ADDR", "catalog-a:8501")
+            .env("CONSUL_HTTP_SSL", "true")
+            .env("CONSUL_HTTP_TOKEN", "test-token")
+            .output()
+            .expect("an isolated Consul environment");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        return;
+    }
+
+    let flags = |service, extra: &[&str]| {
+        let mut args = vec![
+            "--discovery-provider",
+            "consul",
+            "--consul-service",
+            service,
+        ];
+        args.extend_from_slice(extra);
+        config(&args).expect("Consul discovery").replica_flags()
+    };
+    let resolved = flags("workers", &[]);
+    let address = |url| flags("workers", &["--consul-address", url]);
+    assert_eq!(resolved, address("https://catalog-a:8501/"));
+    assert_ne!(resolved, address("https://catalog-b:8501"));
+    assert_ne!(resolved, flags("others", &[]));
+    assert_ne!(resolved, flags("workers", &["--consul-datacenter", "east"]));
+    assert_ne!(
+        resolved,
+        flags("workers", &["--discovery-check-interval-secs", "7"])
+    );
+    assert!(!String::from_utf8_lossy(&resolved).contains("test-token"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_slurm_jobs_by_name() {
+    let flags = |a, b| {
+        config(&[
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            a,
+            "--slurm-job-name",
+            b,
+        ])
+        .expect("Slurm discovery")
+        .replica_flags()
+    };
+    let jobs = flags("one", "two");
+    assert_eq!(jobs, flags("two", "one"));
+    assert_ne!(jobs, flags("one", "three"));
+}
+
 #[cfg(feature = "discovery")]
 #[test]
 fn the_discovery_flags_reach_the_configuration() {
@@ -80,10 +181,14 @@ fn the_discovery_flags_reach_the_configuration() {
     assert!(settings.credential().is_some());
     assert_eq!(configured, config(&args).expect("the same settings"));
     assert_ne!(configured, config(&args[..6]).expect("without a key"));
+    let flags = |args: &[&str]| config(args).expect("valid arguments").replica_flags();
+    assert_eq!(flags(&args), flags(&args[..6]));
     let mut other_file = args;
     other_file[3] = "/run/other.json";
     assert_ne!(configured, config(&other_file).expect("another manifest"));
+    assert_ne!(flags(&args), flags(&other_file));
     let disaggregated = [&args[..], &["--prefill-selector", "role=prefill"]].concat();
+    assert_ne!(flags(&args), flags(&disaggregated));
     assert_ne!(
         configured,
         config(&disaggregated).expect("another set of roles")
@@ -97,6 +202,7 @@ fn the_discovery_flags_reach_the_configuration() {
     ] {
         let timed = [&args[..], &[flag, "7"]].concat();
         let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured.replica_flags(), other.replica_flags(), "{flag}");
         assert_ne!(configured, other, "{flag}");
         let stock = [&args[..], &[flag, default]].concat();
         let same = config(&stock).expect("the default, stated");

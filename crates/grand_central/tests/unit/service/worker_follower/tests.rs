@@ -13,7 +13,10 @@ use std::{
 
 use axum::{extract::Request as HttpRequest, Router};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use smg_worker::{health::circuit_breaker::CircuitState, registry::WorkerRegistry};
+use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    registry::WorkerRegistry,
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -32,7 +35,13 @@ use super::{
     FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::RANDOM,
+    document::{
+        operator::{
+            test_support::{with_line, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        spec::AppliedSpec,
+    },
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -45,6 +54,7 @@ use crate::{
         },
         protocol::{gateway_id, SESSION_REPLACED},
     },
+    stages::StageRegistry,
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
     tests::logs::CapturedLogs,
     worker_host::{tests::stand, Members, Objects},
@@ -57,11 +67,7 @@ mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
-    WorkerFollowerSettings {
-        address: address.to_string(),
-        tls: None,
-        gateway_id: "test-gateway".to_owned(),
-    }
+    WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned())
 }
 
 /// What a keeper's owner found at its calls: the calls that found
@@ -718,6 +724,76 @@ fn ask() -> proto::DecideRequest {
         }),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn the_hello_settings_follow_the_readers_engine_after_a_spec_ack() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut controller = Serving::running(Some(file.path())).await;
+    let engine = reads_pushes::engine_under(LEAST_LOAD);
+    let dial = settings(controller.address);
+    let endpoint = dial.endpoint(&dial.address).await.expect("a valid address");
+    let (mut keeper, _) = keeping(dial.clone(), &Arc::default());
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        move |_, spec| engine.apply(spec),
+    );
+    reads_pushes::answers(&mut controller, "the accepted push", |acks| {
+        acks == [reads_pushes::taken()]
+    })
+    .await;
+    let link = keeper.link().clone();
+    keeper.stop().await;
+    let logs = CapturedLogs::start();
+    link.redial(endpoint.clone(), &dial.gateway_id)
+        .await
+        .expect("a reconnect after the acknowledgement");
+    assert!(!logs.text().contains("settings differ"));
+    for (number, document) in [(3, LEAST_LOAD), (4, RANDOM)] {
+        let read = Format::Yaml
+            .read(&with_line(document, number))
+            .expect("a spec");
+        let spec = AppliedSpec::validate(&read).expect("the spec validates");
+        engine.apply(spec).expect("the number rises");
+        link.redial(endpoint.clone(), &dial.gateway_id)
+            .await
+            .expect("the controller welcomes the gateway");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), 1, "{text}");
+    }
+    drop(link);
+    controller.stop().await;
+}
+
+#[tokio::test]
+async fn the_first_hello_compares_the_gateways_spec_and_breaker() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let controller = Serving::running(Some(file.path())).await;
+    let stock = CircuitBreakerConfig::default();
+    let mut changed = stock.clone();
+    changed.failure_threshold += 1;
+    for (document, breaker, warnings) in [
+        (RANDOM, stock.clone(), 0),
+        (LEAST_LOAD, stock, 1),
+        (RANDOM, changed, 1),
+    ] {
+        let logs = CapturedLogs::start();
+        let engine = reads_pushes::engine_under(document);
+        let dial = settings(controller.address).with_engine(engine);
+        let objects =
+            Objects::<Members>::new(Arc::new(WorkerRegistry::new())).with_circuit_breaker(breaker);
+        let mut keeper = LinkKeeper::start(dial, Arc::default(), Arc::new(objects), || {});
+        time::timeout(WAIT, keeper.first_snapshot.wait_for(|seen| *seen))
+            .await
+            .expect("the gateway follows despite a difference")
+            .expect("the watch stands");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), warnings, "{text}");
+        keeper.stop().await;
+    }
+    controller.stop().await;
 }
 
 /// Under a served controller the keeper's link and its watch are one

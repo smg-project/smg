@@ -100,6 +100,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_start_time_seconds` | Startup time since the Unix epoch. |
 | `smg_grand_central_replication_synced` | 1 for a synced standby. |
 | `smg_grand_central_replication_off` | 1 on a replica under a shared lease that follows no leader and copies nothing from it. |
+| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
 | `smg_grand_central_load_polls_total` | The load monitor's poll decisions for workers on a connection, by `mode` (`poll`, `fallback`, `suppressed`). |
@@ -154,6 +155,16 @@ This is the series a gateway publishes for its own probes, under the same name, 
 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
+
+**`smg_grand_central_settings_mismatches`.**
+At connection time the controller compares the peer's spec, Grand Central build, protocol version and circuit breaker settings.
+For replicas it also compares load polling, overload thresholds and worker discovery settings.
+For Consul the digest includes the resolved service URL, datacenter and check interval, and no credentials.
+
+The controller skips peers that send no digest, including older peers and clients without a running engine.
+Each mismatch logs one warning naming the peer and counts until the stream ends.
+While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
+The stream stays open and the readiness status stays the same.
 
 **`smg_grand_central_decide_seconds`.**
 The histogram includes queue time and has bounds from 10 µs to 100 ms.

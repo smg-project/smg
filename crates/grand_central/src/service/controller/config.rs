@@ -273,6 +273,24 @@ impl Config {
         }
     }
 
+    pub(super) fn replica_flags(&self) -> Vec<u8> {
+        #[cfg(feature = "discovery")]
+        let discovery = self
+            .discovery
+            .as_ref()
+            .map(DiscoverySettings::decision_flags);
+        #[cfg(not(feature = "discovery"))]
+        let discovery = serde_json::Value::Null;
+        let mut flags = serde_json::json!([
+            self.load_poll_interval,
+            self.worker_overload.waiting_requests,
+            self.worker_overload.token_usage.map(f64::to_bits),
+            discovery,
+        ]);
+        flags.sort_all_objects();
+        flags.to_string().into_bytes()
+    }
+
     /// Holds default overload thresholds to their bounds, each signal that
     /// states one: what [`Self::validate`] asks of
     /// [`Self::worker_overload`], and the command line of the value each of

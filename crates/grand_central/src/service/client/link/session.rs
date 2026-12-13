@@ -29,6 +29,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -58,13 +59,17 @@ use crate::{
             ControllerFrame, DecideAnswer, DecideRequest, Decision, GatewayFrame, GatewayVeto,
             HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion, Welcome,
         },
-        protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
+        protocol::{
+            frame_ranges::{MAX_FRAME, VETOES_MAX},
+            settings_digest,
+        },
     },
     tracking::lease::LeaseId,
 };
 
 #[derive(Debug)]
 pub(super) struct Shared {
+    breaker: CircuitBreakerConfig,
     state: Mutex<State>,
     // Held over a session's open: one dial at a time.
     dialing: AsyncMutex<()>,
@@ -144,10 +149,11 @@ fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
 
 impl Shared {
     /// A link's state ahead of its first session.
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(breaker: CircuitBreakerConfig) -> Arc<Self> {
         // No session is seated: who waits for one's end returns at once.
         let (_, stopped) = watch::channel(());
         Arc::new(Self {
+            breaker,
             state: Mutex::new(State {
                 floor: 0,
                 open: None,
@@ -160,6 +166,7 @@ impl Shared {
                 line: VecDeque::new(),
                 dropped: 0,
                 generation: 0,
+                running: None,
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
@@ -498,7 +505,7 @@ impl Shared {
     /// keys read under their own lock, after it is released.
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, mut pins, states_all)) = {
+        let (generation, running, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -510,10 +517,18 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes, state.listed(offered, now))
+            (
+                state.generation,
+                state.running,
+                vetoes,
+                state.listed(offered, now),
+            )
         };
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
+            if let Some(source) = running {
+                said.settings_digest = settings_digest(source.spec_digest(), &self.breaker, &[]);
+            }
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
             said.resume = states_all;

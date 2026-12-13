@@ -8,6 +8,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -24,6 +25,7 @@ use super::{
     Watch, ANSWER_WAIT,
 };
 use crate::{
+    document::spec::Digest,
     engine::{
         framework::admission::put_out::Mark,
         in_process::Waiter,
@@ -91,6 +93,10 @@ const KEYS_LEFT: usize = 4_096;
 const SESSION_ENDED: &str = "the session ended";
 const DECIDE_ENDED: &str = "the decide stream ended";
 
+pub(crate) trait RunningSpec: std::fmt::Debug + Send + Sync {
+    fn spec_digest(&self) -> Option<Digest>;
+}
+
 /// A host's session and decide stream, shared by its requests through clones. A redial opens
 /// the next session in the same state; a report goes over the session open when it is made, or
 /// waits for the next. Each hello states the accepted spec generation and the vetoes in force,
@@ -150,9 +156,17 @@ impl Link {
 
     /// A link with no session yet: asks return [`DecisionUnavailable::Ended`], reports wait.
     pub(crate) fn idle() -> Self {
+        Self::with_breaker(CircuitBreakerConfig::default())
+    }
+
+    pub(crate) fn with_breaker(breaker: CircuitBreakerConfig) -> Self {
         Self {
-            shared: Shared::new(),
+            shared: Shared::new(breaker),
         }
+    }
+
+    pub(crate) fn read_spec_from(&self, source: &'static dyn RunningSpec) {
+        self.shared.state().running = Some(source);
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -568,6 +582,7 @@ struct State {
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
     generation: u64,
+    running: Option<&'static dyn RunningSpec>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     unanswered: Unanswered,
     // Each lease an asker took, by id: a single's or a pair's prefill side.

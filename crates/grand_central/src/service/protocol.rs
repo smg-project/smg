@@ -15,7 +15,10 @@ pub(crate) mod frame_ranges;
 pub(crate) mod told_rows;
 
 #[cfg(any(feature = "follower", feature = "controller"))]
-use crate::{engine::view, store::GatewayId};
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+use crate::{document::spec::Digest, engine::view, store::GatewayId};
 
 /// The newest protocol version this build speaks: the top of the range its
 /// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
@@ -34,6 +37,44 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// two ranges: a controller speaks its own version and the one before it,
 /// and upgrades first.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn settings_digest(
+    spec: Option<Digest>,
+    breaker: &CircuitBreakerConfig,
+    replica_flags: &[u8],
+) -> Vec<u8> {
+    digest_for(BUILD, PROTOCOL_VERSION, spec, breaker, replica_flags)
+}
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+fn digest_for(
+    build: &str,
+    protocol: u32,
+    spec: Option<Digest>,
+    breaker: &CircuitBreakerConfig,
+    replica_flags: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(build);
+    hash.update([0]);
+    hash.update(protocol.to_be_bytes());
+    hash.update(breaker.failure_threshold.to_be_bytes());
+    hash.update(breaker.success_threshold.to_be_bytes());
+    hash.update(breaker.timeout_duration.as_nanos().to_be_bytes());
+    hash.update(breaker.window_duration.as_nanos().to_be_bytes());
+    hash.update([u8::from(spec.is_some())]);
+    if let Some(spec) = spec {
+        hash.update(spec.to_string());
+    }
+    hash.update(replica_flags);
+    hash.finalize().to_vec()
+}
 
 /// The first protocol version whose gateways hold requests: over a
 /// session that speaks it, an ask that says its host holds requests

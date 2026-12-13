@@ -41,10 +41,10 @@ use tracing::warn;
 
 use super::{client::PushReader, with_sources};
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, Digest, PolicySpec},
     engine::{view::fingerprint, InProcess},
     service::{
-        client::{plain, Error, Link},
+        client::{plain, Error, Link, RunningSpec},
         protocol::{SESSION_REPLACED, WATCH_LEAD_LOST},
         watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
@@ -163,6 +163,7 @@ pub struct WorkerFollowerSettings {
     /// The name stated to the controller, which holds one session per name, the newest: two
     /// gateways with one name end each other's session in turn; the retry warning says so, by name.
     pub gateway_id: String,
+    engine: Option<&'static InProcess>,
 }
 
 /// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
@@ -239,6 +240,12 @@ async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {
         })
 }
 
+impl RunningSpec for InProcess {
+    fn spec_digest(&self) -> Option<Digest> {
+        self.spec().digest()
+    }
+}
+
 impl WorkerFollowerSettings {
     /// The settings of a keeper that dials `address` under `tls` and
     /// states `gateway_id`. It takes all three fields: a TLS left out by
@@ -249,7 +256,15 @@ impl WorkerFollowerSettings {
             address,
             tls,
             gateway_id,
+            engine: None,
         }
+    }
+
+    /// Include the engine's settings from the first dial, even before `read_pushes` starts.
+    #[must_use]
+    pub fn with_engine(mut self, engine: &'static InProcess) -> Self {
+        self.engine = Some(engine);
+        self
     }
 
     /// The endpoint of `address`: under the settings' TLS, or a plain one
@@ -392,7 +407,10 @@ impl LinkKeeper {
         objects: Arc<Objects<G>>,
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let link = Link::idle();
+        let link = Link::with_breaker(objects.breaker_settings());
+        if let Some(engine) = settings.engine {
+            link.read_spec_from(engine);
+        }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
         let (task, stop) = spawned(run(settings, kept, store, objects, after_event, progress));
@@ -429,6 +447,7 @@ impl LinkKeeper {
             warn!("The link's keeper reads its pushes already: a second reader is not started");
             return;
         }
+        self.link.read_spec_from(engine);
         let reader = PushReader::start(self.link.clone(), engine, catalog, denied_headers, put);
         self.reader = Some(reader);
     }

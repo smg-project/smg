@@ -1586,12 +1586,12 @@ impl AppContextBuilder {
             // Kept for the explain route's 404, which tells an operator
             // the ID its controller knows this gateway by.
             self.stated_name = Some(name.clone());
-            let settings = WorkerFollowerSettings::of(address.clone(), tls, name);
             let store = Arc::new(MemoryStore::new());
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
-            let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+            let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
