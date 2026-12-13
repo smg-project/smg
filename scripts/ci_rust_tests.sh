@@ -177,12 +177,12 @@ run_commands() {
         if [ "$mode" = build ]; then
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
-            if [ "$shard" = gateway-unit ]; then
-                # Build `smg` rlib in parallel with the unit-test binary so the
-                # `--doc` step during `run` reuses it instead of compiling the
-                # rlib serially inside the test timeout.
+            if [ "$cargo_args" = "-p smg --lib --features smg/gateway-api" ]; then
+                # Build `smg` rlib in parallel with the unit-test binary (without
+                # linking any `bin` test harness) so `--doc` reuses the rlib
+                # during `run` instead of compiling it serially in the test step.
                 # shellcheck disable=SC2086
-                (set -x; cargo test $cargo_args --bin smg --no-run)
+                (set -x; cargo build --profile test $cargo_args --tests)
             else
                 # shellcheck disable=SC2086
                 (set -x; cargo test $cargo_args --no-run)
