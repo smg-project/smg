@@ -82,11 +82,11 @@ fn a_second_push_under_another_report_delay_reads_each_earlier_documents_sends()
     );
 }
 
-/// The count that a load limit's own term reads goes on across a push that
-/// keeps its three settings: the term reads a send in flight at the push
+/// The count that a load limit's own metric reads goes on across a push that
+/// keeps its three settings: the metric reads a send in flight at the push
 /// until that send ends. It credits a remainder, so no count that a push
 /// leaves behind takes it on under another report delay: under no time
-/// limit, as here, the term starts with no send there, and the end of a
+/// limit, as here, the metric starts with no send there, and the end of a
 /// send in flight at the push takes nothing.
 #[test]
 fn the_count_of_the_tokens_left_goes_on_under_its_own_settings_alone() {
@@ -333,7 +333,7 @@ fn a_load_limits_count_goes_on_where_its_own_profile_credits_a_remainder() {
     );
 }
 
-/// And where the push binds the load limit's pool to another profile, under
+/// And where the push binds the load limit's role to another profile, under
 /// another report delay, while the profile it named before stands on
 /// under the old settings. No profile of the next document bears the
 /// name of one that read the standing count: the load limit that read it
@@ -412,10 +412,10 @@ fn a_load_limits_count_that_follows_one_goes_on_beside_a_profile_that_keeps_its_
 /// word: it reads its send in flight until that send ends.
 #[test]
 fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_sends_on() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(presets(), 1, load_limits.clone()));
     let prefills = side("prefill", WorkerType::Prefill, 1);
@@ -484,10 +484,10 @@ fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_
 /// send in flight until that send ends.
 #[test]
 fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_on() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(beside_stood(presets()), 1, load_limits.clone()));
     let prefills = side("prefill", WorkerType::Prefill, 1);
@@ -550,10 +550,10 @@ fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_o
 /// out of it.
 #[test]
 fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(presets(), 1, load_limits.clone()));
     // Two lists a side, one worker each: the pairs behind the push go
@@ -610,10 +610,10 @@ fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
 /// two prefills' profiles, the stock binding's first. Under no delay
 /// the four load limits read one count.
 fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let mut document = admitting(presets, number, load_limits);
     let mut other = document.bindings[0].clone();
@@ -742,7 +742,7 @@ fn decodes_load_limit_stated_anew(
     before: Option<u32>,
     behind: Option<u32>,
 ) -> Vec<(f64, f64, u32)> {
-    let load_limit = |pool: &str| json!({ "pool": pool, "used": { "sent.requests": 1 }, "capacity_per_worker": 100 });
+    let load_limit = json!({ "limit": 100, "metrics": [{ "name": "sent.requests" }] });
     let presets = |delay_ms: Option<u32>| {
         let presets = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = presets.expect("presets");
@@ -753,7 +753,7 @@ fn decodes_load_limit_stated_anew(
     let engine = hosted(&admitting(
         presets(before),
         1,
-        json!([load_limit("prefill")]),
+        json!({ "prefill": [load_limit] }),
     ));
     let prefills = side("prefill", WorkerType::Prefill, 1);
     let decodes = side("decode", WorkerType::Decode, 1);
@@ -764,7 +764,7 @@ fn decodes_load_limit_stated_anew(
     pair.sent(Side::Prefill);
     pair.sent(Side::Decode);
     assert_eq!(load_limits_of(engine), [(1.0, 100.0, 1)]);
-    let load_limits = json!([load_limit("prefill"), load_limit("decode")]);
+    let load_limits = json!({ "prefill": [load_limit], "decode": [load_limit] });
     let next = applied(&admitting(presets(behind), 2, load_limits));
     engine.apply(next).expect("a number above the standing one");
     // The load limits read at the placing call: one more pair asks.
@@ -834,14 +834,14 @@ fn a_load_limit_under_an_admission_of_another_name_is_stated_anew() {
 /// A pair's two load limits stand under two report delays, each on a count of
 /// its own, and a third profile stands under the decodes' settings. A
 /// push changes the decodes' delay. The decodes' load limit finds the count
-/// that the load limit of its own pool read, not the prefills': it reads on,
+/// that the load limit of its own role read, not the prefills': it reads on,
 /// and so do the prefills.
 #[test]
 fn a_pairs_load_limit_goes_on_with_the_count_that_its_own_pools_load_limit_read() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = |delay_ms: u32| {
         let presets = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = presets.expect("presets");

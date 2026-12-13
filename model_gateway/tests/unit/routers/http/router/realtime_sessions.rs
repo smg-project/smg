@@ -485,6 +485,73 @@ fn a_set_up_writes_no_row_of_the_selection_metric() {
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
 }
 
+#[test]
+fn a_realtime_refusal_block_with_a_404_counts_as_a_limit_on_each_transport() {
+    use placement::hold::{engine_under, limited_spec};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let rendered = render_with_recorder(|| {
+        runtime.block_on(async {
+            let router = router(vec![worker(A, true)]);
+            let limits = serde_json::json!([{
+                "shared": true, "requests_per_minute": 1, "mode": "enforce",
+                "refusal": { "status": 404 }
+            }]);
+            let spec = limited_spec(PolicySpec::preset("round_robin").expect("a preset"), limits);
+            router
+                .policy_registry
+                .set_engine(engine_under(&router.worker_registry, &spec));
+            assert_eq!(set_up(&router).await, A);
+            let session = serde_json::from_value(serde_json::json!({
+                "type": "realtime", "model": MODEL
+            }))
+            .expect("a session");
+            let rest = router.route_realtime_session(None, None, &session).await;
+            let ws = router
+                .route_realtime_ws(Request::new(Body::empty()), MODEL)
+                .await;
+            let offer = webrtc::WebRtcParsedRequest {
+                model: MODEL.to_owned(),
+                sdp: String::new(),
+                session_config: None,
+            };
+            let rtc = handle_realtime_webrtc(
+                RealtimeLabels::HTTP,
+                HeaderMap::new(),
+                offer,
+                router.select_realtime_worker(MODEL, None, || None).await,
+                None,
+                "127.0.0.1".parse().expect("loopback"),
+                None,
+                Arc::clone(&router.realtime_registry),
+            )
+            .await;
+            for reply in [rest, ws, rtc] {
+                assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+                assert_eq!(
+                    extract_error_code_from_response(&reply),
+                    "policy_rate_limit_exceeded"
+                );
+            }
+        });
+    });
+    for transport in ["http", "websocket", "webrtc"] {
+        let mode = format!(r#"connection_mode="{transport}""#);
+        let row = rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_router_request_errors_total{") && line.contains(&mode)
+            })
+            .expect("one refusal on the transport");
+        assert!(row.contains(r#"error_type="rate_limit_error""#), "{row}");
+        assert!(row.contains(r#"reason="overload_shed""#), "{row}");
+        assert!(row.ends_with(" 1"), "{row}");
+    }
+}
+
 /// Hands `router` an engine whose admission holds a request behind one send
 /// a worker, with the engine's task on the case's runtime
 /// ([`holding_engine`]): a set-up in this file's cases, and a chat in the

@@ -336,11 +336,11 @@ fn held_by_its_binding(
         );
         assert!(said.is_none(), "no shadow");
         let first = picked(&decision).and_then(|pick| {
-            let first = pick.targets.first();
-            first.copied().ok_or(Unplaced::NoWorkers)
+            let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+            Ok((*first, pick.trace.lifted))
         });
         assert_eq!(target, first, "seed {seed}");
-        if let Ok(target) = target {
+        if let Ok((target, _)) = target {
             placed.insert(target.position as usize);
         }
     }

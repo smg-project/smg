@@ -56,7 +56,9 @@ A cell that failed before then leaves the spec's copy and the logs its programs 
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
+Where a cell failed, the run folder stays and the run's last line names it.
+A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.

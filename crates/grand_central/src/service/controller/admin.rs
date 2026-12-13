@@ -84,19 +84,22 @@ async fn liveness() -> Response {
 
 async fn readiness(AxumState(admin): AxumState<Admin>) -> Response {
     let state = admin.readiness.state();
-    if state.is_ready() {
+    let (status, mut body) = if state.is_ready() {
         (
             StatusCode::OK,
-            Json(json!({ "status": "ready", "role": state.as_str() })),
+            json!({ "status": "ready", "role": state.as_str() }),
         )
-            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not ready", "reason": state.as_str() })),
+            json!({ "status": "not ready", "reason": state.as_str() }),
         )
-            .into_response()
+    };
+    let count = admin.metrics.settings_mismatches();
+    if count != 0 {
+        body["settings_mismatches"] = count.into();
     }
+    (status, Json(body)).into_response()
 }
 
 async fn version() -> Json<Version> {
@@ -104,21 +107,29 @@ async fn version() -> Json<Version> {
 }
 
 async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
-    let mut page = admin.metrics.render(
-        || admin.readiness.sample(),
-        &(admin.loads)(),
-        &admin.decides,
-        || Scraped {
-            store: admin.store.stats(),
-            outside: (admin.outside)(),
-            shadows: Some(&admin.store),
-        },
-    );
-    // The store's engine writes the series it keeps itself behind the
-    // page's other text: the families of a spec's admissions and the count
-    // of hosts, which no recorder of the controller holds.
-    let store = &admin.store;
-    store.deciding(|world| world.applied().render_series(&mut page));
+    let start = admin.metrics.start_scrape(move |metrics| {
+        let mut page = metrics.render(
+            || admin.readiness.sample(),
+            &(admin.loads)(),
+            &admin.decides,
+            || Scraped {
+                store: admin.store.stats(),
+                outside: (admin.outside)(),
+                shadows: Some(&admin.store),
+            },
+        );
+        // Only the store's engine holds the admission families and host count.
+        admin
+            .store
+            .deciding(|world| world.applied().render_series(&mut page));
+        page
+    });
+    let Some(render) = start.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(page) = render.await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     (
         [(
             header::CONTENT_TYPE,
