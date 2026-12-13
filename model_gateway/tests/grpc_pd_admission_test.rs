@@ -277,8 +277,8 @@ enum Other {
 #[tokio::test]
 async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
     use openai_protocol::worker::WorkerStatus::NotReady;
-    use Other::{Grpc, HttpDecodeAlone, HttpPair, Nothing, Regular};
     use ConnectionMode::Http;
+    use Other::{Grpc, HttpDecodeAlone, HttpPair, Nothing, Regular};
     use RuntimeType::{Sglang, TokenSpeed, Vllm};
     use StatusCode as S;
 
@@ -428,7 +428,7 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
         ),
         (
             TokenSpeed,
-            Regular(ConnectionMode::Http),
+            Regular(Http),
             false,
             9,
             1,

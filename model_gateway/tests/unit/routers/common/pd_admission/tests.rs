@@ -280,10 +280,20 @@ async fn only_a_503_increments_both_admission_shed_counters() {
         (Some(4), 4, Some((5, 4)), Err(StatusCode::BAD_REQUEST)),
         (Some(4), 0, None, Err(StatusCode::SERVICE_UNAVAILABLE)),
         (Some(5), 0, Some((5, 4)), Ok(5)),
-        (Some(5), 1, Some((5, 4)), Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (
+            Some(5),
+            1,
+            Some((5, 4)),
+            Err(StatusCode::SERVICE_UNAVAILABLE),
+        ),
         (Some(8), 0, Some((5, 4)), Ok(5)),
         (Some(8), 3, Some((5, 4)), Ok(5)),
-        (Some(8), 4, Some((5, 4)), Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (
+            Some(8),
+            4,
+            Some((5, 4)),
+            Err(StatusCode::SERVICE_UNAVAILABLE),
+        ),
         (Some(0), 0, Some((5, 4)), Ok(0)),
         (None, 0, Some((5, 4)), Ok(0)),
     ] {
