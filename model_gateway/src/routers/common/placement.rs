@@ -36,9 +36,9 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession,
-        LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide,
-        Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
+        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, InProcess,
+        IssuedSession, LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists,
+        PairSide, Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
         RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
@@ -1304,6 +1304,7 @@ impl OwnPlacer {
                     engine,
                     under,
                     wait: policies.controller_answer_wait(),
+                    demands: Demands::default(),
                 });
             }
         }
@@ -1500,33 +1501,41 @@ pub(crate) enum Decider {
     Controller(Asking),
 }
 
-/// A placement that is asked of this gateway's controller: a single
-/// request's, a pair's, or a pair's decode again. It holds
-/// the gateway's own engine, which makes the request and decides it where
-/// no answer comes, and the gateway's side of the controller. The route
-/// keeps it until the answer is placed: the ask borrows it. A request
-/// that waits on a ticket is not decided by that engine: with no answer
-/// it keeps its ticket or takes one of the gateway's own. The registry's
-/// cell is emptied at the gateway's leave
-/// ([`PolicyRegistry::controller`]), and a request that asks then
-/// still asks and reports over the link it holds here.
+impl Decider {
+    pub(crate) fn requiring(mut self, demands: impl FnOnce() -> Demands) -> Self {
+        if let Self::Controller(asking) = &mut self {
+            asking.require(demands());
+        }
+        self
+    }
+}
+
+/// The route keeps this link through placement, even if the gateway leaves.
+/// With no answer within `wait`, the gateway's own engine decides unless the
+/// request waits on a ticket. It then keeps its ticket or takes a local one.
 pub(crate) struct Asking {
     engine: &'static InProcess,
     under: Arc<UnderController>,
+    demands: Demands,
     wait: Duration,
 }
 
+fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
+    demands.runtime = request.demands.runtime;
+    demands.realtime = request.demands.realtime;
+    if request.demands.references != References::None {
+        demands.references = request.demands.references;
+    }
+    request.demands = demands;
+}
+
 impl Asking {
-    /// The first half of the asked placement: asks the controller for the
-    /// worker of a single request, over the pool's list of the model's
-    /// snapshot as it stands now, and returns the wait.
-    /// The route waits with nothing of its request borrowed, and states the
-    /// request again where the answer is placed: its own selection, over
-    /// the snapshot it reads behind the wait
-    /// ([`OwnPlacer::select_single_of`]).
-    /// A request pinned to a wire is asked too: the engine's call states
-    /// it under the number the controller reads the pinned workers' rows
-    /// by, and asks nobody where those rows bear no one number.
+    pub(crate) fn require(&mut self, demands: Demands) {
+        self.demands = demands;
+    }
+
+    /// Ask over the current snapshot. The route checks the answer against
+    /// the snapshot it reads after the wait (`OwnPlacer::select_single_of`).
     pub(crate) fn ask(
         &self,
         registry: &WorkerRegistry,
@@ -1556,7 +1565,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        self.single_ask::<true>(model_id, &snapshot, pool, None, inputs, stated)
+        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
@@ -1572,32 +1581,7 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        self.single_ask::<false>(model_id, snapshot, pool, wire, inputs, stated)
-    }
-
-    fn single_ask<const REALTIME: bool>(
-        &self,
-        model_id: &str,
-        snapshot: &ModelWorkerSnapshot,
-        pool: RoutingPool,
-        wire: Option<WireConstraint>,
-        inputs: &PlacementInputs<'_>,
-        stated: Stated,
-    ) -> Ask<'_> {
-        let (engine, under) = (self.engine, &*self.under);
-        let lent = snapshot.lent(pool);
-        let named = named_profile(engine, inputs.headers);
-        let keyed = engine.needs_ring(&[Phase::Single]);
-        // Ring policies send positions so the controller can walk its own ring.
-        let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
-        let asks = |request: &mut PlaceRequest<'_>| {
-            let wait = controller_wait(self.wait);
-            engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
-        };
-        let ask = with_single_request::<REALTIME, _>(
-            engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
-        );
-        Box::pin(async move { AskedSingle(Box::new(ask.await)) })
+        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
     }
 
     /// The gateway's own placer by the engine this asking holds: the
@@ -1654,6 +1638,53 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 /// hold none: an option of it is one word, and a request that holds none
 /// pays one test of it.
 pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+
+/// Asks the controller this gateway is under for a single request's worker:
+/// the request is made over the pool's list of `snapshot` and its frame
+/// written, and the wait that is answered holds nothing of the request
+/// ([`InProcess::place_asked_overriding`]). The frame states the profile
+/// the request names, where it names one ([`named_profile`]).
+/// `REALTIME` is the request's one demand more ([`with_single_request`]):
+/// the frame of a realtime session's set-up states it.
+///
+/// Under a document that places a single request by a ring, the request
+/// lends a ring of no worker ([`Unfilled`]). It answers where a routing
+/// value's text and each head of a prompt stand on this gateway's rings.
+/// A place is its own, whatever workers a ring holds, so the model's ring
+/// is not read for it, and its walk names no worker. The frame states the
+/// places the request's profile reads, and the controller walks its lay of
+/// the ring from them: a routing value and a prompt keep the worker this
+/// gateway's ring gives them. The document's word is one word, read with
+/// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
+/// in a frame, and the model's own is read where the answer is placed.
+fn single_ask<'k, const REALTIME: bool>(
+    asking: &'k Asking,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+) -> Ask<'k> {
+    let (engine, under) = (asking.engine, &*asking.under);
+    let lent = snapshot.lent(pool);
+    let named = named_profile(engine, inputs.headers);
+    let keyed = engine.needs_ring(&[Phase::Single]);
+    // A single request's ask lends the lender of no worker too, the one a
+    // model's first requests are lent: the ask reads places and no worker.
+    let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
+    let asks = |request: &mut PlaceRequest<'_>| {
+        apply_demands(request, asking.demands);
+        let wait = controller_wait(asking.wait);
+        engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
+    };
+    // The ask's frame states the issued id, and its answer is no placed
+    // one yet: nothing is put on it here.
+    let ask = with_single_request::<REALTIME, _>(
+        engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
+    );
+    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
+}
 
 /// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
 /// route that read a snapshot of its own calls it, and the call stays small
@@ -3241,9 +3272,9 @@ impl AskedPair<'_> {
 }
 
 impl Asking {
-    /// Ask for both workers together, using the current pair index and
-    /// any profile the request names. The wait borrows nothing from the
-    /// request. A controller ticket extends it if it has more time left.
+    /// Ask for both workers over the current index. The route waits up to
+    /// the configured answer wait or the time left on its ticket, then
+    /// places the answer with `select_pair`.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
@@ -3255,14 +3286,9 @@ impl Asking {
     /// pair that no controller is asked for reads the registry's engine
     /// once there, and the controller's cell under an engine alone.
     ///
-    /// Unlike a single request's ask ([`Self::ask`]), this one's answer is
-    /// not placed where it is awaited. A pair route selects under its
-    /// admission's lock, which no wait may stand in: so the ask goes out
-    /// ahead of the admission, with no admission read and no claim, and
-    /// the admission's first selection places the answer, as the pair
-    /// arrives there. The host's lists, its vetoes, its pair classes and
-    /// its admission cross in no frame of the ask: each is read where the
-    /// answer is placed.
+    /// The wait ends before the route takes the admission lock. Its first
+    /// selection checks the answer against the local lists, vetoes, pair
+    /// classes and admission.
     ///
     /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
     /// the controller is then asked for the pair and each item's encoder
@@ -3305,6 +3331,7 @@ impl Asking {
             stated,
             encode,
             |request| {
+                apply_demands(request, self.demands);
                 let (link, objects) = (&under.link, &under.objects);
                 engine.place_asked_with_cancel(
                     link,
@@ -4560,11 +4587,13 @@ impl Asking {
         &self,
         call: DecodeCall<'_>,
         decode: &Placed,
+        demands: Demands,
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
         let since = Instant::now();
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
+                apply_demands(request, demands);
                 side.decode_asked_with_cancel(
                     &under.objects,
                     request,

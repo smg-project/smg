@@ -3223,10 +3223,7 @@ impl PDRouter {
         }
     }
 
-    /// The first half of a pair's decode asked again of the controller this
-    /// gateway is under, behind its prefill's answer: this route's one call
-    /// of [`placement::Asking::ask_decode`]. `asking` is the gateway's side
-    /// of its controller, which the attempt keeps: the wait borrows it.
+    /// Ask for the decode after the prefill answers. The wait borrows `asking`.
     ///
     /// The frame's id is `own_id`, the body's own, as the pair's ask states
     /// it ([`Self::select_pd_pair_with_admission`]). The attempt's inputs
@@ -3244,7 +3241,8 @@ impl PDRouter {
             rid: own_id,
             ..call.inputs
         };
-        asking.ask_decode(placement::DecodeCall { inputs, ..call }, first)
+        let call = placement::DecodeCall { inputs, ..call };
+        asking.ask_decode(call, first, Default::default())
     }
 
     /// The pair index `model_id` routes within. Shared HTTP-transport
