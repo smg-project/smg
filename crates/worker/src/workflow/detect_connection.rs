@@ -17,20 +17,22 @@ use super::{
         check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
         require_host, WorkflowHost,
     },
-    reach::{http_reachable_with, try_grpc_reachable_guarded},
+    reach::{answers_http, http_reachable_with, try_grpc_reachable_guarded},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
     identity::{basic::ConnectionMode, endpoint::Endpoint, metadata::KEYED_GRPC_NEEDS_TLS},
+    jobs::WorkerJobAsker,
 };
 
 /// Detects the connection mode (HTTP or gRPC).
 ///
 /// At a bare address, probe both protocols in parallel and prefer HTTP.
-/// With a key, probe gRPC first without it: an address that answers gRPC is
-/// refused, and only then does the key ride the HTTP probe.
-/// The HTTP probe also selects the HTTP version.
+/// With a key, probe gRPC first without it. An address that answers gRPC is
+/// refused, or registered without the key when the key is the host's own.
+/// The key rides the HTTP probe only after an HTTP server answered one
+/// without it. The HTTP probe also selects the HTTP version.
 /// It does not detect the worker's runtime.
 pub struct DetectConnectionModeStep;
 
@@ -216,24 +218,55 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             debug!("{shown} explicitly configured as {connection_mode}");
             connection_mode
         } else if config.api_key.is_some() {
-            let grpc = match check_plaintext_inference_pool(host.as_ref(), config) {
+            let grpc_guard = check_plaintext_inference_pool(host.as_ref(), config);
+            let grpc = match &grpc_guard {
                 Ok(guard) => {
                     try_grpc_reachable_guarded(connector.as_ref(), &url, timeout, guard.as_ref())
                         .await
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.clone()),
             };
-            if grpc.is_ok() {
+            if let Err(grpc_err) = grpc {
+                let client = registration_client(
+                    host.as_ref(),
+                    config,
+                    false,
+                    context.data.expected_pool_tls_digest,
+                )
+                .map_err(&failed)?;
+                let probe_url = client.request_base_url.as_deref().unwrap_or(&url);
+                answers_http(probe_url, timeout, &client.client)
+                    .await
+                    .map_err(|http_err| {
+                        failed(format!(
+                            "Both HTTP and gRPC health checks failed for {shown}: HTTP: {http_err}, gRPC: {grpc_err}"
+                        ))
+                    })?;
+                let probe = probe_http(host.as_ref(), &context.data, timeout)
+                    .await
+                    .map_err(|err| {
+                        failed(format!("HTTP health check failed for {shown}: {err}"))
+                    })?;
+                debug!("{shown} detected as HTTP");
+                record_http(context, probe);
+                ConnectionMode::Http
+            } else if host.withholds_its_key_from_grpc()
+                && matches!(
+                    context.data.asker,
+                    WorkerJobAsker::Startup | WorkerJobAsker::Discovery
+                )
+            {
+                debug!("{shown} detected as gRPC; registered without the host's key");
+                context.data.config.api_key = None;
+                if let Ok(guard) = grpc_guard {
+                    context.data.pool_tls_policy_guard = guard;
+                }
+                ConnectionMode::Grpc
+            } else {
                 return Err(failed(format!(
                     "{shown} answers gRPC: {KEYED_GRPC_NEEDS_TLS}"
                 )));
             }
-            let probe = probe_http(host.as_ref(), &context.data, timeout)
-                .await
-                .map_err(|err| failed(format!("HTTP health check failed for {shown}: {err}")))?;
-            debug!("{shown} detected as HTTP");
-            record_http(context, probe);
-            ConnectionMode::Http
         } else {
             let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);
             let (http_result, grpc_result) =
@@ -288,7 +321,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     }
 
     fn is_retryable(&self, error: &WorkflowError) -> bool {
-        !is_pool_tls_superseded(error)
+        let keyed_grpc = matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message.contains(KEYED_GRPC_NEEDS_TLS)
+        );
+        !keyed_grpc && !is_pool_tls_superseded(error)
     }
 }
 

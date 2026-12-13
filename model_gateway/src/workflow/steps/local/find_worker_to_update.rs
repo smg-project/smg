@@ -1,7 +1,11 @@
 //! Step to find a worker to update based on URL.
 
 use async_trait::async_trait;
-use smg_worker::{identity::endpoint::Endpoint, registry::WorkerId, workflow::find_workers_by_url};
+use smg_worker::{
+    identity::{endpoint::Endpoint, metadata::check_worker_key},
+    registry::WorkerId,
+    workflow::find_workers_by_url,
+};
 use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -32,6 +36,19 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
                 step_id: StepId::new("find_worker_to_update"),
                 message: format!("Worker {} not found", Endpoint::redacted_str(worker_url)),
             });
+        }
+
+        // The admin check read the workers when the request arrived; one may
+        // have changed transport since, so a key is checked again here.
+        if context.data.config.api_key.is_some() {
+            for worker in &workers_to_update {
+                check_worker_key(worker.url(), Some(*worker.connection_mode()), true).map_err(
+                    |why| WorkflowError::StepFailed {
+                        step_id: StepId::new("find_worker_to_update"),
+                        message: format!("{}: {why}", worker.redacted_url()),
+                    },
+                )?;
+            }
         }
 
         debug!(
@@ -69,3 +86,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/workflow/steps/local/find_worker_to_update/tests.rs"]
+mod tests;

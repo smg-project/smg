@@ -2289,11 +2289,10 @@ impl RouterConfig {
             .and_then(|s| s.client_key_path.as_deref())
     }
 
-    /// The gateway's own key, handed to a worker it starts with or discovers. A gRPC worker is
-    /// handed none: a key is sent to a gRPC worker only over authenticated TLS.
+    /// The gateway's own key, handed to a worker it starts with or discovers. A `grpc://` address
+    /// is handed none; at a bare address the registration withholds it if gRPC answers.
     pub fn worker_key_for(&self, url: &str) -> Option<String> {
-        let grpc = self.connection_mode == ConnectionMode::Grpc
-            || ConnectionMode::from_url(url) == Some(ConnectionMode::Grpc);
+        let grpc = ConnectionMode::from_url(url) == Some(ConnectionMode::Grpc);
         self.api_key.clone().filter(|_| !grpc)
     }
 

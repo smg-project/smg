@@ -301,6 +301,89 @@ async fn a_bare_address_only_a_grpc_engine_answers_is_detected_as_grpc() {
     assert!(ctx.data.http_client_handle.is_none());
 }
 
+fn grpc_engine(healthy: bool) -> ScriptedConnector {
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy,
+        message: String::new(),
+    })));
+    ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine)
+}
+
+/// The host's own key is withheld from a bare address that answers gRPC, which registers as
+/// gRPC. A key given through the API is refused there, and the refusal is not retried.
+#[tokio::test]
+async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_key() {
+    let refused = RefusedAddress::reserve();
+    let mut spec = WorkerSpec::new(format!("127.0.0.1:{}", refused.port()));
+    spec.api_key = Some("host-key".to_owned());
+    for asker in [WorkerJobAsker::Startup, WorkerJobAsker::Discovery] {
+        let host = ProbingHost::withholding_its_key(grpc_engine(true));
+        let mut ctx = local_context(host, spec.clone());
+        ctx.data.asker = asker;
+        let result = DetectConnectionModeStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(result, StepResult::Success);
+        assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Grpc));
+        assert_eq!(ctx.data.config.api_key, None);
+    }
+    let host = ProbingHost::withholding_its_key(grpc_engine(true));
+    let mut ctx = local_context(host, spec.clone());
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("authenticated TLS"), "{err}");
+    assert!(!<DetectConnectionModeStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DetectConnectionModeStep, &err));
+    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(true)), spec);
+    ctx.data.asker = WorkerJobAsker::Discovery;
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("answers gRPC"), "{err}");
+}
+
+/// A gRPC engine still loading answers no gRPC probe, and its port answers HTTP/1.1 with
+/// nothing: no request carries the key.
+#[tokio::test]
+async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (heads, received) = std::sync::mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = heads.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+        }
+    });
+    let mut spec = WorkerSpec::new(addr.to_string());
+    spec.api_key = Some("host-key".to_owned());
+    spec.health.timeout_secs = Some(1);
+    let mut ctx = local_context(ProbingHost::new(false, grpc_engine(false)), spec);
+
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("not healthy"), "{err}");
+    let heads: Vec<String> = received.try_iter().collect();
+    assert!(!heads.is_empty());
+    assert!(
+        heads.iter().all(|head| !head.contains("authorization")),
+        "{heads:?}"
+    );
+}
+
 /// An explicit gRPC address is asked over gRPC alone. With no engine that
 /// answers there the step fails, and its message names the address masked.
 #[tokio::test]

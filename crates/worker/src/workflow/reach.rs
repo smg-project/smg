@@ -158,6 +158,25 @@ pub(super) async fn http_reachable_with(
     Ok(())
 }
 
+/// Whether an HTTP server, not a gRPC one, answers the health route of `url`, with any status.
+/// It sends no key, so a registration learns the transport before it sends one.
+pub(super) async fn answers_http(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+) -> Result<(), String> {
+    let answer = client
+        .get(http_health_url(url)?)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
+    Ok(())
+}
+
 /// One gRPC health RPC to the engine at `grpc_url`, spoken to as `runtime`
 /// through `connector`: its answer, healthy or not, or why there was none
 /// (the endpoint unreachable, the RPC failed or timed out, another runtime's
