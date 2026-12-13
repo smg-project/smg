@@ -909,12 +909,12 @@ fn an_opening_claims_its_row_ahead_of_its_release_of_other_rows() {
 }
 
 /// An opening's second call waits out a mark on its row too. The second
-/// address's opening is held inside its release of rank 1's row, and the
-/// first address's removal is told there: the row's last, since no feed is
-/// counted yet. The removal marks the row and stands inside its clear (the
-/// case holds both lanes as a batch's body does). The release ends, the second
-/// call finds the mark and waits, read by the wake's own count; behind the
-/// removal's end it claims the row anew and counts its feed, the row's one.
+/// address's opening is held inside its release of rank 1's row, and the first
+/// address's removal is told there: the row's last, since the opening has
+/// counted no feed yet. The removal marks the row and stands inside its clear
+/// (the case holds both lanes as a batch's body does). The release ends, the
+/// second call finds the mark and waits, read by the wake's own count; behind
+/// the removal's end it claims the row anew and counts its feed, the row's one.
 #[test]
 fn an_openings_second_call_waits_out_a_mark_on_its_row() {
     let f = Ranked::new();
@@ -1245,8 +1245,8 @@ fn a_batch_that_took_a_rows_state_ahead_of_its_release_stores_nothing() {
 }
 
 /// The same at a stream's removal, for its own row: a batch of rank 0 reads its
-/// feed's record and the row's state, the removal is told, and the batch is
-/// passed over: no block, no adapter entry.
+/// feed's record and the row's state, which the adapter keeps; the removal is
+/// told, and the batch is passed over: no block, no adapter entry.
 #[test]
 fn a_batch_that_took_its_rows_state_ahead_of_its_removal_stores_nothing() {
     let f = Ranked::new();
@@ -1269,9 +1269,9 @@ fn a_batch_that_took_its_rows_state_ahead_of_its_removal_stores_nothing() {
     assert_eq!(f.sink.held(f.lower), 0);
 }
 
-/// A leaving row's mark bears a released state: a batch that asks for the row's
-/// state while the release stands in its clear gets the mark's, and stores
-/// nothing under it behind the release's end.
+/// A leaving row's mark bears a released state: a batch of the stream that asks
+/// for the row's state while the release stands in its clear gets the mark's,
+/// and stores nothing under it behind the release's end.
 #[test]
 fn a_batch_that_reads_a_leaving_rows_mark_stores_nothing() {
     let f = Ranked::new();

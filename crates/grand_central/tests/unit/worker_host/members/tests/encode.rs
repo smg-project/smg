@@ -136,10 +136,11 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     assert_eq!(replica.objects.unstated(), 1, "the lists were cut once");
 }
 
-/// The encode rule reads a row's runtime name as the worker crate does, as
-/// the pair rule does. Spellings or aliases of one runtime state one end;
-/// that crate's no-runtime word states none, in any letter case. An unknown
-/// non-empty name is the row's own word: one end if written alike, else two.
+/// The encode rule is handed the worker crate's reading of a row's runtime
+/// name, as the pair rule is. On the rendezvous here, spellings or aliases of
+/// one runtime state one end; that crate's no-runtime word states none, in any
+/// letter case. An unknown non-empty name is the row's own word: one end if
+/// written alike, else two.
 #[test]
 fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     use smg_worker::worker::RuntimeType;

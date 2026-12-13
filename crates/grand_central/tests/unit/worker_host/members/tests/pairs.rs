@@ -157,8 +157,9 @@ fn a_pairs_classes_read_each_rows_wires_and_engine_kind() {
 
 /// The rule gets the worker crate's reading of a row's runtime name: two
 /// spellings of one runtime, or two names that crate reads as one, are one
-/// name. The two here state one transport and no other fact of a handoff, so
-/// they pair under every mode, on a wire whose requests are one runtime's.
+/// name. Beside that name the two here state one transport and no other
+/// handoff fact, so they pair under every mode, on a wire whose requests are
+/// one runtime's.
 #[test]
 fn two_spellings_of_one_runtime_are_one_name_to_a_pairs_classes() {
     use smg_worker::worker::RuntimeType;
@@ -525,8 +526,8 @@ fn the_worker_objects_contract_stands_over_the_descriptors() {
 /// descriptor states the old contract from then on. The row pairs by its
 /// object's contract in each patch's generation: the new one where the patch
 /// moves the label, none where it takes the label off. On either wire. A
-/// gateway's own index answers so: it reads each worker object and no
-/// descriptor (`model_gateway/src/routers/common/pair_index.rs:138`, `:143`,
+/// gateway's own index answers so: it reads each worker object's descriptor
+/// and no row's (`model_gateway/src/routers/common/pair_index.rs:138`, `:143`,
 /// on main `24a03d717`).
 #[test]
 fn a_patched_label_moves_the_contract_a_stated_descriptor_keeps() {

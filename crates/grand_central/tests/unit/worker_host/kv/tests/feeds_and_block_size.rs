@@ -34,8 +34,8 @@ fn a_batch_the_store_takes_names_the_models_block_size() {
     }
 }
 
-/// A store the index passes over names no size. One on a tier the index does not track is wider
-/// than the engine's block here; the size of record stays the indexed store's.
+/// A store on a tier the index does not track names no size, even one wider than the engine's
+/// block; the size of record stays the indexed store's.
 #[test]
 fn a_store_the_index_passes_over_names_no_block_size() {
     let f = Fixture::single(None);
