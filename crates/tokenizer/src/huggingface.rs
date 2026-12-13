@@ -39,8 +39,8 @@ use crate::v1::V1Encoder;
 use crate::{
     byte_fallback::{byte_token, PieceTable},
     byte_level::{
-        cut_start, decoder_kind, id_table_limit, push_token_bytes, ByteLevelIncremental,
-        ByteLevelTable, TextIndex, UnknownId,
+        cut_start, decoder_kind, push_token_bytes, ByteLevelIncremental, ByteLevelTable, TextIndex,
+        UnknownId,
     },
     chat_template::{
         load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
@@ -243,12 +243,7 @@ const LOST_RUN_BYTES: usize = 4;
 
 /// The byte each `<0xHH>` token of a ByteFallback vocabulary stands for,
 /// indexed by id: the streaming step reads it per token, so it is a table
-/// rather than a vocabulary lookup and a parse. Empty for other vocabularies,
-/// and empty for one with a byte token on an id at or past
-/// [`id_table_limit`] of its `tokens` (the model's and the added ones): no
-/// table indexed by id is sized by such an id, and the streams then read the
-/// vocabulary as one with no byte token, by the `tokenizers` decode of the
-/// window.
+/// rather than a vocabulary lookup and a parse. Empty for other vocabularies.
 /// Found by asking the pipeline for every spelling the `ByteFallback`
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
@@ -259,8 +254,11 @@ const LOST_RUN_BYTES: usize = 4;
 /// set from that spelling (`simple_id_to_token`), which is what the decode
 /// reads: the probe asks by content, and the spelling can differ from the
 /// content (a normalized token's normalized text, kept too for a token the
-/// load re-adds as not normalized). On any other chain the table is the
-/// probe by content alone.
+/// load re-adds as not normalized). An added token whose spelling is a byte
+/// on an id past the probe's table and at or past [`id_table_limit`] of the
+/// vocabulary's `tokens` gets no entry, as the probe gave it none: the
+/// spelling never sizes the table by an id the file names. On any other
+/// chain the table is the probe by content alone.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
@@ -269,7 +267,6 @@ fn byte_fallback_values<M: Model>(
     if !has_byte_fallback {
         return Vec::new();
     }
-    let limit = id_table_limit(tokens);
     // The characters `from_str_radix` reads in a byte's two places: a hex
     // digit of either case, and a leading sign.
     const PLACES: &[u8] = b"0123456789abcdefABCDEF+";
@@ -287,9 +284,6 @@ fn byte_fallback_values<M: Model>(
                 continue;
             };
             if values.len() <= index {
-                if index >= limit {
-                    return Vec::new();
-                }
                 values.resize(index + 1, None);
             }
             values[index] = Some(byte);
@@ -313,14 +307,22 @@ fn byte_fallback_values<M: Model>(
             if byte.is_none() {
                 continue;
             }
-            if index >= limit {
-                return Vec::new();
+            if index >= id_table_limit(tokens) {
+                continue;
             }
             values.resize(index + 1, None);
         }
         values[index] = byte;
     }
     values
+}
+
+/// The most ids the byte table may hold for an entry an added token's
+/// spelling adds past the probe's: four per token the vocabulary holds (the
+/// model's and the added ones), and 65,536 more, some 8 bytes a token and
+/// half a megabyte.
+fn id_table_limit(tokens: usize) -> usize {
+    tokens.saturating_mul(4).saturating_add(1 << 16)
 }
 
 /// Whether every token reaches the decoder's `ByteFallback` as its decode

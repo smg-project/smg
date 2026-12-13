@@ -2136,6 +2136,21 @@ fn word_pieces() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
     )
 }
 
+/// The vocabulary of [`word_pieces`] with one more token, unused, on id
+/// 70,000: the token-text table is built for it, as on main.
+fn word_pieces_with_an_id_at_70_000() -> Arc<dyn crate::TokenizerTrait> {
+    let (native, wrapped) = special_run_vocabulary(
+        serde_json::json!({
+            "[UNK]": 0, "hello": 1, "##ing": 2, "world": 3, "[SEP]": 4, "[PAD]": 5,
+            "\u{FFFD}": 6, "##": 7, "far": 70_000
+        }),
+        serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        &[(4, "[SEP]"), (5, "[PAD]")],
+    );
+    assert!(crate::token_text::TokenTextTable::build(&native).is_some());
+    wrapped
+}
+
 #[test]
 fn skipped_special_run_costs_each_token_no_render() {
     // 4,096 special tokens the stream skips, behind one token of text and
@@ -2649,6 +2664,12 @@ fn replacement_token_run_costs_each_token_no_render() {
     const RUN: usize = 4_096;
     let vocabularies = [
         ("wordpiece", word_pieces().1, 1u32, 6u32),
+        (
+            "wordpiece, an id at 70,000",
+            word_pieces_with_an_id_at_70_000(),
+            1,
+            6,
+        ),
         (
             "byte fallback",
             byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
@@ -3816,48 +3837,108 @@ fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
     }
 }
 
-/// A bare `ByteFallback` file with a token on id 1,000,000,000 (a model
-/// token, added too), past the limit of ids a table may hold: a normalized
-/// token spelled `<0xc3>`, and one whose content is `<0xC3>`. The byte table is empty,
-/// the whole decode is the `tokenizers` decode, and both streams end with
-/// the text it gives.
+/// A bare `ByteFallback` file with a normalized `<0XC3>` (spelled
+/// `<0xc3>`) on id 1,000,000,000, a model token added too: past the limit
+/// of ids an entry by spelling may add, the far token gets no byte entry
+/// (the probe by content gives it none, as on main), and the table keeps
+/// the low entries the probe found. `x` and the byte `E6` end `x` in both
+/// streams, with special tokens kept and skipped: the cut lead byte comes
+/// off.
 #[test]
-fn a_byte_token_past_the_limit_builds_no_byte_table() {
+fn a_byte_spelling_past_the_limit_adds_no_entry() {
     const FAR: u32 = 1_000_000_000;
-    for (case, content, normalized) in [("spelled", "<0XC3>", true), ("content", "<0xC3>", false)] {
-        let definition = serde_json::json!({
-            "version": "1.0",
-            "added_tokens": [{
-                "id": FAR, "content": content, "special": false, "single_word": false,
-                "lstrip": false, "rstrip": false, "normalized": normalized
-            }],
-            "normalizer": {"type": "Lowercase"},
-            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
-                "[UNK]": 0, "x": 1, "<0xA9>": 2, "<0xE6>": 3, content: FAR
-            }},
-            "decoder": {"type": "ByteFallback"}
-        });
-        let native =
-            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-        assert_eq!(native.token_to_id(content), Some(FAR), "{case}");
-        let wrapped = crate::HuggingFaceTokenizer::from_tokenizer(native.clone());
-        assert!(wrapped.byte_table().is_empty(), "{case}");
-        let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(wrapped);
-        for ids in [vec![1, FAR], vec![1, FAR, 2], vec![FAR, 1, 3, 2, FAR]] {
-            for skip in [false, true] {
-                let whole = native.decode(&ids, skip).unwrap();
-                assert_eq!(
-                    tokenizer.decode(&ids, skip).unwrap(),
-                    whole,
-                    "{case} {ids:?}"
-                );
-                for (path, (_, all)) in ["stop decoder", "DecodeStream"]
-                    .into_iter()
-                    .zip(steps_of_both_streams(&tokenizer, &ids, skip))
-                {
-                    assert_eq!(all, whole, "{case} {ids:?} skip={skip} {path}");
-                }
-            }
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [{
+            "id": FAR, "content": "<0XC3>", "special": false, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }],
+        "normalizer": {"type": "Lowercase"},
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "x": 1, "<0xA9>": 2, "<0xE6>": 3, "<0XC3>": FAR
+        }},
+        "decoder": {"type": "ByteFallback"}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    assert_eq!(native.token_to_id("<0XC3>"), Some(FAR));
+    assert_eq!(native.id_to_token(FAR).as_deref(), Some("<0xc3>"));
+    let wrapped = crate::HuggingFaceTokenizer::from_tokenizer(native.clone());
+    assert_eq!(wrapped.byte_table(), &[None, None, Some(0xA9), Some(0xE6)]);
+    let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(wrapped);
+    for skip in [false, true] {
+        for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+            .into_iter()
+            .zip(steps_of_both_streams(&tokenizer, &[1, 3], skip))
+        {
+            assert_eq!(all, "x", "skip={skip} {path}");
+        }
+    }
+}
+
+/// A small `ByteLevel` vocabulary with one unused token on id 70,000: the
+/// byte-level table is built for it, as on main, and a sequence seeded with
+/// `hello` and the byte `C3` gives `é` when `A9` comes, not the seed again.
+#[test]
+fn a_byte_level_vocabulary_with_an_outlying_id_keeps_its_table() {
+    use crate::byte_level::ByteLevelTable;
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "hello": 1, "\u{C3}": 2, "\u{A9}": 3, "far": 70_000
+        }},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    assert!(
+        ByteLevelTable::build(&native).is_some(),
+        "the byte-level table"
+    );
+    assert_eq!(native.decode(&[1, 2, 3], false).unwrap(), "hello\u{e9}");
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let mut sequence = crate::Sequence::with_tokens_and_options(tokenizer, vec![1, 2], true);
+    assert_eq!(sequence.append_token(3).unwrap(), "\u{e9}");
+    assert_eq!(sequence.finish().unwrap(), "");
+}
+
+/// Under `Lowercase` and the chain `[Replace(q -> Q), ByteFallback, Fuse]`
+/// (a stage ahead of `ByteFallback`, so the byte table is the probe by
+/// content, as on main), a normalized added `<0xC3>`, found by content and
+/// spelled `<0xc3>`, is the byte `C3` at `ByteFallback`: `x <0xC3> <0xA9>`
+/// gives `xé` from the decode and from both streams, kept and skipped. A
+/// rule that cleared the entry where spelling and content differ would
+/// break this case, which main has right.
+#[test]
+fn a_byte_token_found_by_content_stays_a_byte_on_a_chain_with_a_stage_ahead() {
+    let mut native = byte_fallback_full_native(vec![], &[], &[]);
+    native
+        .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+        .unwrap();
+    native
+        .add_tokens([tokenizers::AddedToken::from("<0xC3>", false).normalized(true)])
+        .unwrap();
+    with_chain(
+        &mut native,
+        vec![
+            serde_json::json!({"type": "Replace", "pattern": {"String": "q"}, "content": "Q"}),
+            serde_json::json!({"type": "ByteFallback"}),
+            serde_json::json!({"type": "Fuse"}),
+        ],
+    );
+    let c3 = native.token_to_id("<0xC3>").unwrap();
+    assert_eq!(native.id_to_token(c3).as_deref(), Some("<0xc3>"));
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let ids = [1, c3, 0xA9 + 2];
+    for skip in [false, true] {
+        assert_eq!(native.decode(&ids, skip).unwrap(), "x\u{e9}", "skip={skip}");
+        for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+            .into_iter()
+            .zip(steps_of_both_streams(&tokenizer, &ids, skip))
+        {
+            assert_eq!(all, "x\u{e9}", "skip={skip} {path}");
         }
     }
 }

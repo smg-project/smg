@@ -1753,41 +1753,6 @@ mod tests {
         }
     }
 
-    /// A vocabulary with a piece on id 1,000,000,000, past the limit of ids
-    /// a table may hold: no decode table is built under any table's decoder
-    /// (each would be sized by that id). With the piece on an id just under
-    /// the limit, the table is built and renders as the `tokenizers` decode.
-    #[test]
-    fn a_table_is_not_sized_by_an_id_past_the_limit() {
-        use crate::{
-            byte_fallback::PieceTable, byte_level::ByteLevelTable, token_text::TokenTextTable,
-        };
-        let limit = crate::byte_level::id_table_limit(3) as u32;
-        for (decoder, piece) in each_tables_decoder() {
-            let far = tokenizer_of(
-                decoder.clone(),
-                &[("a", 0), ("b", 1), (piece, 1_000_000_000)],
-            );
-            assert!(ByteLevelTable::build(&far).is_none(), "{piece}");
-            assert!(PieceTable::build(&far).is_none(), "{piece}");
-            assert!(TokenTextTable::build(&far).is_none(), "{piece}");
-            let near = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, limit - 1)]);
-            let built = [
-                ByteLevelTable::build(&near).is_some(),
-                PieceTable::build(&near).is_some(),
-                TokenTextTable::build(&near).is_some(),
-            ];
-            assert_eq!(built.iter().filter(|&&b| b).count(), 1, "{piece}");
-            let wrapped = HuggingFaceTokenizer::from_tokenizer(near.clone());
-            let ids = [0, limit - 1];
-            assert_eq!(
-                crate::traits::Decoder::decode(&wrapped, &ids, false).unwrap(),
-                near.decode(&ids, false).unwrap(),
-                "{piece}"
-            );
-        }
-    }
-
     /// An added token on a model piece's id, with another text, decodes as
     /// the added token under each table's decoder. `tokenizers` gives an
     /// added token the model's size as its id, which is the last piece's
