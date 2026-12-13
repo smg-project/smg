@@ -6030,7 +6030,10 @@ fn torch_cubic_dots_at_three(span: &[f32], weights: [f32; 4], dots: &mut [f32]) 
 
 /// The longest stride whose strided run is read in chunks of a length known
 /// when compiling ([`torch_cubic_strided_dots`]); a longer one is read in
-/// slices of its length ([`torch_cubic_dots_at`]).
+/// slices of its length ([`torch_cubic_dots_at`]). It is also the longest
+/// width stride whose width dots [`torch_cubic_path`] keeps at a height
+/// stride of 2: a bound chosen by measured time on x86-64 with AVX2 and FMA,
+/// past which such a resize runs the nesting.
 const CUBIC_FIXED_STRIDE: usize = 9;
 
 /// The strided run's form at a stride of `STRIDE`, 4 to
@@ -6069,20 +6072,23 @@ fn torch_cubic_dots_at(stride: usize, span: &[f32], weights: [f32; 4], dots: &mu
 }
 
 /// The fewest output values of a resize whose width dots
-/// [`torch_cubic_passes`] keeps: on a smaller one the slots' zero fill (8 KiB a
-/// resize, two bytes a value here) weighs on the few values written, and the
-/// nesting takes it.
+/// [`torch_cubic_passes`] keeps: the kept path zeroes its 8 KiB of slots once
+/// a resize, which weighs on a resize of few values. A bound chosen by
+/// measured time on x86-64 with AVX2 and FMA; a resize of fewer values runs
+/// the nesting.
 const CUBIC_KEPT_MIN_VALUES: usize = 4096;
 
 /// The longest width stride whose width dots are kept where neighboring
 /// output rows share no source row (a height stride of 4 or more): there the
-/// kept dots save no width dot, and only the fixed-length chunks of a short
-/// stride were faster than the nesting by time (strides 6 to 9 were not).
+/// kept dots save no width dot, only the taps' lookups and bounds checks. A
+/// bound chosen by measured time on x86-64 with AVX2 and FMA; a resize with a
+/// longer width stride at such a height stride runs the nesting.
 const CUBIC_UNSHARED_MAX_STRIDE: usize = 5;
 
 /// The longest width stride whose width dots are kept at a height stride of
-/// 3, where a source row is read by one or two output rows: a stride of 9
-/// was no faster than the nesting by time (7 of 15 pairs slower at 9x3).
+/// 3, where a source row is read by one or two output rows. A bound chosen by
+/// measured time on x86-64 with AVX2 and FMA; a resize with a longer width
+/// stride at that height stride runs the nesting.
 const CUBIC_THIRD_MAX_STRIDE: usize = 8;
 
 /// How [`torch_cubic_passes`] resizes: the kernel's nesting, or the width
@@ -6107,18 +6113,15 @@ fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>
 /// The path of a resize of a tensor in standard layout with the axes
 /// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
 /// ([`StridedTaps::of`]). The width dots are kept only where the resize has
-/// at least [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a run that
-/// covers every entry but at most four clamped at the edges (a whole ratio;
-/// a run of one entry has a stride of 1), and where the two strides were
-/// faster than the nesting by time on every canvas of the Phi-3 global view
-/// that has them: a width stride up to [`CUBIC_FIXED_STRIDE`] at a height
-/// stride of 1 or 2, up to [`CUBIC_THIRD_MAX_STRIDE`] at 3 (rows shared at
-/// all three), up to [`CUBIC_UNSHARED_MAX_STRIDE`] at a longer height stride,
-/// and any width stride at a height stride of 1 (each source row read by four
-/// output rows). Every other resize takes the nesting: kept, a width stride
-/// of 10 or more at a height stride of 2 or 3 read up to 41 % slower, and 8
-/// or 9 at a height stride of 4 up to 17 % slower, although fewer
-/// instructions.
+/// at least [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
+/// stride ([`cubic_whole_stride`]), and where the width stride is at most
+/// the bound for the height stride: any width stride at a height stride of 1
+/// (each source row read by four output rows), [`CUBIC_FIXED_STRIDE`] at 2,
+/// [`CUBIC_THIRD_MAX_STRIDE`] at 3 and [`CUBIC_UNSHARED_MAX_STRIDE`] at 4 or
+/// more. The bounds were chosen by measured time on x86-64 with AVX2 and
+/// FMA: past them the kept forms take fewer instructions than the nesting
+/// but were not faster. Every other resize takes the nesting
+/// ([`torch_cubic_passes_nested`]).
 fn torch_cubic_path(
     x_axis: &[([usize; 4], [f32; 4])],
     y_axis: &[([usize; 4], [f32; 4])],
@@ -6399,9 +6402,8 @@ fn torch_cubic_passes_nested(
 /// at the baseline x86-64 target the fused taps call the C library's
 /// software `fmaf`, the same bits several times slower. The nesting is
 /// inlined here beside the kept forms: compiled as a function of its own it
-/// read slower by time (9x3 slower in 7 of 7 pairs), and the path chosen
-/// through a helper returning an `Option` cost the nesting 0.36 M
-/// instructions a resize.
+/// was slower by time, and reached through a helper that returned the chosen
+/// path as an `Option` it took more instructions.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 fn torch_cubic_passes_fma(
