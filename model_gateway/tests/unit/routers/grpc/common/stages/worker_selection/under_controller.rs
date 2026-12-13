@@ -2938,7 +2938,7 @@ async fn asked_until_refused(
 /// gateway's own engine ([`asked_until_refused`]): it is the controller's.
 #[tokio::test]
 async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_429() {
-    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+    use crate::app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal};
 
     const BUDGET: u32 = 3;
     let served = served_under(limited_to("requests_per_minute", BUDGET)).await;
@@ -2948,7 +2948,12 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
     limits_refusal(refusal);
     assert!(
         asked >= BUDGET,
-        "the controller passed its budget: {asked} asked"
+        "the gateway asked the controller its budget at least: {asked} asked"
+    );
+    assert_eq!(
+        limit_counted(served.admin, "passed").await,
+        u64::from(BUDGET),
+        "the controller passed its budget"
     );
     assert!(by_controller <= BUDGET, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");

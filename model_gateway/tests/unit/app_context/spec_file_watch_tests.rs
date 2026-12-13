@@ -147,11 +147,18 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
 }
 
 /// Waits until the gateway's own engine counts its `applied`th spec put in
-/// force: the start's own, then each edit that took force. The engine counts
-/// an edit last, behind the spec's store and its number, so the spec in
-/// force and its page, read behind this, both read the edit.
+/// force: the start's own, then each edit that took force. A gateway alone
+/// numbers each spec it puts in force one past the last, so the `applied`th
+/// runs under the number `applied`. The count alone orders no read behind
+/// it, so the wait also reads that number off the spec in force, on the
+/// same page: once one page shows both, the spec in force read behind this
+/// is the edit.
 async fn until_applied(app: &AppContext, what: &str, applied: u64) {
-    until(what, || spec_counted(app).1 == applied).await;
+    until(what, || {
+        let (generation, counted, _) = spec_counted(app);
+        generation == applied && counted == applied
+    })
+    .await;
 }
 
 /// Registers at the gateway a ready worker at `url` that serves [`MODEL`].
