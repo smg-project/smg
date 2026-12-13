@@ -161,6 +161,10 @@ thread_local! {
     /// Eight-pixel steps of the vector path on this thread, from whichever
     /// split took them.
     static EIGHT_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Entries of the x86-64 split of one run on this thread: one for
+    /// every [`RgbSplitter::split`] the vector path takes, so a split of
+    /// rows that went back to a call a row shows here.
+    static ONE_RUN_ENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// What the calling thread has split so far, as counts.
@@ -173,6 +177,8 @@ pub(crate) struct SplitCounts {
     pub(crate) short: usize,
     /// Eight-pixel steps of the vector path.
     pub(crate) eight_steps: usize,
+    /// Entries of the x86-64 split of one run.
+    pub(crate) one_run_entries: usize,
 }
 
 #[cfg(test)]
@@ -181,6 +187,7 @@ pub(crate) fn split_counts() -> SplitCounts {
         whole: WHOLE_CALLS.get(),
         short: SHORT_CALLS.get(),
         eight_steps: EIGHT_STEPS.get(),
+        one_run_entries: ONE_RUN_ENTRIES.get(),
     }
 }
 
@@ -325,6 +332,8 @@ pub(crate) mod avx2 {
     /// bytes each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
+        #[cfg(test)]
+        super::ONE_RUN_ENTRIES.set(super::ONE_RUN_ENTRIES.get() + 1);
         kernel_or_plain!(
             split_avx2(pixels, r, g, b),
             super::split_scalar(pixels, r, g, b)
@@ -349,8 +358,9 @@ pub(crate) mod avx2 {
         );
     }
 
-    /// [`RgbSplitter::split_rows_short`]'s vector path, or the portable
-    /// split a row where the CPU has no AVX2.
+    /// The vector path of
+    /// [`RgbSplitter::split_rows_short`](super::RgbSplitter::split_rows_short),
+    /// or the portable split a row where the CPU has no AVX2.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split_rows_short(
         pixels: &[u8],

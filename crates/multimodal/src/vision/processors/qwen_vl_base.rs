@@ -3625,6 +3625,28 @@ mod layout_tests {
             let table = processor.transforms.norm.table_f32();
             // Each channel's run of `temporal * patch * patch` cells.
             let run = temporal * patch * patch;
+            // The wire each dtype owes, built once for both threads.
+            let wires = [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ]
+            .map(|dtype| {
+                let mut wire = Vec::with_capacity(expected.len() * 4);
+                for (i, &byte) in expected.iter().enumerate() {
+                    let value = table[i / run % 3][usize::from(byte)];
+                    match dtype {
+                        EncoderDtype::BFloat16 => {
+                            wire.extend_from_slice(&f32_to_bf16_bits(value).to_le_bytes());
+                        }
+                        EncoderDtype::Float16 => {
+                            wire.extend_from_slice(&f32_to_f16_bits(value).to_le_bytes());
+                        }
+                        _ => wire.extend_from_slice(&value.to_bits().to_le_bytes()),
+                    }
+                }
+                (dtype, wire)
+            });
             for caller in [true, false] {
                 let lay = |out: &mut Vec<u8>| {
                     let mut written = 0;
@@ -3639,28 +3661,9 @@ mod layout_tests {
                     lay(&mut bytes);
                 }
                 assert!(bytes == expected, "{case} caller {caller}: patch bytes");
-                for dtype in [
-                    EncoderDtype::BFloat16,
-                    EncoderDtype::Float16,
-                    EncoderDtype::Float32,
-                ] {
-                    let word = |c: usize, byte: u8| -> Vec<u8> {
-                        let value = table[c][usize::from(byte)];
-                        match dtype {
-                            EncoderDtype::BFloat16 => {
-                                f32_to_bf16_bits(value).to_le_bytes().to_vec()
-                            }
-                            EncoderDtype::Float16 => f32_to_f16_bits(value).to_le_bytes().to_vec(),
-                            _ => value.to_bits().to_le_bytes().to_vec(),
-                        }
-                    };
-                    let expected_wire: Vec<u8> = expected
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(i, &byte)| word(i / run % 3, byte))
-                        .collect();
-                    let writer =
-                        WireWriter::new(&processor.transforms.norm, dtype).expect("a float writer");
+                for (dtype, expected_wire) in &wires {
+                    let writer = WireWriter::new(&processor.transforms.norm, *dtype)
+                        .expect("a float writer");
                     let mut wire = vec![0u8; expected_wire.len()];
                     let write = |wire: &mut [u8]| {
                         processor
@@ -3673,7 +3676,7 @@ mod layout_tests {
                         write(&mut wire);
                     }
                     assert!(
-                        wire == expected_wire,
+                        wire == *expected_wire,
                         "{case} caller {caller}: {dtype} wire"
                     );
                 }
@@ -3760,9 +3763,9 @@ mod layout_tests {
     /// the video layout takes one call there as before), in-place steps from
     /// eight to fifteen, one step a row at eight and two past it, and one
     /// call from sixteen. Only this test sees the path: side 8 sent to the
-    /// row loop, side 15 to the whole split, or the video layout's short
-    /// band calling `split_rows` writes the same bytes, and every byte test
-    /// passes.
+    /// row loop, side 15 to the whole split, the video layout's short band
+    /// calling `split_rows`, or the short split going back to a call a row
+    /// writes the same bytes, and every byte test passes.
     #[test]
     fn each_patch_side_takes_the_split_of_its_run() {
         use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};
@@ -3815,6 +3818,22 @@ mod layout_tests {
                 steps,
                 "patch {patch}: in-place eight-pixel steps"
             );
+            // The split of one run is entered once a row by the image
+            // layouts' row loop (the patch bytes' two temporal copies and
+            // the wire, eight sub-patches each) and by nothing from eight
+            // pixels up: a short split that called it a row would take the
+            // same eight-pixel steps and count as the same short calls.
+            if kernels {
+                let entries = match image {
+                    SubPatchSplit::Rows => (8 * 2 + 8) * patch,
+                    _ => 0,
+                };
+                assert_eq!(
+                    after.one_run_entries - before.one_run_entries,
+                    entries,
+                    "patch {patch}: entries of the split of one run"
+                );
+            }
         }
     }
 }
