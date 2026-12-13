@@ -50,6 +50,8 @@ fn with_the_right(pair: bool) -> PolicySpec {
     let mut banded = banded.expect("the spec's text");
     let mut scheduler = banded["admissions"]["batch"]["scheduler"].take();
     scheduler["queues"][2]["can_preempt"] = true.into();
+    scheduler["queues"][0]["preemptible"] = "before_first_byte".into();
+    scheduler["queues"][1]["preemptible"] = "before_first_byte".into();
     let mut text = serde_json::to_value(holding_spec(60_000, pair)).expect("the spec's text");
     text["admissions"]["batch"]["scheduler"] = scheduler;
     serde_json::from_value(text).expect("a spec whose upper queue holds the right")

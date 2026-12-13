@@ -102,6 +102,7 @@ impl Journal for AtTheRelease {
         _: WorkerId,
         _: WorkerStatus,
         _: WorkerStatus,
+        _: bool,
         _: Arc<[String]>,
     ) -> bool {
         true
@@ -475,6 +476,7 @@ fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
             id: identity("http://b:8000", 1),
             facts: facts("http://b:8000", 1),
             status: WorkerStatus::Pending,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Default::default(),
@@ -515,6 +517,7 @@ fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
             id: identity("http://b:8000", 1),
             facts: facts("http://b:8000", 1),
             status: WorkerStatus::Pending,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Default::default(),

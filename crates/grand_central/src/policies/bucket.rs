@@ -1440,6 +1440,15 @@ impl Scorer for Bucket {
         phase == Phase::Prefill
     }
 
+    // The spill test sets the most booked tokens against the least over
+    // the rows handed, and a size whose owner is not among them goes to
+    // the nearest one that is: which of two rows leads turns on a third.
+    // So a pair that states a route's rule is decided among the prefills
+    // the rule takes.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,

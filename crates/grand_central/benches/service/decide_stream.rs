@@ -86,7 +86,7 @@
 //!   decode's end trues the request up: the cell reads what a request with
 //!   an item to encode pays where a limit counts it. The mode `sent-tokens`
 //!   is the `hashed` cell under a load limit: the document's one admission
-//!   holds the band its requests state, in `enforce`, against a capacity of
+//!   holds the band its requests state, in `enforce`, against a limit of
 //!   sent tokens a worker that no run reaches (`sent.tokens`). The stream
 //!   tells each pick dispatched at the store's door and then ends its lease
 //!   by a good end, so the load limit counts the send from that dispatch to
@@ -381,7 +381,7 @@ enum Road {
     EncodeLimited,
     /// [`Self::Hashed`] under a load limit: the document's one admission
     /// holds the band a request of the row states, in `enforce`, against a
-    /// capacity of sent tokens a worker that no run reaches. The stream
+    /// limit of sent tokens a worker that no run reaches. The stream
     /// tells each pick dispatched and then ends its lease by a good end.
     SentTokens,
     /// [`Self::SentTokens`] where the load limit reads the tokens left to

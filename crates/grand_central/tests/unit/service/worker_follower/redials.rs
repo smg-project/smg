@@ -680,6 +680,80 @@ async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial()
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_gateway_tries_controller_addresses_in_order_and_wraps_when_the_session_ends() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let mut second = Replica::start(|_| Dial::Refuses).await;
+    let mut third = Replica::start(|_| Dial::Welcomes).await;
+    let addresses = format!("{},{},{}", first.address, second.address, third.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let down = first.dial().await;
+    let refused = second.dial().await;
+    let welcomed = third.watch().await;
+    assert_eq!(refused - down, FIRST_RETRY);
+    assert_eq!(welcomed - refused, FIRST_RETRY * 2);
+
+    let session = third.session().await;
+    session.send(Ok(ending("0"))).expect("end the session");
+    assert_eq!(first.watch().await - welcomed, FIRST_RETRY);
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_does_not_restart_the_list_of_controller_addresses() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|_| Dial::Welcomes).await;
+    let mut next = Replica::start(|_| Dial::Welcomes).await;
+    let mut leader = Replica::start(|_| Dial::Dead).await;
+    let addresses = format!("{},{}", first.address, next.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let start = first.watch().await;
+    let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
+    first.session().await.send(Ok(frame)).expect("redirect");
+    assert_eq!(leader.dial().await, start);
+    assert_eq!(next.watch().await - start, FIRST_RETRY);
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_two_redirects_the_gateway_resumes_the_list_of_controller_addresses() {
+    let hearing = Hearing::start();
+    let mut initial = Replica::start(|_| Dial::Welcomes).await;
+    let mut next = Replica::start(|_| Dial::Welcomes).await;
+    let mut last = Replica::start(|_| Dial::Dead).await;
+    let mut first_redirect = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let mut second_redirect = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let addresses = format!("{},{},{}", initial.address, next.address, last.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let start = initial.dial().await;
+    for (replica, leader) in [
+        (&mut initial, first_redirect.address),
+        (&mut first_redirect, second_redirect.address),
+        (&mut second_redirect, last.address),
+    ] {
+        assert_eq!(replica.watch().await, start, "no wait for a named leader");
+        let frame = http_body::Frame::data(framed([not_leader(leader)]));
+        replica.session().await.send(Ok(frame)).expect("redirect");
+    }
+    assert_eq!(next.watch().await - start, FIRST_RETRY);
+    assert!(last.dials.try_recv().is_err(), "no third redirect");
+    keeper.stop().await;
+}
+
 /// A leader that a replica names is dialed at once, behind a session that
 /// stood too: no wait and no part of a second stand ahead of that dial.
 /// The leader's session ends with no word at once: the keeper then waits a

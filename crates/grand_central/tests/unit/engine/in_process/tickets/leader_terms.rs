@@ -33,8 +33,12 @@ fn a_number_under_a_term_keeps_the_term_over_its_count() {
     assert_eq!(number(term, 2, COUNT), term | 1, "inside its half");
     assert_eq!(
         number(LeaseId::OWN, past_the_half, 40),
-        LeaseId::OWN | past_the_half
+        LeaseId::OWN | ARRIVED | past_the_half
     );
+    // The number of a request that was put back bears a host's own bit
+    // and stands under every arrival's, whenever either was minted.
+    assert_eq!(number(PUT_BACK, 7, 40), LeaseId::OWN | 7);
+    assert!(number(PUT_BACK, u64::from(u32::MAX), 0) < number(LeaseId::OWN, 1, 0));
     assert!(Tickets::under(&spec).file.lock().base <= COUNT >> 1);
 }
 
@@ -176,7 +180,7 @@ fn a_number_no_older_leader_minted_is_a_new_arrivals() {
         ..asked(-100, 1)
     };
     let taken = held(tickets.admit(&own, spec.pool(), &spec, now));
-    assert_eq!(taken, LeaseId::OWN | 1);
+    assert_eq!(taken, LeaseId::OWN | ARRIVED | 1);
 }
 
 /// An older leader's ticket is one more ticket of the file. The number

@@ -70,7 +70,7 @@ fn the_starts_step_takes_a_pair_that_the_rule_passes() {
         ..a_pair_that_waits_beside_both_switches()
     };
     for config in [cannot_wait, never_waits, under_a_controller] {
-        let step = AppContextBuilder::policy_in_force(&config, None);
+        let step = AppContextBuilder::policy_in_force(&config, None, None);
         assert!(matches!(step, Ok(Some(_))), "the step takes both switches");
     }
 }
@@ -147,12 +147,12 @@ fn the_check_of_a_spec_and_of_an_edit_read_nothing_of_the_rule() {
     };
     ConfigValidator::validate_scheduler_beside_a_waiting_pair(&supplied)
         .expect("nothing to refuse");
-    let (checked, _) =
+    let (checked, _, _) =
         AppContextBuilder::spec_checked(&supplied, None).expect("the check takes the spec");
     assert!(
         checked.is_some(),
         "the check answers with the spec in force"
     );
-    let edit = AppContextBuilder::policy_in_force(&supplied, None);
+    let edit = AppContextBuilder::policy_in_force(&supplied, None, None);
     assert!(matches!(edit, Ok(Some(_))), "an edit's check takes it too");
 }

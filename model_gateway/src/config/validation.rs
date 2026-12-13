@@ -2151,19 +2151,19 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The refusals of a controller's address (`--grand-central-address`)
-    /// that could not be followed as it was given. The gateway decides over
-    /// the list it follows with its own engine, so the address needs Grand
-    /// Central on, in a mode that places by a routing policy. The
-    /// controller supplies the workers, so the address stands beside no
-    /// worker URL and no discovery provider. The cases of a gateway under a
-    /// controller serve one, and the controller builds on Linux and macOS
-    /// alone, so the address is refused elsewhere. The
-    /// root of the dial (`--grand-central-ca-cert-path`) proves that
-    /// controller's certificate, so it is refused where no address is
-    /// given. The validator holds a configuration to them, and so can a
-    /// start that is handed a configuration it never validated.
+    /// Check every `--grand-central-address` entry even when startup skips full validation.
+    /// The gateway needs Grand Central and a routing policy to place requests itself over the
+    /// controller's list. That list replaces worker URLs and discovery. Tests for this mode
+    /// start a controller, which builds only on Linux and macOS. The root file supplied with
+    /// `--grand-central-ca-cert-path` verifies the controller's certificate and needs an address.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
+            return Err(ConfigError::invalid_value(
+                "grand_central_answer_wait_ms",
+                config.grand_central_answer_wait_ms,
+                bounds::ANSWER_WAIT_REQUIREMENT,
+            ));
+        }
         let Some(address) = &config.grand_central_address else {
             return match &config.grand_central_ca_cert_path {
                 Some(path) => Err(ConfigError::invalid_value(
@@ -2195,15 +2195,20 @@ impl ConfigValidator {
         if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
             return refuse("a controller is followed on Linux and macOS alone");
         }
-        let shaped = address.parse::<Authority>().is_ok_and(|authority| {
-            !address.contains('@')
-                && url::Host::parse(authority.host()).is_ok()
-                && authority.port_u16().is_some_and(|port| port != 0)
-        });
-        if !shaped {
-            return refuse(
-                "the address is host:port, with a port from 1 to 65535 and brackets around an IPv6 address",
-            );
+        for (index, entry) in address.split(',').enumerate() {
+            let valid = entry.parse::<Authority>().is_ok_and(|authority| {
+                !entry.contains('@')
+                    && url::Host::parse(authority.host()).is_ok()
+                    && authority.port_u16().is_some_and(|port| port != 0)
+            });
+            if !valid {
+                let shape =
+                    "host:port, with a port from 1 to 65535 and brackets around an IPv6 address";
+                if address.contains(',') {
+                    return refuse(&format!("entry {} must be {shape}", index + 1));
+                }
+                return refuse(&format!("the address is {shape}"));
+            }
         }
         if config.mode.worker_count() != 0 {
             return refuse(
@@ -2218,26 +2223,11 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The warning for the settings stated beside a controller's address
-    /// (`--grand-central-address`) that reach no followed worker, each by
-    /// its name in the configuration; `None` with no address, and where
-    /// each of them is as a configuration that states nothing has it. The
-    /// controller probes and polls the workers it tells, so this gateway's
-    /// health, load and overload settings act on none of them, nor do its
-    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
-    /// listed: the stages of a prefill and decode pair read it at each
-    /// request. The breaker's settings are not listed either: a followed
-    /// worker's breaker takes them, the off switch among them. A followed
-    /// worker is dialed with no client certificate of this gateway and is
-    /// sent no key of it. The certificate is listed, and the warning
-    /// says that it reaches no followed worker, never that it does nothing.
-    /// The key (`api_key`) is not listed: it guards this gateway's own
-    /// routes too, so a gateway that keeps its routes behind a key would be
-    /// warned at every start. The warning's last sentence says both facts
-    /// wherever a listed setting is named. A setting that starts to reach a
-    /// followed worker leaves this list. Pure over the configuration so the
-    /// rule is testable; start-up logs it with the configuration's other
-    /// warnings.
+    /// Under a controller, warn about nondefault settings that reach no followed worker.
+    /// The controller probes and polls. The gateway still uses the answer wait, the breaker
+    /// settings (including the off switch) and `worker_wedge_secs` for prefill and decode.
+    /// It sends neither its client certificate nor its key to followed workers. List the
+    /// certificate alone because `api_key` still guards the gateway's own routes.
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
         // The name of each listed field that `$said` holds otherwise than
         // `$stock` does, in the order of the list.
