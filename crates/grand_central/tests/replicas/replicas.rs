@@ -454,7 +454,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     const GATEWAY: &str = "gateway-a";
-    const FLOOR: u64 = 7;
     let dir = replicas::lease_dir();
     let lease = dir.path().join("lease");
     let settings = short();
@@ -464,10 +463,10 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
         start("replica-b", &lease, settings),
     ];
     let (leader, term) = agreed(&mut record, &mut replicas).await;
-    assert!(term < FLOOR, "the first terms are under the floor: {term}");
+    let floor = term + 7;
 
     assert_eq!(
-        replicas[leader].hello_under(GATEWAY, FLOOR).await,
+        replicas[leader].hello_under(GATEWAY, floor).await,
         Err("FailedPrecondition".to_owned()),
         "a floor above the leader's term is refused"
     );
@@ -479,7 +478,7 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     let welcomed = loop {
         let mut answers = Vec::with_capacity(replicas.len());
         for replica in &replicas {
-            answers.push(replica.hello_under(GATEWAY, FLOOR).await);
+            answers.push(replica.hello_under(GATEWAY, floor).await);
         }
         if let Some(term) = answers.iter().find_map(|answer| answer.as_ref().ok()) {
             break *term;
@@ -491,8 +490,8 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(
-        welcomed > FLOOR,
-        "welcomed under term {welcomed}, not above the floor {FLOOR}"
+        welcomed > floor,
+        "welcomed under term {welcomed}, not above the floor {floor}"
     );
     let (_, after) = agreed(&mut record, &mut replicas).await;
     assert!(after >= welcomed, "{after} after {welcomed}");

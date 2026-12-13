@@ -636,6 +636,11 @@ pub(super) fn measured<'h>(
     if run.tenants != 0 {
         print!(" tenants={}", run.tenants);
     }
-    print!("{}{}", admitted::word(run), place::word());
+    print!(
+        "{}{}{}",
+        super::priority::word(),
+        admitted::word(run),
+        place::word()
+    );
     println!("{}", (run.cell.words)());
 }

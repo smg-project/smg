@@ -23,7 +23,7 @@ use super::{
 use crate::{
     error,
     header_utils::extract_auth_header,
-    metrics::{error_reason_for_refused_selection, metrics_labels, Metrics},
+    metrics::{metrics_labels, Metrics},
     upstream_body,
     worker::{redacted_url, ExternalWorker},
 };
@@ -326,14 +326,11 @@ pub async fn handle_realtime_webrtc(
     let worker = match worker {
         Ok(w) => w,
         Err(response) => {
-            Metrics::record_router_error(
-                labels.router,
-                labels.backend,
+            labels.record_refused_selection(
                 metrics_labels::CONNECTION_WEBRTC,
                 &parsed.model,
                 metrics_labels::ENDPOINT_REALTIME,
-                metrics_labels::ERROR_NO_WORKERS,
-                error_reason_for_refused_selection(response.status()),
+                &response,
             );
             return response;
         }

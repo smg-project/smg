@@ -1,8 +1,11 @@
 # One worker may carry one request. Two queues: one holds the default band
-# and those under it, the top queue every band above it.
+# and those under it, the top queue every band above it. A caller may ask
+# up to band 100.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
+tenants:
+  "*": { max_priority: 100 }
 profiles:
   default:
     pick: round-robin

@@ -44,6 +44,15 @@ impl MemoryStore {
         (true, Some(self.sweep_taken(asked)))
     }
 
+    /// Lays the file at `at` as a holder leaves it between its count of a frame taken and the
+    /// frame's pop (`between`), or puts the count back. No test can stop a holder there.
+    #[cfg(feature = "controller")]
+    pub(in crate::store) fn between_count_and_pop(&self, at: usize, between: bool) {
+        let taken = &self.files[at].progress.taken;
+        let count = taken.load(SeqCst);
+        taken.store(if between { count + 1 } else { count - 1 }, SeqCst);
+    }
+
     /// How many files show a watch, for the cases: no door of the store
     /// tells it.
     pub(crate) fn watches(&self) -> usize {

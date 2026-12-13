@@ -53,7 +53,7 @@ use llm_multimodal::{
             NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
-        VideoClipOptions, VisionPreProcessor,
+        TransformError, VideoClipOptions, VisionPreProcessor,
     },
     MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
     VideoSamplingInfo,
@@ -1764,6 +1764,161 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     }
 }
 
+/// A Nemotron-H Omni image takes its one-pass wire as the one large buffer, in `bfloat16`
+/// and in `float32`, the dtypes it writes in one pass: no float tensor of the patches is
+/// made beside it. An image too thin for a patch
+/// grid is refused on the float path and on the one-pass wire path before anything large
+/// is allocated. Each call is counted with nothing idle in the pool, so the wire's take
+/// is an allocation the count sees, as a take ahead of the refusal would be; each image is
+/// measured on a thread of its own, unwarmed, so no float scratch a two-pass writer gave
+/// back to its thread could serve the tensor it takes.
+#[test]
+fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
+    use common::counting_alloc::{record, recorded};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // Too thin for a grid: its rows round to more patches than an image may hold, its
+    // columns then to none.
+    let thin = DynamicImage::ImageRgb8(RgbImage::new(1, 300_000));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess(&[&thin]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        // Nothing idle in the byte pool or on the float shelf: a buffer another test left
+        // there would serve a take without an allocation to count.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        // A thread of its own holds no float scratch, so a float tensor taken beside the
+        // wire is an allocation the count sees, not storage an earlier call kept.
+        let (inputs, count, sizes) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let recording = record();
+                    let (inputs, count) = counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("the dtype is written in one pass")
+                            .expect("preprocess")
+                    });
+                    drop(recording);
+                    (inputs, count, recorded())
+                })
+                .join()
+                .expect("the measured thread")
+        });
+        assert!(
+            matches!(&inputs.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+            "{dtype}"
+        );
+        returned(inputs);
+        assert_eq!(
+            count.large, 1,
+            "{dtype}: the wire is the one large buffer, with no float tensor beside it: {count:?}, \
+             large requests {sizes:?}"
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (result, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&thin], dtype)
+                .map(|answer| answer.map(drop))
+        });
+        assert!(
+            matches!(result, Some(Err(_))),
+            "{dtype}: the wire path answers with the refusal"
+        );
+        assert_eq!(count.large, 0, "{dtype}: {count:?}");
+    }
+}
+
+/// A Nemotron-H Omni image whose float tensor (the float path) or one-pass wire (in
+/// `bfloat16` and `float32`) the allocator refuses is the request's `ReserveRefused`, as
+/// the error it returns: a reserve taken by an infallible allocation would meet the refusal
+/// in the allocation error handler, which aborts this test binary. The image is 640x480,
+/// 1,200 patches. Each call runs on a thread of its own, with nothing idle in the pool, so
+/// the reserve is an allocation and not a buffer an earlier call kept; the unrefused call
+/// shows the refused size is the call's one request of it.
+#[test]
+fn a_refused_nemotron_omni_tensor_or_wire_is_reserve_refused() {
+    use common::counting_alloc::{record, recorded, refuse};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    let call = |dtype: Option<EncoderDtype>| match dtype {
+        None => processor.preprocess(&[&image]),
+        Some(dtype) => processor
+            .preprocess_wire(&[&image], dtype)
+            .expect("the dtype is written in one pass"),
+    };
+    let alone = |work: &(dyn Fn() -> Result<usize, TransformError> + Sync)| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| scope.spawn(work).join().expect("the call's thread"))
+    };
+    let values = 1200 * 768;
+    for (dtype, what, bytes) in [
+        (
+            None,
+            "cannot reserve 1200 Nemotron-H Omni patches: ",
+            values * 4,
+        ),
+        (
+            Some(EncoderDtype::BFloat16),
+            "cannot reserve the wire of 1200 Nemotron-H Omni patches: ",
+            values * 2,
+        ),
+        (
+            Some(EncoderDtype::Float32),
+            "cannot reserve the wire of 1200 Nemotron-H Omni patches: ",
+            values * 4,
+        ),
+    ] {
+        let size = alone(&|| {
+            let recording = record();
+            let inputs = call(dtype).expect("served");
+            drop(recording);
+            let shape = inputs.encoder_input.shape().to_vec();
+            returned(inputs);
+            assert_eq!(shape, [1200, 768], "{dtype:?}");
+            let (sizes, seen) = recorded();
+            assert!(seen <= sizes.len(), "{dtype:?}: {seen} large requests");
+            // The pool serves a wire from the class that holds its bytes.
+            let reserve: Vec<_> = sizes
+                .iter()
+                .filter(|&&size| (bytes..2 * bytes).contains(&size))
+                .collect();
+            assert_eq!(reserve.len(), 1, "{dtype:?}: {sizes:?}");
+            Ok(*reserve[0])
+        })
+        .unwrap();
+        let answer = alone(&|| {
+            let refusal = refuse(size);
+            let answer = call(dtype).map(|inputs| inputs.encoder_input.shape()[0]);
+            drop(refusal);
+            answer
+        });
+        assert!(
+            matches!(&answer, Err(TransformError::ReserveRefused(reason)) if reason.starts_with(what)),
+            "{dtype:?}, {size} bytes refused: {answer:?}"
+        );
+    }
+}
+
 /// One image's planes are taken behind its resize, so the resize's own buffers (its
 /// band rows among them) are gone by then: the thread holds at most two buffers of the
 /// image's scale at once, the resized image and the planes.
@@ -1790,4 +1945,137 @@ fn one_pixtral_image_takes_its_planes_behind_its_resize() {
         "buffers of the image's scale held at once: {}",
         most - held
     );
+}
+
+/// A glm53_flash plan past the image decoder's limit is refused before any buffer
+/// of the image's scale is taken, by `preprocess` and by the one-pass wire in each
+/// float dtype.
+#[test]
+fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    // A pixel floor this large plans an ordinary image far past the decoder's limit.
+    let budget =
+        PreProcessorConfig::from_json(r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Image)
+        .expect("the glm53_flash processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::new(640, 480));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess(&[&image]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (result, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&image], dtype)
+                .map(|answer| answer.map(drop))
+        });
+        assert!(
+            matches!(result, Some(Err(_))),
+            "{dtype}: the wire path answers with the refusal"
+        );
+        assert_eq!(count.large, 0, "{dtype}: {count:?}");
+    }
+}
+
+/// With the glm53_flash band scratch refused (three planes of a 512 x 512 patch, a size
+/// no other request of the call has), the one-pass wire answers `ReserveRefused` naming
+/// the planes, in each float dtype; with the refusal lifted the same call gives the
+/// two-pass bytes. The test owns the process's mode as `Inline`, under which the writer
+/// takes one band on the calling thread, where the refusal applies, whatever the patch
+/// count; the path of several bands reserves its scratch on that thread too, before
+/// dispatch, through the same closure, and is not run here. A scratch taken by an
+/// infallible allocation again would meet the refusal in the allocation error handler,
+/// which aborts this test binary: that is how such a return shows.
+#[test]
+fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
+    use common::counting_alloc::{record, recorded, refuse};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let large_patch = PreProcessorConfig::from_json(
+        r#"{"do_resize":false,"patch_size":512,"merge_size":1,"temporal_patch_size":1,
+        "patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}"#,
+    )
+    .unwrap();
+    let processor = spec
+        .vision_processor(&config, &large_patch, Modality::Image)
+        .expect("the glm53_flash processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1024, 1024, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let scratch = 3 * 512 * 512;
+    let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let recording = record();
+        drop(processor.preprocess_wire(&[&image], dtype));
+        drop(recording);
+        let (sizes, seen) = recorded();
+        assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
+        assert_eq!(
+            sizes.iter().filter(|&&size| size == scratch).count(),
+            1,
+            "{dtype}: the scratch is the call's one request of its size: {sizes:?}"
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let refusal = refuse(scratch);
+        let answer = processor.preprocess_wire(&[&image], dtype);
+        drop(refusal);
+        assert!(
+            matches!(
+                &answer,
+                Some(Err(TransformError::ReserveRefused(reason))) if reason.contains("planes")
+            ),
+            "{dtype}: {:?}",
+            answer.map(|answer| answer.map(drop))
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let wire = processor
+            .preprocess_wire(&[&image], dtype)
+            .expect("a float dtype is written in one pass")
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(dtype)
+            .unwrap();
+        assert!(
+            wire == two_pass.clone().into_bytes_as(dtype).unwrap(),
+            "{dtype}"
+        );
+    }
 }

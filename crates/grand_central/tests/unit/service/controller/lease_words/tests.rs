@@ -62,6 +62,6 @@ fn a_singles_send_is_read_as_a_singles_under_any_side() {
         };
         let said = Said::Dispatched(dispatch, Instant::now());
         let sent = sent_on_file(&found, said, dispatch);
-        assert_eq!(sent, (Side::Single, Some(3_072)), "{side:?}");
+        assert_eq!(sent, (Side::Single, Some((4_096, 3_072))), "{side:?}");
     }
 }

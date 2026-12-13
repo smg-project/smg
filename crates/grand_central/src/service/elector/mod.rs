@@ -145,9 +145,8 @@
 //! term once the record stood still for its duration, the wait of every
 //! candidate (the earlier run's fence, stalled or gone, is closed by then). A
 //! term is taken once, and the restart reads to a gateway as a hand-over to a
-//! new leader, which a new run over an empty store is. That needs a lease
-//! that outlives the process, a file or a `Lease`: the record in this process
-//! is empty at every start, and a controller over it takes term one again. A
+//! new leader. A controller over an empty record seeds its term from the
+//! wall clock. Alone it takes only terms whose seconds have passed. A
 //! second instance under a duplicated identity sees the record move under its
 //! name and refuses to take it for as long as it moves, so no second fence
 //! opens beside the first.
@@ -416,10 +415,7 @@ pub enum TickOutcome {
     /// [`TickOutcome::Waiting`] there.
     Gone { term: u64 },
     /// The lease stands free, released or unrenewed past its duration, and
-    /// this candidate waits its turn: it left on a word and takes nothing
-    /// until its hold ends ([`Elector::step_down`]). Nobody is followed, and
-    /// the lease is taken at the hold's end unless another candidate takes it
-    /// first. `term` is the highest this candidate saw: its take is above it.
+    /// this candidate waits for its hold or cleanup. `term` is the highest term it saw.
     Waiting { term: u64 },
     /// The lease looked free, but another candidate wrote first; the next
     /// tick reads what it wrote.
@@ -656,14 +652,9 @@ pub struct Elector {
     pace: Option<Pace>,
 }
 
-/// A run's takes by the clock: none under a term below `start`, and, for an
-/// elector alone, none under a term the wall clock has not passed, counted
-/// in whole seconds since [`TERMS_FROM`]. Its store ends with its process, so
-/// a later process reads a later second and starts above every term an
-/// earlier one led under, as long as the clock does not go back across the
-/// restart. A shared place's record carries the term across restarts, and a
-/// take there waits for no clock: a successor whose clock runs behind the
-/// last taker's takes over within its failover bound.
+/// A clock seed for a lease with no term yet. A lone elector takes only terms
+/// whose seconds have passed, so a later start reads a higher term as long as
+/// the clock does not go back. A shared lease carries its term across restarts.
 struct Pace {
     start: u64,
     /// The wall clock, for an elector alone; `None` over a shared place.
@@ -1026,10 +1017,9 @@ impl Elector {
         self.observed.as_ref().map(|o| &o.record)
     }
 
-    /// This run takes no term below `term`, the term its process starts at,
-    /// and, alone, none `wall` has not passed ([`Pace`]). The terms it saw stay as
-    /// read, so a holder under a lower term is followed. A `term` the ceiling
-    /// leaves no room for is refused.
+    /// Seeds this run's first take over an empty lease with `term`. A lone
+    /// elector also waits for `wall` to pass the second of each term it takes.
+    /// A seed at or above the ceiling is refused.
     #[cfg(feature = "controller")]
     pub(crate) fn starts_at(
         &mut self,
@@ -1071,6 +1061,15 @@ impl Elector {
         now: Instant,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
+        self.tick_with_readiness(now, true, taken)
+    }
+
+    pub(crate) fn tick_with_readiness(
+        &mut self,
+        now: Instant,
+        ready: bool,
+        taken: impl FnOnce(u64) -> bool,
+    ) -> Result<TickOutcome, ElectError> {
         self.step_at(now);
         let current = self.read_lease()?;
         // A first sight is dated when the read returned, never before it: a
@@ -1087,7 +1086,7 @@ impl Elector {
             // never a renewal.
             Some(mine) if self.hold.is_some() => self.leave(current, &mine),
             Some(mine) => self.renew(current, mine, now),
-            None => self.acquire(current, now, seen, taken),
+            None => self.acquire(current, now, seen, ready, taken),
         }
     }
 
@@ -1555,15 +1554,18 @@ impl Elector {
         current: Option<LeaseRecord>,
         now: Instant,
         seen: Instant,
+        ready: bool,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         // A new term is the one after the highest this run saw, whatever the
         // record in front of it says: a record that vanished and came back
         // lower (a deleted object recreated, a lost file) never lowers it.
+        let next_term = self.highest_term.saturating_add(1);
         let next_term = self
-            .highest_term
-            .saturating_add(1)
-            .max(self.pace.as_ref().map_or(0, |pace| pace.start));
+            .pace
+            .as_ref()
+            .filter(|_| self.alone || self.highest_term == 0)
+            .map_or(next_term, |pace| next_term.max(pace.start));
         self.waits_out_of_sync = false;
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
@@ -1702,9 +1704,7 @@ impl Elector {
                 (next_term, 0)
             }
         };
-        // This run's turn has not come: it left on a word and takes nothing
-        // until its hold ends. A write of its own that landed is no take.
-        if !landed && self.hold.is_some_and(|until| now < until) {
+        if !ready || (!landed && self.hold.is_some_and(|until| now < until)) {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term,
             });

@@ -115,7 +115,7 @@ impl Said {
 /// Runs the loop through its normal cleanup for cases that call it directly.
 fn run(
     mut elector: Elector,
-    store: &MemoryStore,
+    store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
 ) {

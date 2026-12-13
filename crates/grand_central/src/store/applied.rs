@@ -250,7 +250,7 @@ impl Applied {
         not(feature = "controller"),
         expect(dead_code, reason = "a controller's read of its load monitor asks it")
     )]
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         self.engine.reported(loads, now);
     }
 

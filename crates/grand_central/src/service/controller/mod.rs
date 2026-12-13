@@ -59,6 +59,7 @@ mod replication;
 mod run;
 mod service;
 mod session;
+mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
@@ -370,12 +371,13 @@ impl Controller {
     /// request takes. So a plan of several sides stands through it
     /// beside a match on a fact of the request, as under every host.
     ///
-    /// It states each request's tenant and its priority band: a decision's
-    /// facts take both off the frame of the client that asks. The
-    /// controller checks no caller. A frame's tenant is as its client's own
-    /// check resolved it. A frame that states no tenant is of none, and one
-    /// that states no band is in band zero: a binding that matches by a
-    /// tenant takes no request of a client that states none.
+    /// It states each request's tenant: a decision's facts take it off the
+    /// frame of the client that asks. The controller checks no caller. A
+    /// frame's tenant is as its client's own check resolved it. A frame
+    /// that states no tenant is of none: a binding that matches by a
+    /// tenant takes no request of a client that states none. A frame's
+    /// priority band is the one that its client's engine read for the
+    /// request, uncut: the controller cuts it by its own document.
     ///
     /// It holds a binding's labels: every frame is decided through the
     /// engine over worker lists, which holds a labelled binding's request
@@ -505,7 +507,6 @@ impl Controller {
         catalog
             .holding_requests()
             .stating_tenants()
-            .stating_priorities()
             .holding_labels()
             .keying_by_binding()
             .naming_profiles()
@@ -532,11 +533,12 @@ impl Controller {
     /// keeps a request from its profile is served too, a single request's
     /// and each side's of a pair: the controller tells a lease's words off
     /// its file, which keeps a word for each side. One that matches by a
-    /// request's tenant or its priority band is served as well: the
-    /// controller says of itself, over `catalog`, that it states both
-    /// facts. A decision takes them off the frame of the client that asks,
-    /// and the controller checks no caller. A frame that states no tenant
-    /// is of none, and one that states no band is in band zero. A `single`
+    /// request's tenant is served as well: the controller says of itself,
+    /// over `catalog`, that it states the tenant. A decision takes it off
+    /// the frame of the client that asks, and the controller checks no
+    /// caller. A frame that states no tenant is of none. One that matches
+    /// by a request's priority band is served over every catalog: the
+    /// band stands in the frame, as the client's engine read it. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
     /// a canary by tenants asks. A `pd-pair` or an `epd` binding's canary is
@@ -735,19 +737,18 @@ impl Controller {
         // lent it once, ahead of the first decision, and its one engine
         // holds it under every policy spec it applies.
         journal.0.lend_cache_indexes(workers.cache_indexes());
-        // The load monitor is built stopped, ahead of the deciding threads:
-        // each takes its channel at its start, and the serve runs its task.
-        let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
+        // Each listener reads the same stop and role as the monitor.
+        let (stop, stopped) = watch::channel(false);
+        let (role, led) = watch::channel(None);
+        let lead = worker_objects::ElectedLead::new(elector.fence(), led.clone());
+        let monitor =
+            worker_objects::LoadMonitor::new(&workers, config.load_poll_interval, Arc::new(lead));
         // The feed takes the monitor's two parts ahead of its first stream.
         // The load records on the workers' streams go to the monitor while
         // this replica leads. The monitor says whose loads are wanted, so a
         // gRPC worker that is not indexed streams its load records alone.
         // Every replica opens that stream: a take finds it open.
         monitor.fed_by(&kv_feed);
-        // The serve's two words, each said by one task of it: `Shared` holds
-        // their receivers, as every listener's instance hears them.
-        let (stop, stopped) = watch::channel(false);
-        let (role, led) = watch::channel(None);
         // The standby's lag, made once from the configured interval, with
         // its one writer: the serve hands the writer to the standby it
         // runs, and `Shared` and the readiness hold the lag to read it.
@@ -783,7 +784,7 @@ impl Controller {
             config.decide_shards,
         )
         .map_err(Error::DecisionThreads)?
-        .polling(config.load_poll_interval);
+        .configured(config.load_poll_interval, config.replica_flags());
         let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
@@ -818,7 +819,7 @@ impl Controller {
             catalog,
             phase,
             readiness,
-            metrics: Arc::new(metrics::Metrics::new()),
+            metrics: Arc::new(shared.metrics()),
             fence: elector.fence(),
             elector,
             standing,
@@ -947,7 +948,7 @@ impl Controller {
     ///
     /// It is the catalog the controller validates a document over, so it
     /// says what a controller does for a request too. Among its words: it
-    /// states each request's tenant and its priority band. A host that
+    /// states each request's tenant. A host that
     /// decides in its own process validates over a catalog of its own,
     /// which says what that host does.
     ///

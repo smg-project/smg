@@ -214,7 +214,9 @@ impl InProcess {
     ///   `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`
     ///   and
     ///   `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`,
-    ///   two gauges: what [`Self::admission_load_limits`] tells.
+    ///   two gauges: what [`Self::admission_load_limits`] tells. A third,
+    ///   `smg_policy_admission_load_limit_workers_without_window`, counts the workers of them
+    ///   that state no running window: the ratio leaves them out.
     ///   `role` is the role it stands under, and `load_limit` its index in
     ///   that role's list, from zero. A load limit that counts no worker reads a ratio of 1:
     ///   its pool has no room. A load limit of the encoders whose pool
@@ -319,12 +321,14 @@ impl InProcess {
     ///   alone adds to `output`. A count goes on across an applied document
     ///   as the limit's counters do.
     ///
-    /// One more, under a document that states a tenant's highest band
-    /// (`tenants`), with an admission or with none:
+    /// One more, under a document that states a priority or reads one (an
+    /// entry of `tenants` that writes a priority or a cap, `view.priority`,
+    /// a binding's match by priority, an admission that is on and states a
+    /// load limit):
     ///
     /// - `smg_policy_tenant_priority_cut_total`, a counter with no label:
-    ///   the requests whose stated band stood over the highest band of
-    ///   their tenant, a count of zero too. A request is counted once, at
+    ///   the requests whose asked band stood over their tenant's cap, a
+    ///   count of zero too. A request is counted once, at
     ///   its first decision: a retry, a request that states a ticket, an
     ///   ask made again and a pair's decode decided again count nothing.
     ///   The count is the engine's own, for its life, so it goes on
@@ -375,6 +379,8 @@ impl InProcess {
     ///
     /// The hosts' one, under every document, behind the sheds:
     ///
+    /// - `smg_policy_hosts_wait_seconds`, a gauge with no label: how long the document in
+    ///   force waited for its first count of hosts, or has waited so far.
     /// - `smg_policy_hosts`, a gauge with no label: how many hosts decide
     ///   alone under one spec, as the engine's host stated it last
     ///   ([`Self::set_hosts`]), and 0 while it stated none. It is the
@@ -462,7 +468,10 @@ impl InProcess {
     /// behind the sheds on each page the engine writes, under any
     /// document: the number is the engine's own, and no document's.
     pub(crate) fn render_hosts(&self, out: &mut String) {
-        render_hosts(self.hosts_stated(), out);
+        let document = self.in_force();
+        let admitted = document.spec.engine().admitted();
+        let waited = admitted.map_or(0, |admitted| admitted.waited_micros());
+        render_hosts(self.hosts_stated(), waited, out);
     }
 }
 

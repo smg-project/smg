@@ -84,6 +84,13 @@ fn a_run_takes_a_term_only_once_the_clock_has_passed_its_second() -> Result<(), 
     assert_eq!(taken(elector.tick(now)?), None, "second 48 has not passed");
     at.store(49_000, Ordering::Relaxed);
     assert_eq!(taken(elector.tick(now)?), Some(48));
+
+    let (at, wall) = set_wall(49_000);
+    let mut restarted = Elector::alone("c@host:1", ElectionSettings::default())?;
+    restarted.starts_at(49, wall)?;
+    assert_eq!(taken(restarted.tick(now)?), None);
+    at.store(50_000, Ordering::Relaxed);
+    assert_eq!(taken(restarted.tick(now)?), Some(49));
     Ok(())
 }
 
@@ -128,25 +135,25 @@ fn a_standby_that_starts_later_follows_the_holder_under_its_lower_term() -> Resu
     Ok(())
 }
 
-/// A shared place's record carries the term, so a successor whose clock runs
-/// far behind the last taker's takes the lease over without waiting for its
-/// clock to pass the record's term.
 #[test]
-fn a_successor_whose_clock_is_behind_takes_a_shared_lease_at_once() -> Result<(), ElectError> {
+fn a_shared_lease_sets_the_successors_term_regardless_of_clock_skew() -> Result<(), ElectError> {
     let now = Instant::now();
-    let lease = MemoryLease::new();
     let settings = ElectionSettings::default();
-    let mut leader = Elector::new(Box::new(lease.clone()), "a@host:1", settings)?;
-    leader.starts_at(1_000, set_wall(1_001_000).1)?;
-    assert_eq!(taken(leader.tick(now)?), Some(1_000));
-    leader.release()?;
-    let mut successor = Elector::new(Box::new(lease), "b@host:2", settings)?;
-    successor.starts_at(40, set_wall(41_000).1)?;
-    let _ = successor.tick(now)?;
-    assert_eq!(
-        taken(successor.tick(now + Duration::from_secs(3_600))?),
-        Some(1_001)
-    );
+    for seed in [40, 2_000] {
+        let lease = MemoryLease::new();
+        let mut leader = Elector::new(Box::new(lease.clone()), "a@host:1", settings)?;
+        leader.starts_at(1_000, set_wall(1_001_000).1)?;
+        assert_eq!(taken(leader.tick(now)?), Some(1_000));
+        leader.release()?;
+        let mut successor = Elector::new(Box::new(lease), "b@host:2", settings)?;
+        successor.starts_at(seed, set_wall(seed * 1_000).1)?;
+        let _ = successor.tick(now)?;
+        assert_eq!(
+            taken(successor.tick(now + Duration::from_secs(3_600))?),
+            Some(1_001),
+            "the successor's clock seed was {seed}"
+        );
+    }
     Ok(())
 }
 

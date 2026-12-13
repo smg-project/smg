@@ -71,12 +71,18 @@ fn a_door_takes_one_source() {
 #[test]
 fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {
     let (store, door) = generations();
+    assert_eq!(door.applied_or_file_digest(), None);
     door.defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
+    let before = door
+        .applied_or_file_digest()
+        .expect("the validated startup file");
     assert_eq!(standing(&store), (0, None), "passed, not applied");
     assert_eq!(door.apply_counts().applied, 0);
     door.at_take();
     assert_eq!(standing(&store).0, 1);
+    assert_eq!(door.applied_or_file_digest(), Some(before));
+    assert_eq!(standing(&store).1, Some(before));
     assert_eq!(door.document(0).expect("held").document, RANDOM.as_bytes());
     assert!(
         door.deferred.lock().is_none(),
@@ -86,6 +92,8 @@ fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {
     yaml(&door, LEAST_LOAD).expect("a changed document");
     door.at_take();
     assert_eq!(standing(&store).0, 2);
+    assert_ne!(door.applied_or_file_digest(), Some(before));
+    assert_eq!(door.applied_or_file_digest(), standing(&store).1);
     assert_eq!(door.apply_counts().applied, 2);
 }
 

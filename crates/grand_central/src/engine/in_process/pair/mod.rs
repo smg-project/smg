@@ -898,9 +898,10 @@ impl<'a> PairLists<'a> {
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call cuts the band in the request's facts to it, ahead of the
-    /// admission's judge. A first decision whose band it lowers is counted.
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of the
+    /// admission's judge. The facts state that band whole: no header is
+    /// read for it. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -1158,9 +1159,10 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        // One value for both lists' records: this call's instant on the
-        // clock and the host's snapshot, as the host holds it.
-        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key).unread(unread);
+        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref())
+            .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -1224,7 +1226,7 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let mut decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first), the decision is
             // the pair's first (a decode asked again is no draw's, and
@@ -1357,7 +1359,7 @@ impl<'a> PairLists<'a> {
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
-                    decode_live = live.counted_under(decode_key);
+                    decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         // The copy of the facts is this road's alone: a
                         // pair no drawn place of which is refused runs

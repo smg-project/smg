@@ -26,8 +26,9 @@ use self::{
 };
 use crate::{
     config::{
-        validation::ConfigValidator, AccessLogField, ConfigError, GroupedDpSticky,
-        PowerOfTwoLoadMetric, TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        bounds::CONTROLLER_ANSWER_WAIT_MS, validation::ConfigValidator, AccessLogField,
+        ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -142,21 +143,7 @@ enum Commands {
     Spec(spec::Spec),
 }
 
-// clap renders `--help` by `help_heading`: the headings in first-use order,
-// the fields of a heading in declaration order. The sections below follow
-// that grouping, one header per heading, so a field is added under its
-// heading's header; the Mesh Server section is the exception, its flags
-// carry no heading and `--help` lists them under Options. A field's doc
-// comment is its help text. The second
-// spellings, each a `visible_alias` of its field and mirrored by the Python
-// launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
-// --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
-// (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override), --worker-auto-recovery
-// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
-// --policy-controller is the switch's name before #8451); the hidden ones:
-// --model (--model-path), --runtime (--backend), and `start` for the
-// `launch` subcommand.
+// Mirror visible aliases in Python's RouterArgs. Clap lists Mesh Server flags under Options.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -786,6 +773,17 @@ struct RoutingArgs {
     #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
+    /// Milliseconds to wait for each controller reply. A controller ticket can extend the wait.
+    #[arg(
+        long,
+        value_name = "1 to 50",
+        default_value_t = DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(CONTROLLER_ANSWER_WAIT_MS),
+        help_heading = "Routing Policy"
+    )]
+    grand_central_answer_wait_ms: i64,
+
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
     /// the dial, holds the certificate to the address's host, and presents
@@ -818,11 +816,15 @@ struct RoutingArgs {
     /// checks it: the routing flags, the discovery flags and the tenant
     /// header's name. A Consul address and the Consul environment are
     /// resolved at a start alone. A flag of a wrong shape is refused first,
-    /// as at a start. Nothing is started and no file is read, so no secret
-    /// and no key. A start checks the rest of the command line. A setting the
-    /// document cannot say yet, and a part of the document this build's
-    /// controller does not run yet, is named in one sentence on stderr, and
-    /// the exit is then a failure
+    /// as at a start. Nothing is started, and no secret and no key is read.
+    /// One file is read, where the line names it: the file of
+    /// --priority-scheduler-config. The document caps each tenant's priority
+    /// as that file and --priority-scheduler-default-max-class say, for the
+    /// tenants that --trust-tenant-header lets a request have. A start
+    /// checks the rest of the command line. A setting the document cannot
+    /// say yet, a scheduler setting that cannot be read, and a part of the
+    /// document this build's controller does not run yet, is named in one
+    /// sentence on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
@@ -1186,7 +1188,8 @@ struct DiscoveryArgs {
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
-    /// Label selector for router pod discovery in HA mesh mode (format: key=value)
+    /// Label selector for router pod discovery in HA mesh mode and, with Kubernetes discovery,
+    /// for the count of gateways that divides an admission of `share: auto` (format: key=value)
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     router_selector: Vec<String>,
 
@@ -2503,9 +2506,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 11] = [
+    const BESIDE_A_DOCUMENT: [&str; 12] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
@@ -3043,8 +3047,8 @@ mod tests {
     /// The scheduler's file with the scheduler off. With Grand Central off
     /// the launcher's note reads as it always read, word for word, with
     /// the option written out or left at its default. With Grand Central
-    /// on the note is not said: the engine reads the file's classes for a
-    /// request's priority band there.
+    /// on the note is not said: the spec built from the flags takes the
+    /// file's classes as its tenants' caps there.
     #[test]
     fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
         let file = ["--priority-scheduler-config", "/dev/null"];

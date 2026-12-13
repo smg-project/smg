@@ -197,21 +197,20 @@ async fn a_first_ask_with_no_answer_counts_no_would_hold_by_a_load_limit_that_re
     drop(placement);
 }
 
-/// Under load limits that count sends alone the host's own engine judges
-/// a request with no answer by its own count, as it did: a first ask of a
-/// model whose bindings name the admission in part waits on a ticket of
-/// the engine's own where two arrivals filled the load limit, and counts
-/// as `held`.
+/// A missing report channel leaves an independent limit on sends in force.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let sends = json!({ "single": [
+        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        { "limit": 3, "metrics": [{ "name": "load.queued" }] }
+    ] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
-    let second = host.engine.place(&request).expect("the last room");
+    let second = unasked(&host, &request).await.expect("the last room");
+    assert!(!Arc::ptr_eq(&first.worker, &second.worker));
     let waits = unanswered(&host, &mut peer, &request).await.map(drop);
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("the engine's load limit is full: {waits:?}");
@@ -223,11 +222,6 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     drop((first, second));
 }
 
-/// An admission with one load limit of each kind is passed whole. Every
-/// load limit of an admission judges every request of it, so the one that
-/// reads a report alone held such a request whatever the one of sends
-/// read: under a controller it counts no worker. The engine now places
-/// the request, with no ticket and no count.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind() {
     let mut peer = Peer::speaking(8, 3);
@@ -241,7 +235,7 @@ async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind()
     let placed = unasked(&host, &request).await;
     let placement = placed.expect("the host's own engine places it");
     assert!(host.decided_itself(&placement));
-    assert_eq!(answers(&host), 0, "no answer is counted");
+    assert_eq!(answers(&host), 1, "the limit on sends counts a pass");
     assert!(charged(&host), "the host's own limit charged it");
     drop(placement);
 }
@@ -278,9 +272,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     let by_report = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = in_part(limited("enforce", by_report));
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
@@ -302,10 +294,11 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     drop((second, taken));
 }
 
-/// The two series of a load limit, by their names.
+/// The two series of a load limit that every limit tells, by their names with the brace
+/// that ends each: a third counts the workers with no running window.
 const LOAD_LIMIT_SERIES: [&str; 2] = [
-    "smg_policy_admission_load_limit_use_ratio",
-    "smg_policy_admission_load_limit_workers",
+    "smg_policy_admission_load_limit_use_ratio{",
+    "smg_policy_admission_load_limit_workers{",
 ];
 
 /// No row of a load limit ([`load_limit_rows`]).
@@ -433,9 +426,7 @@ async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_ther
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let put = |_: PolicySpec, spec: AppliedSpec| host.engine.apply(spec);
     let mut reads = pin!(apply_pushes(&host.link, host.engine, &catalog, &[], put));
     // The pass's first poll: it reads no push yet, and waits for one.
@@ -469,9 +460,7 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
@@ -501,7 +490,7 @@ async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker
     };
     assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 0")];
     assert_eq!(rows, shown, "the load limit as it stands");
@@ -529,7 +518,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     };
     assert!(!said.contains("counts no worker"), "it counts two: {said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 2")];
     assert_eq!(rows, shown, "the load limit as it stands");
@@ -556,9 +545,7 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
 
     let answered = Rc::new(Cell::new(None));
