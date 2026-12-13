@@ -248,11 +248,13 @@ const LOST_RUN_BYTES: usize = 4;
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
 /// table reaches the last byte token's id wherever the file put it (past a
-/// gap in the ids, or among the added tokens past the model's size). An
-/// added token's entry is then set from its decode spelling, which is what
-/// every decode reads (`simple_id_to_token`: a normalized token's normalized
-/// text): the probe asks by content, and a normalizer can make a byte token
-/// of a text, ordinary text of a byte token, or another byte of one.
+/// gap in the ids, or among the added tokens past the model's size). Every
+/// added token's entry is then set from its decode spelling
+/// (`simple_id_to_token`), which is what every decode reads: the probe asks
+/// by content, and the spelling can differ from the content (a normalized
+/// token's normalized text, kept too for a token the load re-adds as not
+/// normalized), so that a normalizer can make a byte token of a text,
+/// ordinary text of a byte token, or another byte of one.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
@@ -283,20 +285,13 @@ fn byte_fallback_values<M: Model>(
         }
     }
     let added = tokenizer.get_added_vocabulary();
-    for (&id, token) in added.get_added_tokens_decoder() {
+    for &id in added.get_added_tokens_decoder().keys() {
         let Ok(index) = usize::try_from(id) else {
             continue;
         };
-        // A token that is not normalized is spelled as its content: `tokenizers`
-        // 0.23.2 keeps another spelling only for a normalized token (the
-        // sweep over normalized and plain files holds this in every build).
-        let byte = if token.normalized {
-            added
-                .simple_id_to_token(id)
-                .and_then(|spelling| byte_token(&spelling))
-        } else {
-            byte_token(&token.content)
-        };
+        let byte = added
+            .simple_id_to_token(id)
+            .and_then(|spelling| byte_token(&spelling));
         if values.len() <= index {
             if byte.is_none() {
                 continue;

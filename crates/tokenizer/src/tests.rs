@@ -3281,23 +3281,38 @@ fn sweep_normalizers() -> [(&'static str, Option<serde_json::Value>); 3] {
 
 /// The chains of the file sweep: one the piece table reads, one it declines.
 fn sweep_chains() -> [(&'static str, Vec<serde_json::Value>, bool); 2] {
+    let byte_fallback = serde_json::json!({"type": "ByteFallback"});
+    let fuse = serde_json::json!({"type": "Fuse"});
     [
-        ("piece table", vec![], true),
-        ("no table", vec![serde_json::json!({"type": "Fuse"})], false),
+        (
+            "piece table",
+            vec![byte_fallback.clone(), fuse.clone()],
+            true,
+        ),
+        ("no table", vec![byte_fallback, fuse.clone(), fuse], false),
     ]
 }
 
+/// `native` with the decoder chain `decoders`.
+fn with_chain(native: &mut tokenizers::Tokenizer, decoders: Vec<serde_json::Value>) {
+    let chain: tokenizers::DecoderWrapper =
+        serde_json::from_value(serde_json::json!({"type": "Sequence", "decoders": decoders}))
+            .unwrap();
+    native.with_decoder(Some(chain));
+}
+
 /// The full-byte file (with a U+FFFD token, 259) under `normalizer` and the
-/// chain `extra` makes, whose added tokens are `[EOS]`, `<0xE6>` special
+/// decoder chain `chain`, whose added tokens are `[EOS]`, `<0xE6>` special
 /// and not normalized, `<0x81>`, `<0xBD>`, `<0xC3>` and `<0xC5>` special and
 /// normalized, `<0xA9>` normalized and not special, and `<UP>` special and
 /// normalized (260).
 fn sweep_file(
     normalizer: Option<serde_json::Value>,
-    extra: Vec<serde_json::Value>,
+    chain: Vec<serde_json::Value>,
 ) -> tokenizers::Tokenizer {
     use tokenizers::AddedToken;
-    let mut native = byte_fallback_full_native(extra, &[("\u{FFFD}", 259)], &[0xE6]);
+    let mut native = byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0xE6]);
+    with_chain(&mut native, chain);
     if let Some(normalizer) = normalizer {
         let normalizer: tokenizers::NormalizerWrapper = serde_json::from_value(normalizer).unwrap();
         native.with_normalizer(Some(normalizer)).unwrap();
@@ -3529,6 +3544,84 @@ fn normalized_special_bytes_stream_as_bytes_without_a_table() {
         {
             assert_eq!(stream, reference, "{ids:?} {path}");
             assert_eq!(stream.1, end, "{ids:?} {path}");
+        }
+    }
+}
+
+/// A file read through the loader, so that the load settles added tokens
+/// tied on one normalized spelling: the tie re-adds a member as not
+/// normalized, and its decode spelling stays its normalized one. Under a
+/// `Replace` normalizer spelling `<0xC3>` as `ok\u{FFFD}`, with added
+/// normalized `<0xC3>` and `ok\u{FFFD}`, the load demotes `<0xC3>`, which
+/// still decodes as `ok\u{FFFD}`; under one spelling `@@` as `<0xC3>`, with
+/// added normalized `<0xC3>` and `@@`, it demotes `@@`, which still decodes
+/// as the byte `C3`. Through the piece table, the whole decode gives the
+/// `tokenizers` decode, and both streams, kept and skipped, give step by
+/// step what they give on the same tokenizer taken in by `from_tokenizer`,
+/// which settles nothing (the demoted `<0xC3>` ends `x <0xC3>` as
+/// `xok\u{FFFD}`).
+#[test]
+fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
+    use crate::byte_fallback::PieceTable;
+    let dir = tempfile::TempDir::new().unwrap();
+    for (case, from, to, added, ids_of) in [
+        (
+            "demoted byte token",
+            "<0xC3>",
+            "ok\u{FFFD}",
+            ["<0xC3>", "ok\u{FFFD}"],
+            "<0xC3>",
+        ),
+        ("demoted text", "@@", "<0xC3>", ["<0xC3>", "@@"], "@@"),
+    ] {
+        let mut native = byte_fallback_full_native(vec![], &[], &[]);
+        let normalizer: tokenizers::NormalizerWrapper = serde_json::from_value(
+            serde_json::json!({"type": "Replace", "pattern": {"String": from}, "content": to}),
+        )
+        .unwrap();
+        native.with_normalizer(Some(normalizer)).unwrap();
+        native
+            .add_tokens(
+                added.map(|content| tokenizers::AddedToken::from(content, false).normalized(true)),
+            )
+            .unwrap();
+        let path = dir.path().join(format!("{}.json", case.replace(' ', "-")));
+        native.save(&path, false).unwrap();
+        let native = tokenizers::Tokenizer::from_file(&path).unwrap();
+        assert!(PieceTable::build(&native).is_some(), "{case}");
+        let tokenizer: Arc<dyn crate::TokenizerTrait> =
+            Arc::new(crate::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        let plain: Arc<dyn crate::TokenizerTrait> =
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        if case == "demoted byte token" {
+            let ids = [1, native.token_to_id(ids_of).unwrap()];
+            for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+                .into_iter()
+                .zip(steps_of_both_streams(&tokenizer, &ids, true))
+            {
+                assert_eq!(all, "xok\u{FFFD}", "{path}");
+            }
+        }
+        let id = native.token_to_id(ids_of).unwrap();
+        for ids in [
+            vec![1, id],
+            vec![1, id, 0xA9 + 2],
+            vec![1, 0xFF + 2, 0xFF + 2, 0xFF + 2, 0xFF + 2, id],
+        ] {
+            for skip in [false, true] {
+                assert_eq!(
+                    tokenizer.decode(&ids, skip).unwrap(),
+                    native.decode(&ids, skip).unwrap(),
+                    "{case} {ids:?} skip={skip}"
+                );
+                for ((path, stream), reference) in ["stop decoder", "DecodeStream"]
+                    .into_iter()
+                    .zip(steps_of_both_streams(&tokenizer, &ids, skip))
+                    .zip(steps_of_both_streams(&plain, &ids, skip))
+                {
+                    assert_eq!(stream, reference, "{case} {ids:?} skip={skip} {path}");
+                }
+            }
         }
     }
 }
