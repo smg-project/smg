@@ -463,29 +463,42 @@ impl Replication {
         now: Instant,
         copies: bool,
     ) -> Result<Option<(Parts, Arc<StoreCheckpoint>)>, Status> {
+        self.restore_between(term, now, copies, || {})
+    }
+
+    /// [`Replication::restore`], with `between` run after each cut and
+    /// before the policy reads that follow it: where a test lands an apply.
+    fn restore_between(
+        &self,
+        term: u64,
+        now: Instant,
+        copies: bool,
+        mut between: impl FnMut(),
+    ) -> Result<Option<(Parts, Arc<StoreCheckpoint>)>, Status> {
         let Some(room) = self.cuts.reserve(now) else {
             // Refused as its cut would be, where the term is not served.
             return self.serves(term).map(|()| None);
         };
-        // The set the parts copy follows the policy in force: a cut that
-        // found it behind a policy apply waits for no other stream's look.
-        // A sample that fails leaves the last set, and the cut refuses it
-        // where it no longer counts the policy.
-        if copies {
-            let _refreshed = self.sample(term, now, false);
-        }
-        // A cut that is refused gives the room back: the reservation
-        // leaves its room where it is dropped.
-        let published = copies.then(|| self.samples.lock());
-        let cut = self.cut(term)?;
-        // The limits and the document are read under one policy: an apply
-        // between the two reads them both again. The limits are read
-        // before the document, as an apply holds the door's lock across
-        // the store's entry and the swap: limits seen here mean the
-        // document read below waits for that swap.
-        let (limited, generation) = one_policy(
+        // The sample, the cut, the limits and the document are taken under
+        // one policy: an apply between them takes them all again, so a cut
+        // never goes out under limits other than its own. The set the parts
+        // copy follows the policy in force: a cut that found it behind a
+        // policy apply waits for no other stream's look. A sample that fails
+        // leaves the last set, and the cut refuses it where it no longer
+        // counts the policy. The limits are read before the document, as an
+        // apply holds the door's lock across the store's entry and the
+        // swap: limits seen here mean the document read below waits for
+        // that swap. A cut that is refused gives the room back: the
+        // reservation leaves its room where it is dropped.
+        let (cut, limited, generation, samples) = one_policy(
             || self.store.snapshot().spec().generation(),
             || {
+                if copies {
+                    let _refreshed = self.sample(term, now, false);
+                }
+                let published = copies.then(|| self.samples.lock());
+                let cut = self.cut(term)?;
+                between();
                 let limited = copies
                     && rate_limits::limits(self.store.snapshot().spec())
                         .next()
@@ -495,10 +508,10 @@ impl Replication {
                     .as_ref()
                     .filter(|_| copies)
                     .and_then(|door| door.standing_sent());
-                (limited, generation)
+                let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
+                Ok((cut, limited, generation, samples))
             },
         )?;
-        let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
         let Some(pages) = Pages::new(generation, samples, limited)? else {
             return Ok(None);
         };
@@ -974,11 +987,11 @@ fn no_longer_leads(term: u64) -> Status {
 /// restore, which its standby asks for again.
 fn one_policy<T>(
     mut generation: impl FnMut() -> u64,
-    mut read: impl FnMut() -> T,
+    mut read: impl FnMut() -> Result<T, Status>,
 ) -> Result<T, Status> {
     for _ in 0..POLICY_READS {
         let before = generation();
-        let value = read();
+        let value = read()?;
         if generation() == before {
             return Ok(value);
         }
@@ -1094,7 +1107,8 @@ struct Feed {
     /// debt per replacement, from the earliest place that waits for it. A
     /// join behind the set's last copy owes from 1; a restore owes from
     /// the place after the last one sent before it, or the earliest place
-    /// of a debt its cut covers, which it takes in. A debt lands with an
+    /// of a debt whose replacement its cut carries, which it takes in; the
+    /// debts that place settles become one. A debt lands with an
     /// acknowledgement of its own `through` or later, never with an older
     /// one; the mark stops before the lowest `from` still owed.
     owed: Vec<(u64, u64)>,
@@ -1298,19 +1312,31 @@ impl Feed {
         if let Some(at) = ends {
             // The places the restore carries, with the spending of the set
             // at the cut, land with the standby's acknowledgement of the
-            // restore. A place sent before it still lands with its own,
-            // under the debts it had: a hand-off waiting for it is met.
-            // Debts the cut's place covers fold into the restore's own: a
-            // standby that takes snapshot after snapshot unacknowledged
-            // holds one debt, however many restores it took.
-            let mut from = if self.vouched { self.place.seq + 1 } else { 1 };
+            // restore. A place sent before it still lands with its own: the
+            // debts that place settles become one, which its
+            // acknowledgement still clears, so a hand-off waiting for it
+            // is met. A debt whose replacement the cut carries instead
+            // folds into the restore's own. A standby that takes snapshot
+            // after snapshot unacknowledged holds two debts at most: the
+            // last restore's own and the one before it, as each restore's
+            // debt is settled by the place the next one starts from.
+            let place = self.place.seq;
+            let mut from = if self.vouched { place + 1 } else { 1 };
+            let mut sent: Option<(u64, u64)> = None;
             self.owed.retain(|&(start, through)| {
-                let covered = through <= at.seq;
-                if covered {
+                if through <= place {
+                    sent = Some(sent.map_or((start, through), |(first, last)| {
+                        (first.min(start), last.max(through))
+                    }));
+                    false
+                } else if through <= at.seq {
                     from = from.min(start);
+                    false
+                } else {
+                    true
                 }
-                !covered
             });
+            self.owed.extend(sent);
             self.owed.push((from, at.seq));
             self.place = at;
             self.acked = at.seq;

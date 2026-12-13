@@ -921,15 +921,17 @@ fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
 }
 
 #[test]
-fn a_standby_restored_again_and_again_unacknowledged_holds_one_debt() {
+fn a_standby_restored_again_and_again_unacknowledged_holds_two_debts_at_most() {
     let leader = Leader::leading();
     let _id = leader.writes(3);
     let place = Position { seq: 2, term: 1 };
     let (mut feed, mut at) = restored(&leader, place, true);
     let (first, _) = feed.owed[0];
+    let mut before = at;
     // Writes go on and each restore ends unacknowledged.
     for _ in 0..10 {
         let _id = leader.writes(1);
+        before = at;
         let (parts, cut) = feed
             .source
             .restore(leader.term, leader.at, false)
@@ -944,13 +946,109 @@ fn a_standby_restored_again_and_again_unacknowledged_holds_one_debt() {
                 .last
         );
     }
-    assert_eq!(feed.owed, vec![(first, at.seq)]);
-    // The acknowledgement before them all still meets a hand-off.
+    // The restores before the last are one debt, the last its own.
+    assert_eq!(
+        feed.owed,
+        vec![(first, before.seq), (before.seq + 1, at.seq)]
+    );
+    // The acknowledgement before them all still meets a hand-off,
     feed.ack(place.seq);
     assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
+    // and so does the late one of the restore before the last.
+    feed.ack(before.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), before.seq);
     feed.ack(at.seq);
     assert!(feed.owed.is_empty());
     assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn a_late_ack_of_the_first_restore_lands_after_a_second() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let place = Position { seq: 2, term: 1 };
+    let (mut feed, first) = restored(&leader, place, true);
+    let _id = leader.writes(1);
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let second = cut.at;
+    drop(cut);
+    assert!(second.seq > first.seq);
+    assert!(
+        batch(feed.part(parts, leader.at))
+            .snapshot
+            .expect("one part")
+            .last
+    );
+    // The first restore's acknowledgement was on its way when the second
+    // was sent: a hand-off waiting for the first is met.
+    feed.ack(first.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), first.seq);
+    feed.ack(second.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), second.seq);
+}
+
+#[test]
+fn a_pointer_settled_by_the_place_before_a_restore_lands_with_that_place() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let place = Position { seq: 2, term: 1 };
+    let mut feed = leader.feed(place, RING);
+    // A pointer at 1 whose replacement at 2 was sent before the restore.
+    feed.owe(1, 2);
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let at = cut.at;
+    drop(cut);
+    assert!(
+        batch(feed.part(parts, leader.at))
+            .snapshot
+            .expect("one part")
+            .last
+    );
+    feed.ack(place.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
+    feed.ack(at.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn a_policy_applied_inside_a_restore_is_cut_again_under_it() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    let documents = Arc::clone(source.documents.as_ref().expect("a policy"));
+    let unlimited = r#"apiVersion: smg.policy/v1
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - { match: { model: "*" }, profile: turns }
+"#;
+    let before = leader.log.head();
+    let mut applied = false;
+    let (_parts, cut) = source
+        .restore_between(leader.term, leader.at, true, || {
+            // The last limit leaves between the first cut and its reads.
+            if !applied {
+                applied = true;
+                documents
+                    .apply(unlimited.into(), Format::Yaml)
+                    .expect("a policy with no limit");
+            }
+        })
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    assert!(applied);
+    assert_ne!(leader.log.head(), before, "the apply is journaled");
+    assert_eq!(cut.at, leader.log.head(), "the cut is taken again");
 }
 
 #[test]
@@ -995,9 +1093,9 @@ fn a_restore_reads_its_limits_and_document_under_one_policy() {
         if reads == 1 {
             let limited = true;
             generation.set(2);
-            (limited, None)
+            Ok((limited, None))
         } else {
-            (false, Some(proto::GenerationEvent::default()))
+            Ok((false, Some(proto::GenerationEvent::default())))
         }
     };
     let (limited, document) = one_policy(|| generation.get(), read).expect("one policy");
@@ -1010,7 +1108,7 @@ fn a_restore_reads_its_limits_and_document_under_one_policy() {
             moving.set(moving.get() + 1);
             moving.get()
         },
-        || (),
+        || Ok(()),
     )
     .expect_err("no read under one policy");
     assert_eq!(refused.code(), Code::Unavailable);
