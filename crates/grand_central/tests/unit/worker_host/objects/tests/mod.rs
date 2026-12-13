@@ -782,3 +782,46 @@ pub(crate) fn stored_state_group(
         view.group_stored(1, &ends);
     })
 }
+
+/// A row whose block states nothing takes references by its worker's labels.
+/// A stated block is the row's word, its `false` on references included.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
+    use crate::engine::{DemandFacts, Role, WireModes};
+    let replica = Replica::new();
+    let ready = |key: &str, demand_facts| {
+        let stated = WorkerFacts {
+            engine_kind: "vllm".to_owned(),
+            wire_modes: WireModes::GRPC,
+            labels: BTreeMap::from([("mm_processor".to_owned(), "inprocess".to_owned())]),
+            demand_facts,
+            ..facts(key, 1)
+        };
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("the registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+    let unstated = ready("grpc://a:8000", DemandFacts::default());
+    let windowed = DemandFacts {
+        window: 8,
+        ..DemandFacts::default()
+    };
+    let refusing = ready("grpc://b:8000", windowed);
+
+    let registry = replica.objects.registry();
+    let generation = registry
+        .model_generation("m")
+        .expect("the model's generation");
+    let lent = replica.objects.lent(&generation, Role::Single);
+    let lent = lent.facts.expect("the holder lends facts");
+    let references = |id| {
+        let facts = lent.iter().find(|facts| facts.id == Some(id));
+        facts.map(|facts| facts.demands.references)
+    };
+    assert_eq!(references(unstated), Some(true));
+    assert_eq!(references(refusing), Some(false));
+}

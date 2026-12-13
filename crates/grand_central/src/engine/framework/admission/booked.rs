@@ -151,13 +151,11 @@ impl LoadLimits {
     /// request with an item alone ([`ENCODERS`]). So under a model with no
     /// encoder a request with an item passes to the decision that sheds it.
     /// One with no item is judged by its pair's load limits: a load limit
-    /// of the encoders closes nothing there ([`Self::encoders_absent`]).
+    /// of the encoders counts no sends, so it holds no queue.
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
-        let pools = self.rules.iter().map(|rule| rule.pool);
-        pools.into_iter().any(|pool| {
-            let members = self.members.get(pool);
-            road & (1 << pool) != 0
-                && members.is_some_and(|members| members.load(Relaxed) & !UNLISTED == 1)
+        let required = road & self.filtered_pools;
+        self.members.iter().enumerate().any(|(pool, members)| {
+            required & (1 << pool) != 0 && members.load(Relaxed) & !UNLISTED == 1
         })
     }
 
@@ -171,19 +169,14 @@ impl LoadLimits {
     /// the load limits says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
-    /// The word is a pair's two pools': a request with no item asks no
-    /// list of the encoders, so their pool says it to nobody. Its bit
-    /// stands until its next list, as the pool's state
-    /// ([`Self::encoders_absent`]).
+    /// The word is a pair's two pools': a load limit of the encoders
+    /// counts no sends, so their pool says it to nobody.
     pub(crate) fn unlisted(&self) -> bool {
         let mut said = false;
-        for rule in self.rules.iter() {
-            if rule.pool == Self::ENCODERS {
+        for (pool, members) in self.members.iter().enumerate() {
+            if self.queue_pools & (1 << pool) == 0 {
                 continue;
             }
-            let Some(members) = self.members.get(rule.pool) else {
-                continue;
-            };
             // The word is taken by the call that reads it set.
             if members.load(Relaxed) & UNLISTED != 0 {
                 said |= members.fetch_and(!UNLISTED, Relaxed) & UNLISTED != 0;
@@ -202,11 +195,11 @@ impl LoadLimits {
     /// Where none does, a part adds nothing to any worker's load, and no
     /// count of sends ends it: the admission keeps no part past its turn.
     pub(crate) const fn prices_sends(&self) -> bool {
-        self.prices
+        self.queue_pools != 0
     }
 
     /// Takes a turn for one waiting request on the pools of `pools`, where
-    /// every pool that a load limit reads has a worker with room for the
+    /// every pool that counts sends has a worker with room for the
     /// request's band beyond the turns out: the answer is whether the turn
     /// stands. A ticket's turn alone counts so: an arrival passes by the
     /// latch's read of the same counts, and writes none ([`Self::open`]).
@@ -232,11 +225,12 @@ impl LoadLimits {
     /// its limit takes the next request whatever its size.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         let level = part.level();
-        let on = pools & self.ruled & (FIRST | DECODES);
+        let enforced = self.enforced_queue_pools();
+        let on = pools & enforced & (FIRST | DECODES);
         let mut stands = true;
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
-            if self.ruled & bit == 0 {
+            if enforced & bit == 0 {
                 continue;
             }
             let out = if on & bit == 0 {
@@ -249,8 +243,7 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            stands &= i64::from(free) > i64::from(out)
-                || (pool == Self::ENCODERS && self.encoders_absent());
+            stands &= i64::from(free) > i64::from(out);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -286,11 +279,10 @@ impl LoadLimits {
             return false;
         }
         let level = part.level();
+        let enforced = self.enforced_queue_pools();
         self.pools.iter().enumerate().all(|(pool, room)| {
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            self.ruled & (1 << pool) == 0
-                || i64::from(free) > i64::from(room.turns_out.load(SeqCst))
-                || (pool == Self::ENCODERS && self.encoders_absent())
+            enforced & (1 << pool) == 0 || i64::from(free) > i64::from(room.turns_out.load(SeqCst))
         })
     }
 
@@ -303,7 +295,7 @@ impl LoadLimits {
         if self.before_count() {
             self.first.finish(self.number, false);
         }
-        let on = pools & self.ruled & (FIRST | DECODES);
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
         if on == 0 {
             return;
         }
@@ -434,7 +426,7 @@ impl LoadLimits {
         steady: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if steady && turn & 1 != 0 || !has_room(load.over.load(SeqCst), level) {
+        if steady && turn & 1 != 0 || !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         let counted = self.counted(pool, part);
@@ -474,7 +466,7 @@ impl LoadLimits {
         let mut whole = f64::INFINITY;
         let mut best = None;
         for member in members.values().filter_map(Weak::upgrade) {
-            if !has_room(member.over.load(SeqCst), level) {
+            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
             let ((used, _), cap) = member.stated.get(at)?.read();
@@ -520,10 +512,10 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
-    /// A ticket must fit one member under all the pool's rules together.
+    /// A ticket must fit one worker under all limits that count sends.
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
-        let on = pools & self.ruled;
+        let on = pools & self.enforced_queue_pools();
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
@@ -1377,17 +1369,10 @@ impl Admitted {
         kept.charged.get(&key).map(Charged::cached)
     }
 
-    /// The limits' part of a lease's end: a side of the request `held`
-    /// lends ended with `outcome`, at `now` on the engine's clock in
-    /// microseconds, read only for a charge the end moves
-    /// ([`limits::true_up`]). Where that side states the request's tokens,
-    /// the charge kept under the request's key is taken, once: a good end
-    /// trues its limits up by the outcome's counts, and a failed one drops
-    /// the word untrued, its estimate's part moving to the uncached budget
-    /// ([`Self::untrued`]). A key that keeps no charge settles nothing. A
-    /// decode call's word is taken where it waits ([`Self::asked`]). The
-    /// key's lock is held for the take alone. Out of line: a document that
-    /// states no limit of tokens runs none of it.
+    /// A single request's end or a pair's decode settles its token charge
+    /// once by key ([`Self::settled_under`]). The lock covers only the take,
+    /// including a charge waiting on a decode call. Read the engine clock
+    /// in microseconds only for a charge that moves.
     #[inline(never)]
     pub(crate) fn settled(
         &self,
@@ -1398,10 +1383,9 @@ impl Admitted {
         if held.lease.side != Side::Single && outcome.side != Side::Decode {
             return;
         }
-        let Some(key) = key(held.decision, held.lease) else {
-            return;
-        };
-        self.settled_under(key, outcome, now);
+        if let Some(key) = key(held.decision, held.lease) {
+            self.settled_under(key, outcome, now);
+        }
     }
 
     /// [`Self::settled`] by the key that the word stands under, for the

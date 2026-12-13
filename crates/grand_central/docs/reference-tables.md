@@ -165,8 +165,9 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `ec-compatible` | No registered encoder can hand its output to a prefill worker of a pair. |
 | `wires` | No worker serves a protocol that the gateway speaks, or none has the runtime that the request needs. |
 | `vision` | The request has an image or a video, and no worker accepts images. |
-| `references` | The request needs a worker that processes media by reference, and none does. |
+| `references` | No worker processes the media references with the requested options. |
 | `pipeline` | The workers that process media by reference all use another pipeline than the request needs. |
+| `cache-partition` | No worker passes every required cache partition field to its engine. |
 | `context-window` | Every worker's context window is smaller than the request's input or its completion needs. |
 | `decoding` | A retry with an output constraint found no worker that handles the constraint as its first worker did. |
 | `realtime` | The request sets up a realtime session, and no worker accepts one. |

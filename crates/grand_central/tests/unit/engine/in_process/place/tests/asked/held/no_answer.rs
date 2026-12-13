@@ -197,21 +197,20 @@ async fn a_first_ask_with_no_answer_counts_no_would_hold_by_a_load_limit_that_re
     drop(placement);
 }
 
-/// Under load limits that count sends alone the host's own engine judges
-/// a request with no answer by its own count, as it did: a first ask of a
-/// model whose bindings name the admission in part waits on a ticket of
-/// the engine's own where two arrivals filled the load limit, and counts
-/// as `held`.
+/// A missing report channel leaves an independent limit on sends in force.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let sends = json!({ "single": [
+        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        { "limit": 3, "metrics": [{ "name": "load.queued" }] }
+    ] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
-    let second = host.engine.place(&request).expect("the last room");
+    let second = unasked(&host, &request).await.expect("the last room");
+    assert!(!Arc::ptr_eq(&first.worker, &second.worker));
     let waits = unanswered(&host, &mut peer, &request).await.map(drop);
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("the engine's load limit is full: {waits:?}");
@@ -223,11 +222,6 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     drop((first, second));
 }
 
-/// An admission with one load limit of each kind is passed whole. Every
-/// load limit of an admission judges every request of it, so the one that
-/// reads a report alone held such a request whatever the one of sends
-/// read: under a controller it counts no worker. The engine now places
-/// the request, with no ticket and no count.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind() {
     let mut peer = Peer::speaking(8, 3);
@@ -241,7 +235,7 @@ async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind()
     let placed = unasked(&host, &request).await;
     let placement = placed.expect("the host's own engine places it");
     assert!(host.decided_itself(&placement));
-    assert_eq!(answers(&host), 0, "no answer is counted");
+    assert_eq!(answers(&host), 1, "the limit on sends counts a pass");
     assert!(charged(&host), "the host's own limit charged it");
     drop(placement);
 }

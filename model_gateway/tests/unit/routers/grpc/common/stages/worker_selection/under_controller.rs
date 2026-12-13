@@ -113,6 +113,7 @@ mod canary_by_request;
 mod count_only_by_tenant;
 mod pair_decodes;
 mod put_out;
+mod route_rules;
 mod tenant_band;
 mod ticket_order;
 
@@ -263,10 +264,7 @@ impl Served {
         let mut stated = worker_host::facts(worker, None);
         stated.demand_facts.runtime = runtime;
         stated.incarnation = 1;
-        // What a registration states beside the object: the worker's end of
-        // the encode handoff, and that it takes images.
         stated.encode = encode_offer(worker);
-        stated.vision = true;
         let told = self.holder.upsert(&self.store, stated, Registrant::Control);
         let id = told.expect("the controller's store takes the row").id();
         let revision = self.holder.read_row(id).expect("the row stands").revision;
@@ -713,10 +711,7 @@ async fn the_controller_places_by(
 /// gateway's own engine takes its turns over the two encoders. The
 /// controller knows one, and every request it places names that one.
 ///
-/// A request whose pair the route's own rule refuses is asked, and its
-/// answer's pair is passed over: the request carries a cache partition
-/// field no worker gives its engine, so the gateway refuses it as it does
-/// with no controller.
+/// The controller refuses a partition neither side can apply.
 ///
 /// Once the controller is gone the link is cut: nothing is asked, and the
 /// gateway's own engine sends items to both encoders.
@@ -755,10 +750,9 @@ async fn a_gateway_under_a_controller_asks_it_for_an_encode_requests_workers() {
         }),
         ..one_image(None)
     };
-    for _ in 0..4 {
-        let refused = select_one(&stage, salted, None).await.err();
-        assert_eq!(refused, Some(StatusCode::BAD_REQUEST));
-    }
+    let expected = StatusCode::BAD_REQUEST;
+    let ask = || select_one(&stage, salted, None);
+    route_rules::refused_once(&served, &app, "cache-partition", &expected, ask).await;
 
     served.stopped().await;
     until("the session's end", || !stands(&app)).await;
@@ -875,10 +869,7 @@ async fn a_gateway_under_a_controller_asks_it_for_an_encode_request_pinned_to_a_
 /// the request. A request with no item that names its worker is asked the
 /// same way: the crate asks for a pair that names one.
 ///
-/// A request whose pair the route's own rule refuses is asked too. It
-/// carries a cache partition field no worker gives its engine, so the
-/// gateway refuses it as it does with no controller, and the answer is let
-/// go unplaced.
+/// A pair with no encode item must still apply the cache partition.
 ///
 /// Once the controller is gone the link is cut: nothing is asked, and the
 /// gateway's own engine places the pair.
@@ -918,10 +909,9 @@ async fn a_gateway_under_a_controller_asks_it_for_the_pair_of_a_request_with_no_
         }),
         ..no_item()
     };
-    for _ in 0..4 {
-        let refused = select(&stage, &[], salted, None).await.err();
-        assert_eq!(refused, Some(StatusCode::BAD_REQUEST));
-    }
+    let expected = StatusCode::BAD_REQUEST;
+    let ask = || select(&stage, &[], salted, None);
+    route_rules::refused_once(&served, &app, "cache-partition", &expected, ask).await;
 
     served.stopped().await;
     until("the session's end", || !stands(&app)).await;
