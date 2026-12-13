@@ -136,6 +136,10 @@ pub struct AppliedSpec {
     /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
+    /// The paths of the queues whose `preemptible` has no effect
+    /// ([`AppliedSpec::unreached_preemptible`]).
+    #[cfg(feature = "in-process")]
+    unreached_preemptible: Box<[Box<str>]>,
     /// The number an engine in a host's own process holds the generation
     /// in force under ([`AppliedSpec::held_under`]): zero while none does.
     #[cfg(feature = "in-process")]
@@ -284,6 +288,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
+            unreached_preemptible: document.unreached_preemptible(),
+            #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
             #[cfg(feature = "in-process")]
@@ -391,6 +397,8 @@ impl AppliedSpec {
             names_key_source: false,
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
             names_target: false,
@@ -519,14 +527,16 @@ impl AppliedSpec {
     /// the standing stage of its name: its plugin hears a lease issued
     /// before to its end.
     ///
-    /// The exception is a view that differs in its header list or its
-    /// routing key alone ([`ViewSpec::same_for_stages`]). No stage is built
-    /// from either: a factory is handed none, and the validator's own
-    /// stages read four other values of the view. A stage that reads a
-    /// request's header reads it by a place its host wrote, under the list
-    /// of the spec its decision runs under, and a stage that reads the
-    /// request's key reads the one key its host derived. So a kept stage
-    /// reads what one built anew would.
+    /// The exception is a view that differs in its header list, its
+    /// priority table or its routing key alone
+    /// ([`ViewSpec::same_for_stages`]). No stage is built from any of them:
+    /// a factory is handed none, and the validator's own stages read four
+    /// other values of the view. A stage that reads a request's header
+    /// reads it by a place its host wrote, under the list of the spec its
+    /// decision runs under; a request's priority is a number the engine
+    /// made under that spec's table; and a stage that reads the request's
+    /// key reads the one key its host derived. So a kept stage reads what
+    /// one built anew would.
     ///
     /// The engine keeps no stage across two stage tables that may build
     /// another stage under one name. A count of sends goes on wherever
@@ -845,6 +855,17 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
+    }
+
+    /// The paths of the queues whose `preemptible` has no effect, decided
+    /// when the document was applied: each lets its requests be evicted
+    /// where no queue over it writes `can_preempt: true`, in an admission
+    /// that a binding names. Such a document loads, and the queue is built
+    /// as one that writes no such word. The engine says so where it takes
+    /// the document, a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
+        &self.unreached_preemptible
     }
 
     /// The number an engine in a host's own process holds this generation

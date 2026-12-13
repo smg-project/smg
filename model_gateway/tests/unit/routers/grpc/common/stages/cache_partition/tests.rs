@@ -3,7 +3,10 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::json;
 use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
-use smg_worker::identity::basic::{RuntimeType, Worker};
+use smg_worker::{
+    identity::basic::{RuntimeType, Worker},
+    labels::{cache_partition_fields, CACHE_PARTITION_FIELDS_LABEL},
+};
 
 use super::*;
 use crate::routers::grpc::{
@@ -215,6 +218,11 @@ fn the_four_demands_take_four_numbers() {
             cache_salt,
             extra_key,
         };
+        let stated = demand.demands();
+        assert_eq!(
+            (stated.cache_salt, stated.extra_key),
+            (cache_salt, extra_key)
+        );
         demand.number()
     };
     let demands = [(false, false), (true, false), (false, true), (true, true)];
@@ -324,11 +332,7 @@ fn the_gate_counts_the_fields_that_the_stamp_writes() {
             .into_iter()
             .filter_map(|(field, set)| set.then_some(field))
             .collect();
-        assert_eq!(
-            written,
-            ProtoGenerateRequest::cache_partition_fields(runtime),
-            "{runtime:?}"
-        );
+        assert_eq!(written, cache_partition_fields(runtime), "{runtime:?}");
     }
 }
 

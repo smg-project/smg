@@ -3,8 +3,8 @@
 //! binding the request takes decides its pair. Each item's encoder is
 //! placed by that binding's encode profile, and a decode decided
 //! again on the placement runs the decode profile of the binding its call's
-//! request takes. A tenant and a priority band are facts of
-//! the request too, under a host that states them. The call reads the
+//! request takes. A binding can also read the tenant its host states and
+//! the band the engine cuts to that tenant's cap. The call reads the
 //! request's key from the view or the binding's sessions rule. The pass
 //! uses that binding's rule at the first decision and at a decode decided
 //! again.
@@ -95,15 +95,22 @@ fn an_encode_request_is_placed_by_the_binding_its_size_or_its_header_names() {
 }
 
 /// The encode document of [`fewest`], its decode picked after its prefill,
-/// stated by three bindings, in the engine of a host that states a
-/// request's tenant and its priority band. The first takes the requests of
-/// the tenant `acme` under the prefill profile `tenants`, the second the
-/// requests of band 100 and above under `banded`, and the third every other
+/// under a host that states each request's tenant. The first binding takes
+/// `acme`'s requests under the prefill profile `tenants`, the second takes
+/// bands 100 and above under `banded`, and the third takes every other
 /// request under `prefill`. The three name the one encode profile and the
-/// one decode profile.
+/// one decode profile. Every tenant's cap is 200 so requests keep their
+/// stated bands.
 fn by_caller() -> &'static InProcess {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
+    document.tenants.insert(
+        "*".to_owned(),
+        TenantSpec {
+            max_priority: Some(200),
+            ..TenantSpec::default()
+        },
+    );
     let prefill = document.profiles["prefill"].clone();
     let rest = document.bindings[0].clone();
     let mut by_tenant = rest.clone();
@@ -124,9 +131,7 @@ fn by_caller() -> &'static InProcess {
         sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings = vec![by_tenant, by_band, rest];
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
 }

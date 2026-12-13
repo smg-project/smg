@@ -219,7 +219,7 @@ fn a_side_that_reads_the_ring_by_two_words_itself_is_stated_nothing() {
     let mixed = |side: &str| {
         let mut document = pair("consistent_hashing", "consistent_hashing");
         let profile = document.profiles.get_mut(side).expect("the side");
-        profile.score.push(prefix_at_128().into());
+        profile.score = vec!["consistent-hash".into(), prefix_at_128().into()];
         document
     };
     let asked = vec!["key conv-1".to_owned()];

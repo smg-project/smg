@@ -257,7 +257,7 @@ cargo test -p llm-tokenizer --lib python_chat
 Run the portable offline regression with Transformers installed.
 
 ```sh
-cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+cargo test -p smg-gateway-tests --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
 ```
 
 Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip

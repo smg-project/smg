@@ -35,6 +35,7 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod from_flags;
 mod keyed_sessions;
 mod liveness;
 mod overload;
