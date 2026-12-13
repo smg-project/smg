@@ -724,10 +724,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 } else {
                     0.0
                 };
-                if !self.gates.over(load, avg, runner_held) {
-                    runner_up_score(matched, best)
-                } else {
+                if self.gates.over(load, avg, runner_held) {
                     0.0
+                } else {
+                    runner_up_score(matched, best)
                 }
             } else if !self.gates.over(load, avg, 0.0) {
                 0.5
@@ -801,10 +801,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 } else {
                     0.0
                 };
-                if !self.gates.over(load, avg, runner_held) {
-                    runner_up_score(matched, best)
-                } else {
+                if self.gates.over(load, avg, runner_held) {
                     0.0
+                } else {
+                    runner_up_score(matched, best)
                 }
             } else if !anyone.over(load) {
                 0.5
