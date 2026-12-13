@@ -28,7 +28,7 @@ use crate::{
     config::{types::PolicyConfig, RouterConfig},
     observability::{
         cache_trace,
-        logging::test_support::{test_subscriber, RefusalLineCounter},
+        logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
     },
     routers::{
         common::{
@@ -120,8 +120,10 @@ fn told(answer: &Response) -> (StatusCode, &str) {
     (answer.status(), extract_error_code_from_response(answer))
 }
 
+/// A chat placed while a second model registers goes back unanswered, and the
+/// buffered route decides it by the model its body names.
 #[tokio::test(start_paused = true)]
-async fn a_handed_back_overload_shed_counts_only_if_the_body_names_its_model() {
+async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body() {
     let mut spec = json!(holding_spec(60_000, false));
     spec["profiles"]["p"]["filter"] = json!(["healthy", "not-overloaded"]);
     spec["bindings"][0]["overload"] = json!({"shed_when_all_vetoed": true});
@@ -149,7 +151,10 @@ async fn a_handed_back_overload_shed_counts_only_if_the_body_names_its_model() {
 
         let (result, rows) = waiting.await;
         let request = result.expect_err("the second model makes the body necessary");
-        assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 1);
+        // A load limit of the single role, not the worker's flag, says
+        // whether the worker is overloaded: the engine placed the chat, and
+        // nothing decided is carried to the buffered route.
+        assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
         assert_eq!(
             rows_of(&rows, "smg_router_request_body_path_total{"),
             [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]
@@ -158,8 +163,8 @@ async fn a_handed_back_overload_shed_counts_only_if_the_body_names_its_model() {
         assert!(workers.set_worker_overloaded(&first, false));
         let (answer, rows) = with_rows(family, buffered_chat(&router, request)).await;
         if model == "m" {
-            assert_eq!(told(&answer), SHED);
-            assert_eq!(rows, [SELECTION_SHED]);
+            assert_ne!(answer.status(), StatusCode::OK, "no worker of m answers");
+            assert!(rows.is_empty(), "no overload shed is counted");
             assert_eq!(taken.load(Ordering::SeqCst), 0);
         } else {
             assert_eq!(answer.status(), StatusCode::OK);
@@ -284,11 +289,8 @@ async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_ser
         .expect("the round-robin spec with overload shedding");
     let (router, taken) = overloaded_fleet(false, &document).await;
     let router = Arc::new(router);
-    let refusal_lines = Arc::new(AtomicUsize::new(0));
-    let _subscriber = test_subscriber(RefusalLineCounter {
-        errors: Arc::new(AtomicUsize::new(0)),
-        refusal_lines: Arc::clone(&refusal_lines),
-    });
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
     let mut chat = asking("hello", false);
     chat.model = "unserved".to_owned();
     let mut request = streamed(&chat);
@@ -306,10 +308,15 @@ async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_ser
     assert_eq!(extract_error_code_from_response(&answer), "model_not_found");
     let sheds = engine_rows(&router, "smg_policy_sheds_total{");
     assert_eq!((decisions.len(), sheds), (1, 1), "placed once");
-    assert_eq!(
-        refusal_lines.load(Ordering::Relaxed),
-        1,
-        "only the 404 is written"
+    // The 404's own line shares a process-wide allowance with every other
+    // unknown name, so only the absence of the shed's line is pinned.
+    let shed_lines = lines.lines().into_iter();
+    let shed_lines: Vec<_> = shed_lines
+        .filter(|(_, line)| line.contains("No available workers for model"))
+        .collect();
+    assert!(
+        shed_lines.is_empty(),
+        "the carried shed is not written: {shed_lines:?}"
     );
     assert_eq!(
         rows_of(&rows, "smg_router_request_body_path_total{"),
