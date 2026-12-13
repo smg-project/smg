@@ -134,10 +134,12 @@ So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
+| `workers[].later` | `true`: the gateway starts without the worker, and a `send` to `/workers` with the body `{ url: "${name}" }` registers it. At least one worker is not later. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 
 The harness starts the gateway with the cell's spec and the workers' addresses.
+It waits until the gateway reads those workers as healthy and answers `/readiness` with 200.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
 With no retry, the gateway streams each request's body to the worker unread, where it reads the body whole otherwise.
@@ -179,11 +181,8 @@ So behind a held send, `expect` reads only the counters a decision moves and not
 A gauge is never on that list: a budget refills and a report ages with no request.
 The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
-A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
-The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).
-The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
-After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
-Once #11676 is fixed, the cells drop that first request.
+Under a load limit that counts workers by their reports, the gateway answers `/readiness` with 200 once its engine holds a report of each worker.
+So the script's first request finds each worker counted by the limit.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
 So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.

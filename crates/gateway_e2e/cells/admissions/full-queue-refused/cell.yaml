@@ -6,21 +6,6 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # Until the load limit counts the worker: see the README (#11676).
-  - send:
-      as: prime
-      headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_workers
-        labels: { admission: gate }
-        is: 1
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_use_ratio
-        labels: { admission: gate }
-        is: 0
   # Three requests at once: one is placed, one is held behind it, and one
   # finds the queue full.
   - send:
@@ -30,9 +15,6 @@ script:
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
 
 expect:
-  - answers:
-      of: prime
-      status: 200
   # Decision #11274: a full queue answers 429 with Retry-After.
   - answers:
       of: three
@@ -48,7 +30,7 @@ expect:
       headers:
         retry-after: { min: 1, max: 5 }
       took_ms: { max: 3000 }
-  - received: { a: 3 }
+  - received: { a: 2 }
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: full }
@@ -65,4 +47,4 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 4
+      is: 3

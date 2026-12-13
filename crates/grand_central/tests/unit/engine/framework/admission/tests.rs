@@ -36,6 +36,7 @@ use crate::{
 
 mod charged;
 mod drift;
+mod first_report;
 mod follows;
 mod interleaved;
 mod limited;

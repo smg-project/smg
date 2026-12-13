@@ -48,6 +48,7 @@ use crate::{
 };
 
 mod ended;
+mod first_reports;
 mod fleet;
 mod labels;
 mod limits;

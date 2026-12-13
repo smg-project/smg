@@ -4,8 +4,9 @@
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
 //! the gateway with their addresses and the cell's spec. The bed is up once
-//! the gateway reads every worker as healthy, and every program ends when
-//! the bed is stopped or dropped.
+//! the gateway reads every worker as healthy and answers ready, and every
+//! program ends when the bed is stopped or dropped. A worker the cell
+//! registers later is started with the others and handed to no gateway.
 
 use std::{
     collections::BTreeSet,
@@ -256,9 +257,18 @@ impl Bed {
             .args(["--load-monitor-interval-ms", LOAD_READ_MS])
             .args(one_attempt.into_iter().flatten())
             .arg("--worker-urls")
-            .args(self.workers.iter().map(|worker| worker.url.as_str()))
+            .args(self.at_start(cell))
             .args(&cell.gateway.args);
         command
+    }
+
+    /// The addresses of the workers the gateway starts with: all but those
+    /// the cell registers later.
+    fn at_start<'a>(&'a self, cell: &'a cell::Cell) -> impl Iterator<Item = &'a str> {
+        let workers = self.workers.iter().zip(&cell.workers);
+        workers
+            .filter(|(_, written)| !written.later)
+            .map(|(worker, _)| worker.url.as_str())
     }
 
     /// One start, by `deadline`. A failure drops the bed, which ends what
@@ -305,13 +315,14 @@ impl Bed {
         bed.spawn("gateway".to_string(), command, dir)?;
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.
-        let urls: Vec<String> = bed
-            .workers
-            .iter()
-            .map(|worker| worker.url.clone())
-            .collect();
+        let urls: Vec<String> = bed.at_start(cell).map(str::to_owned).collect();
         let workers = format!("{}/workers", bed.gateway);
         bed.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
+            .await?;
+        // A spec can hold readiness past the workers' health: a load limit
+        // waits for a first report of each worker.
+        let readiness = format!("{}/readiness", bed.gateway);
+        bed.until_ready(client, &readiness, deadline, |_| true)
             .await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on

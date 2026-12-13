@@ -1706,6 +1706,8 @@ struct Known {
 struct Kept {
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+    /// The snapshot told last ([`Admitted::reported`]), for a list's first ask.
+    told: Option<Arc<LoadSnapshot>>,
 }
 
 /// What a send adds to, by the worker and the rank it went to: that
@@ -2326,8 +2328,9 @@ impl Admitted {
     /// A list of `load_limits`' pool `pool` was asked first: its workers, known
     /// to decisions by the ids beside them, stand in the pool from here
     /// on, beside those of every other list of the pool that still stands.
-    /// Each is read its report of `loads` and restated, so the request
-    /// that asked first is judged over the pool it reads.
+    /// Each is read its report of `loads`, or of the snapshot told last
+    /// where neither `loads` nor an earlier read holds one, and restated.
+    /// So the request that asked first is judged over the pool it reads.
     ///
     /// `cut` are the places of the list that stand in the pool, ascending,
     /// where the admission's bindings hold their workers to labels: the
@@ -2347,7 +2350,11 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
+            told,
         } = &mut *kept;
+        let told = told
+            .as_deref()
+            .filter(|_| !self.hears_no_report.load(Relaxed));
         let Some(known) = known
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
@@ -2373,6 +2380,12 @@ impl Admitted {
                 held.stand_as(worker, key);
             }
             held.join(load_limits, pool, key);
+            let unreported = |loads: &LoadSnapshot| loads.report_for(worker).is_none();
+            if let Some(told) =
+                told.filter(|_| held.report.is_none() && loads.is_none_or(unreported))
+            {
+                held.read(told, clock, &self.columns);
+            }
         }
         // The pool's members are listed ahead of the pass that reads their
         // counts of sends: a place over a list that names one of them
@@ -2383,8 +2396,23 @@ impl Admitted {
     }
 
     /// A publication updates workers with a new sample or a measurement that expired.
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, clock: &DecisionClock, now: Instant) {
-        self.restated(&mut self.kept.lock(), Some(loads), clock, now, false);
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+        let mut kept = self.kept.lock();
+        kept.told = Some(Arc::clone(loads));
+        self.restated(&mut kept, Some(loads), clock, now, false);
+    }
+
+    /// Whether a load limit of `admission` counts a worker by its report
+    /// ([`LoadLimitRule::reads_report`]) in a host that hears reports.
+    pub(crate) fn counts_by_reports(&self, admission: usize) -> bool {
+        let of = self.admissions.get(admission);
+        let reads = of.is_some_and(|of| of.rules.iter().any(LoadLimitRule::reads_report));
+        reads && !self.hears_no_report.load(Relaxed)
+    }
+
+    /// The age past which a report is stale.
+    pub(crate) fn report_age(&self) -> Duration {
+        Duration::from_micros(self.max_age_micros)
     }
 
     /// The upkeep's pass, once a second: every worker is restated, so a
@@ -2536,7 +2564,7 @@ impl Admitted {
         whole: bool,
     ) {
         let now_micros = clock.micros(now);
-        let Kept { known, workers } = kept;
+        let Kept { known, workers, .. } = kept;
         if whole {
             // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
@@ -2670,7 +2698,7 @@ impl Admitted {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
-        let Kept { known, workers } = &mut *kept;
+        let Kept { known, workers, .. } = &mut *kept;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()

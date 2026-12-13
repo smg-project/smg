@@ -76,8 +76,12 @@
 //! the list it last followed.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::Duration,
 };
 
@@ -94,8 +98,10 @@ use openai_protocol::{
     worker::{MmProcessingMode, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
+use smg_grand_central::engine::InProcess;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     pd::prepared_input,
@@ -107,6 +113,7 @@ use tokio::{
         Receiver,
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tracing::{debug, error, info, warn};
 
@@ -130,8 +137,8 @@ use crate::{
 
 /// How often the maintainer re-derives readiness from the registry even
 /// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals, and the pairing mode and
-/// the shed word in force) and is deliberately
+/// carries (tokenizer registrations and removals, the engine's first load
+/// reports, and the pairing mode and the shed word in force) and is deliberately
 /// shorter than the metrics collectors' 3s checkpoint: readiness gates
 /// traffic, so a flip should land within one probe interval.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
@@ -146,6 +153,14 @@ pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
 pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
     "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)";
 
+/// The reason `/readiness` gives while the engine has kept no load report
+/// of a healthy worker that a load limit counts by its report.
+pub(crate) const NO_FIRST_LOAD_REPORT: &str =
+    "no load report yet of a worker that a load limit counts";
+
+/// The reason a model's entry gives for [`NO_FIRST_LOAD_REPORT`].
+const NO_LOAD_REPORT: &str = "no_load_report";
+
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -157,6 +172,13 @@ pub struct ReadinessSnapshot {
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
     pub tokenizers_ready: bool,
+    /// Load-report gate: the engine keeps a load report of every healthy
+    /// worker that an admission counts by its report
+    /// (`InProcess::load_report_wait`), each worker for at most that bound.
+    /// Once it held with a healthy
+    /// worker it holds for good: a worker that joins later counts no
+    /// capacity until its first report, and readiness does not wait for it.
+    pub load_reports_kept: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
     /// Total number of registered workers (reported in the ready response
@@ -184,14 +206,16 @@ pub struct ReadinessSnapshot {
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
 /// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// of every healthy worker on the gRPC pipeline, then the engine's load
+/// reports of its healthy workers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
     pub ready: bool,
     /// Why the model is not ready (`no_healthy_worker`, `draining` when every
     /// worker of it drains, `no_healthy_prefill_worker` and its encode and
-    /// decode siblings, `tokenizer_not_ready`); absent on a ready model.
+    /// decode siblings, `tokenizer_not_ready`, `no_load_report`); absent on
+    /// a ready model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     pub healthy_workers: usize,
@@ -210,13 +234,16 @@ impl ModelReadiness {
     /// pipeline is judged under them, so a model reads ready where its
     /// pairs are placed. With no policy spec they are the gateway's two
     /// settings. Under a spec they are the spec's own.
+    ///
+    /// `awaits_reports` says the engine has no load report yet of a healthy
+    /// worker of the model that a load limit counts.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
-        pairing: PdPairingMode,
-        shed: bool,
+        (pairing, shed): (PdPairingMode, bool),
         tokenizer_registered: &impl Fn(&str) -> bool,
+        awaits_reports: bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
             workers
@@ -281,6 +308,8 @@ impl ModelReadiness {
                 .all(|worker| tokenizer_registered(worker.model_id()))
         {
             Some("tokenizer_not_ready")
+        } else if awaits_reports {
+            Some(NO_LOAD_REPORT)
         } else {
             None
         };
@@ -336,6 +365,13 @@ pub struct ProbeState {
     /// mode in force and the wait for a count are read off. It is held
     /// weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
+    /// Set once the engine kept a load report of every healthy worker a
+    /// load limit counts, with a healthy worker
+    /// ([`ReadinessSnapshot::load_reports_kept`]).
+    first_reports_kept: AtomicBool,
+    /// Each worker readiness waits for a first load report of: since when,
+    /// and whether its wait ran out ([`Self::awaits_load_reports`]).
+    report_waits: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
 impl std::fmt::Debug for ProbeState {
@@ -371,13 +407,57 @@ impl ProbeState {
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
+            first_reports_kept: AtomicBool::new(false),
+            report_waits: Mutex::default(),
         })
     }
 
-    fn awaits_hosts(&self) -> bool {
+    fn engine(&self) -> Option<&'static InProcess> {
         let policies = self.policies.as_ref().and_then(Weak::upgrade);
-        let engine = policies.and_then(|policies| policies.engine());
-        engine.is_some_and(|engine| engine.awaits_hosts())
+        policies.and_then(|policies| policies.engine())
+    }
+
+    /// Whether readiness waits for a first load report of a healthy worker of `model`, one of
+    /// `workers`: the engine keeps none of it, and its wait has not run out. Each worker's wait
+    /// lasts the engine's bound (`InProcess::load_report_wait`) from the first recompute that
+    /// found it healthy and unreported: a runtime with no load read never reports. A worker whose
+    /// wait runs out is named in one warning, and counts no capacity under the limit until it
+    /// reports.
+    fn awaits_load_reports(
+        &self,
+        engine: &InProcess,
+        model: &str,
+        workers: &[Arc<dyn Worker>],
+        now: Instant,
+    ) -> bool {
+        let Some(wait) = engine.load_report_wait(model) else {
+            return false;
+        };
+        let mut waits = self.report_waits.lock();
+        let mut awaits = false;
+        let unreported = workers
+            .iter()
+            .filter(|worker| worker.is_healthy() && !engine.holds_load_report(worker));
+        for worker in unreported {
+            let url = worker.url();
+            let (since, ran_out) = waits.entry(url.to_owned()).or_insert((now, false));
+            if now.duration_since(*since) < wait {
+                awaits = true;
+            } else if !*ran_out {
+                *ran_out = true;
+                warn!(
+                    worker = url,
+                    model,
+                    "a load limit reads a load report this worker has not sent: /readiness no \
+                     longer waits for it, and the limit counts no capacity of it until it reports"
+                );
+            }
+        }
+        awaits
+    }
+
+    fn awaits_hosts(&self) -> bool {
+        self.engine().is_some_and(|engine| engine.awaits_hosts())
     }
 
     /// The pairing mode in force, which a prepared-input pipeline is judged
@@ -548,23 +628,35 @@ impl ProbeState {
         model_ids.sort_unstable();
         let pairing = self.pairing_in_force(router_config);
         let shed = worker_registry.overload_shed_enabled();
+        let first_reports_kept = self.first_reports_kept.load(Ordering::Relaxed);
+        let engine = self.engine().filter(|_| !first_reports_kept);
+        let now = Instant::now();
+        let mut awaits_any_report = false;
         let models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
                 let of_model = worker_registry.get_by_model(&model);
+                let awaits = engine
+                    .is_some_and(|engine| self.awaits_load_reports(engine, &model, &of_model, now));
+                awaits_any_report |= awaits;
                 (!of_model.is_empty()).then(|| {
                     ModelReadiness::derive(
                         model,
                         &of_model,
                         router_config,
-                        pairing,
-                        shed,
+                        (pairing, shed),
                         &tokenizer_registered,
+                        awaits,
                     )
                 })
             })
             .collect();
+        let load_reports_kept = first_reports_kept || !awaits_any_report;
+        if load_reports_kept && !healthy_workers.is_empty() && !first_reports_kept {
+            self.first_reports_kept.store(true, Ordering::Relaxed);
+            self.report_waits.lock().clear();
+        }
         {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
@@ -591,6 +683,7 @@ impl ProbeState {
             workers_ready: workers_ready
                 && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
             tokenizers_ready,
+            load_reports_kept,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
             roles,
@@ -609,7 +702,9 @@ impl ProbeState {
     /// `models_without_media_processing`; status stays ready because the pod
     /// serves everything else. PD/EPD responses additionally expose the
     /// cached per-role capacity decision. Both bodies carry the per-model
-    /// section (`models`).
+    /// section (`models`). Under a load limit that counts workers by their
+    /// reports, the cached state reads not ready until the engine keeps a
+    /// report of each healthy worker (`NO_FIRST_LOAD_REPORT`).
     ///
     /// A gateway under a controller reports not-ready, behind the drain's
     /// answer, until its follower has taken a first snapshot of the
@@ -651,7 +746,7 @@ impl ProbeState {
         }
 
         let snapshot = self.readiness.load();
-        if snapshot.workers_ready && snapshot.tokenizers_ready {
+        if snapshot.workers_ready && snapshot.tokenizers_ready && snapshot.load_reports_kept {
             let mut body = json!({
                 "status": "ready",
                 "healthy_workers": snapshot.healthy_workers,
@@ -667,10 +762,12 @@ impl ProbeState {
             body["models"] = json!(snapshot.models);
             mark_probe((StatusCode::OK, Json(body)).into_response())
         } else {
-            let reason = if snapshot.workers_ready {
+            let reason = if !snapshot.workers_ready {
+                "insufficient healthy workers"
+            } else if !snapshot.tokenizers_ready {
                 "tokenizer not yet registered"
             } else {
-                "insufficient healthy workers"
+                NO_FIRST_LOAD_REPORT
             };
             let mut body = json!({"status": "not ready", "reason": reason});
             if let Some(roles) = snapshot.roles {

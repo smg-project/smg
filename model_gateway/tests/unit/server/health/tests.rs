@@ -1498,6 +1498,9 @@ async fn maintainer_exits_when_registry_dropped() {
 /// Readiness under a spec whose admission follows the count of gateways.
 mod under_a_share_of_auto;
 
+/// Readiness under a spec whose admission counts workers by their reports.
+mod under_a_load_limit;
+
 /// A gateway under a controller (`--grand-central-address`): readiness waits
 /// for the follower's first snapshot of the controller's worker list.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

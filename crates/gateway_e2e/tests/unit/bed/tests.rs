@@ -195,6 +195,32 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 }
 
 #[test]
+fn a_gateway_starts_without_the_workers_its_cell_registers_later() {
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("late", "http://127.0.0.1:7003"),
+    ]);
+    let text = "
+shows: A cell.
+workers: [{ name: a }, { name: late, later: true }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    let cell = cell::parse(text).unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let at = words
+        .iter()
+        .position(|word| word == "--worker-urls")
+        .unwrap();
+    assert_eq!(words[at + 1..], ["http://127.0.0.1:7001"]);
+}
+
+#[test]
 fn free_ports_are_each_a_different_one() {
     let ports = HANDED.pick(8).unwrap();
     let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
@@ -725,6 +751,7 @@ fn a_mock_workers_command_binds_it_to_loopback() {
     let worker = cell::Worker {
         name: "only".to_string(),
         args: vec!["--engine".to_string(), "realistic".to_string()],
+        later: false,
     };
     let command = mock_worker(Path::new("mock"), &worker, (7001, 7002));
     let words: Vec<String> = command

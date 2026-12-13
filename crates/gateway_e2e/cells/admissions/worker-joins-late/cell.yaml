@@ -1,0 +1,36 @@
+shows: A worker that joins while requests flow gets none before its first load report, and none after it while its report states it full.
+
+workers:
+  # One decode pass every 5 ms: each request runs a few tens of ms.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "5", --decode-per-req-ms, "0"]
+  - name: late
+    later: true
+
+script:
+  # Every report of `late` states three running requests: full under the limit.
+  - state_load: { worker: late, load: { num_running_reqs: 3 } }
+  - send:
+      as: join
+      path: /workers
+      body: { url: "${late}" }
+  # Requests one after another while the gateway takes `late` in.
+  - send: { as: during, count: 40 }
+  - until:
+      gateway_reads: { worker: late, running: 3 }
+  - send: { as: after, count: 10 }
+
+expect:
+  # The gateway takes the worker in behind its answer.
+  - answers:
+      of: join
+      status: 202
+  - answers:
+      of: during
+      status: 200
+      worker: { a: 40 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 10 }
+  - received: { a: 50, late: 0 }

@@ -6,21 +6,6 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # Until the load limit counts the worker: see the README (#11676).
-  - send:
-      as: prime
-      headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_workers
-        labels: { admission: gate }
-        is: 1
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_use_ratio
-        labels: { admission: gate }
-        is: 0
   - send:
       as: ahead
       open: true
@@ -51,9 +36,6 @@ script:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }
 
 expect:
-  - answers:
-      of: prime
-      status: 200
   - answers:
       of: ninth
       status: 429

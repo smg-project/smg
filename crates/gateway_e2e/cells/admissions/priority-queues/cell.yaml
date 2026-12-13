@@ -6,21 +6,6 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # Until the load limit counts the worker: see the README (#11676).
-  - send:
-      as: prime
-      headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_workers
-        labels: { admission: gate }
-        is: 1
-  - until:
-      metric:
-        name: smg_policy_admission_load_limit_use_ratio
-        labels: { admission: gate }
-        is: 0
   - send:
       as: ahead
       open: true
@@ -71,17 +56,18 @@ script:
       within_ms: 15000
   # Open requests turn the retries off: the gateway streams the bodies
   # unread. A request's path is counted after its turn, so the script waits
-  # for the total itself: `prime`, `ahead`, `high`, then `low`.
+  # for the total itself: `ahead`, `high`, then `low`.
   - until:
       metric:
         name: smg_router_request_body_path_total
         labels: { path: streamed }
-        is: 4
+        is: 3
   # No request is left in the queues.
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
 
 expect:
-  - answers:
-      of: prime
-      status: 200
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1

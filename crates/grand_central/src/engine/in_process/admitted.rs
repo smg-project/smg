@@ -29,10 +29,10 @@ use std::{
         atomic::Ordering::{Acquire, Relaxed, Release},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use smg_worker::load::state::LoadSnapshot;
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     document::InForce,
@@ -1312,7 +1312,7 @@ impl InProcess {
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the load limits as the report left them.
-    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);
@@ -1382,6 +1382,37 @@ impl InProcess {
         let document = self.in_force();
         let admitted = document.spec.engine().admitted();
         admitted.is_some_and(|admitted| admitted.awaits_hosts())
+    }
+
+    /// How long a host's readiness waits for a first load report of a healthy worker of `model`:
+    /// the age past which a report is stale (`view.max_report_age_ms`), where an admission that
+    /// a binding of the model names counts workers by their reports. A gateway asks it ahead of
+    /// the first request, as it asks [`Self::awaits_hosts`], and waits while a worker has no
+    /// report ([`Self::holds_load_report`]). A runtime with no load read never reports, so the
+    /// wait for each worker ends at this age. `None` under a host that hears no report (it asks
+    /// a controller) and under a document whose load limits read no report. It takes no lock.
+    #[must_use]
+    pub fn load_report_wait(&self, model: &str) -> Option<Duration> {
+        let document = self.in_force();
+        let engine = document.spec.engine();
+        let admitted = engine.admitted()?;
+        let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+        let admission = |phase| engine.admission_for(model, phase);
+        let counts = |(at, ..): (usize, bool, u64)| admitted.counts_by_reports(at);
+        let counted = phases
+            .into_iter()
+            .any(|phase| admission(phase).is_some_and(counts));
+        counted.then(|| admitted.report_age())
+    }
+
+    /// Whether the snapshot the engine's task keeps at hand ([`Self::run`]) holds a load report of
+    /// `worker`. It takes no lock.
+    #[must_use]
+    pub fn holds_load_report(&self, worker: &Arc<dyn Worker>) -> bool {
+        let newest = self.loads.newest();
+        newest
+            .as_deref()
+            .is_some_and(|loads| loads.report_for(worker).is_some())
     }
 
     /// States the amounts of `document`'s admissions that follow the

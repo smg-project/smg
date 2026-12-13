@@ -82,6 +82,10 @@ pub struct Worker {
     /// own: how this worker behaves.
     #[serde(default)]
     pub args: Vec<String>,
+    /// `true`: the gateway starts without the worker, and a send to its
+    /// `/workers` route registers it.
+    #[serde(default)]
+    pub later: bool,
 }
 
 /// One step of the traffic script.
@@ -685,7 +689,10 @@ impl Cell {
             !(self.opens_to_gateway() && self.gateway.args.iter().any(limit)),
             "`gateway.args` names `{ATTEMPTS}`, which the harness sets for a cell with open requests to the gateway"
         );
-        ensure!(!self.workers.is_empty(), "`workers` names no worker");
+        ensure!(
+            self.workers.iter().any(|worker| !worker.later),
+            "`workers` names no worker the gateway starts with"
+        );
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
             let name = worker.name.as_str();

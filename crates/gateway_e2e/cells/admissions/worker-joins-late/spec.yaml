@@ -1,0 +1,27 @@
+# One worker may carry three requests: those its report states running and
+# those the gateway sent it since. One queue holds
+# a request that finds no worker with room. A worker the load limit counts
+# full, or counts no capacity of, is filtered out.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 3
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 8
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

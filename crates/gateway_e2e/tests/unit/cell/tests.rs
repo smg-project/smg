@@ -49,6 +49,21 @@ fn refusal(text: &str) -> String {
 }
 
 #[test]
+fn a_cell_whose_every_worker_joins_later_is_refused() {
+    let text = "
+shows: A cell.
+workers: [{ name: only, later: true }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    let refusal = refusal(text);
+    assert!(
+        refusal.contains("no worker the gateway starts with"),
+        "{refusal}"
+    );
+}
+
+#[test]
 fn a_cell_file_reads_into_its_words() {
     let cell = parse(CELL).unwrap();
     assert_eq!(cell.gateway.args, ["--log-level", "debug"]);
