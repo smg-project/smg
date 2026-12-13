@@ -23,11 +23,11 @@ fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &
     crate::service::write_member(&mut state.write(), "self", pod).is_some()
 }
 
-/// This node's own entry without its marks of pods last seen Ready, which
+/// This node's own entry without its marks of what it saw of pods, which
 /// outlive any probe: what is left are its reports of probe sockets.
 fn probe_reports(own: &NodeState) -> NodeState {
     let mut own = own.clone();
-    own.metadata.retain(|key, _| !key.starts_with("pod-ready:"));
+    own.metadata.retain(|key, _| !key.starts_with("pod-seen:"));
     own
 }
 
@@ -1486,7 +1486,7 @@ fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
         let sync = Probe::state_sync(&state.read(), "self");
         let own = sync.nodes.iter().find(|node| node.name == "self");
         assert!(
-            own.is_some_and(|own| !own.metadata.keys().any(|key| key.starts_with("pod-ready:"))),
+            own.is_some_and(|own| !own.metadata.keys().any(|key| key.starts_with("pod-seen:"))),
             "case {case}: what this node saw stays local"
         );
         let pod_first = controller.probe_targets();
@@ -1548,6 +1548,49 @@ fn a_relist_of_a_pod_already_gone_keeps_a_later_reply() {
         let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
             .expect("a relist is no new withdrawal");
         assert_eq!(back.status, NodeStatus::Alive as i32, "case {case}");
+    }
+}
+
+#[test]
+fn a_deletion_after_not_ready_voids_a_reply_sent_in_between() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    for seen_ready_first in [true, false] {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        if seen_ready_first {
+            members.pod_ready("r1", socket.into());
+        }
+        members.pod_not_ready("r1");
+        let targets = controller.probe_targets();
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        members.pod_deleted("r1");
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "ready first {seen_ready_first}: a reply sent before the deletion"
+        );
+        assert_eq!(state.read()["r1"], leave, "ready first {seen_ready_first}");
+        let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+        let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+            .expect("a probe sent after the deletion still counts");
+        assert_eq!(back.status, NodeStatus::Alive as i32);
     }
 }
 

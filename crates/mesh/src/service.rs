@@ -443,9 +443,12 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
-// Set while this node last saw the pod Ready. A failed probe consumes the
+// What this node last saw of the pod: `[1]` Ready, `[0]` present but not
+// ready, no mark when it is gone or never seen. A failed probe consumes the
 // pod's report, never this mark, so a later withdrawal still counts.
-const POD_READY: &str = "pod-ready:";
+const POD_SEEN: &str = "pod-seen:";
+const SEEN_READY: u8 = 1;
+const SEEN_NOT_READY: u8 = 0;
 
 // A repeated report keeps the socket valid for an answer, but earns a new try on failure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -538,7 +541,7 @@ fn note_probe_address(
         Write::Ready { address, .. } if *address != own.address => {
             SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
             own.metadata
-                .insert(format!("{POD_READY}{name}"), Vec::new());
+                .insert(format!("{POD_SEEN}{name}"), vec![SEEN_READY]);
         }
         Write::Peer(member)
             if unconfirmed
@@ -556,16 +559,26 @@ fn note_probe_address(
         // A ready pod at this node's own address ends its pod's report alone.
         Write::Ready { .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            own.metadata.remove(&format!("{POD_READY}{name}"));
+            own.metadata.remove(&format!("{POD_SEEN}{name}"));
         }
         // A peer's report outlives the pod, but no reply sent before the pod
-        // went away may restore the member. Only the pod's own going away
-        // counts: a pod last seen Ready, or a new pod. A relist that finds the
-        // pod still not ready, or gone, leaves later probes standing.
+        // went away may restore the member. Each step of the pod's own going
+        // away counts once: Ready to not ready, present to deleted, and a new
+        // pod. A relist that finds the pod still not ready, or gone, leaves
+        // later probes standing.
         Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            let was_ready = own.metadata.remove(&format!("{POD_READY}{name}"));
-            if was_ready.is_some() || matches!(write, Write::Replaced(_)) {
+            let seen = own.metadata.remove(&format!("{POD_SEEN}{name}"));
+            let went_away = match write {
+                Write::NotReady(_) => {
+                    own.metadata
+                        .insert(format!("{POD_SEEN}{name}"), vec![SEEN_NOT_READY]);
+                    seen.as_deref() == Some(&[SEEN_READY])
+                }
+                Write::Deleted(_) => seen.is_some(),
+                _ => true,
+            };
+            if went_away {
                 SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
             }
         }
@@ -640,7 +653,7 @@ fn advertised(mut entry: NodeState) -> NodeState {
     entry.metadata.retain(|key, _| {
         !PROBE_SOURCES
             .iter()
-            .chain([&POD_READY])
+            .chain([&POD_SEEN])
             .any(|&prefix| key.starts_with(prefix))
     });
     entry
