@@ -640,68 +640,105 @@ impl TokenTree {
     ///
     /// Unlike [`Self::match_prefix_with_counts`], this never calls
     /// `touch_tenant` (so it cannot restore a concurrently evicted tenant) and
-    /// does not truncate at `MATCHED_TENANTS_CAP`. Returns an empty `Vec` if
-    /// `tokens` is empty, not aligned to `self.page_size`, not covered by any
-    /// live node, or cleared concurrently.
+    /// does not truncate at `MATCHED_TENANTS_CAP`. If a concurrent split or
+    /// eviction moves/detaches the selected node after descent, retries from
+    /// the root up to a bounded budget so a live prefix owner on the new split
+    /// parent is not missed. Returns an empty `Vec` if `tokens` is empty, not
+    /// aligned to `self.page_size`, not covered by any live node, or cleared
+    /// concurrently.
     pub fn tenants_for_prefix(&self, tokens: &[TokenId]) -> Vec<(TenantId, u64)> {
+        const MAX_RETRIES: usize = 8;
         let page_size = self.page_size;
         if tokens.is_empty() || align_to_page(tokens.len(), page_size) != tokens.len() {
             return Vec::new();
         }
         let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let mut remaining = tokens;
-        let mut current = Arc::clone(&self.root);
 
-        while remaining.len() >= page_size {
-            let page_key = page_key_of(remaining, page_size);
-            let Some(child) = current
-                .children
-                .get(&page_key)
-                .map(|e| Arc::clone(e.value()))
-            else {
-                return Vec::new();
-            };
+        for attempt in 0..=MAX_RETRIES {
+            let mut remaining = tokens;
+            let mut parent = Arc::clone(&self.root);
+            let mut current = Arc::clone(&self.root);
+            let mut compressed_prefix = false;
 
-            let child_tokens = child.tokens.read();
-            if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
+            while remaining.len() >= page_size {
+                let page_key = page_key_of(remaining, page_size);
+                let Some(child) = current
+                    .children
+                    .get(&page_key)
+                    .map(|e| Arc::clone(e.value()))
+                else {
+                    return Vec::new();
+                };
+
+                let child_tokens = child.tokens.read();
+                if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
+                    drop(child_tokens);
+                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                        return Vec::new();
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let child_len = child_tokens.len();
+                let match_len = common_page_prefix(remaining, &child_tokens, page_size);
                 drop(child_tokens);
-                if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+
+                if match_len == child_len {
+                    remaining = &remaining[match_len..];
+                    parent = current;
+                    current = child;
+                } else if match_len == remaining.len() {
+                    // `remaining` is a page-aligned prefix of this compressed
+                    // edge: every tenant on `child` holds all of `tokens`.
+                    parent = current;
+                    current = child;
+                    compressed_prefix = true;
+                    break;
+                } else {
                     return Vec::new();
                 }
+            }
+
+            // Snapshot tenants before reachability validation so a tenant
+            // attached to a detached node after path validation is never
+            // returned.
+            let tenants = snapshot_tenants(&current);
+            let parent_unchanged =
+                std::ptr::eq(current.parent.read().as_ptr(), Arc::as_ptr(&parent));
+            let full_path = self.path_of(&current);
+            if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                return Vec::new();
+            }
+
+            if tenants.is_empty() {
+                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            }
+
+            let Some(full_path) = full_path else {
+                if attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            };
+            if !full_path.starts_with(tokens) {
+                if attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            }
+            if compressed_prefix && !parent_unchanged && attempt < MAX_RETRIES {
                 std::hint::spin_loop();
                 continue;
             }
-            let child_len = child_tokens.len();
-            let match_len = common_page_prefix(remaining, &child_tokens, page_size);
-            drop(child_tokens);
-
-            if match_len == child_len {
-                remaining = &remaining[match_len..];
-                current = child;
-            } else if match_len == remaining.len() {
-                // `remaining` is a page-aligned prefix of this compressed edge:
-                // every tenant on `child` holds all of `tokens`.
-                current = child;
-                break;
-            } else {
-                return Vec::new();
-            }
+            return tenants;
         }
-
-        // Snapshot tenants before reachability validation so a tenant attached
-        // to a detached node after path validation is never returned.
-        let tenants = snapshot_tenants(&current);
-        if tenants.is_empty() {
-            return Vec::new();
-        }
-        let Some(full_path) = self.path_of(&current) else {
-            return Vec::new();
-        };
-        if !full_path.starts_with(tokens) || self.clear_epoch.load(Ordering::Acquire) != clear_epoch
-        {
-            return Vec::new();
-        }
-        tenants
+        Vec::new()
     }
 
     /// How many paths a hash names (the size of the mesh lookup).

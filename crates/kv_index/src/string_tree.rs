@@ -668,65 +668,102 @@ impl Tree {
     ///
     /// Unlike [`Self::match_prefix_with_counts`], this never mutates access
     /// timestamps or `last_tenant` caches and does not truncate at
-    /// `MATCHED_TENANTS_CAP`. Returns an empty `Vec` if `text` is empty, no
-    /// live node covers `text`, or the tree is cleared concurrently.
+    /// `MATCHED_TENANTS_CAP`. If a concurrent split or eviction moves/detaches
+    /// the selected node after descent, retries from the root up to a bounded
+    /// budget so a live prefix owner on the new split parent is not missed.
+    /// Returns an empty `Vec` if `text` is empty, no live node covers `text`,
+    /// or the tree is cleared concurrently.
     pub fn tenants_for_prefix(&self, text: &str) -> Vec<(TenantId, u64)> {
+        const MAX_RETRIES: usize = 8;
         if text.is_empty() {
             return Vec::new();
         }
         let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let mut remaining = text;
-        let mut prev = Arc::clone(&self.root);
 
-        while let Some(first_char) = remaining.chars().next() {
-            let Some(matched_node) = prev
-                .children
-                .get(&first_char)
-                .map(|e| Arc::clone(e.value()))
-            else {
-                return Vec::new();
-            };
+        for attempt in 0..=MAX_RETRIES {
+            let mut remaining = text;
+            let mut parent = Arc::clone(&self.root);
+            let mut prev = Arc::clone(&self.root);
+            let mut compressed_prefix = false;
 
-            let matched_text_guard = matched_node.text.read();
-            if !node_parent_is(&matched_node, &prev) {
+            while let Some(first_char) = remaining.chars().next() {
+                let Some(matched_node) = prev
+                    .children
+                    .get(&first_char)
+                    .map(|e| Arc::clone(e.value()))
+                else {
+                    return Vec::new();
+                };
+
+                let matched_text_guard = matched_node.text.read();
+                if !node_parent_is(&matched_node, &prev) {
+                    drop(matched_text_guard);
+                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                        return Vec::new();
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let edge_char_count = matched_text_guard.char_count();
+                let (shared_count, shared_bytes) =
+                    shared_prefix_len(remaining, matched_text_guard.as_str());
                 drop(matched_text_guard);
-                if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+
+                if shared_count == edge_char_count {
+                    remaining = &remaining[shared_bytes..];
+                    parent = prev;
+                    prev = matched_node;
+                } else if shared_bytes == remaining.len() {
+                    // `remaining` is a strict prefix of this compressed edge:
+                    // every tenant on `matched_node` holds all of `text`.
+                    parent = prev;
+                    prev = matched_node;
+                    compressed_prefix = true;
+                    break;
+                } else {
                     return Vec::new();
                 }
+            }
+
+            // Snapshot tenants before reachability validation so a tenant
+            // attached to a detached node after path validation is never
+            // returned.
+            let tenants = snapshot_tenants(&prev);
+            let parent_unchanged = node_parent_is(&prev, &parent);
+            let full_path = self.path_of(&prev);
+            if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                return Vec::new();
+            }
+
+            if tenants.is_empty() {
+                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            }
+
+            let Some(full_path) = full_path else {
+                if attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            };
+            if !full_path.starts_with(text) {
+                if attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return Vec::new();
+            }
+            if compressed_prefix && !parent_unchanged && attempt < MAX_RETRIES {
                 std::hint::spin_loop();
                 continue;
             }
-            let edge_char_count = matched_text_guard.char_count();
-            let (shared_count, shared_bytes) =
-                shared_prefix_len(remaining, matched_text_guard.as_str());
-            drop(matched_text_guard);
-
-            if shared_count == edge_char_count {
-                remaining = &remaining[shared_bytes..];
-                prev = matched_node;
-            } else if shared_bytes == remaining.len() {
-                // `remaining` is a strict prefix of this compressed edge:
-                // every tenant on `matched_node` holds all of `text`.
-                prev = matched_node;
-                break;
-            } else {
-                return Vec::new();
-            }
+            return tenants;
         }
-
-        // Snapshot tenants before reachability validation so a tenant attached
-        // to a detached node after path validation is never returned.
-        let tenants = snapshot_tenants(&prev);
-        if tenants.is_empty() {
-            return Vec::new();
-        }
-        let Some(full_path) = self.path_of(&prev) else {
-            return Vec::new();
-        };
-        if !full_path.starts_with(text) || self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
-            return Vec::new();
-        }
-        tenants
+        Vec::new()
     }
 
     /// How many paths a hash names (the size of the mesh lookup).

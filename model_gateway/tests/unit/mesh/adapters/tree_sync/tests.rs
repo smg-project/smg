@@ -1955,3 +1955,190 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
     );
     assert!(drain_page_publishes(&mesh).is_empty());
 }
+
+#[tokio::test]
+async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_replacement() {
+    use parking_lot::Mutex;
+
+    #[derive(Debug)]
+    struct PolicySwitchingTree {
+        prefill_id: u64,
+        decode_id: u64,
+        prefill_entries: Mutex<Vec<RepairEntry>>,
+        decode_entries: Vec<RepairEntry>,
+    }
+
+    impl TreeHandle for PolicySwitchingTree {
+        fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+            false
+        }
+        fn open_repair_stream(
+            &self,
+            model_id: &str,
+            tree_kind: TreeKind,
+        ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+            self.open_repair_stream_bound(model_id, tree_kind, None)
+                .map(|(_, s)| s)
+        }
+        fn open_repair_stream_bound(
+            &self,
+            _: &str,
+            _: TreeKind,
+            preferred_policy_id: Option<u64>,
+        ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
+            match preferred_policy_id {
+                Some(id) if id == self.decode_id => Some((
+                    self.decode_id,
+                    Box::new(self.decode_entries.clone().into_iter()),
+                )),
+                Some(id) if id == self.prefill_id => Some((
+                    self.prefill_id,
+                    Box::new(self.prefill_entries.lock().clone().into_iter()),
+                )),
+                Some(_) => None,
+                None => {
+                    let prefill = self.prefill_entries.lock().clone();
+                    if prefill.is_empty() {
+                        Some((
+                            self.decode_id,
+                            Box::new(self.decode_entries.clone().into_iter()),
+                        ))
+                    } else {
+                        Some((self.prefill_id, Box::new(prefill.into_iter())))
+                    }
+                }
+            }
+        }
+        fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+            0
+        }
+    }
+
+    // Build 3 large decode entries (~1.5 MiB each) so page 0 carries 1 entry
+    // and emits a policy-bound `next_cursor` pointing to `decode_id`.
+    let big = "d".repeat(1500 * 1024);
+    let decode_entries: Vec<RepairEntry> = (0..3)
+        .map(|i| RepairEntry::String {
+            path: format!("{big}-{i}"),
+            tenants: vec![(Arc::from("http://d0:8000"), i as u64 + 1)],
+        })
+        .collect();
+    let tree = Arc::new(PolicySwitchingTree {
+        prefill_id: 11,
+        decode_id: 22,
+        prefill_entries: Mutex::new(Vec::new()),
+        decode_entries: decode_entries.clone(),
+    });
+
+    let mesh_a = MeshKV::new("node-a".into());
+    let adapter_a = adapter_over(&mesh_a, tree.clone(), empty_peers());
+    adapter_a.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            None,
+        ),
+        || true,
+    );
+    let initial_pages: Vec<TreeRepairPage> = drain_page_publishes(&mesh_a)
+        .into_iter()
+        .map(|(_, _, payload)| bincode::deserialize(&payload).unwrap())
+        .collect();
+    assert!(initial_pages.len() >= 2);
+    let page0_cursor = initial_pages[0]
+        .next_cursor
+        .clone()
+        .expect("page 0 emits policy-bound cursor");
+
+    // Prefill now receives its first prompt (1 short entry). A retry on the
+    // SAME responder (`node-a`) with `page0_cursor` must reopen decode (id 22)
+    // and deliver the remaining 2 decode entries, NOT skip past prefill.
+    *tree.prefill_entries.lock() = vec![string_entry("prefill-only", &[("http://p0:8000", 99)])];
+    adapter_a.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(page0_cursor.clone()),
+        ),
+        || true,
+    );
+    let retry_entries: Vec<RepairEntry> = drain_page_publishes(&mesh_a)
+        .into_iter()
+        .flat_map(|(_, _, payload)| {
+            let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+            page.entries
+        })
+        .collect();
+    assert_eq!(
+        retry_entries,
+        decode_entries[1..],
+        "same-responder retry must reopen decode policy and emit all remaining decode entries"
+    );
+
+    // If the retry moves to a DIFFERENT responder (`node-c`), the bound cursor
+    // resets to 0 and streams `node-c`'s populated policy from the beginning.
+    let mesh_c = MeshKV::new("node-c".into());
+    let adapter_c = TreeSyncAdapter::new(
+        td_namespace(&mesh_c),
+        req_namespace(&mesh_c),
+        page_namespace(&mesh_c),
+        tree.clone(),
+        empty_peers(),
+        "node-c".into(),
+    );
+    adapter_c.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-c",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(page0_cursor),
+        ),
+        || true,
+    );
+    let peer_switch_entries: Vec<RepairEntry> = drain_page_publishes(&mesh_c)
+        .into_iter()
+        .flat_map(|(_, _, payload)| {
+            let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+            page.entries
+        })
+        .collect();
+    assert_eq!(
+        peer_switch_entries,
+        vec![string_entry("prefill-only", &[("http://p0:8000", 99)])],
+        "cross-peer retry must reset skip to 0 instead of applying another peer's cursor"
+    );
+
+    // If the pinned policy was replaced on the same responder, restart from 0.
+    let stale_cursor = encode_cursor(2, 999, responder_node_hash("node-a"));
+    adapter_a.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(stale_cursor),
+        ),
+        || true,
+    );
+    let replaced_entries: Vec<RepairEntry> = drain_page_publishes(&mesh_a)
+        .into_iter()
+        .flat_map(|(_, _, payload)| {
+            let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+            page.entries
+        })
+        .collect();
+    assert_eq!(
+        replaced_entries,
+        vec![string_entry("prefill-only", &[("http://p0:8000", 99)])],
+        "replaced policy id must reset skip to 0 instead of skipping into another tree"
+    );
+}

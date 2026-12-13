@@ -988,6 +988,25 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>>;
 
+    /// Open a repair stream together with an opaque policy-instance token
+    /// identifying which local policy tree backs it, or reopen that specific
+    /// policy when `preferred_policy_id` is `Some(id)`. Used by
+    /// `TreeSyncAdapter` so cursor-resumed retries reopen the same policy tree
+    /// rather than applying a cursor to a different role's tree. Returns
+    /// `None` when no matching tree exists or the pinned policy was replaced.
+    fn open_repair_stream_bound(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        preferred_policy_id: Option<u64>,
+    ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
+        if preferred_policy_id.is_some() {
+            return None;
+        }
+        self.open_repair_stream(model_id, tree_kind)
+            .map(|stream| (0, stream))
+    }
+
     /// Apply every entry in `page` to the local `(model_id,
     /// tree_kind)` tree, creating the tree if it doesn't yet
     /// exist locally. Returns the number of entries successfully
@@ -1102,6 +1121,19 @@ impl TreeHandle for CacheAwarePolicy {
                 })))
             }
         }
+    }
+
+    fn open_repair_stream_bound(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        preferred_policy_id: Option<u64>,
+    ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
+        if preferred_policy_id.is_some_and(|id| id != self.instance_id) {
+            return None;
+        }
+        self.open_repair_stream(model_id, tree_kind)
+            .map(|stream| (self.instance_id, stream))
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {

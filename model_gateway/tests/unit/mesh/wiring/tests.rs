@@ -1145,4 +1145,92 @@ async fn bridge_open_repair_stream_skips_empty_prefill_tree_to_serve_decode() {
     assert_eq!(non_empty.len(), 2);
     assert!(non_empty.contains(&&tokens_a));
     assert!(non_empty.contains(&&tokens_b));
+
+    // String trees: `add_worker` populates a root-only `""` entry on prefill;
+    // `open_repair_stream` must peek past the root-only entry to serve decode's
+    // populated string tree, and pin the stream to decode's policy id so a
+    // retry still reopens decode even after prefill receives its first prompt.
+    let prefill_str_stream = prefill
+        .open_repair_stream("glm-5", TreeKind::String)
+        .expect("registered prefill worker creates a root-only string tree");
+    let prefill_str_paths: Vec<String> = prefill_str_stream
+        .filter_map(|e| match e {
+            RepairEntry::String { path, .. } => Some(path),
+            RepairEntry::Token { .. } => None,
+        })
+        .collect();
+    assert_eq!(prefill_str_paths, vec![String::new()]);
+
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![
+                RepairEntry::String {
+                    path: "decode-prefix-a".into(),
+                    tenants: vec![(Arc::from("http://d0:8000"), 1)],
+                },
+                RepairEntry::String {
+                    path: "decode-prefix-b".into(),
+                    tenants: vec![(Arc::from("http://d1:8000"), 2)],
+                },
+            ],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+
+    let (bound_policy_id, str_stream) = handle
+        .open_repair_stream_bound("glm-5", TreeKind::String, None)
+        .expect("bridge skips root-only prefill string tree and serves decode");
+    assert_eq!(bound_policy_id, decode.instance_id());
+    let str_paths: Vec<String> = str_stream
+        .filter_map(|e| match e {
+            RepairEntry::String { path, .. } => Some(path),
+            RepairEntry::Token { .. } => None,
+        })
+        .collect();
+    assert_eq!(str_paths.first(), Some(&String::new()));
+    assert!(str_paths.contains(&"decode-prefix-a".to_string()));
+    assert!(str_paths.contains(&"decode-prefix-b".to_string()));
+
+    // Once prefill receives a prompt, an unbound open picks prefill, while a
+    // bound retry with `decode.instance_id()` still reopens decode cleanly.
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![RepairEntry::String {
+                path: "prefill-first-prompt".into(),
+                tenants: vec![(Arc::from("http://p0:8000"), 3)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    let (reopened_id, reopened_stream) = handle
+        .open_repair_stream_bound("glm-5", TreeKind::String, Some(bound_policy_id))
+        .expect("bound retry must keep reopening decode policy");
+    assert_eq!(reopened_id, decode.instance_id());
+    let reopened_paths: Vec<String> = reopened_stream
+        .filter_map(|e| match e {
+            RepairEntry::String { path, .. } => Some(path),
+            RepairEntry::Token { .. } => None,
+        })
+        .collect();
+    assert!(reopened_paths.contains(&"decode-prefix-a".to_string()));
+    assert!(reopened_paths.contains(&"decode-prefix-b".to_string()));
+    assert!(!reopened_paths.contains(&"prefill-first-prompt".to_string()));
+    assert!(
+        handle
+            .open_repair_stream_bound("glm-5", TreeKind::String, Some(u64::MAX))
+            .is_none(),
+        "unknown or replaced policy id must return None rather than switching trees"
+    );
 }

@@ -317,23 +317,77 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        self.open_repair_stream_bound(model_id, tree_kind, None)
+            .map(|(_, stream)| stream)
+    }
+
+    fn open_repair_stream_bound(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        preferred_policy_id: Option<u64>,
+    ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
         // Defer multi-policy stream merging until bounded repair-page windows
-        // land in the downstream `tree_sync` responder PR; meanwhile, skip
-        // non-tree policies and empty trees (such as an initialized-but-empty
-        // prefill tree) so the first populated tree stream is served.
+        // land in the downstream `tree_sync` responder PR; meanwhile, reopen
+        // the exact pinned policy on cursor-resumed retries, or skip non-tree,
+        // empty, and root-only trees so the first populated tree stream is
+        // served.
         self.with_tree_policies(model_id, true, |policies| {
-            let mut saw_empty = false;
+            if let Some(target_id) = preferred_policy_id {
+                return policies
+                    .iter()
+                    .find(|policy| policy.instance_id() == target_id)
+                    .and_then(|policy| policy.open_repair_stream(model_id, tree_kind))
+                    .map(|stream| (target_id, stream));
+            }
+            let mut first_root_only: Option<(u64, RepairEntry)> = None;
+            let mut first_empty: Option<u64> = None;
             for policy in policies {
-                if let Some(mut stream) = policy.open_repair_stream(model_id, tree_kind) {
-                    if let Some(first) = stream.next() {
-                        return Some(Box::new(std::iter::once(first).chain(stream))
-                            as Box<dyn Iterator<Item = RepairEntry> + Send>);
+                let Some(mut stream) = policy.open_repair_stream(model_id, tree_kind) else {
+                    continue;
+                };
+                let policy_id = policy.instance_id();
+                match stream.next() {
+                    None => {
+                        first_empty.get_or_insert(policy_id);
                     }
-                    saw_empty = true;
+                    Some(first) if !is_root_repair_entry(&first) => {
+                        return Some((
+                            policy_id,
+                            Box::new(std::iter::once(first).chain(stream))
+                                as Box<dyn Iterator<Item = RepairEntry> + Send>,
+                        ));
+                    }
+                    Some(root_entry) => {
+                        // `EntriesIter` always emits at most one root entry
+                        // (`""` / `[]`) first (e.g. from `add_worker` on string
+                        // trees or after evicting all token paths). Peek one
+                        // further item to see whether real paths exist below it.
+                        if let Some(second) = stream.next() {
+                            return Some((
+                                policy_id,
+                                Box::new([root_entry, second].into_iter().chain(stream))
+                                    as Box<dyn Iterator<Item = RepairEntry> + Send>,
+                            ));
+                        }
+                        if first_root_only.is_none() {
+                            first_root_only = Some((policy_id, root_entry));
+                        }
+                    }
                 }
             }
-            saw_empty.then(|| {
-                Box::new(std::iter::empty()) as Box<dyn Iterator<Item = RepairEntry> + Send>
+            if let Some((policy_id, root_entry)) = first_root_only {
+                return Some((
+                    policy_id,
+                    Box::new(std::iter::once(root_entry))
+                        as Box<dyn Iterator<Item = RepairEntry> + Send>,
+                ));
+            }
+            first_empty.map(|policy_id| {
+                (
+                    policy_id,
+                    Box::new(std::iter::empty()) as Box<dyn Iterator<Item = RepairEntry> + Send>,
+                )
             })
         })
     }
@@ -393,15 +447,61 @@ fn merge_repair_entry(dst: &mut RepairEntry, src: RepairEntry) {
     }
 }
 
-fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)>) {
-    for (tenant, epoch) in src {
-        if let Some((_, existing)) = dst.iter_mut().find(|(t, _)| *t == tenant) {
-            *existing = (*existing).max(epoch);
-        } else {
-            dst.push((tenant, epoch));
+fn is_root_repair_entry(entry: &RepairEntry) -> bool {
+    match entry {
+        RepairEntry::String { path, .. } => path.is_empty(),
+        RepairEntry::Token { tokens, .. } => tokens.is_empty(),
+    }
+}
+
+fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, mut src: Vec<(Arc<str>, u64)>) {
+    if src.is_empty() {
+        return;
+    }
+    if !dst.is_sorted_by(|a, b| a.0 <= b.0) {
+        dst.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if !src.is_sorted_by(|a, b| a.0 <= b.0) {
+        src.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut merged = Vec::with_capacity(dst.len() + src.len());
+    let mut left = std::mem::take(dst).into_iter();
+    let mut right = src.into_iter();
+    let mut next_l = left.next();
+    let mut next_r = right.next();
+    loop {
+        match (next_l, next_r) {
+            (Some((lt, le)), Some((rt, re))) => match lt.cmp(&rt) {
+                std::cmp::Ordering::Less => {
+                    merged.push((lt, le));
+                    next_l = left.next();
+                    next_r = Some((rt, re));
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push((rt, re));
+                    next_l = Some((lt, le));
+                    next_r = right.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push((lt, le.max(re)));
+                    next_l = left.next();
+                    next_r = right.next();
+                }
+            },
+            (Some(item), None) => {
+                merged.push(item);
+                merged.extend(left);
+                break;
+            }
+            (None, Some(item)) => {
+                merged.push(item);
+                merged.extend(right);
+                break;
+            }
+            (None, None) => break,
         }
     }
-    dst.sort_by(|a, b| a.0.cmp(&b.0));
+    *dst = merged;
 }
 
 fn repair_entry_tenants_mut(entry: &mut RepairEntry) -> &mut Vec<(Arc<str>, u64)> {

@@ -208,18 +208,49 @@ struct PagingIter {
     /// any entries skipped via the start cursor. Used as the
     /// `next_cursor` value for the page being built.
     cumulative_consumed: u64,
+    /// Policy-instance token backing this stream (`0` for unbound/mock handles).
+    policy_id: u64,
+    /// Stable hash of the responder node name (`0` when unbound).
+    responder_hash: u64,
     page_index: u32,
     finished: bool,
 }
 
 impl PagingIter {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "production responders call new_for_policy; tests exercise unbound cursors via new"
+        )
+    )]
     fn new(
+        stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        byte_cap: usize,
+        start_skip: u64,
+        holds_key: &impl Fn() -> bool,
+    ) -> Self {
+        Self::new_for_policy(
+            stream, session_id, model_id, tree_kind, byte_cap, start_skip, 0, 0, holds_key,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal paging iterator constructor mirrors TreeRepairPage metadata plus stream binding"
+    )]
+    fn new_for_policy(
         mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
         session_id: Uuid,
         model_id: String,
         tree_kind: TreeKind,
         byte_cap: usize,
         start_skip: u64,
+        policy_id: u64,
+        responder_hash: u64,
         holds_key: &impl Fn() -> bool,
     ) -> Self {
         let entry_budget = byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
@@ -252,6 +283,8 @@ impl PagingIter {
             tree_kind,
             entry_budget,
             cumulative_consumed: start_skip,
+            policy_id,
+            responder_hash,
             page_index: 0,
             finished: replaced,
         }
@@ -356,10 +389,14 @@ impl Iterator for PagingIter {
         let next_cursor = if is_last {
             None
         } else {
-            // u64 always bincode-serializes; if it ever didn't,
-            // an empty cursor decodes back to 0 ("start over") —
+            // u64 / (u64, u64, u64) always bincode-serialize; if it ever
+            // didn't, an empty cursor decodes back to 0 ("start over") —
             // safe best-effort fallback rather than a panic.
-            Some(bincode::serialize(&self.cumulative_consumed).unwrap_or_default())
+            Some(encode_cursor(
+                self.cumulative_consumed,
+                self.policy_id,
+                self.responder_hash,
+            ))
         };
 
         let page = TreeRepairPage {
@@ -385,14 +422,54 @@ fn repair_entry_size(entry: &RepairEntry) -> usize {
     bincode::serialized_size(entry).unwrap_or(REPAIR_ENTRY_HARD_CEILING as u64) as usize
 }
 
-/// Decode a [`TreeRepairRequest::cursor`] (bincode-encoded `u64`
-/// skip count). Treats `None` and decode errors as "start from
-/// the beginning" — a malformed cursor is best handled by re-
-/// shipping the whole tree rather than refusing to respond.
-fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
-    cursor
-        .and_then(|bytes| bincode::deserialize::<u64>(bytes).ok())
-        .unwrap_or(0)
+/// Encode an opaque resume cursor. Unbound streams (`policy_id == 0`) keep the
+/// legacy 8-byte `u64` wire shape; policy-bound streams encode
+/// `(skip, policy_id, responder_hash)` (24 bytes, prefix-compatible with
+/// `bincode::deserialize::<u64>`) so retries reopen the same policy tree on
+/// the same responder and restart from `0` if the policy was replaced or the
+/// retry moved to another peer.
+fn encode_cursor(skip: u64, policy_id: u64, responder_hash: u64) -> Vec<u8> {
+    if policy_id == 0 {
+        bincode::serialize(&skip).unwrap_or_default()
+    } else {
+        bincode::serialize(&(skip, policy_id, responder_hash)).unwrap_or_default()
+    }
+}
+
+/// Stable FNV-1a 64-bit tag for a responder node name, non-zero.
+fn responder_node_hash(node_name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in node_name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Decode a [`TreeRepairRequest::cursor`] into `(start_skip, preferred_policy_id)`.
+/// A bound cursor whose `responder_hash` does not match `local_responder_hash`
+/// resets to `(0, None)` so another peer's entry count is never applied to a
+/// different tree. Treats `None` and decode errors as `(0, None)`.
+fn decode_cursor(cursor: Option<&[u8]>, local_responder_hash: u64) -> (u64, Option<u64>) {
+    let Some(bytes) = cursor else {
+        return (0, None);
+    };
+    if bytes.len() == 24 {
+        if let Ok((skip, policy_id, responder_hash)) =
+            bincode::deserialize::<(u64, u64, u64)>(bytes)
+        {
+            if responder_hash == local_responder_hash && policy_id != 0 {
+                return (skip, Some(policy_id));
+            }
+            return (0, None);
+        }
+    }
+    let skip = bincode::deserialize::<u64>(bytes).unwrap_or(0);
+    (skip, None)
 }
 
 /// Per-session bookkeeping for an in-flight repair request.
@@ -896,19 +973,47 @@ impl TreeSyncAdapter {
             );
             return;
         }
-        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
-            .tree
-            .open_repair_stream(&request.model_id, request.tree_kind)
-            .unwrap_or_else(|| Box::new(std::iter::empty()));
+        let local_responder_hash = responder_node_hash(&self.node_name);
+        let (decoded_skip, preferred_policy_id) =
+            decode_cursor(request.cursor.as_deref(), local_responder_hash);
+        let (policy_id, stream, start_skip): (
+            u64,
+            Box<dyn Iterator<Item = RepairEntry> + Send>,
+            u64,
+        ) = match self.tree.open_repair_stream_bound(
+            &request.model_id,
+            request.tree_kind,
+            preferred_policy_id,
+        ) {
+            Some((pid, stream)) => (pid, stream, decoded_skip),
+            None if preferred_policy_id.is_some() => {
+                // Pinned policy was replaced or no longer has a tree: restart
+                // from entry 0 on the current populated policy instead of
+                // applying the old skip count to a different tree.
+                match self
+                    .tree
+                    .open_repair_stream_bound(&request.model_id, request.tree_kind, None)
+                {
+                    Some((pid, stream)) => (pid, stream, 0),
+                    None => (0, Box::new(std::iter::empty()), 0),
+                }
+            }
+            None => (0, Box::new(std::iter::empty()), 0),
+        };
 
-        let start_skip = decode_cursor(request.cursor.as_deref());
-        let mut pager = PagingIter::new(
+        let mut pager = PagingIter::new_for_policy(
             stream,
             request.session_id,
             request.model_id.clone(),
             request.tree_kind,
             TREE_REPAIR_PAGE_BYTE_CAP,
             start_skip,
+            policy_id,
+            if policy_id == 0 {
+                0
+            } else {
+                local_responder_hash
+            },
             &holds_key,
         );
 

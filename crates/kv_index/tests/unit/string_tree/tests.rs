@@ -3554,3 +3554,33 @@ fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
     tree.clear();
     assert!(tree.tenants_for_prefix("abc").is_empty());
 }
+
+#[test]
+fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
+    use std::sync::Barrier;
+
+    for _ in 0..64 {
+        let tree = Arc::new(Tree::new());
+        tree.insert_text("prefix_part/suffix_part", "tenant_a");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_tree = Arc::clone(&tree);
+        let writer_barrier = Arc::clone(&barrier);
+        let writer = thread::spawn(move || {
+            writer_barrier.wait();
+            writer_tree.insert_text("prefix_part", "tenant_a");
+            // Retain root + `prefix_part` (2 nodes * NODE_WEIGHT + prefix chars)
+            // while evicting the split `/suffix_part` leaf.
+            writer_tree.evict_tenant_by_size("prefix_part".len() + 2 * NODE_WEIGHT);
+        });
+
+        barrier.wait();
+        let found = tree.tenants_for_prefix("prefix_part");
+        writer.join().unwrap();
+
+        assert!(
+            found.iter().any(|(t, _)| t.as_ref() == "tenant_a"),
+            "tenant_a never lost `prefix_part` across split+evict: got {found:?}"
+        );
+    }
+}

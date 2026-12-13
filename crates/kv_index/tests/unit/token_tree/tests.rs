@@ -3548,3 +3548,35 @@ fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
     tree.clear();
     assert!(tree.tenants_for_prefix(&shared).is_empty());
 }
+
+#[test]
+fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
+    use std::sync::Barrier;
+
+    let two_pages = make_tokens(1, 2);
+    let first_page = two_pages[..16].to_vec();
+
+    for _ in 0..64 {
+        let tree = Arc::new(TokenTree::new());
+        tree.insert_tokens(&two_pages, "tenant_a");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_tree = Arc::clone(&tree);
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_first = first_page.clone();
+        let writer = thread::spawn(move || {
+            writer_barrier.wait();
+            writer_tree.insert_tokens(&writer_first, "tenant_a");
+            writer_tree.evict_tenant_by_size(16);
+        });
+
+        barrier.wait();
+        let found = tree.tenants_for_prefix(&first_page);
+        writer.join().unwrap();
+
+        assert!(
+            found.iter().any(|(t, _)| t.as_ref() == "tenant_a"),
+            "tenant_a never lost the first page across split+evict: got {found:?}"
+        );
+    }
+}
