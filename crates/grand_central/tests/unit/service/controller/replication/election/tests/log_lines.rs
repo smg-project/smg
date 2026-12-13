@@ -43,7 +43,7 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
     let (stop, stopped) = mpsc::channel();
     let looping = thread::spawn(move || {
         tracing::subscriber::with_default(subscriber, || {
-            run(follower, &MemoryStore::new(), &standing, &stopped);
+            run(follower, &Arc::new(MemoryStore::new()), &standing, &stopped);
         });
     });
     until("the first look", || stood.borrow().holder == first.holder);
