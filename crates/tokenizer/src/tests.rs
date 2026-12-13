@@ -3841,9 +3841,9 @@ fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
 /// `<0xc3>`) on id 1,000,000,000, a model token added too: past the dense
 /// limit, the far token's byte goes to the table's side list, and the dense
 /// part keeps the low entries the probe found, sized by them alone. `x` and
-/// the byte `E6`, and `x` and the far `C3`, end `x` in both streams, with
-/// special tokens kept and skipped: the cut lead byte comes off wherever
-/// its id is.
+/// the byte `E6` end `x` in both streams, with special tokens kept and
+/// skipped; `x` and the far `C3` end `x` where ids stand before the far
+/// byte in the window at the end (see the body).
 #[test]
 fn a_byte_spelling_past_the_dense_limit_is_kept_aside() {
     const FAR: u32 = 1_000_000_000;
@@ -3865,17 +3865,28 @@ fn a_byte_spelling_past_the_dense_limit_is_kept_aside() {
     assert_eq!(native.id_to_token(FAR).as_deref(), Some("<0xc3>"));
     let wrapped = crate::HuggingFaceTokenizer::from_tokenizer(native.clone());
     assert_eq!(wrapped.byte_table(), &[None, None, Some(0xA9), Some(0xE6)]);
-    assert_eq!(wrapped.far_byte_entries(), &[(FAR, 0xC3, true)]);
+    let far: Vec<(u32, u8, bool)> = wrapped
+        .far_byte_entries()
+        .iter()
+        .map(|entry| (entry.id, entry.byte, entry.end_only))
+        .collect();
+    assert_eq!(far, [(FAR, 0xC3, true)]);
     let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(wrapped);
     for skip in [false, true] {
-        for ids in [[1, 3], [1, FAR]] {
-            for (path, (_, all)) in ["stop decoder", "DecodeStream"]
-                .into_iter()
-                .zip(steps_of_both_streams(&tokenizer, &ids, skip))
-            {
-                assert_eq!(all, "x", "skip={skip} {ids:?} {path}");
-            }
-        }
+        let [stop, stream] = steps_of_both_streams(&tokenizer, &[1, 3], skip).map(|(_, all)| all);
+        assert_eq!((stop.as_str(), stream.as_str()), ("x", "x"), "skip={skip}");
+        // The far byte is read where ids stand before it in the window: the
+        // stop-sequence decoder's end cuts it, `DecodeStream`'s end, whose
+        // window starts at it, sends the decode's replacement character.
+        let [stop, stream] = steps_of_both_streams(&tokenizer, &[1, FAR], skip).map(|(_, all)| all);
+        assert_eq!(stop, "x", "skip={skip}");
+        assert_eq!(stream, "x\u{FFFD}", "skip={skip}");
+        // With `x` as its prompt, `DecodeStream` sends the whole decode less
+        // the prompt's decode.
+        let mut prompted = crate::stream::DecodeStream::new(tokenizer.clone(), &[1], skip);
+        let mut text = prompted.step(FAR).unwrap().unwrap_or_default();
+        text.push_str(&prompted.flush().unwrap().unwrap_or_default());
+        assert_eq!(text, "\u{FFFD}", "skip={skip}");
     }
 }
 
@@ -4246,15 +4257,17 @@ fn a_decode_stream_ending_on_an_id_with_no_token_keeps_its_last_byte() {
     }
 }
 
-/// `[Fuse, Strip("x", 0, 1), ByteFallback]`, whose `Strip` with a stop the
-/// `tokenizers` crate panics on for an empty token: `ok <0Xa9>` (no byte at
-/// `ByteFallback`) streams `ok<0Xa9>` through the stop-sequence decoder and
-/// a `Sequence`, as the decode gives it, with no stage run on the empty
-/// list a stream's end holds once everything is sent. And behind
+/// Decoders with a `Strip("x", 0, 1)`, which the `tokenizers` crate panics
+/// on for an empty token, and a `Fuse` that turns an empty list into one
+/// empty token. Behind `[[Fuse, ByteFallback], Strip("x", 0, 1),
+/// ByteFallback]`, a sequence seeded with `<0x80>` and given `<0x80>`
+/// renders a window of no ids, which runs no stage (decoding it would panic
+/// in that `Strip`). Behind `[Fuse, Strip("x", 0, 1),
+/// ByteFallback]`, `ok <0Xa9>` streams as the decode gives it through the
+/// stop-sequence decoder and an unseeded `Sequence`, and so does a stream
+/// with skipped special tokens and ids with no token behind
 /// `[Replace(▁ -> " "), Replace(q -> Q), ByteFallback, Fuse, Strip("x", 0,
-/// 1), Strip(" ", 1, 0)]` a window of skipped special tokens and ids with no
-/// token only renders nothing, where its decode would run the stages on an
-/// empty list. (`DecodeStream`, unchanged here, still runs them there.)
+/// 1), Strip(" ", 1, 0)]`.
 #[test]
 fn no_decoder_stage_runs_on_a_list_the_decode_does_not_build() {
     let vocab = serde_json::json!({"[UNK]": 0, "ok": 1, "<0Xa9>": 2, "<s>": 3});
@@ -4263,6 +4276,29 @@ fn no_decoder_stage_runs_on_a_list_the_decode_does_not_build() {
         "lstrip": false, "rstrip": false, "normalized": false
     }]);
     let strip_stop = serde_json::json!({"type": "Strip", "content": "x", "start": 0, "stop": 1});
+    let nested = word_level_file(
+        serde_json::json!({"[UNK]": 0, "<0x80>": 1}),
+        serde_json::json!([]),
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Sequence", "decoders": [{"type": "Fuse"}, {"type": "ByteFallback"}]},
+            strip_stop.clone(), {"type": "ByteFallback"}
+        ]}),
+    );
+    let nested_tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(nested.clone()));
+    for skip in [false, true] {
+        // The seed decodes to `\u{FFFD}` and both ids to `<0x80><0x80>`
+        // (`Fuse` joins them ahead of the inner `ByteFallback`): the decode
+        // no longer starts with the seed's text, and the sequence sends the
+        // whole decode.
+        let whole = nested.decode(&[1, 1], skip).unwrap();
+        assert_eq!(nested.decode(&[1], skip).unwrap(), "\u{FFFD}");
+        assert_eq!(
+            seeded_text(&nested_tokenizer, &[1], &[1], skip),
+            whole,
+            "skip={skip}"
+        );
+    }
     let ahead = word_level_file(
         vocab.clone(),
         added.clone(),
@@ -4482,5 +4518,51 @@ fn a_seed_read_through_the_decoder_keeps_main_s_handling_when_it_ends_in_fffd() 
             "\u{FFFD}",
             "skip={skip}"
         );
+    }
+}
+
+/// `[Replace(q -> Q), ByteFallback]` under `Lowercase`, with `<0XBF>` added
+/// normalized (spelled `<0xbf>`: a byte the decoder reads, which the table
+/// by content does not hold). A sequence seeded with an id that has no
+/// token, `<0xEF>` and `<0XBF>`, then given an id with no token, generates
+/// nothing, kept and skipped: the seed's decode is the whole decode. The
+/// seed's set-up and the stream's end read the cut-short `EF BF` the same
+/// way (the end falls back to the table at the id with no token after a
+/// byte, and the set-up keeps a tail only where the table reads it too).
+/// Without the leading id with no token the seed generates nothing as well.
+#[test]
+fn a_seed_and_its_end_read_a_cut_short_character_the_same_way() {
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [{
+            "id": 2, "content": "<0XBF>", "special": false, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }],
+        "normalizer": {"type": "Lowercase"},
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "<0xEF>": 1, "<0XBF>": 2, "<0xBD>": 3
+        }},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "q"}, "content": "Q"},
+            {"type": "ByteFallback"}
+        ]}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let no_token = 9;
+    for skip in [false, true] {
+        for seed in [vec![no_token, 1, 2], vec![1, 2]] {
+            let all: Vec<u32> = seed.iter().copied().chain([no_token]).collect();
+            let whole = native.decode(&all, skip).unwrap();
+            let seed_text = native.decode(&seed, skip).unwrap();
+            assert_eq!(whole, seed_text);
+            assert_eq!(
+                seeded_text(&tokenizer, &seed, &[no_token], skip),
+                "",
+                "{seed:?} skip={skip}"
+            );
+        }
     }
 }
