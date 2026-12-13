@@ -1488,8 +1488,9 @@ impl WorkerSelectionStage {
         self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }
 
-    /// The built request may move only to a decode with at least the first
-    /// worker's window. The route checks the retained wire after the wait.
+    /// The built request may move only to a decode whose window holds the
+    /// request's bounds and is at least the first worker's. The route checks
+    /// the retained wire after the wait.
     pub(crate) fn ask_decode<'k>(
         &self,
         asking: &'k placement::Asking,
@@ -1506,11 +1507,13 @@ impl WorkerSelectionStage {
                 .with_wire(Some(request.wire))
                 .with_refs_stripped_decode(stripped);
             let mut demands = media.demands(
-                ContextRequirements::default(),
+                request.routing.context_requirements,
                 request.routing.cache_partition,
             );
             demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
-            demands.input_window = first.context_length(request.model_id).unwrap_or(0);
+            // The request's own bounds hold where the first's card states no window.
+            let first_window = first.context_length(request.model_id).unwrap_or(0);
+            demands.input_window = demands.input_window.max(first_window);
             asking.ask_decode(call, first, demands)
         });
         wait
@@ -3225,6 +3228,9 @@ impl WorkerSelectionStage {
             | PlacementFailure::DecisionFailed(refusal)
             | PlacementFailure::Refused(refusal) => refusal,
             PlacementFailure::Unavailable => Self::workers_unavailable(model_id),
+            PlacementFailure::ShedUnder(name) if name == UnmetDemand::Window.stage() => {
+                context_window_refused(model_id)
+            }
             // The client reads the 503's usual message; the line names the
             // engine's word, and the side the answer is for.
             PlacementFailure::ShedUnder(name) => {

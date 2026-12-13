@@ -44,13 +44,17 @@ pub(super) async fn refused_once<
         let before = served.page().await;
         let own = local();
         let answer = ask().await;
-        assert_eq!(answer.err().as_ref(), Some(expected));
         let after = served.page().await;
         observed = (
             decisions(&after) - decisions(&before),
             refusals(&after, name) - refusals(&before, name),
             local() == own,
         );
+        // A missed deadline hands the request to the gateway's own decision.
+        if !observed.2 {
+            continue;
+        }
+        assert_eq!(answer.err().as_ref(), Some(expected));
         if observed == (1, 1, true) {
             break;
         }
@@ -157,6 +161,61 @@ async fn a_later_decode_that_lost_the_cache_field_gets_no_lease() {
     assert_eq!(decisions(&served.page().await), before + 1);
     guards.map_decode(|ahead| {
         let (moved, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
+        assert!(moved.is_none());
+        guard
+    });
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_later_decode_too_narrow_for_the_request_gets_no_lease() {
+    let served = served_under(picking_the_decode_later()).await;
+    // Only the controller's rows state a window; the cards state none.
+    let worker = |url, role, labels: &[(&str, &str)], window| {
+        windowed_worker_on(
+            url,
+            MODEL,
+            role,
+            labels,
+            Some("NixlConnector"),
+            Some(window),
+        )
+    };
+    let salt = &[("cache_partition_fields", "cache_salt")];
+    let prefill = worker("grpc://127.0.0.1:8484", WorkerType::Prefill, salt, 8);
+    let first = |labels| worker("grpc://127.0.0.1:8485", WorkerType::Decode, labels, 8);
+    served.tell(prefill.as_ref());
+    let first_row = served.tell(first(salt).as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following_later(&app, 2).await;
+    let mut routing = routing_of("windowed");
+    routing.cache_partition = CachePartitionDemand::of(&CachePartition {
+        cache_salt: Some("salt"),
+        ..CachePartition::default()
+    });
+    let demand = EpdDemands {
+        partition: routing.cache_partition,
+        ..no_item()
+    };
+    let (_, held) = the_controller_places_of(&stage, &[], demand, None).await;
+    let (workers, ahead) = turn_of(held);
+    let chosen = chosen_decode(&workers);
+    let _sent = ahead.sent();
+    // The first decode drops out; the only other is too narrow for 6 tokens.
+    assert_eq!(served.tell(first(&[]).as_ref()), first_row);
+    let narrow = worker("grpc://127.0.0.1:8486", WorkerType::Decode, salt, 4);
+    let narrow_row = served.tell(narrow.as_ref());
+    routing.context_requirements = ContextRequirements::of_demand(6, false, None);
+
+    let asking = asking(&stage);
+    let ledger = AttemptLedger::default();
+    let request = request_again(&routing, &ledger, wire_of(&workers));
+    let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+    let wait = stage.ask_decode(&asking, &request, chosen);
+    let asked = wait.expect("the decode is due after prefill").await;
+    assert_eq!(served.counted_on(narrow_row), 0);
+    guards.map_decode(|ahead| {
+        let (moved, guard) = stage.decode_placed(&asking, &request, chosen, ahead, asked);
         assert!(moved.is_none());
         guard
     });
@@ -394,8 +453,34 @@ async fn a_window_only_the_controller_holds_is_refused_as_too_long() {
     served.tell(worker.as_ref());
     let mode = WorkerSelectionMode::Regular;
     let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
+    window_refused_only_by_the_controller(served, &app, &stage).await;
+}
+
+#[tokio::test]
+async fn a_pair_window_only_the_controller_holds_is_refused_as_too_long() {
+    let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    for (url, role) in [
+        ("grpc://127.0.0.1:8487", WorkerType::Prefill),
+        ("grpc://127.0.0.1:8488", WorkerType::Decode),
+    ] {
+        let worker = windowed_worker_on(url, MODEL, role, &[], Some("NixlConnector"), Some(3));
+        served.tell(worker.as_ref());
+    }
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 2, mode).await;
+    window_refused_only_by_the_controller(served, &app, &stage).await;
+}
+
+/// The workers' cards state no window; the controller's rows state 3 tokens.
+async fn window_refused_only_by_the_controller(
+    served: Served,
+    app: &AppContext,
+    stage: &WorkerSelectionStage,
+) {
     let request = |tokens| {
-        let mut ctx = reference_request(&app, 1);
+        let mut ctx = reference_request(app, 1);
         ctx.state.multimodal_refs = None;
         ctx.state.preparation = Some(PreparationOutput::Generate {
             original_text: None,
@@ -403,13 +488,13 @@ async fn a_window_only_the_controller_holds_is_refused_as_too_long() {
         });
         ctx
     };
-    placed_by_controller(&stage, || request(2)).await;
+    placed_by_controller(stage, || request(2)).await;
     let expected = (
         StatusCode::BAD_REQUEST,
         "context_length_exceeded".to_owned(),
     );
-    let ask = || turned(&stage, request(4));
-    refused_once(&served, &app, "context-window", &expected, ask).await;
+    let ask = || turned(stage, request(4));
+    refused_once(&served, app, "context-window", &expected, ask).await;
     served.stopped().await;
 }
 

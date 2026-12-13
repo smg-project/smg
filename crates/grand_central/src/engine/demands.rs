@@ -191,9 +191,17 @@ impl Demands {
     /// An encoder beside a pair takes the media. The pair holds the
     /// windows, cache fields and constraint ([`Self::beside_encoders`]).
     /// A standalone encoder keeps its role's demands ([`Self::held_by`]).
+    /// An encoder is no stripped decode, so it is held to the references
+    /// either field states.
     #[must_use]
     pub const fn beside_pair(self) -> Self {
+        let references = match self.references {
+            References::None => self.references_unless_stripped,
+            stated => stated,
+        };
         Self {
+            references,
+            references_unless_stripped: References::None,
             input_window: 0,
             output_window: 0,
             decoding: 0,

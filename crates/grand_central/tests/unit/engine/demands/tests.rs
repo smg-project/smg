@@ -463,6 +463,29 @@ fn an_encoder_and_a_pair_beside_it_split_a_requests_demand() {
     assert_eq!(bounds.beside_encoders(), bounds);
 }
 
+/// An encoder takes the references a pair's stripped decode would be spared.
+#[test]
+fn an_encoder_is_held_to_the_references_a_stripped_decode_is_spared() {
+    let asked = Demands {
+        references_unless_stripped: References::Caller,
+        ..Demands::default()
+    };
+    let encoder = asked.beside_pair();
+    let caller = Demands {
+        references: References::Caller,
+        ..Demands::default()
+    };
+    assert_eq!(encoder, caller);
+    let own_pipeline = DemandFacts {
+        references: true,
+        ..DemandFacts::default()
+    };
+    assert_eq!(
+        encoder.unmet_by(true, own_pipeline),
+        Some(UnmetDemand::Pipeline)
+    );
+}
+
 /// The demands stand in the order a host answers for them, and each has
 /// the stage its pool is shed under.
 #[test]
