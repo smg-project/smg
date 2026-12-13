@@ -1403,6 +1403,7 @@ struct Held {
     ranks: u16,
     /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
+    publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
     samples: Vec<ReportSample>,
     /// That report's named values, one row of them, where a load limit of the
@@ -1422,6 +1423,7 @@ impl Held {
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
+            publication: 0,
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
@@ -1440,13 +1442,23 @@ impl Held {
     /// report kept ages out by its sample.
     fn read(
         &mut self,
-        loads: &LoadSnapshot,
+        given: Option<&LoadSnapshot>,
+        published: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let Some((report, sampled_at)) = loads.report_for(&self.worker) else {
+        let newest = [given, published]
+            .into_iter()
+            .flatten()
+            .filter_map(|loads| loads.sample_for(&self.worker))
+            .max_by_key(|&(_, _, publication)| publication);
+        let Some((report, sampled_at, publication)) = newest else {
             return false;
         };
+        if publication <= self.publication {
+            return false;
+        }
+        self.publication = publication;
         if !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
@@ -1700,12 +1712,20 @@ struct Known {
     said: Box<[edges::Said]>,
 }
 
-/// What the restates keep, under one lock that no request waits for
-/// beyond a list's first ask.
+/// A list joins under the same lock that guards publication.
 #[derive(Debug, Default)]
 struct Kept {
+    latest: Option<Arc<LoadSnapshot>>,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+}
+
+enum Update<'a> {
+    Join(Option<&'a LoadSnapshot>),
+    Publication,
+    /// A report or a named value aged out: restate those workers alone.
+    Refresh,
+    Sweep,
 }
 
 /// What a send adds to, by the worker and the rank it went to: that
@@ -2347,6 +2367,7 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
+            ..
         } = &mut *kept;
         let Some(known) = known
             .iter_mut()
@@ -2379,12 +2400,14 @@ impl Admitted {
         // owes its send from the next number on ([`Self::lists_one`]).
         self.list(keys.iter().map(|(_, (id, _))| *id));
         known.lists[pool].push((Arc::downgrade(workers), keys));
-        self.restated(&mut kept, loads, clock, now, true);
+        self.restated(&mut kept, Update::Join(loads), clock, now);
     }
 
     /// A publication updates workers with a new sample or a measurement that expired.
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, clock: &DecisionClock, now: Instant) {
-        self.restated(&mut self.kept.lock(), Some(loads), clock, now, false);
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+        let mut kept = self.kept.lock();
+        kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
+        self.restated(&mut kept, Update::Publication, clock, now);
     }
 
     /// The upkeep's pass, once a second: every worker is restated, so a
@@ -2401,7 +2424,7 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
         {
             let mut kept = self.kept.lock();
-            self.restated(&mut kept, None, clock, now, true);
+            self.restated(&mut kept, Update::Sweep, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2524,19 +2547,20 @@ impl Admitted {
         }
     }
 
-    /// Restates the workers: each whose report is new in `loads`, and
-    /// every worker where `whole`. A whole pass settles membership first:
-    /// a pool is the workers of its lists that stand.
-    fn restated(
-        &self,
-        kept: &mut Kept,
-        loads: Option<&LoadSnapshot>,
-        clock: &DecisionClock,
-        now: Instant,
-        whole: bool,
-    ) {
+    /// A whole pass settles membership first. Otherwise only new reports change a sum.
+    fn restated(&self, kept: &mut Kept, update: Update<'_>, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
-        let Kept { known, workers } = kept;
+        let Kept {
+            known,
+            workers,
+            latest,
+        } = kept;
+        let (whole, given, published) = match update {
+            Update::Join(loads) => (true, loads, latest.as_deref()),
+            Update::Publication => (false, None, latest.as_deref()),
+            Update::Refresh => (false, None, None),
+            Update::Sweep => (true, None, None),
+        };
         if whole {
             // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
@@ -2614,10 +2638,14 @@ impl Admitted {
             // misses reads the table that names the member.
             self.senders.store(Arc::new(senders));
         }
-        let loads = loads.filter(|_| !self.hears_no_report.load(Relaxed));
+        let (given, published) = if self.hears_no_report.load(Relaxed) {
+            (None, None)
+        } else {
+            (given, published)
+        };
         let mut through = u64::MAX;
         for (key, held) in workers.iter_mut() {
-            let new = loads.is_some_and(|loads| held.read(loads, clock, &self.columns));
+            let new = held.read(given, published, clock, &self.columns);
             let until = held.refresh_until(
                 *key,
                 now_micros,
@@ -2670,7 +2698,7 @@ impl Admitted {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
-        let Kept { known, workers } = &mut *kept;
+        let Kept { known, workers, .. } = &mut *kept;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()

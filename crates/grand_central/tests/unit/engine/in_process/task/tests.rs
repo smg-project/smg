@@ -48,6 +48,8 @@ use crate::{
     },
 };
 
+mod publication_order;
+
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 
 /// The engine of a stock document, as a host that spawns its task holds it.
@@ -654,7 +656,7 @@ fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
 #[test]
 fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     let engine = preset("least_load");
-    let (loads, now) = (LoadSnapshot::default(), Instant::now());
+    let (loads, now) = (Arc::new(LoadSnapshot::default()), Instant::now());
     engine.reported(&loads, now);
     assert_eq!(engine.upkeep_faults(), 0, "a read with no fault");
     let answered: Option<()> = engine.held(|| panic!("a step of the case's own"));

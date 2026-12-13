@@ -120,6 +120,8 @@
 //! document with more signals. After that, one rank costs no allocation
 //! for its values. Several ranks cost one list of the document's columns.
 
+use std::sync::Arc;
+
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
@@ -154,7 +156,7 @@ impl InProcess {
         &self,
         members: &mut Option<Follow>,
         cells: &mut SignalCells,
-        newest: &LoadSnapshot,
+        newest: &Arc<LoadSnapshot>,
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
