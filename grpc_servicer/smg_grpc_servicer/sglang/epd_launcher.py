@@ -11,6 +11,8 @@ from pathlib import Path
 from smg_grpc_servicer.hostport import host_port
 from smg_grpc_servicer.rust_lifecycle import (
     DEFAULT_DRAIN_SECS,
+    ServicerConfigError,
+    configuration_exit,
     default_socket_dir,
     env_float,
     prepare_socket_dir,
@@ -315,7 +317,18 @@ def launcher(config):
 
 
 def run_server(args):
-    """Entry point dispatching managed E, P, or D worker startup behind SGLang's launcher."""
+    """Entry point dispatching managed E, P, or D worker startup behind SGLang's launcher.
+
+    A setting the servicer cannot use ends the launch as it does at the other
+    entry points: one ERROR line that names it and exit code 2, no traceback."""
+    try:
+        return _run_server(args)
+    except ServicerConfigError as error:
+        raise configuration_exit(error, logger) from None
+
+
+def _run_server(args):
+    """:func:`run_server`, with a configuration error raised as it is."""
     from smg_grpc_servicer.sglang.rust import resolve_servicer_impl
 
     if resolve_servicer_impl(args) != "rust":

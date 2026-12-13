@@ -309,6 +309,28 @@ def test_serve_rust_from_engine_builds_the_arguments_the_engine_hands_over(monke
     assert args.served_model_name == "served"
 
 
+def test_serve_rust_from_engine_answers_a_configuration_error_with_its_exit_code(
+    monkeypatch, caplog
+):
+    """The engine's entrypoint exits with what the hand-over returns. A
+    setting the servicer cannot use is one ERROR line and exit code 2 there
+    too, not a traceback with the exit code of an engine that died."""
+
+    async def refusing_serve_rust(args):
+        raise rust_lifecycle.ServicerConfigError(
+            "SMG_SERVICER_TLS_CERT_PATH is set, and the servicer's TLS also needs "
+            "SMG_SERVICER_TLS_KEY_PATH"
+        )
+
+    monkeypatch.setattr(rust, "serve_rust", refusing_serve_rust)
+    with caplog.at_level("ERROR"):
+        code = rust.serve_rust_from_engine("0.0.0.0", 50051, {"model": "org/model"})
+    assert code == rust_lifecycle.CONFIG_ERROR_EXIT_CODE == 2
+    said = [record.getMessage() for record in caplog.records]
+    assert len(said) == 1, said
+    assert said[0].startswith("servicer configuration error: SMG_SERVICER_TLS_CERT_PATH is set")
+
+
 def test_the_cli_hands_the_process_to_rust_when_the_flag_says_so(monkeypatch, tmp_path):
     seen = {}
 
