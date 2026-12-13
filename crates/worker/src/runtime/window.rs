@@ -372,7 +372,18 @@ impl WorkerRuntime {
         if self.revision() == revision && read.revision == revision {
             read.ranks.include(ranks);
             read.labels = Some(labels);
+            self.restate_latest_load(read);
         }
+    }
+
+    /// The latest load, in the units the read knows now.
+    fn restate_latest_load(&self, read: &Read) -> bool {
+        let Some((count, covered)) = read.latest_load else {
+            return false;
+        };
+        let complete = covered.is_some() && covered == read.ranks.confirmed();
+        self.set_window(count.window(read.labels, complete));
+        true
     }
 
     pub(crate) fn retry_engine_window(&self, revision: u64) -> bool {
@@ -397,6 +408,7 @@ impl WorkerRuntime {
         &self,
         revision: u64,
         answer: Option<RunningWindow>,
+        load: Option<(LoadCount, Option<usize>)>,
         ranks: RankCount,
         labels: WindowLabels,
     ) -> bool {
@@ -421,14 +433,14 @@ impl WorkerRuntime {
         read.labels = Some(labels);
         read.retry = None;
         let window = answer.unwrap_or(RunningWindow::Unreported);
-        // A probe can supply the units of an earlier load. Only its final
-        // count supersedes that load, and never one received during the probe.
-        if !newer_load && matches!(window, RunningWindow::Reported(_)) {
+        // A probe can supply the units of an earlier load. Only its own load
+        // or final count supersedes that load, and never one received during the probe.
+        if !newer_load && load.is_some() {
+            read.latest_load = load;
+        } else if !newer_load && matches!(window, RunningWindow::Reported(_)) {
             read.latest_load = None;
         }
-        if let Some((count, covered)) = read.latest_load {
-            let complete = covered.is_some() && covered == read.ranks.confirmed();
-            self.set_window(count.window(read.labels, complete));
+        if self.restate_latest_load(read) {
             return false;
         }
         let partial = ranks.declared.max(1) < read.ranks.declared.max(read.ranks.seen);
@@ -451,6 +463,7 @@ impl WorkerRuntime {
         self.record_engine_window(
             self.revision(),
             Some(RunningWindow::Reported(count)),
+            None,
             RankCount::new(1, 0),
             WindowLabels::EMPTY,
         );

@@ -169,9 +169,9 @@ impl<'a> Place<'a> {
     }
 
     /// Whether no older place still waiting needs as few rooms as this one:
-    /// the gate lets it claim only then.
-    fn may_claim(&self) -> bool {
-        self.worker.pd_may_claim(self.place)
+    /// the gate lets it claim only then. Without a bound there is no line.
+    fn may_claim(&self, limit: usize) -> bool {
+        limit == usize::MAX || self.worker.pd_may_claim(self.place)
     }
 
     /// The notifier the worker fires when this place is worth a new try.
@@ -277,7 +277,7 @@ pub(crate) async fn admit_decode(
     let claim = claim_within(wait, wake.as_deref(), || {
         current = admission_limit(decode.as_ref());
         current.is_none_or(|limit| {
-            rooms > limit || (place.may_claim() && decode.try_admit_pd(rooms, limit))
+            rooms > limit || (place.may_claim(limit) && decode.try_admit_pd(rooms, limit))
         })
     })
     .await;
@@ -348,7 +348,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
     };
     let rooms = rooms.max(1);
     let place = Place::take(decode.as_ref(), rooms);
-    let claimed = place.may_claim() && decode.try_admit_pd(rooms, window);
+    let claimed = place.may_claim(window) && decode.try_admit_pd(rooms, window);
     drop(place);
     if claimed {
         Tried::Claimed(PdAdmissionGuard {

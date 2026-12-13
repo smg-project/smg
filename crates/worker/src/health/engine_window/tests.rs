@@ -387,6 +387,7 @@ async fn a_poll_cannot_settle_the_window_while_server_info_names_more_ranks() {
     state.record_engine_window(
         revision,
         Some(RunningWindow::Unreported),
+        None,
         RankCount::new(2, 0),
         WindowLabels::EMPTY,
     );
@@ -454,6 +455,7 @@ async fn empty_server_info_keeps_a_partial_load_until_its_units_are_known() {
         state.record_engine_window(
             revision,
             Some(RunningWindow::Unreported),
+            None,
             RankCount::default(),
             previous,
         );
@@ -496,7 +498,13 @@ async fn a_complete_poll_during_server_info_settles_the_window_in_the_reported_u
             ..Default::default()
         };
         on_load_report(&registry, &worker, &state, &report, Report::Poll);
-        state.record_engine_window(revision, reply.answer, reply.ranks, reply.labels);
+        state.record_engine_window(
+            revision,
+            reply.answer,
+            reply.load,
+            reply.ranks,
+            reply.labels,
+        );
         assert_eq!(worker.running_window(), RunningWindow::from(Some(expected)));
         assert!(state.begin_window_read(revision).is_none());
     }
@@ -533,7 +541,13 @@ async fn a_load_during_the_handshake_uses_the_width_that_the_engine_returns() {
             ..Default::default()
         };
         on_load_report(&registry, &worker, &state, &report, Report::Push);
-        state.record_engine_window(revision, reply.answer, reply.ranks, reply.labels);
+        state.record_engine_window(
+            revision,
+            reply.answer,
+            reply.load,
+            reply.ranks,
+            reply.labels,
+        );
         let count = NonZeroU32::new(expected).expect("positive");
         assert_eq!(worker.running_window(), RunningWindow::Provisional(count));
     }
@@ -569,7 +583,13 @@ async fn a_load_during_server_info_keeps_its_count_and_learns_the_rank_count() {
         signals.try_recv().is_err(),
         "the probe will publish the load"
     );
-    state.record_engine_window(revision, reply.answer, reply.ranks, reply.labels);
+    state.record_engine_window(
+        revision,
+        reply.answer,
+        reply.load,
+        reply.ranks,
+        reply.labels,
+    );
     assert_eq!(
         worker.running_window(),
         RunningWindow::Provisional(NonZeroU32::new(4).expect("positive"))
@@ -595,6 +615,7 @@ fn publishing_a_partial_count_cannot_overwrite_a_newer_load_report() {
     state.record_engine_window(
         old.revision(),
         Some(RunningWindow::Provisional(count)),
+        None,
         RankCount::new(2, 0),
         WindowLabels::EMPTY,
     );
@@ -716,6 +737,7 @@ async fn a_late_read_cannot_supply_the_replacements_window() {
     runtime.record_engine_window(
         old,
         Some(RunningWindow::from(Some(3))),
+        None,
         RankCount::new(1, 0),
         WindowLabels::EMPTY,
     );
@@ -1096,6 +1118,83 @@ async fn a_provisional_probe_keeps_a_ranks_own_pushed_limit() {
     assert_eq!(worker.max_running_requests(), Some(6));
     after_probe(worker.as_ref(), worker.revision(), true).await;
     assert_eq!(worker.max_running_requests(), Some(6));
+}
+
+#[test]
+fn a_probes_own_rank_reading_replaces_an_older_push_of_that_rank() {
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpc://a:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .engine_connection(ScriptedAnswers::reporting(Ok(&[])))
+            .dp_config(1, 2)
+            .build(),
+    );
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    let revision = worker.revision();
+    let rank_one = |max_running_requests| WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            max_running_requests,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    on_load_report(&registry, &worker, &state, &rank_one(8), Report::Push);
+    assert_eq!(worker.max_running_requests(), Some(8));
+    let previous = state.begin_window_read(revision).expect("a read");
+    let reply = server_window(
+        worker.as_ref(),
+        previous,
+        Some(labels_of(&[("attn_dp_size", "2")])),
+    )
+    .expect("server info")
+    .with_loads(worker.as_ref(), Ok(rank_one(2)));
+    state.record_engine_window(
+        revision,
+        reply.answer,
+        reply.load,
+        reply.ranks,
+        reply.labels,
+    );
+    assert_eq!(worker.max_running_requests(), Some(2));
+}
+
+#[test]
+fn a_failed_load_read_restates_an_earlier_load_in_the_width_it_learns() {
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(worker(ScriptedAnswers::reporting(Ok(&[]))));
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    let revision = worker.revision();
+    let report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [(0, 8), (1, 4)]
+            .map(|(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests,
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    on_load_report(&registry, &worker, &state, &report, Report::Poll);
+    assert_eq!(worker.max_running_requests(), Some(4));
+    let previous = state.begin_window_read(revision).expect("a read");
+    let reply = server_window(
+        worker.as_ref(),
+        previous,
+        Some(labels_of(&[("attn_dp_size", "2")])),
+    )
+    .expect("server info")
+    .with_loads(worker.as_ref(), Err(Code::Unavailable));
+    state.record_window_shape(revision, reply.ranks, reply.labels);
+    assert_eq!(worker.max_running_requests(), Some(8));
 }
 
 #[tokio::test]

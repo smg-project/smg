@@ -595,7 +595,12 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
             while registry.get_by_url(&url).is_some()
                 || capacity.source() == CapacitySource::WorkerReported
             {
-                events.recv().await.expect("a worker event");
+                tokio::select! {
+                    event = events.recv() => {
+                        event.expect("a worker event");
+                    }
+                    changed = updates.changed() => changed.expect("the capacity watch"),
+                }
             }
             let mut again = spec.clone();
             if let Some(label) = label {
@@ -728,17 +733,24 @@ fn a_waiting_batch_counts_every_room_it_needs() {
 }
 
 /// An engine that reports no window never holds a dispatch, however deep the
-/// gateway's in-flight count already is; its rooms are still counted.
-#[tokio::test]
+/// gateway's in-flight count or its line already is; its rooms are still counted.
+#[tokio::test(start_paused = true)]
 async fn unknown_window_never_waits_or_sheds() {
     let decode = decode_worker("grpc://127.0.0.1:9901", None);
     for _ in 0..1_000 {
         decode.increment_load();
     }
-    let admission = admit_decode(&decode, "m", 1).await.expect("no shed");
+    let older = decode.pd_enqueue(1);
+    let mut claim = std::pin::pin!(admit_decode(&decode, "m", 1));
+    let std::task::Poll::Ready(admission) = futures::poll!(&mut claim) else {
+        panic!("a dispatch without a bound waited behind an older place");
+    };
+    let admission = admission.expect("no shed");
     assert!(admission.is_some(), "an unreported window counts the room");
+    assert!(matches!(try_admit_decode(&decode, 1), Tried::Claimed(_)));
     assert_eq!(decode.pd_admitted(), 1);
     drop(admission);
+    decode.pd_dequeue(older);
     assert_eq!(decode.pd_admitted(), 0);
 }
 

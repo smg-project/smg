@@ -38,10 +38,11 @@ pub(super) async fn after_probe(worker: &dyn Worker, revision: u64, passed: bool
         Ok(ServerWindow {
             failed: None,
             answer,
+            load,
             ranks,
             labels,
         }) => {
-            if runtime.record_engine_window(revision, answer, ranks, labels) {
+            if runtime.record_engine_window(revision, answer, load, ranks, labels) {
                 warn!(
                     worker = worker.redacted_url(),
                     "Worker has no running window. Decode requests have room"
@@ -151,6 +152,8 @@ pub(crate) fn on_load_report<G: Generation>(
 #[derive(Debug)]
 struct ServerWindow {
     answer: Option<RunningWindow>,
+    /// The load fallback's reading and the ranks it covered in full.
+    load: Option<(LoadCount, Option<usize>)>,
     ranks: RankCount,
     labels: WindowLabels,
     /// The load fallback failed: the read is retried, keeping only the width.
@@ -231,6 +234,7 @@ fn server_window(
     }
     Ok(ServerWindow {
         answer: supported.then_some(window),
+        load: None,
         ranks: RankCount::new(ranks, 0),
         labels,
         failed: None,
@@ -249,7 +253,9 @@ impl ServerWindow {
         };
         value_bounds::bound_ranks(&mut report.loads, worker.dp_rank(), true);
         self.ranks.include(Report::Poll.ranks(&report));
-        let sample = load_count(worker, &report, self.ranks.confirmed(), Report::Poll);
+        let ranks = self.ranks.confirmed();
+        let sample = load_count(worker, &report, ranks, Report::Poll);
+        self.load = sample.map(|(count, complete)| (count, ranks.filter(|_| complete)));
         self.answer = Some(
             sample.map_or(RunningWindow::Unreported, |(count, complete)| {
                 count.window(Some(self.labels), complete)
