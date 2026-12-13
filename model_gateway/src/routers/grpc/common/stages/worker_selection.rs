@@ -250,6 +250,8 @@ impl WorkerSelectionStage {
     /// later rank can still correct (it may grow), where no pair
     /// exists, and where another router may take the model's requests: an
     /// HTTP pair or a regular worker, whose routers claim no rooms.
+    /// `None` too on a gateway that follows a controller: its windows are
+    /// told counts that may still grow (`WorkerRegistry::windows_told`).
     /// Membership decides, not health.
     pub(crate) fn widest_decode_short_of(
         &self,
@@ -257,6 +259,9 @@ impl WorkerSelectionStage {
         pin: Option<WireConstraint>,
         rooms_on: impl Fn(RuntimeType) -> usize,
     ) -> Option<(usize, usize)> {
+        if self.worker_registry.windows_told() {
+            return None;
+        }
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let mode = self.policy_registry.pd_pairing_mode();
         if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()

@@ -1605,6 +1605,9 @@ impl AppContextBuilder {
             // controller goes through the link, and names each worker by
             // the holder's record. The keeper empties it where it stops.
             policies.set_controller(keeper.under_controller(objects));
+            // The controller publishes each window as a plain count, even
+            // one it still holds as provisional: no 400 rests on it here.
+            registry.set_windows_told(true);
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 policies.put_pushed(engine, &workers, document, spec)

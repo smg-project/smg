@@ -5,8 +5,8 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use common::{
     grpc_harness::{
-        build_grpc_router, grpc_router_config, grpc_worker, health_checks_off, serve_canned_worker,
-        serve_mock_worker_with, Canned,
+        build_grpc_router, grpc_router, grpc_router_config, grpc_test_context, grpc_worker,
+        health_checks_off, serve_canned_worker, serve_mock_worker_with, Canned,
     },
     test_app::read_body,
 };
@@ -492,6 +492,32 @@ async fn a_plan_wider_than_a_provisional_window_waits_for_the_count_to_settle() 
         let router = pd_router(workers.to_vec()).await;
         let request = completion_request(vec!["Hello"; 5], 1);
         let case = format!("provisional {provisional}");
+        assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
+    }
+}
+
+/// A gateway that follows a controller was told each window as a plain
+/// count, which the controller may still hold as provisional. A plan wider
+/// than it is a 503 with a retry hint there, never the 400; a gateway that
+/// holds the window itself keeps the 400.
+#[tokio::test]
+async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
+    for (told, expected) in [
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+        (false, StatusCode::BAD_REQUEST),
+    ] {
+        let workers = grpc_pair(RuntimeType::TokenSpeed, Some(4)).await;
+        pd_admission::set_pd_admission_wait_secs(0);
+        let config = grpc_router_config()
+            .prefill_decode_mode(vec![], vec![])
+            .round_robin_policy()
+            .pd_admission_wait_secs(0)
+            .build_unchecked();
+        let context = grpc_test_context(config, MODEL).await;
+        context.worker_registry.set_windows_told(told);
+        let router = grpc_router(&context, workers.to_vec()).await;
+        let request = completion_request(vec!["Hello"; 5], 1);
+        let case = format!("told {told}");
         assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
     }
 }

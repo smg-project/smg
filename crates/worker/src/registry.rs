@@ -293,6 +293,10 @@ pub struct WorkerRegistry<G> {
     /// one. Read by every router at its overload decision points.
     overload_shed: Arc<AtomicBool>,
 
+    /// Whether a controller tells this registry its workers' running
+    /// windows ([`Self::windows_told`]).
+    windows_told: Arc<AtomicBool>,
+
     /// The models counted for each overloaded worker. Flag changes, card
     /// refreshes and departures move the counts and gauges under one lock.
     overload_transitions: Arc<parking_lot::Mutex<CountedModels>>,
@@ -415,6 +419,7 @@ impl<G: Generation> WorkerRegistry<G> {
             )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
+            windows_told: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
@@ -721,6 +726,19 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Set `--worker-overload-shed` for every router reading this registry.
     pub fn set_overload_shed(&self, shed: bool) {
         self.overload_shed.store(shed, Ordering::Relaxed);
+    }
+
+    /// Whether each running window here is a count a controller published.
+    /// A count the controller still holds as provisional (a later rank may
+    /// grow it) arrives as a plain number, so no refusal rests on it: a
+    /// plan wider than it is shed with a retry hint, never refused outright.
+    pub fn windows_told(&self) -> bool {
+        self.windows_told.load(Ordering::Relaxed)
+    }
+
+    /// Set once by a gateway that follows a controller's worker list.
+    pub fn set_windows_told(&self, told: bool) {
+        self.windows_told.store(told, Ordering::Relaxed);
     }
 
     /// Apply the absolute overload veto and return whether the flag changed.

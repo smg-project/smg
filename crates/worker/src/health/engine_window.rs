@@ -74,7 +74,7 @@ pub(super) async fn after_probe(worker: &dyn Worker, revision: u64, passed: bool
         warn!(
             worker_url = %worker.redacted_url(),
             %error,
-            "Could not read the engine loads, the latest load report set the running window"
+            "Could not read the engine, the latest load report set the running window"
         );
     }
 }
