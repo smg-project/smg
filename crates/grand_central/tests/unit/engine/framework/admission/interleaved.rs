@@ -122,6 +122,27 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
 }
 
 #[test]
+fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    for seed in 0..6 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
+    let mark = over_bit(0, 0);
+    member.restated(mark, mark);
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "six requests of ten, under the mark of ten"
+    );
+}
+
+#[test]
 fn a_close_after_the_latch_read_keeps_the_last_worker_closed() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));

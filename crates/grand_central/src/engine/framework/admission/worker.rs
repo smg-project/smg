@@ -352,11 +352,12 @@ impl Since {
         }
     }
 
-    /// Keep marks added since this restate began, then check any mark we cleared.
+    /// Keep marks set or cleared since this restate began, then check any mark we cleared.
     pub(super) fn restated(&self, read: u64, is: u64) {
         let mut was = read;
         loop {
-            let next = is | (was & !read);
+            let moved = was ^ read;
+            let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     if was != next {

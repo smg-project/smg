@@ -513,16 +513,20 @@ impl LoadLimits {
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.ruled;
         self.candidate(part)
-            && self.pools.iter().enumerate().all(|(pool, room)| {
-                let Some(sizing) = room.sizing.as_deref().filter(|_| on & (1 << pool) != 0) else {
-                    return true;
-                };
-                sizing
-                    .lock()
-                    .values()
-                    .filter_map(Weak::upgrade)
-                    .any(|member| self.takes(&member, pool, part.level(), part.whole()))
-            })
+            && (0..self.pools.len())
+                .filter(|pool| on & (1 << pool) != 0)
+                .all(|pool| self.taken_on(pool, part.level(), part.whole()))
+    }
+
+    /// Whether a member of `pool` takes `part` now: true of a pool whose
+    /// members no sized order consults.
+    pub(super) fn taken_on(&self, pool: usize, level: usize, part: Part) -> bool {
+        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
+            return true;
+        };
+        let members = sizing.lock();
+        let mut members = members.values().filter_map(Weak::upgrade);
+        members.any(|member| self.takes(&member, pool, level, part))
     }
 }
 
