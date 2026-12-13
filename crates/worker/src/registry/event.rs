@@ -26,6 +26,8 @@ pub enum WorkerEvent {
     Removed {
         worker_id: WorkerId,
         worker: Arc<dyn Worker>,
+        /// The worker as it stood before the removal demoted it.
+        before: Standing,
     },
 
     /// A worker was replaced (same URL, new worker object — e.g. property update).
@@ -33,6 +35,9 @@ pub enum WorkerEvent {
         worker_id: WorkerId,
         old: Arc<dyn Worker>,
         new: Arc<dyn Worker>,
+        /// `old` as it stood before the replacement, which can reset the
+        /// shared status and lowers the overload veto without an event.
+        before: Standing,
     },
 
     /// A worker's lifecycle status changed (Pending→Ready, Ready→NotReady, etc.)
@@ -42,6 +47,23 @@ pub enum WorkerEvent {
         old_status: WorkerStatus,
         new_status: WorkerStatus,
     },
+}
+
+/// A worker's status and overload veto, read under its mutation lock just
+/// before a removal or a replacement changed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub status: WorkerStatus,
+    pub overloaded: bool,
+}
+
+impl Standing {
+    pub fn of(worker: &dyn Worker) -> Self {
+        Self {
+            status: worker.status(),
+            overloaded: worker.is_overloaded(),
+        }
+    }
 }
 
 /// One-shot signal a worker fires the instant its backend connection

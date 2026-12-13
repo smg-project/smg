@@ -179,11 +179,9 @@ So behind a held send, `expect` reads only the counters a decision moves and not
 A gauge is never on that list: a budget refills and a report ages with no request.
 The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
-A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
-The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).
-The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
-After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
-Once #11676 is fixed, the cells drop that first request.
+The bed waits for the gateway to list every worker as healthy and answer `/readiness` with 200.
+For an enforced load limit that reads reports, the gateway waits up to 30 seconds for usable reports from all covered healthy workers.
+The cells send their first request without a warm-up.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
 So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
