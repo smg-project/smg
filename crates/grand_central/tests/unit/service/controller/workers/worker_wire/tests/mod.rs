@@ -124,7 +124,7 @@ fn full() -> WorkerRow {
             host_pipeline: false,
             window: 32_768,
             decoding: 3,
-            realtime: false,
+            ..DemandFacts::default()
         },
         vision: true,
         encode: EncodeOffer {

@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -37,7 +38,10 @@ use smg_service_discovery::{
     DISCOVERY_PROVIDER_LABEL, POD_UID_LABEL,
 };
 use smg_worker::test_support::RefusedAddress;
-use tokio::{sync::broadcast, task::JoinHandle};
+use tokio::{
+    sync::{broadcast, mpsc},
+    task::JoinHandle,
+};
 
 use super::{start_mock_engine, test_context_with_drain};
 use crate::common;
@@ -160,6 +164,18 @@ impl FakeK8s {
             assert!(
                 std::time::Instant::now() < deadline,
                 "watcher never reconnected after severed stream"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Returns once a watch has subscribed: an earlier event reaches no stream.
+    async fn await_a_watch(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.state.watch_tx.lock().unwrap().receiver_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher opened no watch behind its list"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -300,6 +316,12 @@ fn router_pod() -> Pod {
             .collect(),
     );
     router
+}
+
+fn second_router_pod(ready: bool) -> Pod {
+    let mut second = worker_pod("r-1", "uid-r-1", "1", ready);
+    second.metadata.labels = Some([("role".to_string(), "router".to_string())].into());
+    second
 }
 
 /// Router discovery by the label of [`router_pod`].
@@ -1056,8 +1078,12 @@ async fn mesh_router_discovery_runs_without_worker_discovery() {
     let handle = start_mesh_discovery_on(
         fake.config(),
         router_discovery_config(),
-        cluster_state.clone(),
+        Some(smg_mesh::MemberTable::new(
+            cluster_state.clone(),
+            "this-gateway",
+        )),
         7000,
+        None,
     )
     .unwrap();
 
@@ -1104,6 +1130,38 @@ async fn mesh_router_discovery_runs_without_worker_discovery() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn the_router_watch_states_its_count_of_gateways() {
+    let fake = FakeK8s::start().await;
+    fake.apply_pod(router_pod());
+    fake.apply_pod(second_router_pod(false));
+    let (stated, mut counts) = mpsc::unbounded_channel();
+    let hosts: Box<dyn Fn(NonZeroU32) + Send> = Box::new(move |count| {
+        let _ = stated.send(count.get());
+    });
+    let handle = start_mesh_discovery_on(
+        fake.config(),
+        router_discovery_config(),
+        None,
+        7000,
+        Some(hosts),
+    )
+    .unwrap();
+
+    let wait = Duration::from_secs(15);
+    let first = tokio::time::timeout(wait, counts.recv()).await;
+    assert_eq!(first.expect("the first count"), Some(1));
+    fake.await_a_watch().await;
+    fake.apply_pod(second_router_pod(true));
+    let ready = tokio::time::timeout(wait, counts.recv()).await;
+    assert_eq!(ready.expect("the count behind a turn to Ready"), Some(2));
+    fake.delete_pod("r-0");
+    let next = tokio::time::timeout(wait, counts.recv()).await;
+    assert_eq!(next.expect("the count behind a delete"), Some(1));
+
+    handle.abort();
+}
+
 /// A watch's client sends a call once: the client library's own retry, on by
 /// default since its 4.0 release, is off. A LIST the API server refuses with
 /// 503 comes back to the watcher, whose own backoff sends the next one within
@@ -1144,19 +1202,28 @@ async fn a_worker_watch_lists_again_by_its_own_backoff_after_a_refusal() {
 }
 
 /// The router watch runs on the same client: its refused LIST is followed by
-/// the watcher's own too.
+/// the watcher's own too, and the first count is the whole list's.
 #[tokio::test]
 async fn a_router_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     let fake = FakeK8s::start().await;
     let cluster_state: smg_mesh::ClusterState = Arc::default();
     fake.apply_pod(router_pod());
+    fake.apply_pod(second_router_pod(true));
     fake.refuse_the_next_list();
+    let (stated, mut counts) = mpsc::unbounded_channel();
+    let hosts: Box<dyn Fn(NonZeroU32) + Send> = Box::new(move |count| {
+        let _ = stated.send(count.get());
+    });
 
     let handle = start_mesh_discovery_on(
         fake.config(),
         router_discovery_config(),
-        cluster_state.clone(),
+        Some(smg_mesh::MemberTable::new(
+            cluster_state.clone(),
+            "this-gateway",
+        )),
         7000,
+        Some(hosts),
     )
     .unwrap();
 
@@ -1174,6 +1241,8 @@ async fn a_router_watch_lists_again_by_its_own_backoff_after_a_refusal() {
         (2, false),
         "one refused LIST, then the watcher's own"
     );
+    let count = tokio::time::timeout(Duration::from_secs(15), counts.recv()).await;
+    assert_eq!(count.expect("the count behind the refused LIST"), Some(2));
 
     handle.abort();
 }
