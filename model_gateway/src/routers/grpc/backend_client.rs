@@ -33,7 +33,7 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
-    common_proto, connect_channel_with_timeout,
+    common_proto, connect_channel_with_timeout, connect_refusal,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
@@ -54,7 +54,7 @@ use smg_worker::{
         error::{WorkerError, WorkerResult},
     },
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, OnceCell};
 
 use crate::{
     routers::{
@@ -593,7 +593,9 @@ impl EngineConnector for BackendConnector {
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime).await?;
+        let client = connect_stock_grpc(base_url, runtime)
+            .await
+            .map_err(|failed| failed.reason)?;
         Ok(Arc::new(client))
     }
 
@@ -655,11 +657,40 @@ fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
 /// Connect the gateway's client to the gRPC server of an engine of
 /// `runtime` at `base_url`: the stock connector's connect, and the one
 /// that makes a front's back.
-async fn connect_stock_grpc(base_url: &str, runtime: RuntimeType) -> Result<BackendClient, String> {
+async fn connect_stock_grpc(
+    base_url: &str,
+    runtime: RuntimeType,
+) -> Result<BackendClient, ConnectFailed> {
     match GrpcClient::connect(base_url, &runtime.to_string()).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(ConnectFailed {
+            reason: e.to_string(),
+            refusal: connect_refusal(e.as_ref()).map(Refusal::code),
+        }),
     }
+}
+
+/// A connect of the gateway's client that failed.
+struct ConnectFailed {
+    reason: String,
+    /// This side's refusal of the engine's certificate, where that is why
+    /// the connect failed.
+    refusal: Option<&'static str>,
+}
+
+/// Told each time the making of a front's back ends in this side's refusal
+/// of the engine's certificate ([`Fronted::make`]).
+static REFUSED_BACKS: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
+
+/// The makings of a front's back that this side's refusal of the engine's
+/// certificate ended, from here on: one change for each.
+///
+/// A back is made under a request, where no call of the worker runtime
+/// runs, and behind a host's connection whose own health may read well. So
+/// nothing else says the refusal as it is found. The rules of `grpcs://`
+/// workers listen here, and take the worker out of service.
+pub(crate) fn refused_backs() -> watch::Receiver<()> {
+    REFUSED_BACKS.subscribe()
 }
 
 /// A host's connection in front of the gateway's client.
@@ -696,6 +727,11 @@ enum Back {
         runtime: RuntimeType,
         client: OnceCell<Option<Arc<BackendClient>>>,
         failed: FailedConnects,
+        /// Why this side refused the engine's certificate when the back
+        /// was last made, where it did. A making that fails keeps no
+        /// client, so no client stands to say it. `None` once a making
+        /// passed the rules.
+        refused: Mutex<Option<&'static str>>,
     },
 }
 
@@ -727,6 +763,7 @@ impl Fronted {
             runtime,
             client: OnceCell::new(),
             failed: FailedConnects::default(),
+            refused: Mutex::default(),
         };
         Self {
             front,
@@ -762,6 +799,24 @@ impl Fronted {
         }
     }
 
+    /// Why this side refused the engine's certificate when the back was
+    /// last made, where it did and no back stands.
+    fn making_refused(&self) -> Option<&'static str> {
+        match &self.back {
+            Back::Handed(_) => None,
+            Back::Made { refused, .. } => *refused.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// This side's refusal of the back's engine: the standing back's own,
+    /// and before a back stands the one its making last ended with.
+    fn back_refusal(&self) -> Option<&'static str> {
+        match self.standing() {
+            Some(back) => back.and_then(|back| back.peer_refusal()),
+            None => self.making_refused(),
+        }
+    }
+
     /// Whether the back passes the rules for its engine's certificate, once
     /// it was dialled again where it stands refused: `Err` while this side
     /// still refuses it.
@@ -775,8 +830,20 @@ impl Fronted {
     /// A back's health call dials its channel, and a handshake that passes
     /// clears the refusal whatever the engine then answers. The call has
     /// the bound of the back's first ask.
+    ///
+    /// A back whose making was refused does not stand. It is made again
+    /// here, under the caller's own bound, as a worker with no connection
+    /// is connected under its health check.
     async fn back_passes(&self) -> Result<(), tonic::Status> {
-        let Some(back) = self.standing().flatten() else {
+        let back = match self.standing() {
+            Some(back) => back,
+            None if self.making_refused().is_some() => {
+                let made = Box::pin(self.make()).await;
+                return made.map(drop).map_err(tonic::Status::unavailable);
+            }
+            None => return Ok(()),
+        };
+        let Some(back) = back else {
             return Ok(());
         };
         if back.peer_refusal().is_none() {
@@ -800,14 +867,20 @@ impl Fronted {
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
-    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
-    /// the next call tries again.
+    /// the calls queued behind it ([`FailedConnects`]): no client is kept,
+    /// and the next call tries again.
+    ///
+    /// One thing is kept of a making that fails: this side's refusal of the
+    /// engine's certificate, where that is why ([`Self::back_refusal`]). The
+    /// worker then reads as refused, as one whose standing client is, and
+    /// the listeners of [`refused_backs`] are told.
     async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
         let Back::Made {
             base_url,
             runtime,
             client,
             failed,
+            refused,
         } = &self.back
         else {
             return Ok(self.standing().flatten());
@@ -824,14 +897,31 @@ impl Fronted {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
+            let keep = |refusal: Option<&'static str>| {
+                *refused.lock().unwrap_or_else(PoisonError::into_inner) = refusal;
+                if refusal.is_some() {
+                    REFUSED_BACKS.send_replace(());
+                }
+            };
             let stock = match connect_stock_grpc(base_url, *runtime).await {
                 Ok(stock) => stock,
-                Err(reason) => return Err(failed.record(reason)),
+                Err(ConnectFailed { reason, refusal }) => {
+                    // A connect that failed for another reason says nothing
+                    // of the certificate, and leaves what was found before.
+                    if refusal.is_some() {
+                        keep(refusal);
+                    }
+                    return Err(failed.record(reason));
+                }
             };
             // The ask below is the back's first dial: bound first, the back
             // refuses an engine named for another model there.
             self.bind(&stock);
-            match asked(stock.health_check()).await {
+            let asked = asked(stock.health_check()).await;
+            // The connect's handshake passed, and the ask judged the model
+            // the certificate names: the client says how its engine stands.
+            keep(stock.peer_refusal());
+            match asked {
                 Asked::Speaks => {
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
                     Ok(Some(Arc::new(stock)))
@@ -907,13 +997,10 @@ impl EngineConnection for Fronted {
     }
 
     /// The front's refusal, else the back's: the requests go through the
-    /// back, on a channel of its own under the same rules.
+    /// back, on a channel of its own under the same rules. A back that was
+    /// refused as it was made says so too ([`Fronted::back_refusal`]).
     fn peer_refusal(&self) -> Option<&'static str> {
-        self.front.peer_refusal().or_else(|| {
-            self.standing()
-                .flatten()
-                .and_then(|back| back.peer_refusal())
-        })
+        self.front.peer_refusal().or_else(|| self.back_refusal())
     }
 
     /// Both connections are bound: the front, and the back, as it stands
@@ -995,6 +1082,13 @@ impl Fronting {
     pub(crate) fn around(host: Arc<dyn EngineConnector>) -> Arc<dyn EngineConnector> {
         Arc::new(Self(host))
     }
+}
+
+/// `host` as the gateway's context wraps the connector a host hands it, for
+/// a test outside the crate that builds its workers by hand.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fronting(host: Arc<dyn EngineConnector>) -> Arc<dyn EngineConnector> {
+    Fronting::around(host)
 }
 
 #[async_trait]

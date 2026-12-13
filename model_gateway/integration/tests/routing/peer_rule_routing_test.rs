@@ -34,7 +34,7 @@ use smg::{
     middleware::TenantRequestMeta,
     routers::{
         common::snapshot::WorkerRegistry,
-        grpc::backend_client::{BackendConnector, BasicWorkerBuilder, Fronted},
+        grpc::backend_client::{fronting, BackendConnector, BasicWorkerBuilder, Fronted},
         RouterFactory, RouterTrait,
     },
     tenant::TenantKey,
@@ -223,6 +223,18 @@ impl Engine {
         )
     }
 
+    /// [`Self::hosted_worker`] for a host that hands over its own
+    /// connection alone ([`HostsFront`]), under the gateway's wrap of a
+    /// host's connector: the gateway makes the client the requests go
+    /// through, under the first of them.
+    fn fronted_worker(&self, checked: bool) -> Arc<dyn Worker> {
+        Arc::new(
+            self.builder(checked)
+                .engine_connector(fronting(Arc::new(HostsFront)))
+                .build(),
+        )
+    }
+
     fn builder(&self, checked: bool) -> BasicWorkerBuilder {
         BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{}", self.port))
             .worker_type(WorkerType::Regular)
@@ -255,11 +267,41 @@ impl EngineConnector for Hosts {
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
         let back = BackendConnector.connect_grpc(base_url, runtime).await?;
-        let front = ScriptedAnswers::answering_health(Ok(HealthAnswer {
-            healthy: true,
-            message: String::new(),
-        }));
-        Fronted::over(Arc::new(front), back)
+        Fronted::over(Arc::new(healthy_front()), back)
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        BackendConnector.connect_zmq(link).await
+    }
+
+    async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+        BackendConnector.dial_grpc(base_url, timeout).await
+    }
+}
+
+/// A host's own connection: it answers healthy whatever the rules say.
+fn healthy_front() -> ScriptedAnswers {
+    ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    }))
+}
+
+/// An embedding host's connector that hands over its own connection and no
+/// more. It dials no engine: the gateway makes its own client behind the
+/// connection, under the first request, and that client alone is under the
+/// rules of `grpcs://` workers.
+#[derive(Debug)]
+struct HostsFront;
+
+#[async_trait]
+impl EngineConnector for HostsFront {
+    async fn connect_grpc(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Ok(Arc::new(healthy_front()))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -565,6 +607,51 @@ async fn a_worker_behind_a_hosts_connection_is_chosen_again_once_its_back_passes
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(worker.peer_refusal(), Some("denied"), "checked: {checked}");
+        assert_eq!(status_of(router.as_ref()).await, 503, "checked: {checked}");
+
+        rules().deny_no_more(&engine);
+        promoted(&worker).await;
+        assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
+        assert_eq!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+    }
+}
+
+/// A host's connector may hand over its own connection and no more. The
+/// gateway then makes its own client for the engine under the first
+/// request. Here the gateway holds the engine on its deny list from the
+/// start, as after a restart. The host's connection reads healthy, so the
+/// worker is ready, and the first request finds the refusal as the client
+/// is made. From there the worker is out of service and no request is
+/// placed on it, though no client stands and the host's connection reads
+/// healthy all the while. Off the list, the worker's health call makes the
+/// client, and the worker is chosen again. So it is with the worker's
+/// health checks on, by its probes, and off, by the rules' follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_routing() {
+    for checked in [true, false] {
+        let engine = Engine::start(MODEL).await;
+        rules().deny(&engine);
+        let worker = engine.fronted_worker(checked);
+        let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+        promoted(&worker).await;
+        assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
+
+        // The first request makes the gateway's client, and is refused.
+        assert_ne!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+        common::wait_until("the refused worker's way out", PROMOTION_BOUND, || {
+            worker.status() == WorkerStatus::NotReady
+        })
+        .await;
+        assert_eq!(worker.peer_refusal(), Some("denied"), "checked: {checked}");
+        let watched = tokio::time::Instant::now();
+        while watched.elapsed() < WATCHED {
+            assert_ne!(
+                worker.status(),
+                WorkerStatus::Ready,
+                "checked: {checked}: a worker whose engine is refused was put back"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(status_of(router.as_ref()).await, 503, "checked: {checked}");
 
         rules().deny_no_more(&engine);

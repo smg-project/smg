@@ -28,7 +28,7 @@ use smg_worker::{
     registry::WorkerId,
     test_support::{no_health_check, NoEngine},
 };
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use super::{demote_refused, keep_refused_out, put_back, Changes, Dialled, WorkerPeerRules};
 use crate::{
@@ -258,9 +258,23 @@ fn unchecked_worker_stated(engine: &Engine, status: WorkerStatus) -> Arc<dyn Wor
 /// ([`keep_refused_out`]), as [`super::follow`] does. The rules live for as
 /// long as the sender returned does.
 fn watched(registry: &Arc<WorkerRegistry>) -> (Arc<Changes>, tokio::task::JoinHandle<()>) {
+    watched_over(registry, &watch::Sender::new(()))
+}
+
+/// [`watched`], told by `backs` of each back that is refused as it is made
+/// where the watch [`super::follow`] starts is told by the process's own.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the watch is the test's own: it ends with the rules, or the test aborts it"
+)]
+fn watched_over(
+    registry: &Arc<WorkerRegistry>,
+    backs: &watch::Sender<()>,
+) -> (Arc<Changes>, tokio::task::JoinHandle<()>) {
     let changed = Arc::new(Changes::new(()));
     let watch = tokio::spawn(keep_refused_out(
         registry.subscribe_events(),
+        backs.subscribe(),
         Arc::downgrade(registry),
         Arc::downgrade(&changed),
         changed.subscribe(),
@@ -433,6 +447,38 @@ async fn a_refused_worker_an_update_states_ready_is_taken_out_again() {
         WorkerStatus::Ready,
         "a worker that passes stays in"
     );
+}
+
+/// The gateway makes its own client for an engine behind a host's
+/// connection under the first request, and finds there that the rules
+/// refuse the engine. The worker was ready and stays so by the registry: no
+/// event says the refusal. The watch is told of it, and the worker is taken
+/// out and dialled until a handshake passes.
+#[tokio::test(start_paused = true)]
+async fn a_worker_whose_engine_is_refused_under_a_request_is_taken_out() {
+    let engine = Engine::default();
+    let (registry, _id, worker) = registry_over(&engine);
+    let backs = watch::Sender::new(());
+    let (changed, _watch) = watched_over(&registry, &backs);
+
+    engine.refuse();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "nothing told the watch yet"
+    );
+    backs.send_replace(());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "a worker refused as its client was made stayed in routing"
+    );
+
+    engine.admit();
+    changed.send_replace(());
+    assert!(is_put_back(&worker, every(&worker) / 2).await);
 }
 
 /// A worker that passes is left where it is stated ready, and the watch

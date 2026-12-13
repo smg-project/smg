@@ -397,6 +397,16 @@ pub fn peer_refusal(status: &tonic::Status) -> Option<Refusal> {
     })
 }
 
+/// [`peer_refusal`] for the error of a connect ([`connect_channel`] and the
+/// clients' own): why this side refused the worker's certificate at the
+/// connect's dial, when that is why it failed. A connect that fails leaves
+/// no channel to ask ([`Channel::tls_refusal`]), so its error is what says
+/// it. `None` for a connect that failed for any other reason.
+pub fn connect_refusal(error: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+    std::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| DialFailure::of(error).and_then(DialFailure::refusal))
+}
+
 /// The status of a call whose connection this side closed because its peer
 /// no longer passes the rules: `UNAVAILABLE` with the reason in its words
 /// and as its source (see [`peer_refusal`]).

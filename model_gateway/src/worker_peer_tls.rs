@@ -51,7 +51,10 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::{config::RouterConfig, routers::common::snapshot::WorkerRegistry};
+use crate::{
+    config::RouterConfig,
+    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::refused_backs},
+};
 
 /// The changes of the rules, as the waits of [`readmit`] hear them. Each
 /// wait holds a receiver, which keeps what it saw last: a change that
@@ -151,6 +154,7 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
         Ok(runtime) => {
             runtime.spawn(keep_refused_out(
                 registry.subscribe_events(),
+                refused_backs(),
                 Arc::downgrade(registry),
                 Arc::downgrade(&changed),
                 changed.subscribe(),
@@ -180,6 +184,11 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// adopts a connection. The registry says each of these, and the worker is
 /// looked at here as a change of the rules looks at it.
 ///
+/// One refusal the registry does not say: that of an engine behind a host's
+/// connection, found as the gateway makes its own client for it under the
+/// first request. The host's connection may read healthy all the while.
+/// Each such refusal is a change of `backs`, and every worker is looked at.
+///
 /// Between the turn and this look a request may be placed on the worker.
 /// Its dial is refused, as any dial of that engine is: no request reaches
 /// an engine the rules refuse.
@@ -188,20 +197,22 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// registry does.
 async fn keep_refused_out(
     mut events: broadcast::Receiver<WorkerEvent>,
+    mut backs: watch::Receiver<()>,
     registry: Weak<WorkerRegistry>,
     changed: Weak<Changes>,
     mut rules: watch::Receiver<()>,
 ) {
     loop {
         let event = tokio::select! {
-            event = events.recv() => event,
+            event = events.recv() => Some(event),
+            Ok(()) = backs.changed() => None,
             () = async { while rules.changed().await.is_ok() {} } => return,
         };
         let (Some(registry), Some(changed)) = (registry.upgrade(), changed.upgrade()) else {
             return;
         };
         match event {
-            Ok(
+            Some(Ok(
                 WorkerEvent::StatusChanged {
                     worker_id,
                     worker,
@@ -214,11 +225,14 @@ async fn keep_refused_out(
                     new: worker,
                     ..
                 },
-            ) => demote_if_refused(&registry, &changed, &worker_id, &worker),
-            Ok(WorkerEvent::StatusChanged { .. } | WorkerEvent::Removed { .. }) => {}
-            // Turns were missed: every worker is looked at.
-            Err(broadcast::error::RecvError::Lagged(_)) => demote_refused(&registry, &changed),
-            Err(broadcast::error::RecvError::Closed) => return,
+            )) => demote_if_refused(&registry, &changed, &worker_id, &worker),
+            Some(Ok(WorkerEvent::StatusChanged { .. } | WorkerEvent::Removed { .. })) => {}
+            // A back was refused as it was made, or turns were missed:
+            // every worker is looked at.
+            None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                demote_refused(&registry, &changed);
+            }
+            Some(Err(broadcast::error::RecvError::Closed)) => return,
         }
     }
 }

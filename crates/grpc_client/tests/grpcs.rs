@@ -19,9 +19,9 @@ use std::{
 
 use futures::StreamExt;
 use smg_grpc_client::{
-    connect_channel_with_tls, dial_failure_without_peer, is_transport_failure, peer_refusal,
-    set_tls_dial, tokenspeed_encoder_proto, vllm_proto as proto, Channel, TokenSpeedEncoderClient,
-    VllmEngineClient, TLS_ALPN,
+    connect_channel_with_tls, connect_refusal, dial_failure_without_peer, is_transport_failure,
+    peer_refusal, set_tls_dial, tokenspeed_encoder_proto, vllm_proto as proto, Channel,
+    TokenSpeedEncoderClient, VllmEngineClient, TLS_ALPN,
 };
 use smg_peer_tls::{
     refusal_of,
@@ -317,6 +317,29 @@ async fn a_grpcs_worker_serves_a_streamed_call() {
         .expect("a stream");
     stream.mark_completed();
     assert!(state.last_generated().is_some());
+}
+
+/// A connect this side refuses leaves no channel to ask why: its error says
+/// it. The error of a connect that failed for another reason says no
+/// refusal.
+#[tokio::test]
+async fn the_error_of_a_connect_this_side_refused_says_why() {
+    let (pair, engine, dial) = router_and_engine().await;
+    pair.dialer_files
+        .put("deny.txt", &lines(&[&pair.listener.serial]));
+    pair.dialer_trust.reload();
+    let Err(refused) = connect_channel_with_tls(&engine.url, DIAL, &dial).await else {
+        panic!("the dial of a denied engine passed");
+    };
+    assert_eq!(connect_refusal(refused.as_ref()), Some(Refusal::Denied));
+
+    let nobody = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("grpcs://{}", nobody.local_addr().expect("the port"));
+    drop(nobody);
+    let Err(unreachable) = connect_channel_with_tls(&url, DIAL, &dial).await else {
+        panic!("the dial of a port nobody listens on passed");
+    };
+    assert_eq!(connect_refusal(unreachable.as_ref()), None);
 }
 
 /// A worker that passes the three checks and is not the name the dial asks
