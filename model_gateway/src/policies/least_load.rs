@@ -672,14 +672,16 @@ impl LeastLoadPolicy {
     ///
     /// - Prefill workers consume input tokens and use complete, valid computed
     ///   input capacity across all DP ranks.
-    /// - Decode workers run requests concurrently in a batch, so their live
-    ///   `gen_throughput` scales roughly linearly with `num_running_reqs`:
-    ///   dividing queued, running, and since-poll work by `gen_throughput`
-    ///   cancels the running count and prices new prompts lower on busier
-    ///   workers, pulling traffic onto the busiest worker until KV saturation.
-    ///   Returning `None` drains every decode worker at `default_throughput`.
-    /// - Regular and encode workers use live generation throughput from ranks
-    ///   with requests running (see `live_throughput`).
+    /// - Decode and Regular (aggregated) workers run requests concurrently in a
+    ///   batch, so their live `gen_throughput` scales roughly linearly with
+    ///   `num_running_reqs` (and dips during prefill-heavy steps on aggregated
+    ///   servers): dividing queued, running, and since-poll work by
+    ///   `gen_throughput` cancels the running count and prices new prompts lower
+    ///   on busier workers, pulling traffic onto the busiest worker until KV
+    ///   saturation. Returning `None` drains every decode and regular worker at
+    ///   `default_throughput`.
+    /// - Encode workers use live generation throughput from ranks with requests
+    ///   running (see `live_throughput`).
     ///
     /// A rate that is not a finite number is no live rate: an infinite one
     /// would price the worker's whole queue at zero.
@@ -697,8 +699,8 @@ impl LeastLoadPolicy {
                 })?;
                 (rate.is_finite() && rate > 0.0).then_some(rate)
             }
-            WorkerType::Decode => None,
-            WorkerType::Regular | WorkerType::Encode => {
+            WorkerType::Decode | WorkerType::Regular => None,
+            WorkerType::Encode => {
                 let live = live_throughput(load);
                 (live.is_finite() && live > 0.0).then_some(live)
             }
@@ -707,25 +709,28 @@ impl LeastLoadPolicy {
 
     /// The rate a worker's queued work drains at: its live rate when it has
     /// one (`live_rate`, the worker's `Self::live_drain_rate`: measured input
-    /// capacity for prefill, the live output rate for regular workers, `None`
-    /// for decode), else `nominal_throughput`. No live rate (decode, none
-    /// reported, or only idle ranks) means the fleet's nominal rate, so an
-    /// idle worker beside busy peers reads as fast as they are, not slower;
-    /// with no live rate anywhere that is the configured default.
+    /// capacity for prefill, `None` for decode and regular workers), else
+    /// `nominal_throughput`. No live rate (decode, regular, none reported, or
+    /// only idle ranks) means the fleet's nominal rate, so an idle worker
+    /// beside busy peers reads as fast as they are, not slower; with no live
+    /// rate anywhere that is the configured default.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
     }
 
-    /// Effective drain rate for `worker`: decode workers always use
-    /// `default_throughput` even in a mixed slice, while other roles use their
-    /// live rate or `nominal_throughput`.
+    /// Effective drain rate for `worker`: decode and regular (aggregated)
+    /// workers always use `default_throughput` even in a mixed slice, while
+    /// prefill/encode roles use their live rate or `nominal_throughput`.
     fn drain_rate_for(
         &self,
         worker: &Arc<dyn Worker>,
         live_rate: Option<f64>,
         nominal_throughput: f64,
     ) -> f64 {
-        if worker.worker_type() == &WorkerType::Decode {
+        if matches!(
+            worker.worker_type(),
+            WorkerType::Decode | WorkerType::Regular
+        ) {
             self.default_throughput
         } else {
             Self::drain_rate(live_rate, nominal_throughput)
@@ -1571,14 +1576,61 @@ mod tests {
         }
     }
 
-    /// Regular workers retain live generation rates and zero-rate fallback.
+    /// A busy regular (aggregated) worker reporting higher aggregate
+    /// `gen_throughput` must not pull long-prompt or short-prompt bursts away
+    /// from a lighter peer.
     #[test]
-    fn generation_rate_still_prices_regular() {
+    fn busy_regular_worker_does_not_attract_traffic_through_higher_gen_throughput() {
+        let regular_load = |running: i32, waiting: i32, usage: f64, gen_tp: f64| {
+            let mut load = one_rank_load(0, usage, gen_tp);
+            load.loads[0].num_running_reqs = running;
+            load.loads[0].num_waiting_reqs = waiting;
+            load
+        };
+        let workers: Vec<Arc<dyn Worker>> = ["http://regular-busy:1", "http://regular-light:2"]
+            .into_iter()
+            .map(|url| worker_of(url, WorkerType::Regular))
+            .collect();
+        let snapshot = HashMap::from([
+            (
+                workers[0].url().to_string(),
+                regular_load(12, 2, 0.50, 2_000.0),
+            ),
+            (
+                workers[1].url().to_string(),
+                regular_load(2, 0, 0.10, 150.0),
+            ),
+        ]);
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        feed.publish(&snapshot);
+        let long_prompt = vec![1u32; 128_000];
+        let long_info = SelectWorkerInfo {
+            tokens: Some(&long_prompt),
+            ..Default::default()
+        };
+        let long_picks: Vec<usize> = (0..4)
+            .map(|_| {
+                policy
+                    .select_worker(&workers, &long_info)
+                    .expect("a healthy regular worker")
+            })
+            .collect();
+        assert_eq!(
+            long_picks,
+            vec![1, 0, 1, 0],
+            "long-prompt burst must start on the light regular worker and water-fill evenly"
+        );
+    }
+
+    /// Encode workers retain live generation rates and zero-rate fallback.
+    #[test]
+    fn generation_rate_still_prices_encode() {
         let policy = LeastLoadPolicy::new();
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
             BasicWorkerBuilder::new("http://worker:1")
-                .worker_type(WorkerType::Regular)
+                .worker_type(WorkerType::Encode)
                 .build(),
         )];
         for generated in [0.0, 0.5, 10_000.0] {
@@ -2823,10 +2875,10 @@ mod tests {
         const ROUNDS: u64 = 8;
         const PICKS_PER_ROUND: usize = 12;
         const RECORDED: [usize; 96] = [
-            11, 10, 10, 9, 11, 10, 9, 9, 10, 9, 9, 10, 1, 1, 8, 1, 11, 0, 1, 4, 0, 11, 0, 8, 5, 5,
-            2, 5, 2, 2, 5, 10, 2, 5, 2, 8, 0, 4, 8, 9, 7, 4, 5, 9, 2, 8, 5, 2, 4, 10, 4, 10, 4, 4,
-            10, 4, 10, 2, 10, 4, 7, 1, 2, 7, 1, 2, 1, 5, 8, 7, 1, 2, 7, 7, 10, 7, 7, 4, 7, 3, 10,
-            3, 7, 4, 0, 0, 0, 0, 8, 2, 6, 8, 2, 6, 0, 2,
+            11, 10, 10, 10, 11, 8, 10, 2, 8, 10, 9, 8, 1, 4, 4, 1, 11, 4, 1, 4, 8, 11, 5, 8, 5, 5,
+            2, 5, 2, 2, 5, 1, 2, 5, 7, 2, 4, 0, 8, 0, 7, 8, 2, 0, 4, 1, 7, 4, 4, 2, 2, 2, 4, 2, 10,
+            2, 4, 4, 10, 10, 10, 10, 4, 7, 10, 10, 5, 4, 4, 5, 7, 10, 7, 7, 2, 7, 7, 2, 7, 3, 2, 2,
+            5, 2, 0, 0, 8, 0, 8, 8, 1, 9, 8, 1, 0, 0,
         ];
         let policy = LeastLoadPolicy::with_params(0.15, 1024, 2_000.0).with_tie_break_seed(11);
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
