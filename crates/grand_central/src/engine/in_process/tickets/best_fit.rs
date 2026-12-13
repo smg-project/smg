@@ -1,12 +1,12 @@
 //! `best-fit`: at every turn of a band, the ticket of the band's first
-//! tickets whose part leaves the least room on the tightest load limit
-//! goes, and a tie goes to the earlier one. Nobody passes a starved
+//! tickets whose part leaves the least of a worker's own room on its tightest
+//! load limit goes, and a tie goes to the earlier one. Nobody passes a starved
 //! ticket: those first tickets end at one that waited its entry's
 //! threshold.
 //!
 //! The order keeps nothing beside the arrivals. A ticket's part states the
-//! numbers that its admission's load limits book it by, and the room says
-//! which load limit is the tightest at a turn ([`Room::measure`]). So the
+//! numbers that its admission's load limits count it by, and the room says
+//! which worker's room it is set against at a turn ([`Room::measure`]). So the
 //! order reads no new fact of a request, and a ticket's record keeps
 //! nothing for it.
 //!
@@ -160,7 +160,7 @@ impl Chooses for BestFit {
     /// ([`Room::candidate`]) and leaves the least room on the measure load
     /// limit ([`Room::measure`]). A tie stays with the earliest. The
     /// measure is read once a turn, ahead of the walk, and no look writes
-    /// a sum.
+    /// a count.
     ///
     /// A measure that stands at its ceiling ends the turn: no part fits
     /// there, so no ticket is read and none gets a look. That is the turn
@@ -174,8 +174,8 @@ impl Chooses for BestFit {
     /// look either. So a turn looks at the tickets that can fit and would
     /// better its choice, and an ask is 32 looks at the most.
     ///
-    /// Each ask chooses again: the turn ahead of it booked a part, so the
-    /// load limits' sums moved and the tightest of them may be another.
+    /// Each ask chooses again: the turn ahead of it took a worker's room,
+    /// so the measure may be another worker's.
     /// A ticket whose booking lost its room is passed for the rest of the
     /// pass ([`Self::went`]). The pass ends at the first ask that finds
     /// no ticket to give, and once 32 bookings lost their room. No look

@@ -1577,6 +1577,9 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 
 - Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
 
+- Each hello of the link states the digest of the engine's spec in force.
+  A hello states a settings digest only once the host names its breaker settings (`Link::state_breaker_settings`); a keeper names them from its `Objects`.
+
 - A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write.
   The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
 
