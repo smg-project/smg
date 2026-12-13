@@ -250,7 +250,7 @@ fn numbers(
 /// The contract's block of what a worker states for a request's hard
 /// demands. A worker that states none tells no block, so its row is the
 /// row a build before the block told, byte for byte.
-fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
+fn stated_demand_facts(facts: DemandFacts<()>) -> Option<proto::DemandFacts> {
     // Every field by its name: one the store's type gains stops the build
     // here, so none stays behind unseen.
     let DemandFacts {
@@ -259,8 +259,9 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
         host_pipeline,
         window,
         decoding,
-        // No field of the block states it: a row's labels do.
+        // The worker's labels supply these facts.
         realtime: _,
+        support: (),
     } = facts;
     let block = proto::DemandFacts {
         runtime,

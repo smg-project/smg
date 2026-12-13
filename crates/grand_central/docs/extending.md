@@ -62,6 +62,7 @@ Validation then refuses a spec that names that stage.
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
 | `admission-closed` | `admission-limit` | `realtime` | `admission-preempted` |
+| `cache-partition` | | | |
 
 ### What a host says on its catalog
 
@@ -97,7 +98,7 @@ A call that asks it hands no block of its answer.
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.
 Every catalog accepts a binding's `match.priority`, which reads the [band after the tenant's cap](policy-spec.md#tenants).
-Neither the SMG gateway's own table nor the standalone service says `stating_hosts` in this build.
+The SMG gateway's own table says `stating_hosts` where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`), and the standalone service does not say it.
 The reader of a controller's pushes says it for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
 
 `asking_by_placing_calls` is a sum.

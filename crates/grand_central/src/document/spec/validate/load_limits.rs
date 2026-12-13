@@ -146,7 +146,7 @@ pub(super) fn admitted_of(
             let path = || format!("bindings[{place}].admission");
             // A load limit reads one count of sends a side: the first
             // binding's.
-            if load_limited && !keep_one_tally(first, binding, &spec.profiles) {
+            if admission.scheduler.is_some() && !keep_one_tally(first, binding, &spec.profiles) {
                 deferred.note(path(), SECOND_TALLY);
             }
         }
@@ -281,7 +281,11 @@ pub(super) fn admitted_of(
         // says so at the document's start. A host that counts for every
         // gateway at once reads no share, and builds at the whole
         // whatever the document states.
-        let stated = admission.share_stated();
+        let stated = if admission.scheduler.is_none() && admission.rate_limits.is_empty() {
+            Some(1.0)
+        } else {
+            admission.share_stated()
+        };
         let follows = stated.is_none() && host == HostShare::Counted;
         if stated.is_none() && host == HostShare::Alone {
             admitted.stand_alone();
@@ -307,12 +311,11 @@ pub(super) fn admitted_of(
                 places(),
             );
         }
-        // The shape's check refused an admission with a load limit that
-        // states no scheduler. An admission with no load limit states no
-        // scheduler, and builds no hold.
-        if let (true, Some(scheduler)) = (load_limited, &admission.scheduler) {
-            let share = if follows { Hold::FOLLOWS } else { share };
-            let (bands, hold) = hold_of(scheduler, share);
+        if load_limited {
+            let (bands, hold) = match &admission.scheduler {
+                Some(scheduler) => hold_of(scheduler, if follows { Hold::FOLLOWS } else { share }),
+                None => ((i32::MAX, i32::MIN), Hold::NONE),
+            };
             admitted.admit(name, bands, rules, hold, places());
         }
         any = true;

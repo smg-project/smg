@@ -2636,12 +2636,16 @@ impl Tickets {
             .map(|ticket| Arc::clone(&ticket.waiter))
     }
 
-    /// Whether ticket `id` is granted and of `model` and `pools`, whatever admission the spec
-    /// now names: the test [`Self::admit`] passes a returning request on, read without taking
-    /// anything. The limits step asks it first, for a ticket the engine's own call carried:
-    /// such a request was charged when it took the ticket, and any other is a new arrival to
-    /// the limits. The admission is not checked, as in [`Self::admit`]: a request granted
-    /// before a spec change is charged by no admission again.
+    pub(super) fn reserved_room(&self, id: u64, gateway: GatewayId) -> Option<u64> {
+        let file = self.file.lock();
+        let ticket = file.tickets.get(&id)?;
+        let Stands::Turned(_, room) = ticket.stands else {
+            return None;
+        };
+        room.filter(|_| ticket.gateway == gateway && ticket.counts == Counts::Aged)
+    }
+
+    /// A granted ticket was charged on issue, even if the spec has changed.
     pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
         self.turned_under(id, model, pools).is_some()
     }
@@ -2652,12 +2656,8 @@ impl Tickets {
     /// gives nothing back: a limit may have started to count tokens since the charge.
     /// A put-back's ticket whose charge was trued up states [`TRUED_UP`]: its turn takes no word.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        let file = self.file.lock();
-        let ticket = file.tickets.get(&id)?;
-        let own = matches!(ticket.stands, Stands::Turned(..))
-            && *ticket.model == *model
-            && ticket.pools == pools;
-        own.then_some(ticket.under)
+        self.turned_charged(id, model, pools)
+            .map(|(under, _)| under)
     }
 
     /// [`Self::turned_under`], with the tokens the limits charged the request as cached

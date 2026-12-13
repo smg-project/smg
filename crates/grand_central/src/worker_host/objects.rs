@@ -39,6 +39,8 @@ use smg_worker::{
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+#[cfg(feature = "in-process")]
+use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
@@ -72,7 +74,8 @@ use crate::document::spec::ViewLists;
 use crate::{
     document::spec::Pairing,
     engine::{
-        DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList, PartnerClasses, Role,
+        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
+        PartnerClasses, Role,
     },
     store::{
         encoding::EncodeOffer,
@@ -706,18 +709,16 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    /// Build each object with `settings`, the host's own breaker settings, so a
-    /// worker of another's list is held back and tried again where one the host
-    /// registers is. A row states no breaker settings.
+    /// Build each object with `settings`, the host's own breaker settings, so a worker of another's
+    /// list is held back and tried again where one the host registers is. A row states no breaker
+    /// settings.
     ///
-    /// Without them objects take the worker crate's default (the stock
-    /// controller hands none): five failures in a row, each within 60 seconds
-    /// of the one before, open a breaker for 30 seconds, and two successes in a
-    /// row close it.
+    /// Without them objects take the worker crate's default (the stock controller hands none): five
+    /// failures in a row, each within 60 seconds of the one before, open a breaker for 30 seconds,
+    /// and two successes in a row close it.
     ///
-    /// An object laid in a standing object's place is built with the same
-    /// settings, so it keeps that object's breaker: its failure count and its
-    /// open window.
+    /// An object laid in a standing object's place is built with the same settings, so it keeps
+    /// that object's breaker: its failure count and its open window.
     #[must_use]
     pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
         self.breaker = Some(settings);
@@ -1696,23 +1697,20 @@ impl Objects<Members> {
         generation.reach(role, |members| self.fixed_facts(members))
     }
 
-    /// The hash ring over `generation`'s workers, as a gateway lays its own
-    /// over a model's workers ([`MembersRing`]): the workers of the lists
-    /// [`Self::lent`] lends, each once, named by the id its row states. A
-    /// host that decides for gateways lends it to the decision of a request
-    /// whose gateway states its place on that ring.
+    /// The hash ring over `generation`'s workers, as a gateway lays its own over a model's workers
+    /// ([`MembersRing`]): the workers of the lists [`Self::lent`] lends, each once, named by the id
+    /// its row states. A host that decides for gateways lends it to the decision of a request whose
+    /// gateway states its place on that ring.
     ///
-    /// Laid once, at the generation's first ask of it, after its lists are
-    /// cut ([`Self::lent`]): a generation none of whose requests states a
-    /// place lays none.
+    /// Laid once, at the generation's first ask of it, after its lists are cut ([`Self::lent`]): a
+    /// generation none of whose requests states a place lays none.
     ///
-    /// `model` is the name the asking request states. The holder keeps the
-    /// ring it laid last under the name the registry finds the generation
-    /// by, so an alias and its model keep one ring. It keeps [`RINGS_KEPT`]
-    /// names, and lays a name's next ring over its kept one: the workers
-    /// both generations hold keep their points, and only the ones that
-    /// joined are hashed ([`MembersRing`]). A name's first ring is laid
-    /// whole, and so is the ring of a name the holder keeps no more.
+    /// `model` is the name the asking request states. The holder keeps the ring it laid last under
+    /// the name the registry finds the generation by, so an alias and its model keep one ring. It
+    /// keeps [`RINGS_KEPT`] names, and lays a name's next ring over its kept one: the workers both
+    /// generations hold keep their points, and only the ones that joined are hashed
+    /// ([`MembersRing`]). A name's first ring is laid whole, and so is the ring of a name the
+    /// holder keeps no more.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
@@ -1789,15 +1787,33 @@ impl Objects<Members> {
         self.unstated.load(Relaxed)
     }
 
-    /// What `row` states for a request's hard demands, as a lent list
-    /// carries it. A controller's holder states its own number for the
-    /// runtime of a row that states none ([`Self::numbering_wires`]).
-    fn demands_of(&self, row: &RowRemainder) -> DemandFacts {
-        let mut demands = row.demand_facts;
-        if self.numbers_wires && demands.runtime == 0 {
-            demands.runtime = wire_number(&row.engine_kind, row.wire_modes);
+    /// What `row` states for a request's hard demands, as a lent list carries it. A controller's
+    /// holder numbers the runtime of a row that states none ([`Self::numbering_wires`]). A row
+    /// whose block states nothing is read for references and pipeline by its labels.
+    fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
+        let stated = row.demand_facts;
+        let runtime = match stated.runtime {
+            0 if self.numbers_wires => wire_number(&row.engine_kind, row.wire_modes),
+            runtime => runtime,
+        };
+        let blank = stated == DemandFacts::default();
+        let (cache_salt, extra_key) = labels::cache_partition_support(worker);
+        DemandFacts {
+            runtime,
+            references: stated.references || (blank && labels::accepts_media_refs(worker)),
+            host_pipeline: stated.host_pipeline || (blank && labels::runs_gateway_pipeline(worker)),
+            window: stated.window,
+            decoding: stated.decoding,
+            realtime: worker.is_realtime_capable(),
+            support: RouteSupport {
+                cache_salt,
+                extra_key,
+                stripped_decode: *worker.worker_type() == WorkerType::Decode
+                    && labels::worker_takes_stripped_refs_side(worker),
+                media_hints: labels::worker_applies_hints(worker),
+                media_detail: labels::worker_takes_item_detail(worker),
+            },
         }
-        demands
     }
 
     /// What the holder's rows say of each of `members`, in order; `None`,
@@ -1825,12 +1841,7 @@ impl Objects<Members> {
                         laid.remainder.vision,
                     ),
                     id: Some(laid.remainder.standing.row),
-                    // As the row states (`demands_of`), but realtime, which
-                    // no registration's block states, is the object's own.
-                    demands: DemandFacts {
-                        realtime: member.is_realtime_capable(),
-                        ..self.demands_of(&laid.remainder)
-                    },
+                    demands: self.demands_of(&laid.remainder, member.as_ref()),
                 },
                 reach: Reach::of(&laid.remainder),
             })

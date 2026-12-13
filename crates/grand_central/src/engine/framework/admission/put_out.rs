@@ -78,7 +78,7 @@ pub(crate) const REACH: usize = 32;
 
 /// The most load limits an admission states: a member's word keeps a bit
 /// for each of them at each level.
-pub(crate) const RULES: usize = 4;
+pub(crate) const RULES: usize = 6;
 
 /// The mark of a listed request whose host waits, and whose answer has
 /// sent no byte: it may be put out, and is then put back.
@@ -961,7 +961,7 @@ impl LoadLimits {
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
-        let word = load.over.load(SeqCst);
+        let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
@@ -1123,7 +1123,7 @@ impl LoadLimits {
         // anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
-                let open = pools & self.ruled & !lacking;
+                let open = pools & self.enforced_queue_pools() & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
                 let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), true));
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)

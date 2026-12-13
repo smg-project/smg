@@ -1453,6 +1453,12 @@ mod linked {
                 output_window: 512,
                 decoding: 3,
                 realtime: true,
+                cache_salt: true,
+                extra_key: true,
+                prefill_vision: true,
+                references_unless_stripped: References::Worker,
+                media_hints: true,
+                media_detail: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1484,6 +1490,12 @@ mod linked {
                     output_window: 512,
                     decoding: 3,
                     realtime: true,
+                    cache_salt: true,
+                    extra_key: true,
+                    prefill_vision: true,
+                    references_unless_stripped: proto::demands::References::Worker.into(),
+                    media_hints: true,
+                    media_detail: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1549,6 +1561,12 @@ mod linked {
                 output_window: 0,
                 decoding: 0,
                 realtime: false,
+                cache_salt: false,
+                extra_key: false,
+                prefill_vision: false,
+                references_unless_stripped: proto::demands::References::None.into(),
+                media_hints: false,
+                media_detail: false,
             })
         );
     }

@@ -15,6 +15,7 @@ use smg_worker::identity::basic::Worker;
 use super::{
     document::InForce,
     lists::{LentList, ListCell},
+    request::PlaceRequest,
     InProcess, PoolMembers,
 };
 #[cfg(feature = "controller")]
@@ -22,6 +23,7 @@ use crate::engine::{decision_engine::RequestMaker, view::Phase};
 use crate::{
     document::spec::AppliedSpec,
     engine::view::{FixedFacts, WorkerId},
+    store::GatewayId,
 };
 
 /// The engine as one decision reads it: the engine object, and what it
@@ -29,8 +31,7 @@ use crate::{
 ///
 /// An entry of the engine reads the document in force once
 /// ([`InProcess::in_force`]) and hands this value to every function of
-/// its decision. It is two references, copied where it is handed on. It
-/// reads as the engine for what outlives a document: the clock, the lease
+/// its decision. It reads as the engine for what outlives a document: the clock, the lease
 /// counter, the record of prompts. What is one document's is read in
 /// [`Self::document`], and a function of a decision reads the document
 /// nowhere else: the engine may hold another by then.
@@ -41,6 +42,8 @@ pub(crate) struct Loaded<'e, 'd> {
     pub(crate) object: &'e InProcess,
     /// What the engine holds of the document this decision runs under.
     pub(in crate::engine) document: &'d InForce,
+    /// The room the request's ticket was granted, where it was.
+    pub(super) reserved: Option<u64>,
 }
 
 impl Deref for Loaded<'_, '_> {
@@ -53,6 +56,26 @@ impl Deref for Loaded<'_, '_> {
 }
 
 impl<'d> Loaded<'_, 'd> {
+    /// These reads for `request`, with the room its ticket was granted.
+    #[inline]
+    pub(super) fn for_request(self, request: &PlaceRequest<'_>) -> Self {
+        self.for_ticket(request.ticket.map(|ticket| ticket.id), GatewayId::LOCAL)
+    }
+
+    /// These reads for the ticket `id` of `gateway`, with the room it was granted.
+    #[inline]
+    pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
+        Self {
+            reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
+            ..self
+        }
+    }
+
+    /// Whether the request's ticket was granted the room numbered `room`.
+    pub(super) fn reserved(self, room: u64) -> bool {
+        self.reserved == Some(room)
+    }
+
     /// Whether a count of sends of the document this decision runs under
     /// credits a send's remainder ([`Engine::credits_a_remainder`]). A
     /// controller asks it where it files a pick's lease: the record keeps

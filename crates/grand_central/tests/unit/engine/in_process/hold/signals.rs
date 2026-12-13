@@ -1,7 +1,7 @@
 //! The cases of an admission that keeps a booking under a load limit that names
 //! a signal, fed by the engine's own task.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use smg_worker::{
     load::state::one_rank_load_reqs_only,
@@ -9,7 +9,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::engine::in_process::task::tests::{monitor, settle, spawned};
+use crate::engine::in_process::task::tests::{monitor, publish_reports, settle, spawned};
 
 /// One report a worker of the list, sampled now: the worker at each place
 /// states the signal `held` at that value, in tokens. Each states `ahead`
@@ -95,39 +95,34 @@ async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks(
     // Each worker has room for 1,000 sends. Both have zero sends, but
     // their signals of 150 and 100 each reach the second limit's mark of 100.
     let load_limits = json!({
-        "single": [
-            { "limit": 1000, "metrics": [{ "name": "sent.requests" }] },
-            { "limit": 100, "metrics": [{ "name": "signal.held" }] },
-        ],
+        "single": [{ "limit": 100, "metrics": [{ "name": "signal.held" }] }],
     });
-    let document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
+    let mut document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
+    document
+        .admissions
+        .get_mut("batch")
+        .expect("admission")
+        .scheduler = None;
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let (feed, channel) = monitor(&stating(&[150.0, 100.0]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
-    let place = |ticket: Option<Ticket>| {
-        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
-        engine.place(&request)
-    };
-    let waits = place(None).map(|_| ());
-    let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("each worker is overloaded under the second load limit: {waits:?}");
-    };
-    assert_eq!(held(engine), (vec![0.0, 250.0], 0));
-
-    // At 90 the second worker reopens. The turn leaves zero sends and
-    // 150 + 90 tokens. The pick adds one send and leaves the signals alone.
+    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    drop(
+        engine
+            .place(&request)
+            .expect("signals alone never hold a request"),
+    );
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
+    assert_eq!(held(engine), (vec![250.0], 0));
     feed.publish(&stating(&[150.0, 90.0]));
     settle().await;
-    assert!(engine.tickets.turned_for(ticket.id, MODEL, FIRST));
-    assert_eq!(engine.turn(ticket).await, Turn::Now);
-    assert_eq!(held(engine), (vec![0.0, 240.0], 0));
-    let placed = place(Some(ticket)).expect("its turn came");
-    assert_eq!(held(engine), (vec![1.0, 240.0], 1));
+    let placed = engine.place(&request).expect("the second worker reopened");
+    assert!(Arc::ptr_eq(&placed.worker, &list[1]));
+    assert_eq!(held(engine), (vec![240.0], 0));
     drop(placed);
-    assert_eq!(held(engine), (vec![0.0, 240.0], 0));
     task.abort();
 }
 
@@ -147,40 +142,29 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
     let engine = log_hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating(&[80.0, 40.0]));
-    engine.set_loads(channel);
-    let task = spawned(engine.run()).await;
+    publish_reports(engine, &stating(&[80.0, 40.0]));
     let place = || {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
         engine.place(&request).expect("a placement")
     };
-    let passed = [place(), place(), place(), place(), place()];
+    let passed = [place(), place(), place(), place()];
     let over = place();
-    assert_eq!(
-        counted(engine, AdmissionResult::Passed),
-        5,
-        "its half and one part more"
-    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 4);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(
-        held(engine),
-        (vec![170.0], 5),
-        "the values, and each pass ahead of its send"
-    );
+    assert_eq!(held(engine), (vec![160.0], 4));
+    assert_eq!(stood(engine), (vec![vec![90.0, 70.0]], 0));
 
-    // The workers state 40 less: 120 is left, and this host's half is 60.
-    // Its five parts stand inside that half, and so do six: two more pass,
-    // the second as the one part more.
-    feed.publish(&stating(&[40.0, 40.0]));
-    settle().await;
+    // The first worker gains two places.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &stating(&[40.0, 40.0]));
     let fits = [place(), place()];
     let over_again = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 7);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
-    assert_eq!(held(engine), (vec![150.0], 7));
+    assert_eq!(held(engine), (vec![140.0], 6));
+    assert_eq!(stood(engine), (vec![vec![70.0, 70.0]], 0));
     drop((passed, over, fits, over_again));
     assert_eq!(held(engine), (vec![80.0], 0), "the values alone");
-    task.abort();
 }
 
 /// Added in the list's order, 1 and 0.4 and 0.2 read a step under the ceiling of 1.6.
@@ -190,6 +174,7 @@ async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
         { "name": "signal.ahead" },
         { "name": "signal.more", "multiplier": 0.4 },
         { "name": "signal.held", "multiplier": 0.2 },
+        { "name": "sent.requests" },
     ]);
     let load_limits = json!({
         "single": [

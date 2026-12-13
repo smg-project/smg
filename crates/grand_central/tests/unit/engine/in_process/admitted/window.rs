@@ -38,6 +38,32 @@ fn rows(engine: &InProcess) -> Vec<String> {
     rows.collect()
 }
 
+#[test]
+fn a_replaced_worker_keeps_no_old_verdict() {
+    let limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut document = admitting(stock("round_robin"), 1, limits);
+    document
+        .admissions
+        .get_mut("batch")
+        .expect("admission")
+        .share = 0.5;
+    let engine = hosted(&document);
+    let place = |members: &PublishedList| {
+        let request = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement").kept()
+    };
+    let old = PublishedList::new(pool(1));
+    let first = place(&old);
+    assert_eq!(load_limits_of(engine), [(1.0, 2.0, 1)]);
+    let replacement = PublishedList::new(pool(1));
+    let second = place(&replacement);
+    assert_eq!(counted(engine, Some(-100)), (2, 0));
+    drop(first);
+    assert_eq!(load_limits_of(engine), [(1.0, 2.0, 1)]);
+    drop(second);
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 1)]);
+}
+
 /// It always has capacity, is counted apart and left out of the ratio, and is warned of once.
 #[test]
 fn a_worker_that_states_no_window_always_has_capacity_and_is_counted_apart() {
@@ -60,9 +86,8 @@ fn a_worker_that_states_no_window_always_has_capacity_and_is_counted_apart() {
     });
     let passed = counted(engine, Some(-100));
     assert_eq!(passed, (8, 0), "one worker always has capacity");
-    // Four sends a worker: the worker of the window stands at 4 of its 2.
-    assert_eq!(load_limits_of(engine), [(4.0, 2.0, 2)]);
-    let told = ["use_ratio 2", "workers 2", "workers_without_window 1"];
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2)]);
+    let told = ["use_ratio 1", "workers 2", "workers_without_window 1"];
     assert_eq!(rows(engine), told);
     let warned = said
         .lines()

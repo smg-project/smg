@@ -1624,7 +1624,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
+const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -2046,7 +2046,7 @@ impl AdmissionRateLimit {
 
 /// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
 /// and `best-fit` require a ticket to fit one worker in each required role.
-/// That worker must have room under all the role's load limits.
+/// That worker must have room under each limit that counts sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -2223,10 +2223,9 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
     deserializer.deserialize_option(OnePriority)
 }
 
-/// The scheduler of an admission's hold: whether it holds, the range of a
-/// refusal's retry hint, the cap over all its queues, and the queues. An
-/// admission states one where it has a load limit, and only there. A
-/// request whose band no queue takes never waits.
+/// A scheduler sets the queues, their combined size and the retry hint.
+/// Only a limit that counts sends can hold a request. A request outside
+/// the queues' priority bands never waits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2273,9 +2272,9 @@ impl AdmissionScheduler {
     }
 }
 
-/// A binding can name an admission with load limits, rate limits or both. Load limits
-/// require a scheduler. The host keeps one queue cap per admission, with separate orders
-/// and worker counts for each model. Unused admissions are checked only for their shape.
+/// A binding can name an admission with load limits, rate limits or both.
+/// Only load limits with a `sent.` metric require a scheduler. Each model has
+/// its own order and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2311,13 +2310,11 @@ pub struct Admission {
         extend("maxItems" = MAX_ADMISSION_LIMITS)
     )]
     pub rate_limits: Vec<AdmissionRateLimit>,
-    /// The load limits of the hold, by the role whose workers each list
-    /// measures: `single`, `prefill`, `decode` or `encode`. A role that is
-    /// written lists one load limit or more, and the roles list 4 together
-    /// at the most: the reader counts them over the roles, where the schema
-    /// bounds each role's list alone. An admission with a load limit states
-    /// a `scheduler`. One with none holds no request, and states a rate
-    /// limit where a binding names it.
+    /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
+    /// Each role listed has at least one limit. The schema bounds each list
+    /// separately. A worker is overloaded if any limit of its role closes.
+    /// A missing or stale required measurement closes that limit. Limits
+    /// that read only reports or signals steer placement without holding a request.
     #[serde(
         default,
         deserialize_with = "by_role",
@@ -2333,8 +2330,7 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// The scheduler of the hold: written where the admission has a load
-    /// limit, and only there.
+    /// Required exactly when a load limit names a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

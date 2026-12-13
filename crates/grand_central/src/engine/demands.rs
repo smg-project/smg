@@ -73,6 +73,19 @@ pub struct Demands {
     /// Whether the request sets up a realtime session: in any role, only a worker that takes one
     /// ([`DemandFacts::realtime`]) takes it. An encode pass's test of an encoder reads none of it.
     pub realtime: bool,
+    /// The worker must pass the cache salt to its engine.
+    pub cache_salt: bool,
+    /// The worker must pass the extra cache key to its engine.
+    pub extra_key: bool,
+    /// The prefill alone must take images ([`Self::vision`] holds every side).
+    pub prefill_vision: bool,
+    /// [`Self::references`] for every worker but a decode that takes the prefill's media
+    /// identity. A frame states one of the two.
+    pub references_unless_stripped: References,
+    /// Forwarded references carry a pixel limit or a frame rate.
+    pub media_hints: bool,
+    /// Forwarded references specify image detail.
+    pub media_detail: bool,
 }
 
 impl Demands {
@@ -89,11 +102,18 @@ impl Demands {
             output_window,
             decoding,
             realtime,
+            cache_salt,
+            extra_key,
+            prefill_vision,
+            references_unless_stripped,
+            media_hints: _,
+            media_detail: _,
         } = self;
-        // One compare for the numbers, one for the two bits and the byte.
         (runtime | input_window | output_window) == 0
-            && (vision as u8 | decoding | realtime as u8) == 0
+            && (vision as u8 | prefill_vision as u8 | decoding | realtime as u8) == 0
+            && (cache_salt as u8 | extra_key as u8) == 0
             && matches!(references, References::None)
+            && matches!(references_unless_stripped, References::None)
     }
 
     /// The demand a worker fails first, in the order of [`UnmetDemand`]:
@@ -110,6 +130,11 @@ impl Demands {
         }
         if let Some(unmet) = self.references_unmet_by(facts) {
             return Some(unmet);
+        }
+        if (self.cache_salt && !facts.support.cache_salt)
+            || (self.extra_key && !facts.support.extra_key)
+        {
+            return Some(UnmetDemand::CachePartition);
         }
         // A window that is stated holds each bound alone.
         let held = facts.window == 0
@@ -134,14 +159,16 @@ impl Demands {
         self.runtime == 0 || self.runtime == facts.runtime
     }
 
-    /// The demand for media by reference a worker fails, alone:
-    /// [`UnmetDemand::References`] where it processes none,
-    /// [`UnmetDemand::Pipeline`] where it processes them by the other
-    /// pipeline than the request names. `None` where it meets the demand,
-    /// and where the request names none.
+    /// A worker processing references must support the requested pipeline
+    /// and options. A stripped decode receives no references.
     #[must_use]
     pub(crate) const fn references_unmet_by(self, facts: DemandFacts) -> Option<UnmetDemand> {
-        let host = match self.references {
+        let references = match self.references {
+            References::None if facts.support.stripped_decode => return None,
+            References::None => self.references_unless_stripped,
+            stated => stated,
+        };
+        let host = match references {
             References::None => return None,
             References::Any => facts.host_pipeline,
             References::Caller => true,
@@ -153,22 +180,33 @@ impl Demands {
         if facts.host_pipeline != host {
             return Some(UnmetDemand::Pipeline);
         }
+        if (self.media_hints && !facts.support.media_hints)
+            || (self.media_detail && !facts.support.media_detail)
+        {
+            return Some(UnmetDemand::References);
+        }
         None
     }
 
-    /// What an encoder is held to where a pair takes the request beside
-    /// it: these demands less both windows and the way the constraint was
-    /// decided. Such an encoder runs neither the input nor the completion:
-    /// it takes the request's media, and the pair's two workers hold the
-    /// rest ([`Self::beside_encoders`]). An encode request that stands
-    /// alone has no pair beside it, and its one list is held as its role
-    /// is ([`Self::held_by`]).
+    /// An encoder beside a pair takes the media. The pair holds the
+    /// windows, cache fields and constraint ([`Self::beside_encoders`]).
+    /// A standalone encoder keeps its role's demands ([`Self::held_by`]).
+    /// An encoder is no stripped decode, so it is held to the references
+    /// either field states.
     #[must_use]
     pub const fn beside_pair(self) -> Self {
+        let references = match self.references {
+            References::None => self.references_unless_stripped,
+            stated => stated,
+        };
         Self {
+            references,
+            references_unless_stripped: References::None,
             input_window: 0,
             output_window: 0,
             decoding: 0,
+            cache_salt: false,
+            extra_key: false,
             ..self
         }
     }
@@ -183,6 +221,10 @@ impl Demands {
         Self {
             vision: false,
             references: References::None,
+            prefill_vision: false,
+            references_unless_stripped: References::None,
+            media_hints: false,
+            media_detail: false,
             ..self
         }
     }
@@ -194,17 +236,11 @@ impl Demands {
     }
 }
 
-/// What a worker's registration states for a request's hard demands: one
-/// entry a row, in a column beside the rows. Whether it takes images is on the
-/// row instead ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)).
-/// The default meets no demand for media by reference or for a way to decide a
-/// constraint, and holds a request of any size. It meets no runtime demand in a
-/// host's own process; at a controller it meets one by the controller's number
-/// of its row ([`Self::runtime`]). A host starts from the default and assigns
-/// what it knows.
+/// What a worker offers. The default accepts any window and states no runtime.
+/// A controller supplies its own runtime number where the row states none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct DemandFacts {
+pub struct DemandFacts<Support = RouteSupport> {
     /// The runtime as its host numbers it, such as one per runtime and transport, below 16,777,216
     /// where a controller's numbers start. Only equality is read; `0` states none.
     pub runtime: u32,
@@ -222,6 +258,33 @@ pub struct DemandFacts {
     /// Whether the worker takes a realtime session; `false` meets no demand for one. A host states
     /// it of the worker's object, with a row's fixed facts: no registration block states it.
     pub realtime: bool,
+    /// A worker list reads these capabilities once. The store uses `DemandFacts<()>`
+    /// because the row already holds the labels they come from.
+    pub support: Support,
+}
+
+/// Capabilities derived from the worker's labels and wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RouteSupport {
+    pub cache_salt: bool,
+    pub extra_key: bool,
+    pub stripped_decode: bool,
+    pub media_hints: bool,
+    pub media_detail: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl RouteSupport {
+    fn shared(self, other: Self) -> Self {
+        Self {
+            cache_salt: self.cache_salt && other.cache_salt,
+            extra_key: self.extra_key && other.extra_key,
+            stripped_decode: self.stripped_decode && other.stripped_decode,
+            media_hints: self.media_hints && other.media_hints,
+            media_detail: self.media_detail && other.media_detail,
+        }
+    }
 }
 
 /// What every worker of a list states at the least for a request's hard
@@ -268,6 +331,7 @@ impl LeastStated {
             window,
             decoding,
             realtime,
+            support,
         } = self.facts;
         let one_pipeline = host_pipeline == facts.host_pipeline;
         Self {
@@ -286,6 +350,7 @@ impl LeastStated {
                     0
                 },
                 realtime: realtime && facts.realtime,
+                support: support.shared(facts.support),
             },
         }
     }
@@ -302,10 +367,12 @@ pub enum UnmetDemand {
     Runtime,
     /// The worker takes no images.
     Vision,
-    /// The worker processes no media by reference.
+    /// The worker cannot process the references with the requested options.
     References,
     /// The worker processes media by reference by the other pipeline.
     Pipeline,
+    /// The worker drops a required cache partition field.
+    CachePartition,
     /// The worker's context window holds less than the request's input or
     /// its completion needs.
     Window,

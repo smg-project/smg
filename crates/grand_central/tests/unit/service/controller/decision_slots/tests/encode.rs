@@ -109,7 +109,7 @@ pub(crate) fn member_stating(
     model: &str,
     member: (&str, Role),
     stated: Stated,
-    demands: DemandFacts,
+    demands: DemandFacts<()>,
 ) -> WorkerId {
     written_ready(store, objects, member_facts(model, member, stated, demands))
 }
@@ -121,7 +121,7 @@ pub(crate) fn member_facts(
     model: &str,
     (name, role): (&str, Role),
     stated: Stated,
-    demands: DemandFacts,
+    demands: DemandFacts<()>,
 ) -> WorkerFacts {
     let key = format!("http://{name}:8000");
     let encode = match role {
