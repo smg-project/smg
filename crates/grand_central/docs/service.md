@@ -332,19 +332,19 @@ The stock image holds neither command, so the provider cannot start there: run i
 - The key is read only when a provider is selected.
   A key flag with no provider is refused.
 
-- The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker.
-  A gRPC call carries no key.
-  A worker that a `RegisterWorker` call registered is called with none.
+- The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
+  With a key, a bare address is probed over gRPC first, without the key, and refused if gRPC answers.
+  Use an explicit `https://` URL to protect the key in transit.
 
-- A registration's first call carries the key too: its reach check of `/health`, as a gateway's registration sends it.
-  An engine whose `/health` asks for the key is registered.
+- The controller and gateway refuse gRPC workers with an API key because the worker channel lacks authenticated TLS.
+  Workers registered through `RegisterWorker` receive no key.
 
 - The key stays in the process.
   No row, log, watch, snapshot or replication frame holds it.
 
-- Start every replica with the same key.
-  A standby builds the object of each found worker's row with the key its own start gave.
-  So the replica that takes the lead calls those workers with it at once, and registers none again.
+- Start every replica with the same key for discovered workers.
+  A new leader uses its own key for HTTP workers immediately, without registering them again.
+  A replica with a key cannot dial an existing gRPC worker from discovery.
 
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls.
   While such a replica leads, the load polls of those workers fail and no new one is registered.
@@ -416,8 +416,8 @@ The stock image holds neither command, so the provider cannot start there: run i
   It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
   No flag turns that probe off.
 
-- An address with no scheme is probed over HTTP/1.1 alone, beside gRPC: a gRPC server answers the HTTP/2 probe with a status of success.
-  Such a worker's row states HTTP/1.1 where it speaks HTTP.
+- At a bare address the controller probes HTTP/1.1 and gRPC.
+  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
 
 - A registration's own reads of a worker follow the version its probe found.
   The object that stands for the worker's row is dialed over HTTP/1.1.
@@ -623,12 +623,13 @@ The `client` feature turns on `follower` and `controller` together.
 - The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
   The gateway's 404 ends with that name.
 
-- Its regular HTTP router asks the service for a single request's worker: typed, streamed through, a multipart transcription or a realtime session's set-up.
-  Its gRPC routes ask for a first attempt.
-  Each waits 5 ms for the answer.
-  The request's dispatch and its end are reported on the session.
+- Regular HTTP asks for a worker for typed requests, streamed requests, multipart transcriptions and realtime session setup.
+  gRPC asks on the first attempt.
+  The gateway reports dispatch and completion on the session.
 
-- An ask that states a ticket of the service waits for its answer as long as that ticket has left.
+- `--grand-central-answer-wait-ms` sets the wait for each reply in whole milliseconds from 1 to 50.
+  The default is 5 ms.
+  A service ticket extends the wait if it has more time left.
 
 - The gateway sends the [priority](policy-spec.md#tenants) its request asks for, before the cap.
   The controller cuts that number by its own spec and counts the cut at the request's first decision.

@@ -36,8 +36,10 @@ expect:
   - metric:
       name: smg_worker_selection_total
       is: 5
-  # #11648: under a spec, smg_worker_overload_fallback_total stays 0. Once
-  # fixed, expect it at 4 here.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 4
   # An open request turns the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total

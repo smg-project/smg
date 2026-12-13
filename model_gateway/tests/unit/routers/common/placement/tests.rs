@@ -34,6 +34,8 @@ use smg_worker::{
 };
 use tracing_subscriber::Layer;
 
+mod overload_fallback;
+
 use super::*;
 use crate::{
     config::types::{ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig},
@@ -3851,18 +3853,13 @@ fn a_pool_all_over_the_thresholds_keeps_a_routing_key_on_its_owner() {
     }
     let selected = metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
     assert_eq!(selected.url(), owner.url(), "the session went by load");
-    assert_one_overload_fallback(&handle.render());
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
-fn assert_one_overload_fallback(rendered: &str) {
-    assert!(
-        rendered.lines().any(|line| {
-            line.starts_with("smg_worker_overload_fallback_total{")
-                && line.contains("stage=\"selection\"")
-                && line.ends_with(" 1")
-        }),
-        "the placement is not counted as the overload fallback:\n{rendered}"
-    );
+pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_overload_fallback_total{stage="selection"} "#;
+    let count = rendered.lines().find_map(|line| line.strip_prefix(series));
+    count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
 /// No worker is fully available, but one is only over the thresholds,
@@ -3893,7 +3890,7 @@ fn a_keyed_request_takes_a_worker_only_over_the_thresholds() {
         let selected =
             metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
         assert_eq!(selected.url(), over.url());
-        assert_one_overload_fallback(&handle.render());
+        assert_eq!(overload_fallbacks(&handle.render()), 1);
     }
 }
 
@@ -8590,12 +8587,10 @@ fn the_engines_pair_finds_the_one_decode_its_routes_rule_takes() {
     assert_eq!(refused(), Some((WorkerRole::Decode, false)));
 }
 
-/// The engine steers a pair to the one decode its route's rule takes
-/// where that decode is over the thresholds, as a classic policy does:
-/// an idle decode the rule refuses, here one no prefill pairs with,
-/// keeps the request from no steer. A gateway that sheds an overloaded
-/// pool steers nobody. A rule that takes the idle decode has no pool to
-/// steer: its request waits for no slot of a prefill at its limit.
+/// The engine steers a pair to the one overloaded decode its route's rule takes, counting one
+/// overload fallback. A shedding spec sheds instead. A rule that takes the idle decode, which no
+/// prefill pairs with, has no pool to steer and is refused on the decode side, not held for a
+/// prefill slot. Neither adds to the count.
 #[test]
 fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     let registry = pd_registry(&[
@@ -8605,24 +8600,13 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
         ("grpc://d:2", WorkerType::Decode, Some("MooncakeConnector")),
     ]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let spec = AppliedSpec::validate(&document.expect("the pair presets"));
-    engine_on(&policies, spec.expect("a valid document"));
+    stock_pairs_on(&policies);
     let d1 = registry.get_by_url("grpc://d:1").expect("registered");
     registry.set_worker_overloaded(&d1, true);
-    // A gateway that sheds an overloaded pool says so in its document,
-    // and its engine decides under that word.
     let shedding = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut overload = OverloadSpec::default();
-    overload.shed_when_all_vetoed = true;
-    sheds.bindings[0].overload = Some(overload);
-    engine_on(
-        &shedding,
-        AppliedSpec::validate(&sheds).expect("a valid document"),
-    );
-    // A pair under `policies` for a request whose rule refuses the one
-    // worker at `refused`.
+    shedding_pair_engine_on(&shedding);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
     let pick =
         |policies: &PolicyRegistry, refused: &str, limit: Option<&PrefillSelectionContext<'_>>| {
             let takes = |worker: &dyn Worker| worker.url() != refused;
@@ -8631,26 +8615,22 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
                 ..Default::default()
             };
             let pairs = pairs_of(&registry, policies);
+            let stated = Stated::nothing;
+            let _guard = metrics::set_default_local_recorder(&recorder);
             select_pair(
-                &registry,
-                policies,
-                MODEL,
-                &pairs,
-                None,
-                limit,
-                inputs,
-                Stated::nothing,
-                None,
+                &registry, policies, MODEL, &pairs, None, limit, inputs, stated, None,
             )
         };
     let steered = pick(&policies, "grpc://d:2", None).ok();
     let decode = steered.map(|pair| pair.decode.url().to_owned());
     assert_eq!(decode.as_deref(), Some("grpc://d:1"));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 
     registry.set_overload_shed(true);
     let shed = pick(&shedding, "grpc://d:2", None).err();
     let shed = shed.map(|failure| failure.verdict);
     assert!(matches!(shed, Some(PlacementFailure::AllOverloaded(_))));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
     registry.set_overload_shed(false);
 
     let p1 = registry.get_by_url("grpc://p:1").expect("registered");
@@ -8665,6 +8645,7 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     assert!(runtime.expect("a runtime").block_on(asked).is_err());
     let refused = failure.map(|failure| (failure.role, failure.is_at_capacity()));
     assert_eq!(refused, Some((WorkerRole::Decode, false)));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
 /// A pinned pair asked again under its route's rule is held to both at

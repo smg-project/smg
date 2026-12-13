@@ -1,11 +1,8 @@
-//! A TokenSpeed engine SMG speaks gRPC to is driven through `/v1/rl` via its
-//! HTTP control endpoint. The workers register through `POST /workers`, so the
-//! endpoint and the capabilities come out of the engine's own server info the
-//! way they do in production: discovery reports them, the proxy reaches the
-//! endpoint with the worker's bearer, a fan-out over a mixed HTTP+gRPC fleet
-//! hits each worker once, a gRPC worker whose engine advertises nothing is
-//! named in `failed[]`, and the gRPC `/generate` path reports the version the
-//! engine stamped on the response.
+//! TokenSpeed workers register through `POST /workers` and advertise their
+//! HTTP control endpoints and capabilities in gRPC server info. The proxy
+//! keeps the caller's bearer out of control requests. Fan-out reaches each
+//! worker once and names missing endpoints in `failed[]`. The gRPC `/generate`
+//! path reports the version the engine stamped on the response.
 //!
 //! Each test builds its own fleet on ephemeral mock HTTP ports (the HTTP mock
 //! picks a free port when given 0, and the request recorder is registered under
@@ -51,9 +48,6 @@ const ENGINE_VERSION: &str = "v7";
 /// so a response that reports `ENGINE_VERSION` can only have come from the
 /// engine rather than from the label.
 const REGISTERED_VERSION: &str = "registered";
-/// The bearer the engine's control app expects, registered as the worker's
-/// `api_key`.
-const CONTROL_KEY: &str = "ts-secret";
 
 /// What a current TokenSpeed engine puts in its server info for the RL
 /// control plane, with its control app at `control_url`.
@@ -185,9 +179,8 @@ async fn json_of(resp: axum::response::Response) -> Value {
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
 )]
-async fn register(app: &axum::Router, spec: Value) {
-    let resp = app
-        .clone()
+async fn post_worker(app: &axum::Router, spec: Value) -> axum::response::Response {
+    app.clone()
         .oneshot(
             Request::post("/workers")
                 .header("content-type", "application/json")
@@ -195,8 +188,27 @@ async fn register(app: &axum::Router, spec: Value) {
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED, "{spec}");
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_keyed_grpc_worker_is_refused_before_the_url_is_reserved() {
+    let ctx = grpc_rl_context().await;
+    let router = RouterFactory::create_router(&ctx)
+        .await
+        .expect("gRPC router");
+    let app = create_test_app_with_context(Arc::from(router), Arc::clone(&ctx));
+    let url = "grpc://127.0.0.1:50051";
+    let spec = json!({"url": url, "runtime_type": "tokenspeed", "api_key": "ts-secret"});
+    let resp = post_worker(&app, spec).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_of(resp).await.to_string();
+    assert!(body.contains("authenticated TLS"), "{body}");
+    assert!(!body.contains("ts-secret"));
+    assert!(ctx
+        .worker_registry
+        .get_id_by_url_or_reservation(url)
+        .is_none());
 }
 
 /// Register a TokenSpeed gRPC worker straight into the registry, bypassing
@@ -310,26 +322,27 @@ async fn fleet() -> Fleet {
 
     let advertising = start_mock_grpc_engine(advertisement(&control_url)).await;
     let silent = start_mock_grpc_engine(BTreeMap::new()).await;
-    register(
-        &app,
+    for spec in [
         json!({
             "url": format!("grpc://127.0.0.1:{advertising}"),
             "runtime_type": "tokenspeed",
-            "api_key": CONTROL_KEY,
             "labels": {"weight_version": REGISTERED_VERSION},
         }),
-    )
-    .await;
-    register(
-        &app,
         json!({
             "url": format!("grpc://127.0.0.1:{silent}"),
             "runtime_type": "tokenspeed",
             "labels": {"weight_version": REGISTERED_VERSION},
         }),
-    )
-    .await;
-    register(&app, json!({"url": sglang_url})).await;
+        json!({"url": sglang_url}),
+    ] {
+        let resp = post_worker(&app, spec).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::ACCEPTED,
+            "{}",
+            json_of(resp).await
+        );
+    }
     let workers = wait_for_workers(&app, 3).await;
 
     Fleet {
@@ -411,7 +424,7 @@ async fn discovery_reports_the_advertised_endpoint_and_capabilities() {
 }
 
 #[tokio::test]
-async fn proxy_reaches_the_control_endpoint_with_the_worker_bearer() {
+async fn proxy_reaches_the_control_endpoint_without_the_callers_bearer() {
     let f = fleet().await;
     let id = f.id("tokenspeed", true);
 
@@ -429,11 +442,7 @@ async fn proxy_reaches_the_control_endpoint_with_the_worker_bearer() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(f.control_recorder.only_body(), json!({"mode": "keep"}));
-    assert_eq!(
-        f.control_recorder.authorizations(),
-        vec![Some(format!("Bearer {CONTROL_KEY}"))],
-        "the worker's own key, not the caller's"
-    );
+    assert_eq!(f.control_recorder.authorizations(), vec![None]);
 }
 
 #[tokio::test]
