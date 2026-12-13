@@ -685,6 +685,16 @@ LOADS = [
     ),
     pytest.param(
         {
+            "tests/suite/main.rs": '#[r#path = "signals.rs"]\nmod channel;\n'
+            '#[r#cfg_attr(all(), r#path = "more.rs")]\nmod other;\n',
+            "tests/suite/signals.rs": "",
+            "tests/suite/more.rs": "",
+        },
+        [],
+        id="a raw identifier names an attribute",
+    ),
+    pytest.param(
+        {
             "tests/suite/main.rs": '#[cfg_attr(path = "lost.rs", allow(dead_code))]\nmod live;\n',
             "tests/suite/live.rs": "",
             "tests/suite/lost.rs": "",
@@ -732,6 +742,8 @@ ATTRIBUTES = [
     ('#[cfg_attr(unix, path = "a.rs")]', ["a.rs"], False),
     ('#[cfg_attr(unix, allow(dead_code), path = "a.rs",)]', ["a.rs"], False),
     ('#[cfg_attr(unix, cfg_attr(test, path = "a.rs"))]', ["a.rs"], False),
+    ('#[r#path = "a.rs"]', ["a.rs"], True),
+    ('#[r#cfg_attr(unix, r#path = "a.rs")]', ["a.rs"], False),
     ('#[cfg_attr(path = "lost.rs", allow(dead_code))]', [], False),
     ('#[cfg_attr(all(unix, path = "lost.rs"), path = "a.rs")]', ["a.rs"], False),
     ('#[cfg_attr(unix, generated(path = "lost.rs"))]', [], False),
@@ -771,15 +783,61 @@ def test_only_a_package_nested_under_tests_holds_its_own_files(tmp_path, manifes
     assert faults(tmp_path, files) == [f"{inner}/{path}: {UNBUILT}" for path in unbuilt]
 
 
-def test_the_check_reads_no_folder_that_the_walk_for_packages_passes_by(tmp_path):
-    files = {
-        "tests/.fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
-        "tests/.fixtures/inner/src/lib.rs": "",
-        "tests/.old/lost.rs": "",
-        "tests/fixtures/target/debug/build/out/generated.rs": "",
-        "tests/fixtures/lost.rs": "",
-    }
-    assert faults(tmp_path, files) == [f"tests/fixtures/lost.rs: {UNBUILT}"]
+# Each tree and the files the check reports in it: the walk passes by what tools write.
+WALKED = [
+    pytest.param(
+        {
+            "tests/.fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
+            "tests/.fixtures/inner/src/lib.rs": "",
+            "tests/.old/lost.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="a folder whose name begins with a dot",
+    ),
+    pytest.param(
+        {
+            "tests/fixtures/Cargo.toml": "[workspace]\n",
+            "tests/fixtures/target/debug/build/out/generated.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="the build output beside a manifest",
+    ),
+    pytest.param(
+        {
+            "target/package/dep-0.1.0/Cargo.toml": '[package]\nname = "dep"\n',
+            "target/package/dep-0.1.0/tests/fixtures/lost.rs": "",
+        },
+        [],
+        id="the build output beside the package's manifest",
+    ),
+    pytest.param(
+        {"tests/web/node_modules/dep/lost.rs": "", "tests/web/__pycache__/lost.rs": ""},
+        [],
+        id="what other tools install",
+    ),
+    pytest.param(
+        {
+            "tests/controller/main.rs": "mod target;\n",
+            "tests/controller/target/mod.rs": "mod pick;\n",
+            "tests/controller/target/pick.rs": "",
+            "tests/controller/target/lost.rs": "",
+        },
+        ["tests/controller/target/lost.rs"],
+        id="a module folder named target",
+    ),
+    pytest.param(
+        {"tests/target/main.rs": "", "tests/target/lost.rs": ""},
+        ["tests/target/lost.rs"],
+        id="a test program named target",
+    ),
+]
+
+
+@pytest.mark.parametrize(("files", "unbuilt"), WALKED)
+def test_the_walk_passes_by_what_tools_write_and_enters_the_rest(tmp_path, files, unbuilt):
+    assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
 
 
 def test_a_manifest_that_does_not_parse_stops_the_check_with_its_path(tmp_path):

@@ -70,9 +70,9 @@ UNIT = "tests/unit"
 MOVING = "MOVING.md"
 # Where a fault's reader finds the rule: this file, by its path in the repository.
 RULE = "scripts/check_unit_test_layout.py"
-# Folders that `folders` does not enter, with every folder whose name begins
-# with a dot: build output and what other tools install.
-SKIPPED = {"target", "node_modules", "__pycache__"}
+# Folders that `folders` does not enter wherever they stand, with every folder
+# whose name begins with a dot: what other tools install.
+SKIPPED = {"node_modules", "__pycache__"}
 IDENT = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
 MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r")\s*(?P<end>[;{])")
 CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
@@ -81,8 +81,8 @@ CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
 QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[({\[]")
 # The head of an attribute's content: a path, which ends where its string
 # literal begins (`string_at` reads the literal), and a `cfg_attr`.
-PATH_ITEM = re.compile(r'\s*path\s*=\s*(?=r#*"|")')
-CFG_ATTR = re.compile(r"\s*cfg_attr\s*\(")
+PATH_ITEM = re.compile(r'\s*(?:r#)?path\s*=\s*(?=r#*"|")')
+CFG_ATTR = re.compile(r"\s*(?:r#)?cfg_attr\s*\(")
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
 # The word of a `mod` line or an `include!`, as a text holds it even where a
@@ -768,13 +768,16 @@ def check_test_files(package, label, sources, bound):
 
 def folders(root):
     """`root` and each folder under it that the check enters: not a link, not
-    one of `SKIPPED`, and not one whose name begins with a dot."""
+    one of `SKIPPED`, not one whose name begins with a dot, and not a `target`
+    beside a manifest, where cargo writes its build output. Any other `target`
+    is a module's folder."""
     pending = [root]
     while pending:
         folder = pending.pop()
         yield folder
+        output = "target" if (folder / "Cargo.toml").is_file() else None
         for child in folder.iterdir():
-            if child.name in SKIPPED or child.name.startswith("."):
+            if child.name in SKIPPED or child.name == output or child.name.startswith("."):
                 continue
             if child.is_dir() and not child.is_symlink():
                 pending.append(child)
