@@ -37,6 +37,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
+        scratch,
         transforms::{self, TransformError},
     },
 };
@@ -387,10 +388,8 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         let len = patches
             .checked_mul(features)
             .ok_or_else(|| refused("their size overflows usize".to_string()))?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(len)
-            .map_err(|error| refused(error.to_string()))?;
+        let mut values =
+            scratch::try_take_f32_cap(len).map_err(|error| refused(error.to_string()))?;
         let table = self.norm.table_f32();
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
@@ -872,5 +871,30 @@ mod tests {
                 assert_eq!(channel[..256], channel[256..]);
             }
         }
+    }
+
+    #[test]
+    fn the_output_takes_the_float_storage_the_thread_gave_back() {
+        // On a thread of its own: the float pool is the thread's.
+        std::thread::spawn(|| {
+            let processor = processor();
+            let image = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 48, |x, y| {
+                Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+            }));
+            let len = processor
+                .preprocess(&[&image])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .len();
+            // The storage a sent request gives back to the pool.
+            let given = scratch::take_f32_cap(len);
+            let storage = given.as_ptr();
+            scratch::give_f32(given);
+            let out = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(out.encoder_input.as_f32().as_ptr(), storage);
+        })
+        .join()
+        .unwrap();
     }
 }
