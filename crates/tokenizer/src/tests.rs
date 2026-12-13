@@ -2952,6 +2952,51 @@ fn steps_of_both_streams(
     [stop, streamed]
 }
 
+/// Ordinary bytes after skipped special ones: `x`, `<0xE6>` twice (the
+/// file marks it special), `<0xA9>`. Skipped, the two `<0xE6>` render
+/// nothing and the lone continuation byte is one U+FFFD: through the piece
+/// table, each step of the stop-sequence decoder and of `DecodeStream` gives
+/// what the `tokenizers` stream gives at that step, and each gives the
+/// `tokenizers` decode in all. Kept, the three bytes are bytes: each step is
+/// the `tokenizers` stream's, and the end is what both decoders give on the
+/// same file with no byte token special (they leave the trailing `E6 A9` out
+/// as a character cut short, where the decode reads the whole run as lost).
+#[test]
+fn ordinary_bytes_after_skipped_special_bytes_stream_as_the_library_reads_them() {
+    use crate::byte_fallback::PieceTable;
+    let native = byte_fallback_full_native(vec![], &[], &[0xE6]);
+    assert!(PieceTable::build(&native).is_some(), "the piece table");
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let ids = [1u32, 0xE6 + 2, 0xE6 + 2, 0xA9 + 2];
+    assert_eq!(native.decode(&ids, true).unwrap(), "x\u{FFFD}");
+    let plain = byte_fallback_full_tokenizer(vec![]);
+    for skip in [true, false] {
+        let mut library = native.decode_stream(skip);
+        let expected: Vec<String> = ids
+            .iter()
+            .map(|&id| library.step(id).unwrap().unwrap_or_default())
+            .collect();
+        let end = if skip {
+            native.decode(&ids, skip).unwrap()
+        } else {
+            "x\u{FFFD}".to_string()
+        };
+        let references = steps_of_both_streams(&plain, &ids, skip);
+        for ((path, (steps, all)), reference) in ["stop decoder", "DecodeStream"]
+            .into_iter()
+            .zip(steps_of_both_streams(&tokenizer, &ids, skip))
+            .zip(references)
+        {
+            assert_eq!(steps, expected, "skip={skip} {path}: steps");
+            assert_eq!(all, end, "skip={skip} {path}: in all");
+            if !skip {
+                assert_eq!(reference.1, end, "{path}: no byte token special");
+            }
+        }
+    }
+}
+
 /// A file that marks a byte token special and has a special token whose
 /// normalized spelling (`<up>`, under a lowercasing normalizer) the added
 /// vocabulary does not call special: the `tokenizers` decode keeps it.
@@ -2988,4 +3033,105 @@ fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads
             assert_eq!(all, whole, "{ids:?} {path}");
         }
     }
+}
+
+/// Random id sequences of a file that marks byte tokens special (`<0xE6>`,
+/// on a model id, and `<0x81>`): text, the bytes of `é` and `日`, stray and
+/// special bytes, a U+FFFD token, `[EOS]` and an id with no token. Kept and
+/// skipped, the whole decode gives the `tokenizers` decode. The stop-sequence
+/// decoder and `DecodeStream` give, step by step, what they give on the same
+/// file with no byte token special: for the same ids when special tokens are
+/// kept (a kept special byte is a byte), and for the ids without the skipped
+/// ones when they are skipped (a skipped special token is dropped before the
+/// bytes on its two sides meet). The streams are held to those of that file,
+/// not to the `tokenizers` decode: at a stream's end they leave out a
+/// character cut short, and a run they sent while it was valid is not taken
+/// back when a later byte makes it invalid, on any byte fallback file.
+fn sweep_special_byte_sequences(sequences: usize) {
+    use crate::byte_fallback::PieceTable;
+    let native = byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0xE6, 0x81]);
+    assert!(PieceTable::build(&native).is_some(), "the piece table");
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let plain = byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]);
+    let skipped = [0xE6 + 2, 0x81 + 2, 258];
+    let drawn = [
+        1u32,
+        1,
+        0xC3 + 2,
+        0xA9 + 2,
+        0xE6 + 2,
+        0x97 + 2,
+        0xA5 + 2,
+        0x81 + 2,
+        0x80 + 2,
+        0xFF + 2,
+        259,
+        258,
+        4_000,
+    ];
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut differing = Vec::new();
+    for round in 0..sequences {
+        let len = 1 + round % 24;
+        let ids: Vec<u32> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                drawn[(state >> 33) as usize % drawn.len()]
+            })
+            .collect();
+        for skip in [false, true] {
+            let expected = native.decode(&ids, skip).unwrap();
+            let whole = tokenizer.decode(&ids, skip).unwrap();
+            if whole != expected {
+                differing.push(format!(
+                    "skip={skip} ids={ids:?} decode: {whole:?}, tokenizers {expected:?}"
+                ));
+            }
+            let streams = steps_of_both_streams(&tokenizer, &ids, skip);
+            let references = if skip {
+                let kept: Vec<u32> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !skipped.contains(id))
+                    .collect();
+                steps_of_both_streams(&plain, &kept, skip)
+            } else {
+                steps_of_both_streams(&plain, &ids, skip)
+            };
+            for ((path, stream), reference) in ["stop decoder", "DecodeStream"]
+                .into_iter()
+                .zip(streams)
+                .zip(references)
+            {
+                let same = if skip {
+                    stream.1 == reference.1
+                } else {
+                    stream == reference
+                };
+                if !same {
+                    differing.push(format!(
+                        "skip={skip} ids={ids:?} {path}: {stream:?}, without special bytes {reference:?}"
+                    ));
+                }
+            }
+        }
+        if differing.len() > 20 {
+            break;
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+#[test]
+fn special_byte_sequences_decode_as_the_library_reads_them() {
+    sweep_special_byte_sequences(10_000);
+}
+
+#[test]
+#[ignore = "a long sweep: run with --ignored"]
+fn special_byte_sequences_decode_as_the_library_reads_them_long() {
+    sweep_special_byte_sequences(400_000);
 }

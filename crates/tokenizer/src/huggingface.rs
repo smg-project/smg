@@ -1798,7 +1798,8 @@ impl HuggingFaceTokenizer {
     /// text) are a character the stream's end cut short: the byte tokens of
     /// a trailing sequence that is the valid start of a character and nothing
     /// more (`cut_start`), with a skipped special token among or after them,
-    /// which renders nothing. Zero when the held run ends on a complete
+    /// which renders nothing (a skipped special byte token is no byte of the
+    /// sequence). Zero when the held run ends on a complete
     /// character or on an invalid sequence, which the full decode's
     /// replacement characters stand for.
     fn cut_tail(&self, held: &[TokenIdType], skip_special_tokens: bool) -> usize {
@@ -1807,17 +1808,23 @@ impl HuggingFaceTokenizer {
             .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
             .map_or(0, |index| index + 1);
         let run = &held[run_start..];
-        let bytes: Vec<u8> = run
-            .iter()
-            .filter_map(|&id| self.byte_fallback_value(id))
-            .collect();
+        // The bytes the decode reads: a skipped special token is none, a
+        // special byte token among them too.
+        let byte = |id| {
+            if skip_special_tokens && self.special_added_token(id) {
+                None
+            } else {
+                self.byte_fallback_value(id)
+            }
+        };
+        let bytes: Vec<u8> = run.iter().filter_map(|&id| byte(id)).collect();
         let mut cut_bytes = bytes.len() - cut_start(&bytes);
         let mut cut = 0;
         for &id in run.iter().rev() {
             if cut_bytes == 0 {
                 break;
             }
-            if self.byte_fallback_value(id).is_some() {
+            if byte(id).is_some() {
                 cut_bytes -= 1;
             }
             cut += 1;
