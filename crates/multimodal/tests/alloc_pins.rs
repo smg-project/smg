@@ -1839,6 +1839,86 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     }
 }
 
+/// A Nemotron-H Omni image whose float tensor (the float path) or one-pass wire (in
+/// `bfloat16` and `float32`) the allocator refuses is the request's `ReserveRefused`, as
+/// the error it returns: a reserve taken by an infallible allocation would meet the refusal
+/// in the allocation error handler, which aborts this test binary. The image is 640x480,
+/// 1,200 patches. Each call runs on a thread of its own, with nothing idle in the pool, so
+/// the reserve is an allocation and not a buffer an earlier call kept; the unrefused call
+/// shows the refused size is the call's one request of it.
+#[test]
+fn a_refused_nemotron_omni_tensor_or_wire_is_reserve_refused() {
+    use common::counting_alloc::{record, recorded, refuse};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    let call = |dtype: Option<EncoderDtype>| match dtype {
+        None => processor.preprocess(&[&image]),
+        Some(dtype) => processor
+            .preprocess_wire(&[&image], dtype)
+            .expect("the dtype is written in one pass"),
+    };
+    let alone = |work: &(dyn Fn() -> Result<usize, TransformError> + Sync)| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| scope.spawn(work).join().expect("the call's thread"))
+    };
+    let values = 1200 * 768;
+    for (dtype, what, bytes) in [
+        (
+            None,
+            "cannot reserve 1200 Nemotron-H Omni patches: ",
+            values * 4,
+        ),
+        (
+            Some(EncoderDtype::BFloat16),
+            "cannot reserve the wire of 1200 Nemotron-H Omni patches: ",
+            values * 2,
+        ),
+        (
+            Some(EncoderDtype::Float32),
+            "cannot reserve the wire of 1200 Nemotron-H Omni patches: ",
+            values * 4,
+        ),
+    ] {
+        let size = alone(&|| {
+            let recording = record();
+            let inputs = call(dtype).expect("served");
+            drop(recording);
+            let shape = inputs.encoder_input.shape().to_vec();
+            returned(inputs);
+            assert_eq!(shape, [1200, 768], "{dtype:?}");
+            let (sizes, seen) = recorded();
+            assert!(seen <= sizes.len(), "{dtype:?}: {seen} large requests");
+            // The pool serves a wire from the class that holds its bytes.
+            let reserve: Vec<_> = sizes
+                .iter()
+                .filter(|&&size| (bytes..2 * bytes).contains(&size))
+                .collect();
+            assert_eq!(reserve.len(), 1, "{dtype:?}: {sizes:?}");
+            Ok(*reserve[0])
+        })
+        .unwrap();
+        let answer = alone(&|| {
+            let refusal = refuse(size);
+            let answer = call(dtype).map(|inputs| inputs.encoder_input.shape()[0]);
+            drop(refusal);
+            answer
+        });
+        assert!(
+            matches!(&answer, Err(TransformError::ReserveRefused(reason)) if reason.starts_with(what)),
+            "{dtype:?}, {size} bytes refused: {answer:?}"
+        );
+    }
+}
+
 /// One image's planes are taken behind its resize, so the resize's own buffers (its
 /// band rows among them) are gone by then: the thread holds at most two buffers of the
 /// image's scale at once, the resized image and the planes.
