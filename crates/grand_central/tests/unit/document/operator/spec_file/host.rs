@@ -243,9 +243,9 @@ fn a_bad_edit_is_refused_once_and_the_document_in_force_stays() {
     assert_eq!(counted(host.engine), (1, 2, 3));
 }
 
-/// A fault inside the host's check is a refused state like another, as it is at
-/// a controller's door (`a_bad_edit_is_refused_once_and_the_document_in_force_stays`),
-/// and the watch looks on.
+/// A fault inside the host's check is a refused state like another
+/// (`a_bad_edit_is_refused_once_and_the_document_in_force_stays`), as it is at
+/// a controller's door, and the watch looks on.
 #[test]
 fn a_fault_inside_the_hosts_check_is_a_refused_state_and_the_watch_looks_on() {
     let host = host(LEAST_LOAD);

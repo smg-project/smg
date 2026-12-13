@@ -123,12 +123,12 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 }
 
 /// A sessions rule that says `issue_session_id` validates in the build of a
-/// host that issues session ids (`StageRegistry::issuing_session_ids`) where a
-/// header of the key takes an id's 32 bytes, and is refused by name elsewhere;
-/// the target's header takes none, where it is a source of the key too. A
-/// build without the engine over worker lists has no value that issues an id,
-/// and no catalog that says so. A host that issues none refuses the word at its
-/// path, whatever sources the key reads; the stock catalog is such a host's.
+/// host that issues session ids (`StageRegistry::issuing_session_ids`). There a
+/// header of the key takes an id's 32 bytes, or the rule is refused by name. The
+/// target's header takes none, where it is a source of the key too. A build
+/// without the engine over worker lists has no value that issues an id, and no
+/// catalog that says so. A host that issues none refuses the word at its path,
+/// whatever sources the key reads. The stock catalog is such a host's.
 #[test]
 fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
     let own = spec_with_rule(
