@@ -18,7 +18,10 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+    },
     time::Duration,
 };
 
@@ -148,6 +151,9 @@ impl Rules {
 struct Engine {
     port: u16,
     issued: Issued,
+    /// How long the engine waits before it takes a connection's handshake,
+    /// in milliseconds ([`Self::take_handshakes_after`]).
+    handshake_wait: Arc<AtomicU64>,
     /// The engine's own files, for as long as it serves.
     _files: PlainFiles,
 }
@@ -190,15 +196,29 @@ impl Engine {
             .await
             .expect("a loopback port");
         let port = listener.local_addr().expect("the port").port();
-        tokio::spawn(relay(listener, acceptor, engine));
+        let handshake_wait = Arc::new(AtomicU64::new(0));
+        tokio::spawn(relay(
+            listener,
+            acceptor,
+            engine,
+            Arc::clone(&handshake_wait),
+        ));
         rules.change(|lists| {
             lists.allowed.insert(issued.serial.clone());
         });
         Self {
             port,
             issued,
+            handshake_wait,
             _files: files,
         }
+    }
+
+    /// From here on the engine takes each connection's handshake `wait`
+    /// after the connection: a dial of it lasts that long at least.
+    fn take_handshakes_after(&self, wait: Duration) {
+        let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.handshake_wait.store(wait, Ordering::Release);
     }
 
     /// The gateway's record of the engine as a worker of [`MODEL`]: one
@@ -315,15 +335,23 @@ impl EngineConnector for HostsFront {
 
 /// Takes each connection to `listener` by the peer rules of `acceptor` and
 /// relays its bytes to the plain engine on `engine`, until either side
-/// ends or the engine's own rules come to refuse the peer.
+/// ends or the engine's own rules come to refuse the peer. A connection's
+/// handshake is taken `handshake_wait` milliseconds after the connection.
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture: one task per connection, ended with the connection"
 )]
-async fn relay(listener: TcpListener, acceptor: Acceptor, engine: u16) {
+async fn relay(
+    listener: TcpListener,
+    acceptor: Acceptor,
+    engine: u16,
+    handshake_wait: Arc<AtomicU64>,
+) {
     while let Ok((tcp, _)) = listener.accept().await {
         let acceptor = acceptor.clone();
+        let wait = Duration::from_millis(handshake_wait.load(Ordering::Acquire));
         tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
             let Ok((mut tls, live)) = acceptor.accept(tcp).await else {
                 return;
             };
@@ -658,6 +686,51 @@ async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_
         promoted(&worker).await;
         assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
         assert_eq!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+    }
+}
+
+/// A handshake with the engine takes longer than a health call of the
+/// worker may, and longer than the bound of the dial under it: an engine
+/// whose first address does not answer is one. The dial of a refused
+/// engine behind a host's connection runs on past the call that started
+/// it, so it passes, and the worker is chosen again. A dial that ended
+/// with its call would be cut at each probe and never pass. So it is for
+/// the client a host hands over, which stands refused, and for the one the
+/// gateway makes, which was refused as it was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_behind_a_hosts_connection_is_chosen_again_after_a_slow_handshake() {
+    /// Longer than a probe's bound, and than the bound of the back's ask
+    /// (2 s).
+    const HANDSHAKE: Duration = Duration::from_millis(2500);
+    assert!(HANDSHAKE > PROBE);
+
+    for handed in [true, false] {
+        let engine = Engine::start(MODEL).await;
+        let worker = if handed {
+            engine.hosted_worker(true)
+        } else {
+            rules().deny(&engine);
+            engine.fronted_worker(true)
+        };
+        let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+        promoted(&worker).await;
+        if handed {
+            assert_eq!(status_of(router.as_ref()).await, 200);
+            rules().deny(&engine);
+        } else {
+            assert_ne!(status_of(router.as_ref()).await, 200);
+        }
+        common::wait_until("the refused worker's way out", PROMOTION_BOUND, || {
+            worker.status() == WorkerStatus::NotReady
+        })
+        .await;
+        assert_eq!(worker.peer_refusal(), Some("denied"), "handed: {handed}");
+
+        engine.take_handshakes_after(HANDSHAKE);
+        rules().deny_no_more(&engine);
+        promoted(&worker).await;
+        assert_eq!(worker.peer_refusal(), None, "handed: {handed}");
+        assert_eq!(status_of(router.as_ref()).await, 200, "handed: {handed}");
     }
 }
 
