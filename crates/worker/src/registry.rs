@@ -35,7 +35,7 @@ use crate::{
     metrics::writers::Metrics,
     metrics_labels,
     model_card::ModelCard,
-    registry::event::{Standing, WorkerEvent, WorkerSignal},
+    registry::event::{WorkerEvent, WorkerSignal},
     settings::RetryConfig,
     worker::WorkerStatus,
     UNKNOWN_MODEL_ID,
@@ -1685,7 +1685,6 @@ impl<G: Generation> WorkerRegistry<G> {
         // and before the swap: the replacement inherits the shared runtime,
         // and a flag carried onto a possibly different model set would leak
         // its counter. The next poll re-derives the verdict for the URL.
-        let before = Standing::of(old_worker.as_ref());
         let entering = Some(Arc::clone(&new_worker));
         self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
@@ -1843,7 +1842,6 @@ impl<G: Generation> WorkerRegistry<G> {
             worker_id: worker_id.clone(),
             old: old_worker,
             new: new_worker,
-            before,
         });
 
         true
@@ -2440,7 +2438,6 @@ impl<G: Generation> WorkerRegistry<G> {
             .workers
             .get(worker_id)
             .map(|entry| Arc::clone(entry.value()));
-        let before = leaving.as_deref().map(Standing::of);
         let removed = self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
             if let Some(worker) = &leaving {
                 Self::demote_before_removal(worker);
@@ -2500,7 +2497,6 @@ impl<G: Generation> WorkerRegistry<G> {
             let _ = self.event_tx.send(WorkerEvent::Removed {
                 worker_id: worker_id.clone(),
                 worker: worker.clone(),
-                before: before.unwrap_or_else(|| Standing::of(worker.as_ref())),
             });
 
             Some(worker)
