@@ -62,6 +62,7 @@ Validation then refuses a spec that names that stage.
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
 | `admission-closed` | `admission-limit` | `realtime` | `admission-preempted` |
+| `cache-partition` | | | |
 
 ### What a host says on its catalog
 

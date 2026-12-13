@@ -45,7 +45,7 @@ pub(crate) const fn refused(path: &'static str, why: &'static str) -> Refused {
 pub(crate) fn demand_facts(
     block: &proto::DemandFacts,
     path: &'static str,
-) -> Result<DemandFacts, Refused> {
+) -> Result<DemandFacts<()>, Refused> {
     // Every field by its name: one the contract gains stops the build here,
     // so none passes unread.
     let proto::DemandFacts {
@@ -63,10 +63,8 @@ pub(crate) fn demand_facts(
         host_pipeline: *host_pipeline,
         window: *window,
         decoding,
-        // No field of the block states it: a row's labels do, and its
-        // worker's object answers for them where a host states its rows'
-        // fixed facts.
-        realtime: false,
+        // The worker's labels supply the other facts.
+        ..DemandFacts::default()
     })
 }
 

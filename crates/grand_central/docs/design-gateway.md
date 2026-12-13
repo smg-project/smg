@@ -577,9 +577,10 @@ With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.
 A transcription's route reads that list itself, and judges its refusal from the same read.
 
-The gRPC routes ask for a single request's worker too, in their worker selection stage, at a first selection held to no runtime or transport.
-The ask states the request's plain facts and no rule of the stage.
-The stage's one selection then runs, handed the answer, and holds it to the stage's own rules over the pool as it stands behind the wait.
+The gRPC routes ask for a single worker on the first attempt and on retries.
+They state which media the worker must process, the input and output bounds, and which cache partition fields the wire must carry.
+The gateway checks a pick against its current pool.
+It reports a refusal with the same client code it uses when deciding alone.
 
 The HTTP pair router asks the controller for both workers of a pair, once, with the same wait.
 The ask goes out ahead of the route's prefill admission, which selects under a lock and waits for nobody.
@@ -604,29 +605,36 @@ The admission hides its capacity from a pair that arrives while another waits, s
 While a queue stands, every pair the controller picks for is the gateway's own, and costs the controller one decision and one release.
 The pair of the route's deep health probe is the gateway's own too.
 
-The gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
-It asks for both workers at once, ahead of its prefill admission, with the same wait.
-The wait stands inside the time its queue bound leaves the pair.
-The admission's first read places the answer.
-A pair that must wait for a slot is the gateway's own, as on the HTTP pair router.
+On first attempts and retries, the gRPC pair stage asks for both workers together, with any runtime and transport pin.
+Both workers must pass the required cache fields and hold the input.
+Only the decode must hold the completion budget.
+The gateway says whether both workers need vision or the prefill alone does.
+A compatible decode can take the prefill's media identity in place of references.
+
+The stage waits for the controller before prefill admission, within the remaining queue budget.
+Admission checks the answer on its first pass.
+If the pair has to wait for a slot, the gateway decides it locally, as on the HTTP pair route.
 
 A gRPC pair's later decode is asked again too.
 Behind the prefill's answer the gRPC route makes the call's two halves around the same wait, as the HTTP pair router does.
 The call's frame states no runtime and no transport, though the pair's own ask states both for a pair held to one.
+It repeats the cache requirements and asks for a window at least as wide as the first decode's.
 The route's rule holds each decode the answer names to the request it built.
+
 The call states the body's own id: the pair stage and the encode stage of a gateway that runs an engine keep that id for it.
 The gateway's own engine is stated the same id where it decides a gRPC pair's or an encode request's decode again, as on the HTTP pair router.
 
-The gRPC encode stage asks the controller for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
-The ask goes out ahead of the stage's prefill admission, as a pair's does, and the admission's first selection places the answer.
-The route's own rules of a pair, the encoders' places and the gateway's vetoes cross in no frame of the ask: each is read where the answer is placed, and a pair the rules refuse is passed over.
-A refusal, by a shed or a queue, is the request's answer, and the stage's classic lines name no gap behind it.
-Where the gateway's own engine decided the request and placed nobody, the stage may ask that engine once more, as it does under no controller, and never the controller: a controller is asked once for a request's first decision.
-A request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
-One that carries an item and names its worker is not asked: the gateway's own engine holds it to that worker.
-A retry selects its pair alone, and is asked as a pair's retry is.
-An encode request with no item is its pair alone: the stage asks the controller for it as the gRPC pair route asks for a pair, and the answer names no encoder.
-A request with no item that names its worker is asked so too, and a pair the stage's own rules refuse is passed over.
+For a request with items, the gRPC encode stage asks for the pair and each item's encoder in one call.
+It waits before prefill admission, which checks the answer on its first pass.
+The controller checks media on the encoders and the cache partition on the pair.
+The gateway can use its worker list to explain a refusal without deciding again.
+After a local decision finds no worker, the stage may ask the local engine again.
+
+The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
+When a request with items names its worker, the gateway decides locally and keeps that worker.
+A retry selects just the pair, as a pair's retry does.
+With no items, the stage asks for the pair alone, even when the request names a worker.
+The gateway checks the pair against the route's rules.
 
 An encode request's later decode is asked again as a gRPC pair's is.
 Under a document that picks the decode after the prefill the request states its later decode, as its pair does, and the answer comes under the prefill's lease alone.
@@ -804,7 +812,9 @@ The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.
 One call asks the controller once.
-The route's own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be sent to, the answer's lease is released and the gateway's own engine decides.
+The gateway still checks the answer's targets against its local rules.
+If none can take the request, the gateway releases the lease and decides locally.
+
 An answer held past its lease's dispatch deadline is not placed either: the lease is released as abandoned, and the gateway's own engine decides.
 A pair is asked at its prefill.
 Where the gateway's document picks the decode behind the prefill and the request asks its decode again, the pair's frame states the later decode over a session of protocol 2 or later: the controller issues the prefill alone and books the decode at its send.
