@@ -19,10 +19,7 @@ use crate::routers::{
         client::GrpcClient,
         context::SharedComponents,
         multimodal::MediaPlan,
-        regular::{
-            stages::reading::stop_rest,
-            symphony::{template::Templates, Reading},
-        },
+        regular::symphony::{template::Templates, Reading, StopRest},
         test_engine::mock_engine,
     },
 };
@@ -94,7 +91,7 @@ async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
         let stop = StringOrArray::String(value.into());
         let decoder = utils::create_stop_decoder(&tokenizer, Some(&stop), None, skip, false, false);
         ctx.state.response.stop_rest =
-            stop_rest(Some(&reading), None, || false, stream, "", false, &decoder);
+            StopRest::prepare(Some(&reading), None, || false, stream, "", false, &decoder);
         let mut request = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
             sampling_params: Some(vllm_proto::SamplingParams {
                 stop: vec![value.to_string()],

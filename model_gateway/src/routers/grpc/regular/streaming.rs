@@ -3776,7 +3776,7 @@ impl<'a> ChatStream<'a> {
             ..
         } = &mut self.choices[index as usize];
         let assignment = &self.spec.symphony;
-        let tools = || self.spec.tools.clone().unwrap_or_default();
+        let tools = &self.spec.tools;
         let stop_decoder = stop_decoder.get_or_insert_with(|| {
             let mut decoder = StopSequenceDecoder::with_rules(
                 self.tokenizer.clone(),
@@ -3784,7 +3784,7 @@ impl<'a> ChatStream<'a> {
                 self.skip_special_tokens,
             );
             if let Some(rest) = &self.spec.stop_rest {
-                rest.apply(&mut decoder, assignment, tools(), self.spec.min_tokens);
+                rest.apply(&mut decoder, tools.clone(), self.spec.min_tokens);
             }
             decoder
         });
@@ -3795,7 +3795,7 @@ impl<'a> ChatStream<'a> {
         let reader = match reader {
             Some(reader) => reader,
             None => reader.insert(
-                Reader::new(assignment, tools(), &mut events)?
+                Reader::new(assignment, tools.clone().unwrap_or_default(), &mut events)?
                     .first_call_only(self.spec.first_tool_call_only)
                     .starts_calls_at_name(),
             ),
@@ -4548,12 +4548,8 @@ impl<'a> MessagesStream<'a> {
             )
         };
         if let Some(rest) = &spec.stop_rest {
-            rest.apply(
-                &mut stop_decoder,
-                &spec.symphony,
-                Arc::clone(&spec.chat_tools),
-                0,
-            );
+            let tools = spec.has_tools.then(|| Arc::clone(&spec.chat_tools));
+            rest.apply(&mut stop_decoder, tools, 0);
         }
 
         let mut spare = Events::new();

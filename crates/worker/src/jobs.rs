@@ -307,6 +307,7 @@ where
         asker: WorkerJobAsker,
         expected_pool_tls_digest: Option<[u8; 32]>,
     ) -> Result<bool, String> {
+        spec.check_key()?;
         let job = WorkerJob::Add {
             spec: Box::new(spec),
             mode,

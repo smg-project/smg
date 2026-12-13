@@ -321,7 +321,7 @@ pub(crate) async fn prepare_chat_like(
             request.no_stop_trim,
             request.ignore_eos,
         );
-        ctx.state.response.stop_rest = reading::stop_rest(
+        ctx.state.response.stop_rest = symphony::StopRest::prepare(
             reading.as_ref(),
             prompt_thought,
             || {

@@ -46,11 +46,8 @@ use super::{
         ProtoInputLogProbs, ProtoRequest, ProtoStream,
     },
     regular::{
-        stages::{
-            decisions::scoring::{DecisionPrompt, DecisionScoring},
-            reading::StopRest,
-        },
-        symphony::{PromptReplay, Reading},
+        stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
+        symphony::{PromptReplay, Reading, StopRest},
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
@@ -63,7 +60,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
-            placement::{Placed, RequestEnd, SharedEnd},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -424,6 +421,9 @@ pub(crate) struct RoutingSnapshot {
     /// writes it. A retry and `decode_again` use it to keep the workers that
     /// apply the fields.
     pub cache_partition: CachePartitionDemand,
+    /// The wire the first selection held the request to (an SGLang-only
+    /// request's), which any later selection of the request is held to too.
+    pub runtime_pin: Option<WireConstraint>,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
@@ -1314,14 +1314,10 @@ pub(crate) struct ResponseState {
     /// Stop sequence decoder
     pub stop_decoder: Option<StopSequenceDecoder>,
 
-    /// Where the request's string stops rest, set in preparation where its
-    /// output can hold a thought (`reading::stop_rest`): request building
-    /// takes the string stops off the worker request, and every decoder of
-    /// the response lets them rest there.
+    /// When set, the gateway matches string stops only outside thoughts.
     pub stop_rest: Option<Arc<StopRest>>,
 
-    /// Stops removed by `BackendClient::finalize_generate_request`.
-    /// Response decoders match the strings from the original request.
+    /// Stops removed by `BackendClient::finalize_generate_request`. Decoders read the request.
     pub router_stop_obligations: Vec<String>,
 
     /// Derived skip_special_tokens for streaming (set in preparation, read in response_processing).
@@ -1878,6 +1874,14 @@ impl WorkerSelection {
 
     pub fn decode_worker(&self) -> Option<&Arc<dyn Worker>> {
         self.decode().map(Placed::worker)
+    }
+
+    /// A single request's count, for its send ([`Placed::take_count`]).
+    pub(crate) fn take_count(&self) -> CountAtSend {
+        match self {
+            Self::Single { worker } => worker.take_count(),
+            Self::Disaggregated { .. } => CountAtSend::default(),
+        }
     }
 
     /// A pair's decode as its placement answered it, which its load guard

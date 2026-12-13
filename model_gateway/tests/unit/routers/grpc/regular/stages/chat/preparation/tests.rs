@@ -113,9 +113,7 @@ fn the_constraint_and_the_reasoning_markers_decide_before_the_tools() {
     assert!(!skips(&none, true, true));
 }
 
-/// A `text` response format holds the output to nothing, as no format does;
-/// every other format, a `regex` and an `ebnf` hold it to a grammar, whose
-/// request keeps its string stops on the engine (`reading::stop_rest`).
+/// Explicit text leaves string stops eligible for local matching.
 #[test]
 fn a_text_response_format_constrains_the_output_no_more_than_none() {
     let constrains = |mut body: Value| {

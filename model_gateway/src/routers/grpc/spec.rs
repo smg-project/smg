@@ -20,8 +20,8 @@ use openai_protocol::{
 
 use crate::routers::grpc::{
     regular::{
-        stages::{decisions::scoring::DecisionScoring, reading::StopRest},
-        symphony::Assignment,
+        stages::decisions::scoring::DecisionScoring,
+        symphony::{Assignment, StopRest},
     },
     wire::Wire,
 };
@@ -122,8 +122,7 @@ pub(crate) struct ChatResponseSpec {
     /// Set by request building for the response (`regular::symphony`):
     /// the table, and the part of the rendered prompt the engine replays.
     pub symphony: Assignment,
-    /// Where the string stops rest around a thought (`reading::stop_rest`), as
-    /// preparation set it: every decoder of the response lets them rest there.
+    /// Thought boundaries shared by all choices, each with its own stop decoder.
     pub stop_rest: Option<Arc<StopRest>>,
 }
 
@@ -260,8 +259,7 @@ pub(crate) struct MessagesResponseSpec {
     pub stop_sequences: Option<StringOrArray>,
     /// Symphony's assignment for this message (see `regular::symphony`).
     pub symphony: Assignment,
-    /// Where the string stops rest around a thought (`reading::stop_rest`), as
-    /// preparation set it: every decoder of the response lets them rest there.
+    /// Thought boundaries for the message's stop decoder.
     pub stop_rest: Option<Arc<StopRest>>,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.

@@ -226,7 +226,7 @@ impl MessagePreparationStage {
             false, // no_stop_trim default
             false, // ignore_eos — not available in Messages API
         );
-        ctx.state.response.stop_rest = reading::stop_rest(
+        ctx.state.response.stop_rest = symphony::StopRest::prepare(
             reading.as_ref(),
             prompt_thought,
             || {

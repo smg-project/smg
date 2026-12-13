@@ -41,6 +41,7 @@ mod schema;
 mod shaped;
 mod spelling;
 mod tagged;
+mod thought;
 mod xml;
 mod xtml;
 
@@ -1660,47 +1661,6 @@ impl Format {
             elements.push(body);
         }
         Grammar::Sequence(elements)
-    }
-
-    /// One pair must cover the parser's transitions, including recovery rows.
-    /// Exits that end the output need no close.
-    pub fn thought_opener_and_close(&self) -> Option<(&str, &str)> {
-        let (open, closes) = self.thought_markers(self.state_emitting(Emits::Reasoning)?)?;
-        let &[close] = closes.as_slice() else {
-            return None;
-        };
-        let turn_close = self.turn_close();
-        for (on, marker) in self.terminal_texts().enumerate() {
-            let ends_output = Some(on) == turn_close || self.stops(on);
-            for from in 0..self.states() {
-                let Some(to) = self.next_after_text(from, on, false) else {
-                    continue;
-                };
-                let covered = match (self.emits(from), self.emits(to)) {
-                    (Emits::Reasoning, Emits::Reasoning) => true,
-                    (Emits::Reasoning, _) => marker == close || ends_output,
-                    (_, Emits::Reasoning) => marker == open,
-                    _ => true,
-                };
-                if !covered {
-                    return None;
-                }
-            }
-        }
-        Some((open, close))
-    }
-
-    /// The thought's opener and its close, where a row leads from the turn's own state, where the
-    /// output starts, into the thought: the model may open the thought itself.
-    fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
-        let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let opens_from_start = self
-            .transitions()
-            .any(|(source, _, target)| source == 0 && target == reasoning);
-        let (open, closes) = opens_from_start
-            .then(|| self.thought_markers(reasoning))
-            .flatten()?;
-        Some((open, *closes.first()?))
     }
 
     /// The thought's close where the template leaves the thought to the model, which the table
@@ -4195,24 +4155,6 @@ mod tests {
     /// A ChatML turn up to the assistant's opener, the user asking for the weather.
     const CHATML_TURN: &str =
         "<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n";
-
-    #[test]
-    fn a_single_pair_must_cover_every_way_into_and_out_of_a_thought() {
-        let qwen = formats::Table::Qwen3Tagged.format();
-        let pair = Some(("<think>", "</think>"));
-        assert_eq!(qwen.thought_opener_and_close(), pair);
-        for table in [
-            qwen.clone()
-                .transition("content", "call_close", "reasoning"),
-            qwen.recovery_transition("reasoning", "call_close", "content"),
-            formats::Table::Json.format(),
-            formats::Table::KimiK2.format(),
-            formats::Table::MinimaxM3.format(),
-            formats::Table::DeepSeekV4_1.format(),
-        ] {
-            assert_eq!(table.thought_opener_and_close(), None, "{}", table.name());
-        }
-    }
 
     #[test]
     fn the_prompts_replay_says_whether_the_thought_is_open_wherever_the_prompt_ends() {

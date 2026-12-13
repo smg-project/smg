@@ -199,7 +199,7 @@ pub(crate) async fn in_chunks<E>(
 pub(crate) fn warn_detokenize_recoveries(
     request_id: &str,
     index: u32,
-    decoder: &llm_tokenizer::StopSequenceDecoder,
+    decoder: &StopSequenceDecoder,
 ) {
     let recoveries = decoder.prefix_mismatches();
     if recoveries > 0 {

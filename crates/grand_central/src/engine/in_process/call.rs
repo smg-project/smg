@@ -76,8 +76,8 @@ pub(super) enum Named {
     /// two workers.
     Both,
     /// The workers its route's rule takes of both lists: the call of a
-    /// pair or of an encode request that names no worker, where a picker
-    /// that may decide a side of its pair takes turns, whose rule was asked
+    /// pair or of an encode request that names no worker, where a profile
+    /// that may decide a side of its pair holds it, whose rule was asked
     /// of each list ahead of its first ask and takes a worker of each
     /// (`pair::Ahead`). Every decision of such a call judges the rule's
     /// workers alone. So an ask's shed or wait answers the call: the

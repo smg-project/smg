@@ -146,17 +146,15 @@ impl MemoryStore {
         word > PROVEN && word & HOLDING != 0 && self.micros(now) < word >> 1
     }
 
-    /// The store's epoch where the rows read proven: a row stands, and none
-    /// reads pending. A list of no row proves nothing: its registrations
-    /// are still to come. The epoch moves at every write of a row and of a
-    /// status, so a reader that finds it unmoved for a time knows that no
-    /// registration and no verdict landed in it.
+    /// An empty list may still be waiting for registrations. Once a row
+    /// stands and none is pending, only membership and status changes
+    /// restart the wait. Load alone says nothing about list stability.
     pub(crate) fn list_proof(&self) -> Option<u64> {
         let workers = self.workers.lock();
         let mut rows = workers.rows.values();
         let proven =
             !workers.rows.is_empty() && rows.all(|row| row.status() != WorkerStatus::Pending);
-        proven.then_some(workers.epoch)
+        proven.then_some(workers.list_epoch)
     }
 
     /// The list is proven, for good.

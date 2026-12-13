@@ -241,7 +241,7 @@ pub(super) fn decide<'a, 'k>(
 
 /// The road of a request under a spec that states a limit of tokens:
 /// [`decide_estimating`] for a host's own request where a limit states the
-/// budget of an input kind
+/// budget of a part of the input
 /// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)),
 /// else [`decide_settling`], which a controller's ask (`asker`) always takes.
 #[inline(always)]
@@ -261,8 +261,8 @@ fn settling<'a>(
     said: &mut Option<Beside>,
 ) -> Decision {
     if own.document.limits_estimate && asker.is_none() {
-        // A limit states the budget of an input kind: a host's own request
-        // may owe its charge inside its decision.
+        // A limit states the budget of a part of the input: a host's own
+        // request may owe its charge inside its decision.
         return decide_estimating(own, request, members, maker, late, loads, now, said);
     }
     decide_settling(own, request, members, maker, late, asker, loads, now, said)
@@ -388,7 +388,7 @@ fn left(
 }
 
 /// [`decide_settling`] for a host's own request where a limit states the budget
-/// of an input kind. The limits' step first looks ([`admitted::charge_looking`]).
+/// of a part of the input. The limits' step first looks ([`admitted::charge_looking`]).
 /// A request that owes its charge inside its decision is charged there, by the
 /// estimate of its cached part, with the hold behind it ([`hold::single_estimated`]);
 /// every other was charged by that step and is decided as [`decide_settling`] does.

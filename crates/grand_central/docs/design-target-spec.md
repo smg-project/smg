@@ -44,7 +44,7 @@ A request passes four steps, and each step can end it:
     |
  1. binding ......... no binding takes it ............ refused, 501
     |
- 2. rate limits ..... over a budget ................... refused, 429
+ 2. rate limits ..... over an enforced budget ......... refused, 429
     |
  3. scheduler ....... every worker is at a limit ...... waits, if its priority has a queue
     |                 the queue is full, or the wait
@@ -71,6 +71,7 @@ admissions:
   chat:
     rate_limits:
       - requests_per_minute: 60
+        mode: enforce
     load_limits:
       single:
         - limit: 4                    # the most for one worker
@@ -146,6 +147,7 @@ An example first:
 rate_limits:
   - requests_per_minute: 60
     tokens_per_minute: 200000
+    mode: enforce
     tenants:
       team-a:
         requests_per_minute: 300
@@ -159,9 +161,9 @@ Its answer of 300 tokens takes 300 more when the request ends.
 
 The rules:
 
-- **Every limit is each tenant's own budget, unless it writes `shared: true`.**
-  The requests of no tenant share one budget, of the limit's own amounts.
-  A gateway that states no tenant counts every request under that one budget.
+- **By default each tenant has its own budget.**
+  The host must support tenant identities.
+  Requests that name no tenant share a separate budget with the limit's own amounts.
 
 - **A limit that writes `shared: true` is one budget for all tenants.**
   Every request of the admission draws from it, whatever its tenant.
@@ -173,17 +175,18 @@ The rules:
 - **An entry states one amount at least.**
   Its id is listed under the top-level `tenants`, and `*` is no entry here.
 
-- **A limit that is written is enforced.**
-  No key switches it to counting alone.
+- **A limit counts by default.**
+  Set `mode: enforce` to refuse requests over budget.
 
 - **The limits come ahead of the scheduler.**
   They are checked once for a request, and they read no worker's load.
 
-- **A request over a budget is refused with 429**, and `Retry-After` says when to come back.
+- **An enforced limit refuses a request over budget with 429 by default.**
+  `Retry-After` says when to come back.
   The header is left out where no retry can help, as on main.
 
 **`shared: true`, with numbers.**
-A spec writes two limits: 60 requests a minute, and 100 a minute with `shared: true`.
+A spec enforces 60 requests a minute per tenant and 100 a minute across the admission with `shared: true`.
 Tenant `a` sends 60 requests at once, and tenant `b` sends 60 right behind them.
 All 60 of `a` pass.
 The first 40 of `b` pass, and its other 20 are refused with 429: the shared budget is spent.
@@ -200,10 +203,14 @@ A rate limit has these keys:
 
 | Key | Meaning | Default |
 |---|---|---|
-| `requests_per_minute` | The requests that one tenant may send in a minute. | Unset: no budget |
+| `requests_per_minute` | The request budget per minute for each tenant or for the whole admission. | Unset: no budget |
 | `tokens_per_minute` | The tokens of every kind together. A request is charged its prompt when it is decided, and its answer when it ends. | Unset: no budget |
+| `input_tokens_per_minute` | The whole prompt, including cached tokens. | Unset |
 | `output_tokens_per_minute` | The tokens of the answers. | Unset: no budget |
-| `burst_s` | How many seconds of each amount a tenant may spend at once: 1 to 60. | `60` |
+| `cached_tokens_per_minute` | The cached part of the prompt. The worker's count corrects the estimate at completion. | Unset |
+| `uncached_tokens_per_minute` | The rest of the prompt, after subtracting the cached part. | Unset |
+| `mode` | `count-only` records what the limit would refuse. `enforce` also refuses. | `count-only` |
+| `burst_s` | How many seconds of each amount a budget can hold, from 1 to 60. | `60` |
 | `shared` | Whether the limit is one budget for all tenants. | `false` |
 | `tenants` | Amounts of their own for named tenants, by tenant id. | None |
 | `refusal` | The status and the headers of the refusal: [The refusal](#the-refusal). | Status 429 |
@@ -259,7 +266,8 @@ The rules:
   It is a number above 0, or `signal.<name>` for a value that each worker reports.
 
 - **The limit may be the worker's own running window.**
-  `limit: load.max_running` reads the most requests that the worker runs at once, as its own report states: a worker that reports 6 has a limit of 6.
+  `limit: load.max_running` reads the most requests that the worker runs at once, as its own report states.
+  With no fresh report, its registration's label states it.
   A worker that states no such number is not bound by that limit.
 
 - **One test: each worker by itself.**
@@ -297,7 +305,7 @@ A decode worker reports once a second: it reports 7, and 30 requests wait.
 Its load reads 7 until the next report, so all 30 go to it, one behind the other.
 With `sent.requests` in that limit the first one makes it 8, and 29 wait.
 
-**A second limit starts to count.**
+**A worker under two limits.**
 An example first.
 Four decode workers have two limits:
 
@@ -317,13 +325,12 @@ The gateway has sent nothing since the last report.
 Two workers have 4 queued requests each, at a KV usage of 500.
 The other two have 1 queued request each, at a KV usage of 900.
 
-Main adds each limit up over the role.
-That makes 10 queued requests against 16, and a KV usage of 2,800 against 3,200.
-Neither sum is reached, so on main no request waits.
+Each of the four is overloaded: two by their queues, and two by their caches.
+A request whose priority has a queue waits.
 
-In the target design each of the four is overloaded: two by their queues, and two by their caches.
-A request whose priority has a queue now waits, where main would send it at once.
-So a second limit can make requests wait that never waited: check that limit when you rewrite the spec.
+Added up over the role, neither limit is reached: 10 queued requests against 16, and a KV usage of 2,800 against 3,200.
+No such sum judges a request.
+So a limit that the role never reaches as a whole can still hold requests: read a second limit with one worker in mind.
 
 A load limit has these keys:
 
@@ -332,9 +339,9 @@ A load limit has these keys:
 | `limit` | The most for one worker. | A number above 0, `signal.<name>` or `load.max_running`. | Required |
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
-| `metrics[].multiplier` | What one unit of that value counts. | A number above 0. | `1` |
-| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | Above 0, at most 100. | `100` |
-| `headroom_percent` | The percent of the limit that is kept free. | 0 to under 100. | `0` |
+| `metrics[].multiplier` | What one unit of that value counts. | A number above 0, at most 1e15. | `1` |
+| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `100` |
+| `headroom_percent` | The percent of the limit that is kept free. | A whole number from 0 to 99. | `0` |
 
 Small examples for the two percents:
 
@@ -386,10 +393,10 @@ Gateways that must decide as one run in remote mode, where one controller decide
 
 **Where the count comes from.**
 `share: auto` is one rule, written or left out.
-A gateway counts the gateway pods that its `--router-selector` finds on Kubernetes, itself among them.
-A pod counts from its start, ready or not, until it has ended.
+A gateway counts the Ready gateway pods, not terminating, that its `--router-selector` finds on Kubernetes, its own where its pod matches.
+Without a selector it counts its mesh's live members once per address, itself among them.
 
-A gateway with no such watch states no count, even where its peers are given by address.
+A gateway with neither a router selector nor a mesh states no count.
 It is then one gateway alone: it takes the whole, and it says so in one line when it starts.
 Its operator writes a number where several such gateways run.
 
@@ -402,7 +409,8 @@ One leaves: 3 times 30 is 90 until the three hear, then 3 times 40.
 
 Each gateway divides by the count that it last heard.
 A join can pass one new part too much until the others have heard, and a leave passes less.
-A gateway that watches for its peers takes a part of nothing until its first count.
+Before its first count, a gateway that watches for peers can pass one request under its auto load limits.
+Its auto rate limits stay shut.
 
 ## The filter `has-capacity`
 
@@ -636,6 +644,7 @@ The spec check says so where no caller can claim a value of the table.
 
 A gateway that is started from flags keeps the cap that its flags state.
 The spec that it builds writes `"*"` with `max_priority` at the class of `--priority-scheduler-default-max-class`, and one entry for each tenant of its scheduler file.
+It writes no `"*"` where that class is `default`: the table's `default` is the same number.
 A preset writes no tenant, so under a preset a header can only lower a priority.
 
 A spec that writes no `view.priority` reads the header `x-smg-priority`.
@@ -842,7 +851,7 @@ Three places refuse a request, and each may write this block:
 
 | Place | It refuses when | Default status |
 |---|---|---|
-| A rate limit | The request is over a budget. | 429 |
+| A rate limit in `enforce` mode | The request is over a budget. | 429 |
 | The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 429 |
 | The filter `has-capacity` | Every worker is overloaded, under `refuse_when_all_overloaded: true`. | 503 |
 
@@ -1091,22 +1100,18 @@ The interfaces that a gateway or a plugin builds on stay.
 |---|---|---|
 | Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
-| A load limit's form | A map `used` of value name to multiplier, against `capacity_per_worker`, for a `pool`. | A `limit` and a list `metrics`, each a `name` and a `multiplier`, written by role. |
-| A load limit's test | The scheduler adds a pool's workers up, and a filter judges one worker. | One test: each worker by itself. The scheduler holds a request while every worker is overloaded. |
-| A role with two load limits | Requests wait once the role's workers reach a limit together. A limit that few workers reach makes nobody wait. | Each worker is judged under each of its limits, and one that reaches either is overloaded. Requests can wait that never waited. |
+| A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
-| Shares of a load limit | Numbers from 0 to 1: `reopen`, 0.9 by default, and `headroom`. | Percents: `reopen_at_percent`, 100 by default, and `headroom_percent`. A written 90 keeps main's rest. |
-| The switch `mode` | A scheduler and a rate limit only count until `mode: enforce` is written. | The key goes: what is written is enforced. |
+| Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
+| `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
-| A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
-| A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
-| A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
+| A rate limit | Up to six amounts per tenant or one budget for all under `shared: true`. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
-| Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
+| Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |

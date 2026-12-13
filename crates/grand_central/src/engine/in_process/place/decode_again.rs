@@ -141,10 +141,12 @@ impl InProcess {
                 }
             }
             let held = (lease, counted);
-            match named {
+            let answer = match named {
                 None => door.decode_decided(&door.in_force(), &made, held, now),
                 Some(named) => door.decode_named(named, request, &made, held, now),
-            }
+            }?;
+            door.decode_listed(&answer);
+            Ok(answer)
         };
         let walk = |target: &Target| {
             let place = target.pair.map(|pair| pair.decode_position);
@@ -173,6 +175,7 @@ impl InProcess {
                 engine.decode_stands_again(key);
             }
         };
+        let first = held.decision().trace().lifted;
         let placed = held.decode_placed_under(now, decide, walk, stands_again);
         // The route's rule panicked inside the decision, at the question
         // of where the prompt goes. The walk held no decode, the guard
@@ -182,9 +185,11 @@ impl InProcess {
             resume_unwind(panic);
         }
         match placed.map_err(Unplaced::Refused)? {
-            None => taken
-                .map(|decode| (decode, made.key()))
-                .ok_or(Unplaced::NoWorkers),
+            None => {
+                let decode = taken.ok_or(Unplaced::NoWorkers)?;
+                request.note_decode(first, held.decision().trace().lifted);
+                Ok((decode, made.key()))
+            }
             // A pick none of whose decodes holds names workers and no
             // reason.
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),

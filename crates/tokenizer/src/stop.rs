@@ -273,11 +273,7 @@ impl Rest {
     // tokens. Separate byte tokens can instead join into one new character.
     fn note_delayed(&mut self, seq: &Sequence, id: Option<u32>, before: usize, decoded: usize) {
         let text = &self.pending[before..];
-        let spelling = |id| {
-            seq.tokenizer()
-                .decode(&[id], seq.skip_special_tokens())
-                .ok()
-        };
+        let spelling = |id| seq.decode_token(id).ok();
         if !self.inside && text.is_empty() && id.is_some() {
             if let Some(held) = id.and_then(spelling).filter(|held| !held.is_empty()) {
                 self.delayed.push((seq.len(), held));
@@ -362,7 +358,7 @@ impl StopSequenceDecoder {
 
     /// Resolve a vocabulary atom without changing the decoder's state.
     pub fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
-        self.sequence.tokenizer().token_to_id(text)
+        self.sequence.token_to_id(text)
     }
 
     /// How many decode steps of this stream found the decoder had rewritten
@@ -399,10 +395,10 @@ impl StopSequenceDecoder {
         close: TokenIdType,
         inside: bool,
     ) {
-        let tokenizer = self.sequence.tokenizer();
-        if let (Some(open), Some(close)) =
-            (tokenizer.id_to_token(open), tokenizer.id_to_token(close))
-        {
+        if let (Some(open), Some(close)) = (
+            self.sequence.id_to_token(open),
+            self.sequence.id_to_token(close),
+        ) {
             self.rest_string_stops_in(open.into(), close.into(), inside, 0, None);
         }
     }
@@ -410,18 +406,11 @@ impl StopSequenceDecoder {
     /// The nonempty string stops, if skipping special tokens loses none
     /// of their text. Otherwise the worker must keep matching them.
     pub fn preserved_string_stops(&self) -> Option<&[String]> {
-        let patterns = &self.rules.matcher.as_ref()?.patterns;
-        let tokenizer = self.sequence.tokenizer();
-        if self.skip_special_tokens() {
-            for stop in patterns {
-                let encoded = tokenizer.encode(stop, false).ok()?;
-                let ids = encoded.token_ids();
-                if tokenizer.decode(ids, true).ok()? != tokenizer.decode(ids, false).ok()? {
-                    return None;
-                }
-            }
-        }
-        Some(patterns)
+        let patterns = self.rules.matcher.as_ref()?.patterns.as_slice();
+        self.sequence
+            .preserves_strings(patterns)
+            .ok()?
+            .then_some(patterns)
     }
 
     /// Use the parser's boundaries in the decoded text. A string stop must end
@@ -589,11 +578,7 @@ impl StopSequenceDecoder {
             // on its own first (the steps that can fail run before anything
             // is appended to `out`) and follows the held text.
             let stop_text = if visible_stop && !hidden_stop {
-                Some(
-                    self.sequence
-                        .tokenizer()
-                        .decode(&[token_id], self.sequence.skip_special_tokens())?,
-                )
+                Some(self.sequence.decode_token(token_id)?)
             } else {
                 None
             };

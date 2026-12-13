@@ -10,11 +10,10 @@ use super::*;
 use crate::engine::RefusalBlock;
 
 /// The engine of `document` under a host that states each request's
-/// tenant and its band, and answers by a written block.
+/// tenant, and answers by a written block.
 fn answering(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted_as(applied.expect("the document validates"))
