@@ -45,7 +45,9 @@ use crate::{
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
-            admission::{booked::Key, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST},
+            admission::{
+                booked::Key, put_out::Carried, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
+            },
             limits::Charged,
         },
         lease_events,
@@ -543,10 +545,7 @@ impl<'m> Unfiled<'m> {
 ///   [`first_ask`] says is no first ask, goes on with no ticket, booking or count.
 /// - Not counted again: a pass at a ticket's turn (it is the ticket's), a waiting ticket answered
 ///   again, and under `enforce` any answer on a ticket its host minted itself ([`first_answer`]).
-/// - An [`unjudged`] request that did not pass goes on with no ticket, booking or count where a
-///   load limit reads a report ([`LoadLimits::reads_reports`]).
-/// - Where a load limit reads a report, a request that states no ticket and did not pass goes on
-///   the same way once the load limits know their host hears none ([`LoadLimits::hears_no_report`]).
+/// - A host without reports skips holds that all depend on them.
 /// - Under `count-only` no ticket is issued or taken back: a request that does not pass is counted
 ///   `would-hold` and decided unbooked, but passes unbooked where a pool of its road holds no worker.
 #[inline(always)]
@@ -629,10 +628,8 @@ fn step_as<'m>(
         // which looks for one to put out behind its ticket's filing ([`tickets::Tickets::admit`]) and
         // offers at its pass ([`filed`]). An offer here cost other admissions 18 instructions a caller.
     }
-    // An [`unjudged`] request's host hears no load report under a controller, so a load limit that
-    // reads one counts no worker there and would hold the request to its longest wait. The request
-    // goes on, with no ticket and no count.
-    if unjudged(late) && load_limits.reads_reports() {
+    // A gateway without reports can still hold on an independent count of sends.
+    if unjudged(late) && load_limits.needs_reports_to_hold() {
         return Step::Go;
     }
     // So does one that states no ticket, by whichever call, once the load limits know of such a
@@ -691,7 +688,8 @@ fn by_level(load_limits: &LoadLimits, keeps: bool, level: usize) -> (bool, bool)
 /// is judged by its band's own ceiling at the level the entries' reserves give it, the highest
 /// where none reserves. A request whose booked part weighs on a load limit
 /// ([`LoadLimits::prices_sends`]) is offered under its own seed to the list of requests an arrival
-/// may put out ([`put_out::offer`]); see there for which ones it lists.
+/// may put out ([`put_out::offer`]); see there for which ones it lists, its own entry's
+/// `preemptible` among them.
 #[cold]
 #[inline(never)]
 fn under_right(
@@ -705,9 +703,21 @@ fn under_right(
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, facts.seed);
+        put_out::offer(load_limits, part, pools, band, unheld(facts));
     }
     judged
+}
+
+/// What the listing of a request that passed with no ticket keeps for a
+/// put-back ([`put_out::offer`]): its seed, no wait, the count of held
+/// blocks that its call stated, and no ticket's document.
+const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+    Carried {
+        seed: facts.seed,
+        waited: Duration::ZERO,
+        held_blocks: facts.held_blocks,
+        under: None,
+    }
 }
 
 /// The step's answer to a request that passes: `booked` is the part that
@@ -759,11 +769,7 @@ fn stated(late: Option<&Made<'_, '_>>, asker: Option<&Asker>, enforce: bool) -> 
     .filter(|_| enforce)
 }
 
-/// Whether a request that did not pass, under load limits whose host hears no load report
-/// ([`LoadLimits::hears_no_report`]), is held under none of them: it states no ticket, and a load
-/// limit of theirs reads a report ([`LoadLimits::reads_reports`]). One that states a ticket takes
-/// its turn. The ticket is read again here ([`stated`]) so the step's own reading of it does not
-/// stay live across the load limits' pass, which every request would pay for.
+/// A ticket already issued still takes its turn.
 #[cold]
 #[inline(never)]
 fn unheard(
@@ -772,7 +778,7 @@ fn unheard(
     asker: Option<&Asker>,
     enforce: bool,
 ) -> bool {
-    stated(late, asker, enforce).is_none() && load_limits.reads_reports()
+    stated(late, asker, enforce).is_none() && load_limits.needs_reports_to_hold()
 }
 
 /// Whether the word the file was handed of a request is its host's own process's: such a host
@@ -954,7 +960,7 @@ fn offered(
     facts: &RequestFacts<'_>,
 ) {
     if stated.is_none() && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, facts.priority, facts.seed);
+        put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }
 
@@ -1382,7 +1388,7 @@ pub(super) fn single_charged<'a>(
 /// The decision of a made single request whose limits charge it by its
 /// estimate ([`admitted::charge_looking`]): `owed` is the charge it owes.
 /// The load limits that hold the request are found with no step taken
-/// ([`admitted::held_by`]), and the request is decided as one that is
+/// ([`Loaded::holding_limits`]), and the request is decided as one that is
 /// sized by its estimate ([`single_sized`]): the rate limits charge it inside
 /// its decision, the part of its body that its deepest holder holds to
 /// their cached budgets and the rest to their uncached ones, and the
@@ -1407,7 +1413,7 @@ pub(super) fn single_estimated<'a>(
     now: Instant,
     said: &mut Option<Beside>,
 ) -> Decision {
-    let load_limits = admitted::held_by(own, &request.facts, &[members], loads, now);
+    let load_limits = own.holding_limits(&request.facts, &[members], loads, now);
     let owing = Owing {
         owed,
         word: Cell::new(Charged::NONE),
@@ -1447,7 +1453,7 @@ pub(super) fn pair<'m>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Step<'m> {
-    match admitted::held_by(own, facts, &sides, loads, now) {
+    match own.holding_limits(facts, &sides, loads, now) {
         Some(load_limits) if load_limits.hold().keeps() => step(
             own,
             load_limits,
@@ -1511,7 +1517,8 @@ fn pair_reads_holders<'m, const N: usize>(
     if !reads {
         return None;
     }
-    admitted::held_by(own, facts, &sides, loads, now).filter(|load_limits| load_limits.sized())
+    own.holding_limits(facts, &sides, loads, now)
+        .filter(|load_limits| load_limits.sized())
 }
 
 /// The tokens of its prompt that `load_limits` take a pair to leave to

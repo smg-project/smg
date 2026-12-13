@@ -132,6 +132,8 @@ use self::{
     rule_places::{hold_ahead, hold_to_rule, taken_ahead},
     single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single},
 };
+#[cfg(feature = "follower")]
+use super::ByHost;
 use super::{
     call::{Call, Named, ASKED_AGAIN},
     document::SingleFirst,
@@ -1606,6 +1608,8 @@ impl InProcess {
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         let placed = self.placed(request);
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // The call's answer is final here. A shed's two words are copied
         // out of the answer where it stands, and its count is owed until
         // the answer is handed on. No address of the answer is taken and
@@ -1626,6 +1630,20 @@ impl InProcess {
         placed
     }
 
+    /// A local placement owes a count only if its request reaches a send.
+    #[cfg(feature = "follower")]
+    #[inline(always)]
+    fn marked<'a>(
+        &'static self,
+        why: Option<ByHost>,
+        mut answer: Result<Placement<'a>, Unplaced>,
+    ) -> Result<Placement<'a>, Unplaced> {
+        if let (Some(why), Ok(placement)) = (why, &mut answer) {
+            placement.owes_count(self.placed_by_host.for_send(why));
+        }
+        answer
+    }
+
     /// What [`Self::place`] answers, with nothing counted: the request's
     /// decision under the document in force where the call began. It has
     /// the one caller, which tests the answer as one value.
@@ -1634,7 +1652,7 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        placed_under(self.under(&document), request)
+        placed_under(self.under(&document).for_request(request), request)
     }
 
     /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's

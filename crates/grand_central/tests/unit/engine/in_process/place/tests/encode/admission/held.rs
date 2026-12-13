@@ -19,7 +19,7 @@ use crate::{
     engine::{
         decision::BINDING,
         framework::admission::{booked::tests::booked, AdmissionResult},
-        in_process::task::tests::{monitor, settle},
+        in_process::task::tests::{monitor, publish_reports, settle},
         Turn,
     },
     tracking::lease::Side,
@@ -450,18 +450,11 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_encoder_with_no_room_holds_a_request_with_an_item_and_one_with_none() {
+async fn an_overloaded_encoder_holds_no_request() {
     let engine = gated_by_encoders();
     let three = Three::of([1, 1, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 1]);
-    let (feed, channel) = monitor(&queued(&[3]));
-    engine.set_loads(channel);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the case holds the task's handle and ends the task"
-    )]
-    let task = tokio::spawn(engine.run());
-    settle().await;
+    publish_reports(engine, &queued(&[3]));
     let item = EncodeItems {
         keys: &KEYS,
         ..EncodeItems::default()
@@ -469,26 +462,14 @@ async fn an_encoder_with_no_room_holds_a_request_with_an_item_and_one_with_none(
     let place = |encode, ticket| engine.place(&request(&three, said, encode, ticket));
 
     let first = place(Some(item), None).expect("three wait where four fit");
-    feed.publish(&queued(&[5]));
-    settle().await;
-    let waits = place(Some(item), None).map(drop);
-    let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the encoder has no room: {waits:?}");
-    };
-    let bare = place(None, None).map(drop);
-    assert!(
-        matches!(bare, Err(Unplaced::Held(_))),
-        "a request with no item reads it: {bare:?}"
-    );
-    assert_eq!(counted(engine, AdmissionResult::Held), 2);
-
-    feed.publish(&queued(&[1]));
-    settle().await;
-    assert_eq!(engine.turn(ticket).await, Turn::Now);
-    let placed = place(Some(item), Some(ticket)).expect("its turn came");
-    assert_eq!(placed.encoders.workers().len(), 1, "the item's encoder");
-    drop((first, placed));
-    task.abort();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(&[5]));
+    let placed = place(Some(item), None).expect("no report wait");
+    let bare = place(None, None).expect("no item");
+    assert_eq!(placed.encoders.workers().len(), 1);
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
+    assert_eq!(held(engine).0[1], 5.0);
+    drop((first, placed, bare));
 }
 
 /// No hold takes a request with an item whose own binding states another

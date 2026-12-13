@@ -119,9 +119,7 @@ async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
 }
 
 impl Reports {
-    /// Publishes one report a worker of the model, marks each worker as a
-    /// host's load monitor marks it at a report, and waits until the
-    /// deciding thread has read the publication.
+    /// Waits for the deciding thread to read the reports with the worker flags clear.
     async fn publish<const N: usize>(&mut self, bed: &Bed, loads: [WorkerLoadResponse; N]) {
         assert_eq!(bed.workers.len(), N);
         self.publication += 1;
@@ -129,13 +127,11 @@ impl Reports {
         other.loads[0].num_resident_tokens = Some(i64::from(self.publication));
         let workers = bed.workers.iter().copied().zip(loads);
         let objects = &bed.reads.objects;
-        let registry = objects.registry();
         let reports = workers
             .chain([(self.other, other)])
             .map(|(id, report)| {
                 let worker = objects.object_of(id).expect("the registered worker");
-                let overloaded = worker.metadata().overload.is_overloaded(&report);
-                registry.set_worker_overloaded(&worker, overloaded);
+                assert!(!worker.is_overloaded());
                 (worker.url().to_owned(), report)
             })
             .collect();
@@ -323,10 +319,7 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
 
 #[tokio::test]
 async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_request() {
-    let limits = [
-        limit(4, &["load.running", "sent.requests"]),
-        limit(8, &["load.queued"]),
-    ];
+    let limits = [limit(4, &["load.running", "sent.requests"]), queued_limit()];
     let (mut bed, mut reports) = reporting(2, &limits).await;
     reports
         .publish(&bed, [requests(9, 1), requests(2, 1)])

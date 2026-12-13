@@ -383,6 +383,7 @@ fn decide_at(
                     // What the frame's gateway says of the admission step:
                     // a request an admission holds is answered by it.
                     let asker = taken.asker();
+                    let front = front.for_ticket(asker.ticket, asker.gateway);
                     // A number holds the frame where its profile reads it;
                     // any other frame goes as one that states none.
                     let stated = frame.named_worker();
@@ -1097,6 +1098,7 @@ fn decide_sides(
                         // step: a pair an admission holds is answered by
                         // it, and so is an encode request.
                         let asker = taken.asker();
+                        let front = front.for_ticket(asker.ticket, asker.gateway);
                         match (three, frame.named_worker()) {
                             (None, None) => {
                                 let room = Some(&mut said);
@@ -1324,15 +1326,8 @@ fn decide_named_pair(
         }
     };
     match reached {
-        ReachedPair::Places(prefill, decode) => {
-            let (prefill, decode) = ([prefill], decode.map(|decode| [decode]));
-            let held_to = PairLists {
-                prefill_places: Some(&prefill),
-                decode_places: decode
-                    .as_ref()
-                    .map_or(pair.decode_places, |decode| Some(decode)),
-                ..pair
-            };
+        ReachedPair::Places(places) => {
+            let held_to = pair.held_to(&places);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,

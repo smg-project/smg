@@ -1,6 +1,5 @@
-//! The cases of an admission's load limits: each load limit's use and ceiling
-//! as the four events restate them, the latch, the judge of a request of a
-//! held band, and the counts.
+//! Admission load limits, covering use and ceiling after each of the four
+//! events, the latch, judgments for held bands and the counts.
 
 use std::{
     cell::RefCell,
@@ -25,8 +24,8 @@ use super::{
 use crate::{
     engine::{
         decision::Target,
-        records::{worker_id, DecisionClock},
-        view::{Candidate, RequestFacts, WorkerId},
+        records::{worker_id, DecisionClock, WorkerVerdict},
+        view::{Candidate, RequestFacts, Role, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
@@ -42,6 +41,7 @@ mod interleaved;
 mod limited;
 pub(super) mod look;
 mod measure;
+mod ranks;
 mod reserved;
 mod shared;
 mod signals;
@@ -55,14 +55,7 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 /// The words of an admission that counts and holds nothing (`mode:
 /// count-only`): it issues no ticket, so it states no ticket's terms.
-const COUNT_ONLY: Hold = Hold {
-    enforce: false,
-    share: 1.0,
-    queue_timeout_ms: 0,
-    queue_size: 0,
-    retry_after_s: (0, 0),
-    entries: BandEntries::NONE,
-};
+const COUNT_ONLY: Hold = Hold::NONE;
 
 /// What the crate's cases read of the admissions' own counts of sends.
 impl Admitted {
@@ -114,8 +107,12 @@ fn load_limit(
     }
 }
 
-/// One admission, `batch`, which holds every band below zero, with its
-/// load limits for one model and a list of ready workers.
+fn queued_and_sent(limit: f64) -> LoadLimitRule {
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    load_limit(&terms, limit, Some(&tally))
+}
+
 struct Room {
     admitted: Admitted,
     load_limits: Arc<LoadLimits>,
@@ -162,6 +159,13 @@ fn room_holding(
 }
 
 impl Room {
+    fn overloaded(&self, worker: usize) -> bool {
+        let verdicts = self.admitted.verdicts(&self.load_limits, Some(-100));
+        verdicts
+            .overloaded(Role::Single, (self.ids[worker], 0))
+            .expect("a worker with a limit")
+    }
+
     /// A snapshot in which each worker of `queued` reports that queue
     /// depth, sampled at `at`.
     fn loads(&self, queued: &[(usize, i32)], at: Instant) -> Arc<LoadSnapshot> {
@@ -337,20 +341,13 @@ fn a_worker_is_overloaded_at_its_limit_and_has_room_again_at_its_reopen_mark() {
         let at = start + Duration::from_secs(second);
         room.admitted
             .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-        judge(&room.load_limits, &request(-100))
+        room.overloaded(0)
     };
     room.staffed(&room.loads(&[(0, 1)], start), start);
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::Passed)
-    );
-    assert_eq!(judged(4, 1), Some(Judged::WouldHold), "at its limit");
-    assert_eq!(
-        judged(3, 2),
-        Some(Judged::WouldHold),
-        "over its reopen mark"
-    );
-    assert_eq!(judged(2, 3), Some(Judged::Passed), "at its reopen mark");
+    assert!(!room.overloaded(0));
+    assert!(judged(4, 1), "at its limit");
+    assert!(judged(3, 2), "over its reopen mark");
+    assert!(!judged(2, 3), "at its reopen mark");
 }
 
 /// A limit of 100 clears at 29 under a mark of 29 percent, and at 99 under one of 100 percent.
@@ -370,7 +367,7 @@ fn a_crossed_load_limit_is_back_at_its_mark_and_under_its_ceiling() {
             let at = start + Duration::from_secs(second);
             room.admitted
                 .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-            room.load_limits.open()
+            !room.overloaded(0)
         };
         assert!(!open_at(100), "{reopen}: crossed at its ceiling");
         assert!(!open_at(stays), "{reopen}: crossed at {stays}");
@@ -475,7 +472,7 @@ fn a_load_a_step_under_its_mark_is_at_the_mark() {
         let at = start + Duration::from_secs(second);
         room.admitted
             .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-        judge(&room.load_limits, &request(-100))
+        room.overloaded(0)
     };
     room.staffed(&room.loads(&[(0, 3)], start), start);
     let picked = (room.ids[0], 0);
@@ -483,13 +480,9 @@ fn a_load_a_step_under_its_mark_is_at_the_mark() {
     let member = member.expect("a counted worker");
     let ((load, _), bound) = member.load.stated[0].read();
     assert!(load < bound, "{load} reads under {bound}");
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold),
-        "three requests of 0.99 are at 2.97"
-    );
-    assert_eq!(judged(2, 1), Some(Judged::Passed), "under its mark");
-    assert_eq!(judged(3, 2), Some(Judged::WouldHold), "at it again");
+    assert!(room.overloaded(0), "three requests of 0.99 are at 2.97");
+    assert!(!judged(2, 1), "under its mark");
+    assert!(judged(3, 2), "at it again");
 }
 
 #[test]
@@ -508,16 +501,15 @@ fn a_load_a_step_under_its_mark_is_at_the_mark_under_a_share() {
         let at = start + Duration::from_secs(second);
         room.admitted
             .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-        judge(&room.load_limits, &request(-100))
+        room.overloaded(0)
     };
     room.staffed(&room.loads(&[(0, 3)], start), start);
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold),
+    assert!(
+        room.overloaded(0),
         "three requests of 0.99 are at 2.97, whatever the share"
     );
-    assert_eq!(judged(2, 1), Some(Judged::Passed), "under its mark");
-    assert_eq!(judged(3, 2), Some(Judged::WouldHold), "at it again");
+    assert!(!judged(2, 1), "under its mark");
+    assert!(judged(3, 2), "at it again");
 }
 
 #[test]
@@ -797,6 +789,7 @@ fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
     room.workers[1].set_status(WorkerStatus::NotReady);
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(!room.overloaded(1), "health is independent of load");
     assert_eq!(
         room.first(),
         (1.0, 4.0, 1),
@@ -805,33 +798,30 @@ fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
     room.admitted
         .swept(&room.clock, start + MAX_AGE + Duration::from_secs(1));
     assert_eq!(room.first(), (0.0, 0.0, 0), "a stale report counts nobody");
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold),
-        "the gate is closed"
-    );
+    assert!(room.overloaded(0));
+    assert!(room.overloaded(1));
+    assert!(room.load_limits.open());
 }
 
 #[test]
 fn a_pool_is_the_workers_of_its_lists_that_stand() {
-    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 3);
     let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    let loads = room.loads(&[(0, 1), (1, 1), (2, 1)], start);
+    let next = Arc::from(&room.workers[1..]);
+    room.workers = Arc::from(&room.workers[..2]);
+    room.ids.truncate(2);
+    room.staffed(&loads, start);
     assert_eq!(room.first().2, 2);
     // The next list holds one worker of the first and one more. While
     // both lists stand the pool is their union.
-    let next: Arc<[Arc<dyn Worker>]> = [
-        Arc::clone(&room.workers[1]),
-        ready_worker("http://worker-9:8000", MODEL),
-    ]
-    .into();
     let first = std::mem::replace(&mut room.workers, next);
     room.ids = room
         .workers
         .iter()
         .map(|worker| worker_id(&**worker))
         .collect();
-    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    room.staffed(&loads, start);
     assert_eq!(
         room.first(),
         (3.0, 12.0, 3),
@@ -1334,10 +1324,11 @@ fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
         super::over_bit(1, 0),
         "the word, written once"
     );
+    assert!(room.overloaded(0), "the second, at 20");
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
-        held,
-        "the second, at 20"
+        Some(Judged::Passed),
+        "only the report-only limit is closed"
     );
 }
 
@@ -1422,7 +1413,7 @@ fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
 
 #[test]
 fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let room = room(vec![queued_and_sent(4.0)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
     let member = room
@@ -1459,7 +1450,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
 
 #[test]
 fn a_request_that_finds_its_pool_emptied_has_no_room() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let room = room(vec![queued_and_sent(4.0)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
     assert_eq!(
@@ -1473,7 +1464,8 @@ fn a_request_that_finds_its_pool_emptied_has_no_room() {
     // The worker is not ready: its restate counts it no more.
     room.workers[0].set_status(WorkerStatus::NotReady);
     room.admitted.swept(&room.clock, start);
-    assert_eq!(member.load.over.load(Relaxed), super::uncounted_bit(0));
+    assert_eq!(member.load.over.load(Relaxed), super::NOT_READY);
+    assert!(!room.overloaded(0));
     assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
     assert_eq!(room.first(), (0.0, 0.0, 0), "nobody is counted");
     assert_eq!(
@@ -1485,7 +1477,7 @@ fn a_request_that_finds_its_pool_emptied_has_no_room() {
 #[test]
 fn a_pools_first_worker_has_room_under_its_limit_though_over_its_reopen_mark() {
     // The limit is 4 and the reopen mark 2.
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let room = room(vec![queued_and_sent(4.0)], 1);
     let start = Instant::now();
     let judged = || judge(&room.load_limits, &request(-100));
     assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
@@ -1503,7 +1495,7 @@ fn a_pools_first_worker_has_room_under_its_limit_though_over_its_reopen_mark() {
 
 #[test]
 fn a_request_that_finds_a_load_limit_at_its_ceiling_takes_no_turn() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let room = room(vec![queued_and_sent(4.0)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
     let part = Part::of(&request(-100));
@@ -1585,7 +1577,7 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
 /// pool with no worker.
 #[test]
 fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
-    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let mut room = room(vec![queued_and_sent(4.0)], 2);
     let start = Instant::now();
     assert!(
         !room.load_limits.unstaffed() && !room.load_limits.unlisted(),
@@ -1641,7 +1633,7 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
 /// beside one that was says none: no request of its model asks it.
 #[test]
 fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let room = room(vec![queued_and_sent(4.0)], 2);
     let start = Instant::now();
     assert!(!room.load_limits.unlisted(), "no pass ran");
     room.admitted.swept(&room.clock, start);
@@ -1660,9 +1652,9 @@ fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
     // A second load limit reads the other pool, which no request asks.
     let other = LoadLimitRule {
         pool: 1,
-        ..load_limit(&[(QUEUED, 1.0)], 4.0, None)
+        ..queued_and_sent(4.0)
     };
-    let room = self::room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None), other], 2);
+    let room = self::room(vec![queued_and_sent(4.0), other], 2);
     room.admitted.swept(&room.clock, start);
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
     assert!(
@@ -1854,12 +1846,12 @@ fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
 }
 
 #[test]
-fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() {
+fn an_encoder_limit_never_holds_a_ticket() {
     let encoders = LoadLimitRule {
         pool: LoadLimits::ENCODERS,
         ..load_limit(&[(QUEUED, 1.0)], 4.0, None)
     };
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None), encoders], 2);
+    let room = room(vec![queued_and_sent(4.0), encoders], 2);
     let start = Instant::now();
     let part = Part::of(&request(-100));
     // A snapshot: each prefill reports one request, and each encoder of
@@ -1904,11 +1896,9 @@ fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() 
     asked(&empty, &reports(&[]));
     closes_nothing("the encoders' list stands empty");
 
-    // A list with one encoder: the load limit gates, and the encoder is
-    // overloaded at its limit.
     let one = list(10, 1);
     asked(&one, &reports(&[(&one[0], 4)]));
-    assert!(!room.load_limits.open(), "four wait where four fit");
+    closes_nothing("a report-only limit cannot hold a ticket");
 
     // No list of the encoders stands: the encoder's word went with the list.
     drop((empty, one));

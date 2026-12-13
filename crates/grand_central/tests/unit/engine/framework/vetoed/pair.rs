@@ -219,16 +219,21 @@ fn a_pool_doubted_on_every_worker_pairs_by_load() {
     }
 }
 
-/// The admission limit has the last word on a pair's default. A free
-/// prefill at its limit keeps the limit's refusal beside a prefill a
-/// veto refuses: the request waits, and no veto is lifted for it. Where
-/// the default takes a prefill at its limit the request is shed under
-/// the limit too, and the next prefill is not taken in its place. The
-/// gateway's own selection answers both so
-/// (`model_gateway/src/routers/common/placement.rs:1467-1480`,
-/// `:1148-1153`). Each of these sheds names the prefill side: that
-/// selection refuses for the prefill's role at the limit (`:2980-2983`,
-/// `:3048-3051`, on main `d43c7b2a9`).
+#[test]
+fn a_prefill_slot_stays_required_when_capacity_lifts_overload() {
+    let filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(HasCapacity)];
+    let engine = pair_engine_of(false, [filters, vetoes()]);
+    let mut prefill = classed(over(0, 1), 1);
+    let decodes = [classed(free(0, 0), 1)];
+    prefill.has_capacity = true;
+    let paired = decide_pair(&engine, &[prefill], &decodes);
+    assert_eq!(pair_of(&paired), (0, 0));
+    assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
+    prefill.has_capacity = false;
+    let full = decide_pair(&engine, &[prefill], &decodes);
+    assert_eq!(shed_of(&full), (ShedReason::NoEndpoints, "has-capacity"));
+}
+
 #[test]
 fn the_admission_limit_has_the_last_word_on_a_pairs_default() {
     let mut filters = vetoes();
@@ -349,6 +354,10 @@ fn a_pairs_shed_with_no_endpoint_is_named_by_the_first_worker_with_room() {
     // shed keeps the limit's name, for the decode side.
     let full = (ShedReason::NoEndpoints, "has-capacity");
     let decodes = [classed(free(0, 0), 1)];
+    let at_limit = decide_pair(&limited, &prefills, &decodes);
+    assert_eq!(sided(&at_limit), (full, Some(PairSide::Decode)));
+    // The overload filter already removed the partner with a slot.
+    let decodes = [slotted, classed(free(1, 0), 1)];
     let at_limit = decide_pair(&limited, &prefills, &decodes);
     assert_eq!(sided(&at_limit), (full, Some(PairSide::Decode)));
     // A decode with room that two stages refuse: the health stage, and

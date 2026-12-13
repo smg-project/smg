@@ -15,8 +15,8 @@ A *soft* filter steps aside when it would drop the last ones.
 | Name | Kind | What it reads | What it keeps |
 |---|---|---|---|
 | `healthy` | Hard | The ready, draining, breaker and stall flags, and the asking host's veto mask. | Ready workers clear of those vetoes. |
-| `not-overloaded` | Hard | The latched overload bit and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
-| `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
+| `not-overloaded` | Hard | The worker's overload verdict and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
+| `has-capacity` | Hard | The same verdict and the host's prefill slot. | Workers that pass `not-overloaded` and have a slot where required. |
 | `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
 <!-- filters: end -->
@@ -26,10 +26,10 @@ No filter takes a parameter under its bare name.
 
 ### `not-overloaded`
 
-- No policy spec names an overload threshold.
-  A worker's registration states the worker's thresholds.
+- If the binding's admission lists [load limits](admission.md#the-load-limits) for a role, any closed limit makes that worker overloaded.
+  Other roles use the worker's overload flag.
 
-- Without them a worker takes its program's default: 8 queued requests and 0.8 active KV usage, unless the program sets others.
+- For that flag, registered thresholds override the program defaults of 8 queued requests and 0.8 active KV usage.
 
 - A worker of the `external` runtime takes no default when it registers.
   A standalone controller judges it by its registration's thresholds alone.
@@ -416,14 +416,16 @@ The built-in policy keeps every model's booked sizes for as long as the gateway 
 
 ### `consistent-hash`
 
+By default the ring has no prefix or load bound.
 A load bound can pass the owner over.
-Both parameters are unset by default.
+While the binding steers, an unbounded ring can [keep a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 
 | Parameter | Default | Bound |
 |---|---|---|
 | `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. A host that lends its ring holds neither bound in a profile its ring places. |
 | `bounded_load.factor` | 1.25, with the `bounded_load` block present | Finite, 1 or above. |
 | `bounded_load.abs_margin` | 10, with the block present | 0 to 4,294,967,295. |
+| `session_key_keeps_overloaded_owner` | `true` where allowed, otherwise `false` | `true` requires `consistent-hash` as the only scorer, without `prefix_tokens` or `bounded_load`, and `best` without parameters. |
 
 ### `resident-work`
 
@@ -641,8 +643,7 @@ Under the kind `hash` no tree is asked for.
   Each alternate is drawn the same way among the workers left.
 
 - At `temperature: 0` the picker is `best`: the same targets for the same seed.
-  One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
-  Under this picker that veto stands for the key.
+  Even at zero temperature, `best-with-temperature` cannot be used with `session_key_keeps_overloaded_owner: true`.
 
 - Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
   This picker does not: at zero it still draws by the request's seed and names its alternates.

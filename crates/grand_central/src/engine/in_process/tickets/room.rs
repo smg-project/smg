@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::{put_out, Measure, Part, Room, Terms};
+use super::{put_out, Carried, Measure, Part, Room, Terms};
 use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
 
 impl Room for LoadLimits {
@@ -90,9 +90,9 @@ impl Room for LoadLimits {
         Self::sought(self, band)
     }
 
-    fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64) {
+    fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
         if self.prices_sends() {
-            put_out::offer(self, part, pools, band, seed);
+            put_out::offer(self, part, pools, band, carried);
         }
     }
 

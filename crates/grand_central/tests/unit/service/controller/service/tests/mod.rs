@@ -522,7 +522,11 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
         .await
         .expect("the first take applies the start's document within 20 s");
     assert_eq!(shared.store.snapshot().spec().generation(), 1);
-    assert_eq!(shared.held_term(), 1, "under its first term");
+    assert_eq!(
+        shared.leader(Instant::now()).term,
+        1,
+        "under its first term"
+    );
 
     running.stop();
     tokio::time::timeout(Duration::from_secs(20), running.ended())
@@ -1169,6 +1173,7 @@ fn a_follower_under_a_bound_its_clock_cannot_add_reads_synced() {
     // a host states: no clock holds a frame's instant plus it.
     let (stood, stop, role, _) = bed::unserved(stood);
     let (writer, endless) = Lag::new(Duration::from_secs(u64::MAX));
+    writer.of_one_take();
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
@@ -1518,4 +1523,99 @@ fn stored(
         .bind_store(opened)
         .expect("the store binds");
     (dir, elector, standing, control)
+}
+
+/// A successor's name binds by the one reading of its stream's end. No
+/// `TakeLeft` is an older leader's: the name binds to the dial. A
+/// `TakeLeft` binds only whole: one that does not decode, or lacks its
+/// holder, stamp or term, binds the name to nothing.
+#[test]
+fn a_successors_name_binds_to_a_whole_take_left_or_to_the_dial_where_none_is_sent() {
+    use super::{nomination, Any, NOT_LEADER, TAKE_LEFT};
+    use crate::service::elector::Take;
+    let ended = |successor: &str, left: Option<Vec<u8>>| {
+        let named = proto::NotLeader {
+            leader_address: String::new(),
+            successor_id: successor.to_owned(),
+        };
+        let mut details = vec![Any {
+            type_url: NOT_LEADER.to_owned(),
+            value: named.encode_to_vec(),
+        }];
+        details.extend(left.map(|value| Any {
+            type_url: TAKE_LEFT.to_owned(),
+            value,
+        }));
+        let words = "this replica no longer leads term 3";
+        let details = RpcStatus {
+            code: Code::Aborted as i32,
+            message: words.to_owned(),
+            details,
+        };
+        tonic::Status::with_details(Code::Aborted, words, details.encode_to_vec().into())
+    };
+    let whole = proto::TakeLeft {
+        holder: "leader-1@a:1".to_owned(),
+        acquired_at_micros: 7,
+        term: 3,
+    };
+    let left = |left: proto::TakeLeft| Some(left.encode_to_vec());
+    let take = Take {
+        holder: whole.holder.clone(),
+        stamp: 7,
+    };
+    let named = |left| Some(("s".to_owned(), left));
+    let table = [
+        ("no TakeLeft", ended("s", None), named(None)),
+        (
+            "a whole TakeLeft",
+            ended("s", left(whole.clone())),
+            named(Some((take, 3))),
+        ),
+        (
+            "no holder",
+            ended(
+                "s",
+                left(proto::TakeLeft {
+                    holder: String::new(),
+                    ..whole.clone()
+                }),
+            ),
+            None,
+        ),
+        (
+            "no stamp",
+            ended(
+                "s",
+                left(proto::TakeLeft {
+                    acquired_at_micros: 0,
+                    ..whole.clone()
+                }),
+            ),
+            None,
+        ),
+        (
+            "no term",
+            ended(
+                "s",
+                left(proto::TakeLeft {
+                    term: 0,
+                    ..whole.clone()
+                }),
+            ),
+            None,
+        ),
+        (
+            "bytes that do not decode",
+            ended("s", Some(vec![0xff])),
+            None,
+        ),
+        ("no name", ended("", left(whole)), None),
+    ];
+    let wrong: Vec<_> = table
+        .into_iter()
+        .filter(|(_, status, expected)| nomination(status) != *expected)
+        .map(|(case, ..)| case)
+        .collect();
+    assert!(wrong.is_empty(), "cases that differ: {wrong:?}");
 }

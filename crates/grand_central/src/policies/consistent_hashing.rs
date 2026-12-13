@@ -55,12 +55,18 @@ pub use crate::policies::prefix_hash::Head;
 /// How the `consistent_hashing` policy is composed: its filters, its scorers
 /// and its picker.
 pub(crate) fn profile() -> ProfileSpec {
+    use crate::document::spec::{ConsistentHashParams, ScoreStage};
+
     // The ring owner of the decision's key, its next members as the
     // alternates; a request with no session key is placed by its client's
     // key, and one with neither is the picker's draw.
     ProfileSpec {
         filter: standard_filters(),
-        score: vec!["consistent-hash".into()],
+        score: vec![ScoreStage::ConsistentHash(ConsistentHashParams {
+            session_key_keeps_overloaded_owner: Some(true),
+            ..ConsistentHashParams::default()
+        })
+        .into()],
         pick: "best".into(),
         sent_ttl_ms: None,
         sent_report_delay_ms: None,

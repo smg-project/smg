@@ -159,11 +159,13 @@ impl InProcess {
         // asked first is its own word, and the road reads it there. A
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
-        let own = self.under(decides);
+        let own = self.under(decides).for_request(request);
         let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // One match takes the placement out, as the `?` it stands for did.
         // The call's answer is final on its other arm, where a shed is
         // counted by what it states: a request that is placed runs none of

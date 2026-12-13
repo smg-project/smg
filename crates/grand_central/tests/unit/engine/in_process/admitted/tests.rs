@@ -241,20 +241,12 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     };
     let first: Vec<_> = (0..4).map(|_| sent()).collect();
     assert_eq!(counted(engine, Some(-100)), (4, 0));
-    assert_eq!(
-        load_limits_of(engine),
-        [(4.0, 4.0, 2)],
-        "2 over 1, 2 under 3"
-    );
+    let smaller = first.iter().filter(|p| Arc::ptr_eq(&p.worker, &list[0]));
+    assert_eq!(smaller.count(), 1);
+    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)]);
     let fifth = sent();
-    assert_eq!(counted(engine, Some(-100)), (5, 0), "one stood under its 3");
-    let sixth = sent();
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (5, 1),
-        "each at its own ceiling"
-    );
-    drop((first, fifth, sixth));
+    assert_eq!(counted(engine, Some(-100)), (4, 1), "both windows filled");
+    drop((first, fifth));
 }
 
 /// The admission of a pair's caller in these cases: every worker is

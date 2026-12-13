@@ -18,7 +18,7 @@ use crate::{
         decision::{Pair, Target},
         framework::admission::{
             booked::{Booked, Key, Left},
-            put_out::Listed,
+            put_out::{Carried, Listed},
         },
         records::{worker_id, DecisionClock},
         view::WorkerId,
@@ -378,9 +378,12 @@ impl Bed {
         let load_limits = &self.load_limits;
         assert!(self.admitted.record(key, load_limits, part, pools, &target));
         load_limits.unbook(pools);
-        let listed = self
-            .admitted
-            .list_placed(load_limits, (part, pools, band), &target);
+        let listed = self.admitted.list_placed(
+            load_limits,
+            (part, pools, band),
+            &target,
+            Carried::default(),
+        );
         let on = |pool: usize, worker: usize| {
             let kept = self.kept[pool][worker];
             Stands::Picked {

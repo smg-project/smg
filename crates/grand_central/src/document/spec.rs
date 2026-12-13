@@ -41,6 +41,7 @@ use crate::{
 
 mod digest;
 mod presets;
+mod rate_limit;
 mod refusal;
 mod report_age;
 pub(crate) mod routing_key;
@@ -51,6 +52,7 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
+    rate_limit::RateLimitBy,
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
@@ -1103,22 +1105,18 @@ pub struct OverloadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
-    /// Shed with a 503 when every usable worker is vetoed, instead of
-    /// falling back to the least-vetoed one. The same word decides what a
-    /// session key does while its own worker is vetoed, where the ring
-    /// alone places the request: under the single plan, in a profile whose
-    /// only scorer is `consistent-hash` with no `prefix_tokens` and no
-    /// `bounded_load`, picked by `best` with no parameters, under no
-    /// sessions rule or one that delegates. A rule with an in-flight cap
-    /// keeps the key only under a host that counts the key's requests, as
-    /// the controller's own service does. A rule with
-    /// `inflight_cap: 65535` has no cap. Set, the key moves on: under a
-    /// sessions rule to its next routable pin, and to the ring's next
-    /// worker where no pin stands or no rule does. Unset, the key stays
-    /// on its worker over the veto. Everywhere else a keyed request
-    /// keeps the veto. The word is the overload veto's alone: a worker
-    /// the liveness check doubts still takes a request no other worker
-    /// can, unless it is over its thresholds too.
+    /// Return HTTP 503 when the overload filter excludes every usable worker.
+    /// With shedding off, the binding steers instead. Under the `single` plan
+    /// over regular workers, `session_key_keeps_overloaded_owner` can then
+    /// keep a session on its overloaded owner even if another worker is
+    /// free. If the binding has a sessions rule, it must delegate to the
+    /// ring. A routable pin takes precedence. If the rule caps requests in
+    /// flight, the host must count them per key, as the controller does.
+    /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an
+    /// overloaded owner yields to the next routable pin or eligible ring
+    /// member. This setting affects only the overload veto. A worker the
+    /// liveness check doubts still takes a request no other worker can,
+    /// unless it is overloaded too.
     pub shed_when_all_vetoed: bool,
 }
 
@@ -1559,7 +1557,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
+const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -1852,64 +1850,58 @@ impl AdmissionLoadLimit {
     }
 }
 
-/// Whose budget a rate limit of an admission is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum RateLimitBy {
-    /// Each tenant's own: one budget for each tenant a request states.
-    #[default]
-    Tenant,
-    /// The admission's: one budget for every request of the bindings that
-    /// name the admission.
-    Admission,
-}
-
 /// One limit of an admission's `rate_limits`: a budget for a minute, in
 /// requests, in tokens, in the tokens of one kind, or in several of them.
 /// The validator holds its shape. The engine over worker lists runs a
 /// limit of an admission that is on: it counts each request, and refuses
 /// one over a budget in `enforce`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = rate_limit::scope_keys)]
 #[non_exhaustive]
 pub struct AdmissionRateLimit {
-    /// Whose budget the limit is (default `tenant`).
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// Use `shared: false` for `tenant` and `shared: true` for `admission`.
+    #[serde(
+        default,
+        rename(serialize = "shared"),
+        serialize_with = "rate_limit::write_shared",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(extend("deprecated" = true))]
     pub by: RateLimitBy,
     /// The budget in requests a minute: from 1 to 4294967295. Left out,
     /// requests have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub requests_per_minute: Option<u32>,
     /// The budget in tokens a minute, of every kind together: from 1 to
     /// 4294967295. Left out, tokens have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub tokens_per_minute: Option<u32>,
     /// The budget in uncached input tokens a minute, the part of a prompt
     /// that its worker computes: from 1 to 4294967295. Left out, that
     /// kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub uncached_tokens_per_minute: Option<u32>,
     /// The budget in cached input tokens a minute, the part of a prompt
     /// that its worker takes from a cache: from 1 to 4294967295. Left
     /// out, that kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub cached_tokens_per_minute: Option<u32>,
     /// The budget in output tokens a minute, the tokens of an answer:
     /// from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub output_tokens_per_minute: Option<u32>,
     /// The budget in input tokens a minute, the whole prompt, cached or
     /// not: from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
@@ -1987,7 +1979,7 @@ impl AdmissionRateLimit {
 
 /// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
 /// and `best-fit` require a ticket to fit one worker in each required role.
-/// That worker must have room under all the role's load limits.
+/// That worker must have room under each limit that counts sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -2008,6 +2000,25 @@ pub enum QueueOrder {
     /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
     /// in the ring. No ticket passes a starved one.
     TenantFair,
+}
+
+/// How far an eviction reaches into the placed requests of one queue of an
+/// admission's scheduler, as that queue states it (`preemptible`). The
+/// queue whose requests evict states `can_preempt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueuePreemptible {
+    /// No request of the queue is evicted.
+    #[default]
+    Never,
+    /// A request may be evicted only before its first response byte.
+    /// An embedded host can resume it at the front of its queue.
+    BeforeFirstByte,
+    /// As under `before_first_byte`, but a host that keeps watching for
+    /// eviction can also end a stream with an error after its first byte.
+    /// The SMG gateway treats this as `before_first_byte`.
+    Always,
 }
 
 /// One queue of an admission's scheduler: the tickets of one priority and
@@ -2062,13 +2073,28 @@ pub struct AdmissionQueue {
     /// `starvation_threshold_ms`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
-    /// Whether a request of the queue's bands that would wait may put one
-    /// placed request of a lower band out, where that request has sent no
-    /// byte of its answer (default `false`). Written `true` only where
-    /// another queue's band lies under the queue: with none there, nobody
-    /// could be put out. It acts under `enforce` alone.
+    /// Whether a request of the queue's bands that would wait may evict one
+    /// placed request of a lower queue (default `false`). The lower queue
+    /// says how far that reaches (`preemptible`). Written `true` only where
+    /// a queue under it states a `preemptible` other than `never`: with
+    /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// When a higher queue may evict this queue's placed requests.
+    /// `never` (the default) protects every request. Under `before_first_byte`
+    /// or `always`, an embedded host can stop a request evicted before its
+    /// first response byte and put it back at the front of this queue.
+    /// A request put back cannot be evicted again. Under `always`, a host
+    /// that keeps watching for eviction can also end a stream with an error
+    /// after its first byte.
+    /// The standalone SMG gateway and the controller both treat `always`
+    /// as `before_first_byte` and never requeue. On eviction the gateway
+    /// returns HTTP 503 before sending headers. If headers have already
+    /// gone out, the body ends without a data frame.
+    /// Enabling eviction in a bound admission without a higher queue that
+    /// sets `can_preempt: true` gives a startup warning. The spec still loads.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub preemptible: QueuePreemptible,
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.
@@ -2130,10 +2156,9 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
     deserializer.deserialize_option(OnePriority)
 }
 
-/// The scheduler of an admission's hold: whether it holds, the range of a
-/// refusal's retry hint, the cap over all its queues, and the queues. An
-/// admission states one where it has a load limit, and only there. A
-/// request whose band no queue takes never waits.
+/// A scheduler sets the queues, their combined size and the retry hint.
+/// Only a limit that counts sends can hold a request. A request outside
+/// the queues' priority bands never waits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2180,9 +2205,9 @@ impl AdmissionScheduler {
     }
 }
 
-/// A binding can name an admission with load limits, rate limits or both. Load limits
-/// require a scheduler. The host keeps one queue cap per admission, with separate orders
-/// and worker counts for each model. Unused admissions are checked only for their shape.
+/// A binding can name an admission with load limits, rate limits or both.
+/// Only load limits with a `sent.` metric require a scheduler. Each model has
+/// its own order and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2218,13 +2243,11 @@ pub struct Admission {
         extend("maxItems" = MAX_ADMISSION_LIMITS)
     )]
     pub rate_limits: Vec<AdmissionRateLimit>,
-    /// The load limits of the hold, by the role whose workers each list
-    /// measures: `single`, `prefill`, `decode` or `encode`. A role that is
-    /// written lists one load limit or more, and the roles list 4 together
-    /// at the most: the reader counts them over the roles, where the schema
-    /// bounds each role's list alone. An admission with a load limit states
-    /// a `scheduler`. One with none holds no request, and states a rate
-    /// limit where a binding names it.
+    /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
+    /// Each role listed has at least one limit. The schema bounds each list
+    /// separately. A worker is overloaded if any limit of its role closes.
+    /// A missing or stale required measurement closes that limit. Limits
+    /// that read only reports or signals steer placement without holding a request.
     #[serde(
         default,
         deserialize_with = "by_role",
@@ -2240,8 +2263,7 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// The scheduler of the hold: written where the admission has a load
-    /// limit, and only there.
+    /// Required exactly when a load limit names a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

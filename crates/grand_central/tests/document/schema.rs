@@ -472,32 +472,37 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     // The ranges of an admission's fields, of a load limit's, of a
     // scheduler's, of a queue's and of a rate limit's. No field of an
     // admission, of a scheduler or of a queue is required where it is
-    // read: the validator refuses an admission with a load limit that
-    // states no scheduler, a scheduler that states no retry range, a queue
-    // that states no size or no longest wait, and a rate limit that states
-    // no amount.
+    // read. The validator checks which fields a given admission needs.
     assert_eq!(defs["Admission"].get("required"), None);
     assert_eq!(defs["AdmissionScheduler"].get("required"), None);
     assert_eq!(defs["AdmissionQueue"].get("required"), None);
     assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
-    // A role that is written lists one load limit at least, and four at the most.
     let load_limits = field("Admission", "load_limits");
     let roles = serde_json::json!(["single", "prefill", "decode", "encode"]);
     assert_eq!(load_limits["propertyNames"]["enum"], roles);
     assert_eq!(load_limits["additionalProperties"]["minItems"], 1);
-    assert_eq!(load_limits["additionalProperties"]["maxItems"], 4);
+    assert_eq!(load_limits["additionalProperties"]["maxItems"], 6);
     assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
+    let limit = &defs["AdmissionRateLimit"];
+    let fields = &limit["properties"];
+    assert_eq!(fields["shared"]["type"], "boolean");
+    assert_eq!(fields["shared"]["default"], false);
+    assert_eq!(fields["by"]["$ref"], "#/$defs/RateLimitBy");
+    assert_eq!(fields["by"]["deprecated"], true);
     assert_eq!(
-        field("AdmissionRateLimit", "requests_per_minute")["minimum"],
-        1
+        limit["not"],
+        serde_json::json!({ "required": ["shared", "by"] })
     );
-    assert_eq!(
-        field("AdmissionRateLimit", "tokens_per_minute")["minimum"],
-        1
-    );
-    for kind in ["uncached", "cached", "output"] {
+    let amount = &defs["RateLimitAmount"];
+    assert_eq!(amount["type"], serde_json::json!(["integer", "null"]));
+    assert_eq!(amount["format"], "uint32");
+    assert_eq!(amount["minimum"], 1);
+    let count = "#/$defs/RateLimitAmount";
+    assert_eq!(fields["requests_per_minute"]["$ref"], count);
+    assert_eq!(fields["tokens_per_minute"]["$ref"], count);
+    for kind in ["uncached", "cached", "output", "input"] {
         let word = format!("{kind}_tokens_per_minute");
-        assert_eq!(field("AdmissionRateLimit", &word)["minimum"], 1, "{word}");
+        assert_eq!(fields[&word]["$ref"], count, "{word}");
     }
     assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
     assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);

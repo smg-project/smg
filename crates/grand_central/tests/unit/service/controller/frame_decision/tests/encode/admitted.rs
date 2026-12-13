@@ -449,7 +449,7 @@ fn granting_document() -> PolicySpec {
                     "timeout_ms": 60000,
                     "can_preempt": true,
                 },
-                { "priority": -11, "size": 2, "timeout_ms": 60000 },
+                { "priority": -11, "size": 2, "timeout_ms": 60000, "preemptible": "before_first_byte" },
             ],
         },
     });

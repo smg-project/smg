@@ -153,11 +153,9 @@ impl LoadLimits {
     /// One with no item is judged by its pair's load limits: a load limit
     /// of the encoders closes nothing there ([`Self::encoders_absent`]).
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
-        let pools = self.rules.iter().map(|rule| rule.pool);
-        pools.into_iter().any(|pool| {
-            let members = self.members.get(pool);
-            road & (1 << pool) != 0
-                && members.is_some_and(|members| members.load(Relaxed) & !UNLISTED == 1)
+        let required = road & self.filtered_pools;
+        self.members.iter().enumerate().any(|(pool, members)| {
+            required & (1 << pool) != 0 && members.load(Relaxed) & !UNLISTED == 1
         })
     }
 
@@ -177,13 +175,10 @@ impl LoadLimits {
     /// ([`Self::encoders_absent`]).
     pub(crate) fn unlisted(&self) -> bool {
         let mut said = false;
-        for rule in self.rules.iter() {
-            if rule.pool == Self::ENCODERS {
+        for (pool, members) in self.members.iter().enumerate() {
+            if self.queue_pools & (1 << pool) == 0 {
                 continue;
             }
-            let Some(members) = self.members.get(rule.pool) else {
-                continue;
-            };
             // The word is taken by the call that reads it set.
             if members.load(Relaxed) & UNLISTED != 0 {
                 said |= members.fetch_and(!UNLISTED, Relaxed) & UNLISTED != 0;
@@ -202,11 +197,11 @@ impl LoadLimits {
     /// Where none does, a part adds nothing to any worker's load, and no
     /// count of sends ends it: the admission keeps no part past its turn.
     pub(crate) const fn prices_sends(&self) -> bool {
-        self.prices
+        self.queue_pools != 0
     }
 
     /// Takes a turn for one waiting request on the pools of `pools`, where
-    /// every pool that a load limit reads has a worker with room for the
+    /// every pool that counts sends has a worker with room for the
     /// request's band beyond the turns out: the answer is whether the turn
     /// stands. A ticket's turn alone counts so: an arrival passes by the
     /// latch's read of the same counts, and writes none ([`Self::open`]).
@@ -232,11 +227,11 @@ impl LoadLimits {
     /// its limit takes the next request whatever its size.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         let level = part.level();
-        let on = pools & self.ruled & (FIRST | DECODES);
+        let on = pools & self.queue_pools & (FIRST | DECODES);
         let mut stands = true;
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
-            if self.ruled & bit == 0 {
+            if self.queue_pools & bit == 0 {
                 continue;
             }
             let out = if on & bit == 0 {
@@ -249,8 +244,7 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            stands &= i64::from(free) > i64::from(out)
-                || (pool == Self::ENCODERS && self.encoders_absent());
+            stands &= i64::from(free) > i64::from(out);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -288,9 +282,8 @@ impl LoadLimits {
         let level = part.level();
         self.pools.iter().enumerate().all(|(pool, room)| {
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            self.ruled & (1 << pool) == 0
+            self.queue_pools & (1 << pool) == 0
                 || i64::from(free) > i64::from(room.turns_out.load(SeqCst))
-                || (pool == Self::ENCODERS && self.encoders_absent())
         })
     }
 
@@ -303,7 +296,7 @@ impl LoadLimits {
         if self.before_count() {
             self.first.finish(self.number, false);
         }
-        let on = pools & self.ruled & (FIRST | DECODES);
+        let on = pools & self.queue_pools & (FIRST | DECODES);
         if on == 0 {
             return;
         }
@@ -423,7 +416,7 @@ pub(crate) trait Booked: Copy {
 
 impl LoadLimits {
     fn takes(&self, load: &WorkerLoad, pool: usize, level: usize, part: Part) -> bool {
-        if !has_room(load.over.load(SeqCst), level) {
+        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         let left = if pool == 0 && self.sized() {
@@ -455,7 +448,7 @@ impl LoadLimits {
         let mut whole = f64::INFINITY;
         let mut best = None;
         for member in members.values().filter_map(Weak::upgrade) {
-            if !has_room(member.over.load(SeqCst), level) {
+            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
             let ((used, _), cap) = member.stated.get(at)?.read();
@@ -501,10 +494,10 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
-    /// A ticket must fit one member under all the pool's rules together.
+    /// A ticket must fit one worker under all limits that count sends.
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
-        let on = pools & self.ruled;
+        let on = pools & self.queue_pools;
         self.candidate(part)
             && self.pools.iter().enumerate().all(|(pool, room)| {
                 let Some(sizing) = room.sizing.as_deref().filter(|_| on & (1 << pool) != 0) else {
@@ -760,30 +753,20 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
-/// What stands under one lock of an engine, by the key of each one's
-/// request: the parts that stand booked, and what the limits charged the
-/// requests that are out under a limit of tokens. Maps of their own, so a
-/// booking holds no byte of a charge: a document that states no limit of
-/// tokens keeps its bookings as it did.
+/// One lock protects bookings and token charges by request key. Separate maps
+/// keep charge data out of bookings when no token limit applies.
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
     charged: FxHashMap<Key, Charged>,
-    /// The words of the pairs whose decode still stands chosen: nothing
-    /// was issued for that side yet ([`Admitted::stands_chosen`]). The
-    /// prefill's last word takes a word here, and leaves the word of a
-    /// pair whose decode went ([`Admitted::never_went`]).
+    /// A chosen decode awaits issue ([`Admitted::stands_chosen`]). The prefill's end or
+    /// release drops the pair's charge only while it is here ([`Admitted::never_went`]).
     chosen: FxHashMap<Key, Charged>,
-    /// The words of the pairs whose decode a decode call issued, until
-    /// the pair's next word ([`Admitted::asked`]). The call may take no
-    /// decode: its release of the side then puts the word back with the
-    /// chosen ones ([`Admitted::decode_given_up`]). Every other word of
-    /// the pair ends that wait.
+    /// A call may give up the decode it issued ([`Admitted::asked`]). [`Admitted::decode_given_up`]
+    /// restores the charge to `chosen` only if the pair's next event releases that side alone.
     asked: FxHashMap<Key, Charged>,
-    /// What a controller keeps of the leases whose requests an arrival may
-    /// put out, by each lease's number ([`Admitted::keep_out`]). A map of
-    /// its own, as the others are: a document whose admissions state no
-    /// such right keeps none.
+    /// The controller tracks leases by number for requests an arrival may evict
+    /// ([`Admitted::keep_out`]). Without that right the map stays empty.
     #[cfg(feature = "controller")]
     outs: FxHashMap<u64, OfLease>,
 }
@@ -803,19 +786,10 @@ impl Standing {
         }
     }
 
-    /// The booking kept under `key`, as the entry that can take it out:
-    /// one find serves the word that reads the record and ends it
-    /// ([`Admitted::unbook`], [`Admitted::left`]). `None` where the key
-    /// keeps none.
-    ///
-    /// A map that keeps no booking is asked for no entry. The entry of a
-    /// key that the map does not hold reserves room for it, and a map
-    /// that never kept a booking has none: the test keeps a word that
-    /// ends nothing from that allocation. Under a map that keeps
-    /// bookings such an entry may grow the map as the next booking would
-    /// have: a word that finds no record there is a release behind its
-    /// dispatch, a second end of one pool, or a word of a lease that
-    /// keeps none ([`Admitted::unbook`]).
+    /// One lookup lets [`Admitted::unbook`] and [`Admitted::left`] read and remove a booking.
+    /// Skip empty maps because a vacant entry can allocate even on the first miss.
+    /// A miss in a nonempty map may grow it as the next booking would. Expect misses
+    /// on release after dispatch, a second end of the same pool, or a lease with no booking.
     #[inline(always)]
     fn record_of(&mut self, key: Key) -> Option<OccupiedEntry<'_, Key, Booking>> {
         if self.booked.is_empty() {
@@ -843,8 +817,8 @@ impl Bookings {
 }
 
 impl Admitted {
-    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease
-    /// release checks this flag before ending a booking.
+    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease release checks this flag
+    /// before ending a booking.
     #[inline(always)]
     pub(crate) const fn holds(&self) -> bool {
         self.keeps
@@ -1359,6 +1333,17 @@ impl Admitted {
     fn untrued(&self, charged: Charged, now: impl FnOnce() -> u64) {
         let (limits, _) = self.trued_at(charged.admission());
         limits::untrued(limits, charged, now);
+    }
+
+    /// The tokens that the charge of the single request `held` lends was
+    /// charged as cached: `None` for a request that no limit of tokens
+    /// charged. The word stays for its lease's end. Cold: only a put-out asks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn kept_cached(&self, held: &HeldDecision<'_>) -> Option<u32> {
+        let key = key(held.decision, held.lease)?;
+        let kept = self.bookings.of(key).lock();
+        kept.charged.get(&key).map(Charged::cached)
     }
 
     /// The limits' part of a lease's end: a side of the request `held`

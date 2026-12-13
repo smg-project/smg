@@ -1,21 +1,14 @@
-//! The cases of a load limit that judges each worker by itself. A request
-//! of a queued priority waits only while every worker of its role is
-//! overloaded, and one waiting request goes for each worker that has room.
-//! A worker has room again as soon as its load stands under its limit.
+//! Role limits steer placement. Those that count sends can also hold requests.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 
 use super::*;
-use crate::engine::in_process::task::tests::{monitor, settle, spawned};
+use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, settle, spawned};
 
 /// One report a worker, under the worker's address.
 type Reports = HashMap<String, WorkerLoadResponse>;
-
-/// The queued requests at which a host's load monitor marks a worker
-/// overloaded: the threshold built in.
-const OVERLOADED_AT: i32 = 8;
 
 /// The load limits of the role of a request that one worker answers. This
 /// function and [`limit`] write a load limit as the spec reads it: no case
@@ -57,15 +50,7 @@ fn stating<T>(loads: &[T], report: impl Fn(&T) -> WorkerLoadResponse) -> Reports
         .collect()
 }
 
-/// One report a worker of `list`, sampled now: the worker at each place
-/// states that many queued and running requests. Each worker is marked as
-/// a host's load monitor marks it at a report: overloaded at
-/// [`OVERLOADED_AT`] queued requests. A stock profile passes over a worker
-/// so marked.
-fn stating_queued_and_running(list: &[Arc<dyn Worker>], loads: &[(i32, i32)]) -> Reports {
-    for (worker, &(queued, _)) in list.iter().zip(loads) {
-        let _changed = worker.set_overloaded(queued >= OVERLOADED_AT);
-    }
+fn stating_queued_and_running(loads: &[(i32, i32)]) -> Reports {
     stating(loads, |&(queued, running)| {
         let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
         report.loads[0].num_running_reqs = running;
@@ -74,9 +59,9 @@ fn stating_queued_and_running(list: &[Arc<dyn Worker>], loads: &[(i32, i32)]) ->
 }
 
 /// [`stating_queued_and_running`] where no worker runs a request.
-fn stating_queued(list: &[Arc<dyn Worker>], queued: &[i32]) -> Reports {
+fn stating_queued(queued: &[i32]) -> Reports {
     let loads: Vec<_> = queued.iter().map(|&queued| (queued, 0)).collect();
-    stating_queued_and_running(list, &loads)
+    stating_queued_and_running(&loads)
 }
 
 /// One report a worker of the list, sampled now: the worker at each place
@@ -127,12 +112,121 @@ fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
     (engine, members)
 }
 
+fn picks(name: &str, limits: &[Value], loads: &Reports, priority: i32, count: u32) -> Vec<u32> {
+    let mut document = fresh(holding(stock(name), 1, single(limits), 8));
+    let admission = document.admissions.get_mut("batch").expect("admission");
+    let scheduled = admission
+        .load_limits_listed()
+        .flat_map(|(_, _, rule)| &rule.metrics)
+        .any(|metric| metric.name.starts_with("sent."));
+    if !scheduled {
+        admission.scheduler = None;
+    }
+    for profile in document.profiles.values_mut() {
+        profile.filter = vec!["healthy".into(), "has-capacity".into()];
+    }
+    let engine = hosted(&document);
+    let list = pool(loads.len());
+    let members = PublishedList::new(Arc::clone(&list));
+    publish_reports(engine, loads);
+    let mut totals = vec![0; list.len()];
+    for _ in 0..count {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        let placed = engine.place(&request).expect("no ticket");
+        let at = list.iter().position(|w| Arc::ptr_eq(w, &placed.worker));
+        totals[at.expect("a worker in the pool")] += 1;
+    }
+    assert!(list.iter().all(|w| !w.is_overloaded()));
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
+    assert_eq!(held(engine).1, 0);
+    assert_eq!(stood(engine).1, 0);
+    if !scheduled {
+        let mut page = String::new();
+        engine.render_series(&mut page);
+        assert!(page.contains("smg_policy_admission_load_limit_workers{"));
+        for name in ["tickets_total", "held", "wait_seconds_count"] {
+            assert!(!page.contains(&format!("smg_policy_admission_{name}{{")));
+        }
+    }
+    totals
+}
+
+#[test]
+fn capacity_reads_the_limit_with_the_worker_flag_clear() {
+    let limits = [limit(3, &["load.queued", "sent.requests"])];
+    let loads = stating_queued(&[3, 2]);
+    assert_eq!(picks("round_robin", &limits, &loads, -100, 2), [0, 2]);
+}
+
+#[test]
+fn capacity_is_read_above_the_last_queue_band() {
+    let limits = [limit(3, &["load.queued", "sent.requests"])];
+    let loads = stating_queued(&[3, 2]);
+    assert_eq!(picks("round_robin", &limits, &loads, 1, 2), [0, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_expires_only_the_older_sample_between_sweeps() {
+    let engine = engine_of(single(&[limit(3, &["load.queued", "sent.requests"])]));
+    let members = PublishedList::new(pool(2));
+    let mut loads = stating_queued(&[1, 2]);
+    let start = tokio::time::Instant::now().into_std();
+    loads.get_mut(&url(1)).expect("second worker").sampled_at =
+        Some(start + Duration::from_secs(1));
+    let (_feed, channel) = monitor(&loads);
+    let request = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    let end = start + Duration::from_secs(60);
+    let decide = |at| {
+        let answer = engine.decide_at(&request, || at).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a decision over the pool");
+        let pick = outcome.decision.pick().expect("a pick");
+        pick.targets.first().expect("a target").position
+    };
+    decide(end);
+    assert_eq!(held(engine).0, [3.0]);
+    assert_eq!(decide(end + Duration::from_micros(1)), 1);
+    assert_eq!(held(engine).0, [2.0]);
+}
+
+#[test]
+fn one_closed_limit_is_enough_for_that_worker() {
+    let limits = [
+        limit(3, &["load.queued"]),
+        limit(800, &["load.active_kv_permille"]),
+    ];
+    let loads = stating(&[(3, 0.0), (2, 0.8), (2, 0.7)], |&(queued, kv)| {
+        one_rank_load_reqs_only(queued, kv, 0.0)
+    });
+    let totals = picks("round_robin", &limits, &loads, -100, 3);
+    assert_eq!(totals, [0, 0, 3]);
+}
+
+#[test]
+fn reports_steer_without_holding_a_ticket() {
+    let limits = [limit(3, &["load.queued"]), limit(1, &["sent.requests"])];
+    let loads = stating_queued(&[3, 3]);
+    let totals = picks("round_robin", &limits, &loads, -100, 1);
+    assert_eq!(totals.iter().sum::<u32>(), 1);
+}
+
+#[test]
+fn random_draws_are_uniform_across_workers_with_room() {
+    let limits = [limit(3, &["load.queued"])];
+    let loads = stating_queued(&[3, 0, 3, 0, 3, 0, 3, 0]);
+    let totals = picks("random", &limits, &loads, 0, 4096);
+    for &[closed, open] in totals.as_chunks::<2>().0 {
+        assert_eq!(closed, 0);
+        // Six standard deviations for 4096 draws with probability 1/4.
+        assert!(open.abs_diff(1024) <= 167, "{totals:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (_feed, channel) = monitor(&stating_queued(&list, &[12, 12, 4, 4]));
+    let (_feed, channel) = monitor(&stating_queued(&[12, 12, 4, 4]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = || {
@@ -155,7 +249,7 @@ async fn one_request_goes_where_one_worker_has_room() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating_queued(&list, &[8, 8, 8, 8]));
+    let (feed, channel) = monitor(&stating_queued(&[8, 8, 8, 8]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = |ticket: Option<Ticket>| {
@@ -170,7 +264,7 @@ async fn one_request_goes_where_one_worker_has_room() {
     let tickets = [(); 4].map(|()| waits(place(None)));
 
     // The total stays at 32. Only the third worker has room.
-    feed.publish(&stating_queued(&list, &[8, 8, 7, 9]));
+    feed.publish(&stating_queued(&[8, 8, 7, 9]));
     settle().await;
     assert_eq!(
         tickets.map(turned),
@@ -195,9 +289,8 @@ async fn one_request_goes_where_one_worker_has_room() {
 #[tokio::test(start_paused = true)]
 async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     let engine = engine_of(single(&[limit(20, &["load.running", "sent.requests"])]));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating_queued_and_running(&list, &[(0, 20), (0, 20)]));
+    let members = PublishedList::new(pool(2));
+    let (feed, channel) = monitor(&stating_queued_and_running(&[(0, 20), (0, 20)]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = |ticket: Option<Ticket>| {
@@ -211,14 +304,14 @@ async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 2].map(|()| waits(place(None)));
 
-    feed.publish(&stating_queued_and_running(&list, &[(0, 20), (0, 20)]));
+    feed.publish(&stating_queued_and_running(&[(0, 20), (0, 20)]));
     settle().await;
     assert_eq!(
         tickets.map(turned),
         [false, false],
         "a load at the limit is overloaded"
     );
-    feed.publish(&stating_queued_and_running(&list, &[(0, 19), (0, 21)]));
+    feed.publish(&stating_queued_and_running(&[(0, 19), (0, 21)]));
     settle().await;
     assert_eq!(
         tickets.map(turned),
@@ -236,7 +329,7 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating_queued(&list, &[8, 8, 8, 8]));
+    let (feed, channel) = monitor(&stating_queued(&[8, 8, 8, 8]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = |ticket: Option<Ticket>| {
@@ -250,14 +343,14 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 6].map(|()| waits(place(None)));
 
-    feed.publish(&stating_queued(&list, &[8, 8, 8, 8]));
+    feed.publish(&stating_queued(&[8, 8, 8, 8]));
     settle().await;
     assert_eq!(
         tickets.map(turned),
         [false; 6],
         "no worker has room: nobody goes"
     );
-    feed.publish(&stating_queued(&list, &[0, 0, 8, 8]));
+    feed.publish(&stating_queued(&[0, 0, 8, 8]));
     settle().await;
     assert_eq!(
         tickets.map(turned),
@@ -291,11 +384,11 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
 async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_request() {
     let engine = engine_of(single(&[
         limit(4, &["load.running", "sent.requests"]),
-        limit(8, &["load.queued"]),
+        limit(8, &["load.queued", "sent.requests"]),
     ]));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating_queued_and_running(&list, &[(9, 1), (2, 1)]));
+    let (feed, channel) = monitor(&stating_queued_and_running(&[(9, 1), (2, 1)]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = || {
@@ -309,7 +402,7 @@ async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_r
     );
     placed.sent(Side::Single);
 
-    feed.publish(&stating_queued_and_running(&list, &[(9, 1), (2, 4)]));
+    feed.publish(&stating_queued_and_running(&[(9, 1), (2, 4)]));
     settle().await;
     let waits = place().map(|_| ());
     assert!(
@@ -401,7 +494,7 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
     let engine = hosted(&fresh(document));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&stating_queued(&list, &[8, 8]));
+    let (feed, channel) = monitor(&stating_queued(&[8, 8]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -415,7 +508,7 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let (first, second) = (waits(place(-100, None)), waits(place(-100, None)));
 
-    feed.publish(&stating_queued(&list, &[0, 8]));
+    feed.publish(&stating_queued(&[0, 8]));
     settle().await;
     assert_eq!(
         [first, second].map(turned),
@@ -449,15 +542,21 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_release_ahead_of_its_send_wakes_the_next_ticket_in_that_call() {
-    let engine = engine_of(single(&[limit(1, &["sent.requests"])]));
+async fn an_own_count_still_holds_beside_a_report_limit() {
+    let engine = engine_of(single(&[
+        limit(1, &["sent.requests"]),
+        limit(3, &["load.queued"]),
+    ]));
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {
         let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
         engine.place(&request)
     };
     drop(place(None).expect("the worker is counted from here"));
-    let placed = place(None).expect("the worker has room");
+    let (_feed, channel) = monitor(&stating_queued(&[3]));
+    engine.reported(&channel.borrow(), tokio::time::Instant::now().into_std());
+    let placed = place(None).expect("the count of sends has room");
+    assert_eq!(held(engine), (vec![1.0, 3.0], 1));
     let ticket = match place(None).map(|_| ()) {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("the worker holds a part at its limit: {other:?}"),
@@ -466,4 +565,8 @@ async fn a_release_ahead_of_its_send_wakes_the_next_ticket_in_that_call() {
     assert!(!turned(ticket), "the part stands on the worker");
     drop(placed);
     assert!(turned(ticket), "the release is the call that wakes it");
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let next = place(Some(ticket)).expect("no new report is needed");
+    assert_eq!(held(engine), (vec![1.0, 3.0], 1));
+    drop(next);
 }

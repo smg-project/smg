@@ -62,7 +62,7 @@ fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProc
                     "timeout_ms": 1000,
                     "can_preempt": true,
                 },
-                { "priority": 0, "size": 8, "timeout_ms": 1000 },
+                { "priority": 0, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
             ],
         },
     });
