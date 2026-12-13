@@ -565,8 +565,8 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         realtime: true,
         cache_salt: true,
         extra_key: true,
-        prefill_vision_only: true,
-        stripped_decode: true,
+        prefill_vision: true,
+        references_unless_stripped: References::Worker,
         media_hints: true,
         media_detail: true,
     };
@@ -580,8 +580,8 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         realtime: true,
         cache_salt: true,
         extra_key: true,
-        prefill_vision_only: true,
-        stripped_decode: true,
+        prefill_vision: true,
+        references_unless_stripped: proto::demands::References::Worker.into(),
         media_hints: true,
         media_detail: true,
     };
@@ -595,8 +595,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
             ..none
         },
         Demands {
-            vision: true,
-            prefill_vision_only: true,
+            prefill_vision: true,
             ..none
         },
         Demands {
@@ -604,8 +603,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
             ..none
         },
         Demands {
-            references: References::Any,
-            stripped_decode: true,
+            references_unless_stripped: References::Any,
             ..none
         },
         Demands {

@@ -987,13 +987,21 @@ message Demands {
   // The caller checks the answer when an older controller skips a field.
   bool realtime = 7;
   // Each required field must reach the engine. Values stay with the caller.
+  // A worker meets one where its label `cache_partition_fields` names it and
+  // its runtime's wire carries it (vLLM: cache_salt; SGLang: both).
   bool cache_salt = 8;
   bool extra_key = 9;
-  // The prefill alone needs vision. A stripped decode takes the prefill's
-  // media identity where the worker supports that handoff.
-  bool prefill_vision_only = 10;
-  bool stripped_decode = 11;
-  // Options the worker must apply to media by reference.
+  // The prefill alone must take images; vision holds every side. A field
+  // that only adds a demand: a controller built before it is looser, and
+  // the caller checks the answer.
+  bool prefill_vision = 10;
+  // References for every worker but a stripped decode: a vLLM decode with
+  // `supports_vision=false` on `kv_connector=NixlConnector`, which takes the
+  // prefill's media identity. Stated in place of references, never beside it.
+  References references_unless_stripped = 11;
+  // Options the worker must apply to media by reference: the labels
+  // `mm_item_hints` and `mm_item_detail` (vLLM only; detail also on an
+  // encoder that takes prepared input).
   bool media_hints = 12;
   bool media_detail = 13;
 }

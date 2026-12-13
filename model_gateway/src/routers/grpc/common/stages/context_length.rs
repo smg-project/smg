@@ -293,6 +293,15 @@ pub(crate) fn context_length_exceeded(input_tokens: usize, limit: u32, model_id:
     )
 }
 
+/// The refusal for a request the controller found too long for every worker's window, where
+/// this gateway knows no window to name.
+pub(crate) fn context_window_refused(model_id: &str) -> Response {
+    error::bad_request(
+        CONTEXT_LENGTH_EXCEEDED,
+        format!("The request does not fit the context window of any worker of {model_id}."),
+    )
+}
+
 /// The smallest context window any of `workers` advertises for `model_id`,
 /// for a check made before a worker is selected: an input within it fits
 /// whichever of them a request lands on. `None` when no worker advertises

@@ -646,8 +646,8 @@ fn demanded() -> (proto::Demands, Demands) {
         realtime: true,
         cache_salt: true,
         extra_key: true,
-        prefill_vision_only: true,
-        stripped_decode: true,
+        prefill_vision: true,
+        references_unless_stripped: proto::demands::References::Worker.into(),
         media_hints: true,
         media_detail: true,
     };
@@ -661,8 +661,8 @@ fn demanded() -> (proto::Demands, Demands) {
         realtime: true,
         cache_salt: true,
         extra_key: true,
-        prefill_vision_only: true,
-        stripped_decode: true,
+        prefill_vision: true,
+        references_unless_stripped: References::Worker,
         media_hints: true,
         media_detail: true,
     };

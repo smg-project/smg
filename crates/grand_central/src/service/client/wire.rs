@@ -166,29 +166,29 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         realtime,
         cache_salt,
         extra_key,
-        prefill_vision_only,
-        stripped_decode,
+        prefill_vision,
+        references_unless_stripped,
         media_hints,
         media_detail,
     } = demands;
+    let wire = |references| match references {
+        References::None => proto::demands::References::None,
+        References::Any => proto::demands::References::Any,
+        References::Caller => proto::demands::References::Caller,
+        References::Worker => proto::demands::References::Worker,
+    };
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
         vision,
-        references: match references {
-            References::None => proto::demands::References::None,
-            References::Any => proto::demands::References::Any,
-            References::Caller => proto::demands::References::Caller,
-            References::Worker => proto::demands::References::Worker,
-        }
-        .into(),
+        references: wire(references).into(),
         input_window,
         output_window,
         decoding: u32::from(decoding),
         realtime,
         cache_salt,
         extra_key,
-        prefill_vision_only,
-        stripped_decode,
+        prefill_vision,
+        references_unless_stripped: wire(references_unless_stripped).into(),
         media_hints,
         media_detail,
     })

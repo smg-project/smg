@@ -464,8 +464,8 @@ fn demands_of(word: u64) -> Demands {
         realtime: bit(1),
         cache_salt: bit(24),
         extra_key: bit(25),
-        prefill_vision_only: bit(26),
-        stripped_decode: bit(27),
+        prefill_vision: bit(26),
+        references_unless_stripped: references[(word >> 2) as usize % 4],
         media_hints: bit(28),
         media_detail: bit(29),
     }

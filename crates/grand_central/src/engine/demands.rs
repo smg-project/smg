@@ -77,10 +77,11 @@ pub struct Demands {
     pub cache_salt: bool,
     /// The worker must pass the extra cache key to its engine.
     pub extra_key: bool,
-    /// Only the prefill must have a vision encoder.
-    pub prefill_vision_only: bool,
-    /// A compatible decoder can take the prefill's media identity.
-    pub stripped_decode: bool,
+    /// The prefill alone must take images ([`Self::vision`] holds every side).
+    pub prefill_vision: bool,
+    /// [`Self::references`] for every worker but a decode that takes the prefill's media
+    /// identity. A frame states one of the two.
+    pub references_unless_stripped: References,
     /// Forwarded references carry a pixel limit or a frame rate.
     pub media_hints: bool,
     /// Forwarded references specify image detail.
@@ -103,14 +104,16 @@ impl Demands {
             realtime,
             cache_salt,
             extra_key,
-            prefill_vision_only: _,
-            stripped_decode: _,
+            prefill_vision,
+            references_unless_stripped,
             media_hints: _,
             media_detail: _,
         } = self;
         (runtime | input_window | output_window) == 0
-            && (vision as u8 | decoding | realtime as u8 | cache_salt as u8 | extra_key as u8) == 0
+            && (vision as u8 | prefill_vision as u8 | decoding | realtime as u8) == 0
+            && (cache_salt as u8 | extra_key as u8) == 0
             && matches!(references, References::None)
+            && matches!(references_unless_stripped, References::None)
     }
 
     /// The demand a worker fails first, in the order of [`UnmetDemand`]:
@@ -160,10 +163,12 @@ impl Demands {
     /// and options. A stripped decode receives no references.
     #[must_use]
     pub(crate) const fn references_unmet_by(self, facts: DemandFacts) -> Option<UnmetDemand> {
-        if self.stripped_decode && facts.support.stripped_decode {
-            return None;
-        }
-        let host = match self.references {
+        let references = match self.references {
+            References::None if facts.support.stripped_decode => return None,
+            References::None => self.references_unless_stripped,
+            stated => stated,
+        };
+        let host = match references {
             References::None => return None,
             References::Any => facts.host_pipeline,
             References::Caller => true,
@@ -208,8 +213,8 @@ impl Demands {
         Self {
             vision: false,
             references: References::None,
-            prefill_vision_only: false,
-            stripped_decode: false,
+            prefill_vision: false,
+            references_unless_stripped: References::None,
             media_hints: false,
             media_detail: false,
             ..self

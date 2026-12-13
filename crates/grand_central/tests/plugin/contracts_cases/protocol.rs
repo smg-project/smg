@@ -766,8 +766,8 @@ fn the_demands_fields_are_pinned() {
         ("realtime", 7, Type::Bool),
         ("cache_salt", 8, Type::Bool),
         ("extra_key", 9, Type::Bool),
-        ("prefill_vision_only", 10, Type::Bool),
-        ("stripped_decode", 11, Type::Bool),
+        ("prefill_vision", 10, Type::Bool),
+        ("references_unless_stripped", 11, Type::Enum),
         ("media_hints", 12, Type::Bool),
         ("media_detail", 13, Type::Bool),
     ];

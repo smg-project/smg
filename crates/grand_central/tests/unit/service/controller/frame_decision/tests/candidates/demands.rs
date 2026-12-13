@@ -166,7 +166,8 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
             "prefill {ahead}, decode {behind}"
         );
         let prefill_only = proto::Demands {
-            prefill_vision_only: true,
+            vision: false,
+            prefill_vision: true,
             ..vision
         };
         let meeting = if ahead {

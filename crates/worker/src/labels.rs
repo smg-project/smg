@@ -70,7 +70,9 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
 /// rule that reads it is `accepts_media_refs`, in a build with the worker's
 /// runtime.
 pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
+/// `true` where the worker applies a reference's pixel limit and frame rate.
 pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
+/// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
 pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
 
 /// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own
@@ -80,6 +82,7 @@ pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
 /// never audio.
 pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
 
+/// Only vLLM counts: the SGLang wire carries a reference's URL alone.
 #[cfg(feature = "runtime")]
 fn applies_option(worker: &dyn Worker, label: &str) -> bool {
     let spec = &worker.metadata().spec;
@@ -106,6 +109,7 @@ pub fn worker_takes_item_detail(worker: &dyn Worker) -> bool {
                 == Some(EncodeHandoff::PreparedInput))
 }
 
+/// Only a `supports_vision=false` label says so: an absent label reads as vision-capable.
 #[cfg(feature = "runtime")]
 pub fn worker_language_model_only(worker: &dyn Worker) -> bool {
     worker
@@ -121,7 +125,8 @@ pub fn decode_takes_media_identity(worker: &dyn Worker) -> bool {
     worker.metadata().spec.runtime_type == RuntimeType::Vllm && worker_language_model_only(worker)
 }
 
-/// A NIXL handoff always asks the prefill for the media identity.
+/// A NIXL handoff always asks the prefill for the media identity. A Mooncake pair asks only when
+/// its prefill has an engine id, which a decode cannot answer for.
 #[cfg(feature = "runtime")]
 pub fn worker_takes_stripped_refs_side(worker: &dyn Worker) -> bool {
     decode_takes_media_identity(worker)

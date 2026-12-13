@@ -323,17 +323,19 @@ fn a_request_that_states_one_demand_alone_demands_something() {
 #[test]
 fn stripping_the_decode_preserves_its_window_and_cache_partition() {
     let media = Demands {
-        vision: true,
-        prefill_vision_only: true,
+        prefill_vision: true,
         ..Demands::default()
     };
     assert!(media.held_by(Role::Decode).is_none());
-    assert_eq!(media.held_by(Role::Prefill), media);
+    let vision = Demands {
+        vision: true,
+        ..Demands::default()
+    };
+    assert_eq!(media.held_by(Role::Prefill), vision);
     let request = Demands {
-        references: References::Caller,
+        references_unless_stripped: References::Caller,
         output_window: 4,
         cache_salt: true,
-        stripped_decode: true,
         media_hints: true,
         media_detail: true,
         ..media
@@ -355,12 +357,18 @@ fn stripping_the_decode_preserves_its_window_and_cache_partition() {
     assert_eq!(request.unmet_by(false, worker), Some(UnmetDemand::Window));
     worker.window = 4;
     assert!(request.met_by(false, worker));
-    assert_eq!(media.unmet_by(false, worker), Some(UnmetDemand::Vision));
+    assert_eq!(vision.unmet_by(false, worker), Some(UnmetDemand::Vision));
     worker.support.stripped_decode = false;
     assert_eq!(
         request.unmet_by(false, worker),
         Some(UnmetDemand::References)
     );
+    // A controller built before the two fields reads neither, so it demands less.
+    let older = Demands {
+        references_unless_stripped: References::None,
+        ..request
+    };
+    assert!(older.met_by(false, worker));
     worker.references = true;
     worker.host_pipeline = true;
     worker.support.media_hints = true;

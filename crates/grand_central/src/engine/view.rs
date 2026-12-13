@@ -64,22 +64,22 @@ impl From<smg_worker::worker::WorkerType> for Role {
 
 impl crate::engine::Demands {
     /// The demands on this role. A prefill runs the input, leaving the
-    /// completion budget and constraint to the decode. A decode can leave
-    /// vision to the prefill while still processing references itself.
+    /// completion budget and constraint to the decode, and alone is held to
+    /// the prefill's vision.
     #[must_use]
     pub const fn held_by(self, role: Role) -> Self {
         match role {
             Role::Prefill => Self {
                 output_window: 0,
                 decoding: 0,
+                vision: self.vision || self.prefill_vision,
+                prefill_vision: false,
                 ..self
             },
-            Role::Decode if self.prefill_vision_only => Self {
-                vision: false,
-                prefill_vision_only: false,
+            Role::Single | Role::Decode | Role::Encode => Self {
+                prefill_vision: false,
                 ..self
             },
-            Role::Single | Role::Decode | Role::Encode => self,
         }
     }
 }

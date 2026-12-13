@@ -377,3 +377,67 @@ async fn a_prefill_can_take_the_image_and_leave_a_stripped_side_to_the_decode() 
     assert_eq!(gridded().await, Err(too_long));
     assert_eq!(turned(&stage, image(None)).await, Ok(false));
 }
+
+#[tokio::test]
+async fn a_window_only_the_controller_holds_is_refused_as_too_long() {
+    let spec = PolicySpec::preset("round_robin").expect("a stock preset");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let worker = windowed_worker_on(
+        "grpc://127.0.0.1:8497",
+        MODEL,
+        WorkerType::Regular,
+        &[],
+        None,
+        Some(3),
+    );
+    served.tell(worker.as_ref());
+    let mode = WorkerSelectionMode::Regular;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
+    let request = |tokens| {
+        let mut ctx = reference_request(&app, 1);
+        ctx.state.multimodal_refs = None;
+        ctx.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![1; tokens],
+        });
+        ctx
+    };
+    placed_by_controller(&stage, || request(2)).await;
+    let expected = (
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded".to_owned(),
+    );
+    let ask = || turned(&stage, request(4));
+    refused_once(&served, &app, "context-window", &expected, ask).await;
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_registration_with_no_demand_facts_takes_references_by_its_labels() {
+    let spec = PolicySpec::preset("round_robin").expect("a stock preset");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let worker = grpc_worker(
+        "grpc://127.0.0.1:8498",
+        MODEL,
+        RuntimeType::Vllm,
+        &[
+            ("mm_processor", "inprocess"),
+            ("mm_media_ref_schemes", "https"),
+        ],
+    );
+    let mut stated = worker_host::facts(worker.as_ref(), None);
+    stated.demand_facts = Default::default();
+    stated.incarnation = 1;
+    let told = served
+        .holder
+        .upsert(&served.store, stated, Registrant::Control);
+    let id = told.expect("the controller's store takes the row").id();
+    let revision = served.holder.read_row(id).expect("the row stands").revision;
+    served.holder.connect_row(&served.store, id, revision);
+    let mode = WorkerSelectionMode::Regular;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
+    placed_by_controller(&stage, || reference_request(&app, 4)).await;
+    served.stopped().await;
+}

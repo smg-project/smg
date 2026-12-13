@@ -14,7 +14,7 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References},
+    engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
     store,
 };
 use smg_worker::{
@@ -29,7 +29,7 @@ use tracing::{debug, error, warn};
 
 use super::{
     cache_partition::{self, CachePartitionDemand},
-    context_length::{output_budget, pair_context_length},
+    context_length::{context_window_refused, output_budget, pair_context_length},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
     ContextRequirements,
@@ -1510,7 +1510,7 @@ impl WorkerSelectionStage {
                 request.routing.cache_partition,
             );
             demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
-            demands.input_window = first.context_length(request.model_id).unwrap_or(u32::MAX);
+            demands.input_window = first.context_length(request.model_id).unwrap_or(0);
             asking.ask_decode(call, first, demands)
         });
         wait
@@ -1749,11 +1749,9 @@ impl WorkerSelectionStage {
             let inputs = inputs().at_ask(&ran);
             let ask = self.ask_pd_pair(asking, model_id, inputs, wire, stated, |pairs| {
                 let mut demands = media.demands(demand.context, demand.partition);
-                demands.vision = demand.prefill;
-                demands.prefill_vision_only = demand.prefill
-                    && !demand
-                        .decode_vision(model_id, pairs, wire, inputs.candidate_filter)
-                        .required;
+                let decode = demand.decode_vision(model_id, pairs, wire, inputs.candidate_filter);
+                demands.vision = demand.prefill && decode.required;
+                demands.prefill_vision = demand.prefill && !decode.required;
                 demands
             });
             match ask {
@@ -2572,12 +2570,16 @@ impl MediaDemands {
         if self.media_refs {
             demands.media_hints = self.hints;
             demands.media_detail = self.detail;
-            demands.stripped_decode = self.refs_stripped_decode;
-            demands.references = match self.pipeline {
+            let references = match self.pipeline {
                 PipelinePin::Any => References::Any,
                 PipelinePin::Only => References::Caller,
                 PipelinePin::Never => References::Worker,
             };
+            if self.refs_stripped_decode {
+                demands.references_unless_stripped = references;
+            } else {
+                demands.references = references;
+            }
         }
         demands
     }
@@ -2794,6 +2796,9 @@ impl WorkerSelectionStage {
             | PlacementFailure::DecisionFailed(refusal)
             | PlacementFailure::Refused(refusal) => refusal,
             // The client's words stay, and the line names the engine's word.
+            PlacementFailure::ShedUnder(name) if name == UnmetDemand::Window.stage() => {
+                context_window_refused(model_id)
+            }
             PlacementFailure::ShedUnder(name) => {
                 Self::workers_unavailable_because(model_id, placement::shed_under(name, None))
             }
@@ -7389,17 +7394,18 @@ mod tests {
             counted_alone(|counted| {
                 over_two_pairs(move |app, stage| async move {
                     let _following = app;
-                    let asking = asking(&stage);
-                    let ask = || {
-                        let inputs = PlacementInputs::default();
-                        let stated = placement::Stated::nothing();
-                        stage
-                            .ask_pd_pair(&asking, MODEL, inputs, None, stated)
-                            .expect("a pair")
-                    };
-                    drop(ask());
+                    let mut asking = asking(&stage);
+                    let inputs = PlacementInputs::default;
+                    let stated = placement::Stated::nothing;
+                    let none = |_: &PdPairIndex| Demands::default();
+                    let ask = stage.ask_pd_pair(&mut asking, MODEL, inputs(), None, stated(), none);
+                    drop(ask.expect("a pair"));
                     assert_eq!(asks_timed(&counted, "pair"), [0, 0], "never polled");
-                    assert!(ask().now_or_never().is_none(), "waiting for the answer");
+                    let ask = stage.ask_pd_pair(&mut asking, MODEL, inputs(), None, stated(), none);
+                    assert!(
+                        ask.expect("a pair").now_or_never().is_none(),
+                        "waiting for the answer"
+                    );
                     assert_eq!(asks_timed(&counted, "pair"), [0, 1]);
                 })
             });
