@@ -3,7 +3,7 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
@@ -46,11 +46,6 @@ impl Bed {
         cell: &cell::Cell,
         deadline: Instant,
     ) -> Result<()> {
-        let (dir, client) = (self.dir.clone(), self.client.clone());
-        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
-        self.spawn(place.name.clone(), command, &dir)?;
-        let (port, metrics_port) = place.ports;
-        let url = format!("http://{HOST}:{port}");
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.
         let urls: Vec<String> = self
@@ -58,6 +53,15 @@ impl Bed {
             .iter()
             .map(|worker| worker.url.clone())
             .collect();
+        ensure!(
+            !urls.is_empty(),
+            "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
+        );
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+        self.spawn(place.name.clone(), command, &dir)?;
+        let (port, metrics_port) = place.ports;
+        let url = format!("http://{HOST}:{port}");
         let workers = format!("{url}/workers");
         self.gateways.push(Gateway {
             name: place.name.clone(),

@@ -17,6 +17,7 @@ mod worker;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    slice,
     time::{Duration, Instant},
 };
 
@@ -121,9 +122,8 @@ pub struct Bed {
     paths: Programs,
     dir: PathBuf,
     client: Client,
-    /// The bed's ports. Nothing reads them: they are held here so that they
-    /// go back when the bed is gone.
-    _ports: Ports,
+    /// The bed's ports, held here so that they go back when the bed is gone.
+    ports: Ports,
 }
 
 impl Bed {
@@ -147,7 +147,7 @@ impl Bed {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        for program in Topology::programs(&cell.cell) {
+        for program in Topology::programs(&cell.cell)? {
             make_way(&dir.join(format!("{program}.log")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
@@ -173,16 +173,7 @@ impl Bed {
     ) -> Result<Self> {
         let ports = HANDED.pick(Topology::ports(cell))?;
         let topology = Topology::of(cell, ports.numbers())?;
-        let mut bed = Self {
-            gateways: Vec::new(),
-            workers: Vec::new(),
-            later: Vec::new(),
-            programs: Vec::new(),
-            paths: programs.clone(),
-            dir: dir.to_path_buf(),
-            client: client.clone(),
-            _ports: ports,
-        };
+        let mut bed = Self::empty(programs, dir, client, ports);
         bed.start_topology(topology, cell, deadline).await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
@@ -190,6 +181,20 @@ impl Bed {
         bed.all_alive()?;
         bed.on_their_ports()?;
         Ok(bed)
+    }
+
+    /// A bed with no program yet.
+    fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
+        Self {
+            gateways: Vec::new(),
+            workers: Vec::new(),
+            later: Vec::new(),
+            programs: Vec::new(),
+            paths: paths.clone(),
+            dir: dir.to_path_buf(),
+            client: client.clone(),
+            ports,
+        }
     }
 
     /// Starts the programs of `topology` in the order they need each other:
@@ -211,17 +216,44 @@ impl Bed {
         Ok(())
     }
 
-    /// Starts the worker `name`, which the cell states for later, on the
-    /// ports kept for it, as the bed's start starts a worker. No gateway
-    /// is told of it here.
+    /// Starts the worker `name`, which the cell states for later, as the
+    /// bed's start starts a worker: on the ports kept for it, and on new
+    /// ones where it finds one taken. A start that fails leaves no program
+    /// behind and the worker still to start. No gateway is told of it here.
     pub async fn start_later(&mut self, name: &str) -> Result<()> {
         let at = self.later.iter().position(|place| place.spec.name == name);
         let at = at.ok_or_else(|| anyhow!("the bed has no worker `{name}` that starts later"))?;
-        let place = self.later.remove(at);
         let deadline = Instant::now() + START_TIMEOUT;
-        self.start_workers(&[place], deadline).await?;
-        self.all_alive()?;
-        self.on_their_ports()
+        let mut tries = 1;
+        loop {
+            match self.started_apart(&self.later[at], deadline).await {
+                Ok(mut started) => {
+                    self.later.remove(at);
+                    self.workers.append(&mut started.workers);
+                    self.programs.append(&mut started.programs);
+                    return Ok(());
+                }
+                Err(error) if try_again(&error, tries, deadline) => {
+                    // The old pair stays the bed's: no other bed gets a port found taken.
+                    let ports = self.ports.pick_more(2)?;
+                    self.later[at].ports = (ports[0], ports[1]);
+                    tries += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The worker at `place`, started in a bed of its own, which ends the
+    /// worker's program when dropped: by a start that failed or was given up.
+    async fn started_apart(&self, place: &WorkerPlace, deadline: Instant) -> Result<Self> {
+        let mut apart = Self::empty(&self.paths, &self.dir, &self.client, HANDED.pick(0)?);
+        let place = slice::from_ref(place);
+        apart.start_workers(place, deadline).await?;
+        // An answer can come from another process that holds one of its ports.
+        apart.all_alive()?;
+        apart.on_their_ports()?;
+        Ok(apart)
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.

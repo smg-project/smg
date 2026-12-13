@@ -1,8 +1,10 @@
 //! The topology of a bed: every program a cell states, by name, on ports of its own.
 
-use anyhow::{anyhow, Result};
+use std::collections::BTreeSet;
 
-use crate::cell::{Cell, Controller, Joins, Worker};
+use anyhow::{anyhow, ensure, Result};
+
+use crate::cell::{is_plain_name, Cell, Controller, Joins, Worker};
 
 const DEFAULT_GATEWAY: &str = "gateway";
 
@@ -36,14 +38,28 @@ impl Topology {
         2 * (gateway_names(cell).len() + cell.workers.len())
     }
 
-    /// The name of each program of `cell`, which its log carries.
-    pub(super) fn programs(cell: &Cell) -> Vec<String> {
+    /// The name of each program of `cell`, its log's in the run folder: plain,
+    /// and no other program's. A cell that names no gateway is refused.
+    pub(super) fn programs(cell: &Cell) -> Result<Vec<String>> {
+        let gateways = gateway_names(cell);
+        ensure!(!gateways.is_empty(), "the cell names no gateway");
         let workers = cell.workers.iter().map(|worker| program_of(&worker.name));
-        gateway_names(cell).into_iter().chain(workers).collect()
+        let programs: Vec<String> = gateways.into_iter().chain(workers).collect();
+        let mut named = BTreeSet::new();
+        for name in &programs {
+            ensure!(
+                is_plain_name(name),
+                "the program name `{name}` is not small letters, digits and dashes"
+            );
+            let new = named.insert(name);
+            ensure!(new, "two programs of the cell are named `{name}`");
+        }
+        Ok(programs)
     }
 
     /// The programs of `cell`, each on two of `numbers`.
     pub(super) fn of(cell: &Cell, numbers: &[u16]) -> Result<Self> {
+        Self::programs(cell)?;
         let mut numbers = numbers.iter().copied();
         let mut ports = || match (numbers.next(), numbers.next()) {
             (Some(own), Some(beside)) => Ok((own, beside)),

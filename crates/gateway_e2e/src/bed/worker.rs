@@ -45,13 +45,13 @@ impl Bed {
         }
         self.workers.extend(started.iter().cloned());
         for worker in started {
-            // The admin API answers before the worker's own port does.
-            for url in [
-                format!("{}/admin/health", worker.admin),
-                format!("{}/health", worker.url),
-            ] {
-                self.until_ready(&client, &url, deadline, |_| true).await?;
-            }
+            // A mock worker lists a listener only once it has bound the worker's port.
+            let ops = format!("{}/admin/ops/all", worker.admin);
+            let own = |ops: &str| lists(ops, &worker.listener);
+            self.until_ready(&client, &ops, deadline, own).await?;
+            let health = format!("{}/health", worker.url);
+            self.until_ready(&client, &health, deadline, |_| true)
+                .await?;
         }
         Ok(())
     }
@@ -90,6 +90,12 @@ impl Bed {
             .and_then(|row| row["requests"].as_u64());
         count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
     }
+}
+
+/// Whether a mock worker's admin API lists the listener called `listener`.
+fn lists(ops: &str, listener: &str) -> bool {
+    serde_json::from_str::<Value>(ops)
+        .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
 }
 
 /// The command of the mock worker `program` for a worker of a cell, on

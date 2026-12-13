@@ -39,7 +39,7 @@ fn a_topology_places_two_gateways_and_keeps_a_later_worker_apart() {
     assert_eq!(topology.controller, None);
     // A log for every program, the later worker's among them.
     assert_eq!(
-        Topology::programs(&cell),
+        Topology::programs(&cell).unwrap(),
         ["g1", "g2", "worker-a", "worker-c"]
     );
     // One port short of the count places no topology.
@@ -64,7 +64,7 @@ fn a_cell_that_names_no_gateway_has_one_called_gateway() {
     assert_eq!(placed(&topology.workers), workers);
     assert!(topology.later.is_empty());
     assert_eq!(
-        Topology::programs(&cell),
+        Topology::programs(&cell).unwrap(),
         ["gateway", "worker-idle", "worker-busy"]
     );
 }
@@ -75,4 +75,49 @@ fn a_topology_keeps_the_controller_its_cell_states() {
     let topology = Topology::of(&cell, &[7000, 7001, 7002, 7003]).unwrap();
     let replicas = topology.controller.map(|controller| controller.replicas);
     assert_eq!(replicas.unwrap(), ["lead", "standby"]);
+}
+
+/// A program's name is its log's in the run folder.
+#[test]
+fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
+    let plain =
+        |name: &str| format!("the program name `{name}` is not small letters, digits and dashes");
+    let twice = |name: &str| format!("two programs of the cell are named `{name}`");
+    let cases = [
+        (
+            "gateways: [../kept]\nworkers: [{ name: a }]",
+            plain("../kept"),
+        ),
+        (
+            "gateways: [/tmp/kept]\nworkers: [{ name: a }]",
+            plain("/tmp/kept"),
+        ),
+        ("gateways: ['']\nworkers: [{ name: a }]", plain("")),
+        // A file system that folds case keeps `G1.log` and `g1.log` as one file.
+        ("gateways: [g1, G1]\nworkers: [{ name: a }]", plain("G1")),
+        (
+            "workers: [{ name: a/../../kept }]",
+            plain("worker-a/../../kept"),
+        ),
+        (
+            "gateways: [worker-a]\nworkers: [{ name: a }]",
+            twice("worker-a"),
+        ),
+        ("gateways: [g1, g1]\nworkers: [{ name: a }]", twice("g1")),
+        ("workers: [{ name: a }, { name: a }]", twice("worker-a")),
+        (
+            "gateways: []\nworkers: [{ name: a }]",
+            "the cell names no gateway".to_string(),
+        ),
+    ];
+    let numbers: Vec<u16> = (7000..7008).collect();
+    for (words, refusal) in cases {
+        let cell = stating(words);
+        let named = Topology::programs(&cell).map(drop);
+        let placed = Topology::of(&cell, &numbers).map(drop);
+        for refused in [named, placed] {
+            let refused = refused.err().map(|refused| refused.to_string());
+            assert_eq!(refused.as_ref(), Some(&refusal), "{words}");
+        }
+    }
 }

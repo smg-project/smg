@@ -581,7 +581,7 @@ pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Re
 }
 
 /// Small letters, digits and dashes, and at least one of them.
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
