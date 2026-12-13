@@ -1229,3 +1229,101 @@ async fn a_wildcard_decoder_counts_for_a_model_only_once_it_joins() {
     assert_eq!(state.readiness_response().status(), StatusCode::OK);
     handle.abort();
 }
+
+/// While `share: auto` waits for a first count, `/readiness` answers 503 and
+/// startup is judged anew at each recompute: a worker that replaces the one
+/// that reported is waited for once the count arrives, up to the bound that
+/// started with the first.
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
+    use smg_grand_central::engine::DecisionEngine;
+
+    use crate::{
+        config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
+        server::{stages_of_the_count, ServerConfig},
+    };
+    let kubernetes = KubernetesDiscoveryConfig {
+        router_selector: [("role".to_owned(), "router".to_owned())].into(),
+        ..Default::default()
+    };
+    let config = RouterConfig {
+        discovery: Some(DiscoveryConfig::Kubernetes(kubernetes)),
+        ..regular_config()
+    };
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.view.max_report_age_ms = Some(15_000);
+    let admission = json!({
+        "share": "auto",
+        "load_limits": { "single": [running_and_sent()] },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "size": 8, "timeout_ms": 1000 }] },
+    });
+    let admission = serde_json::from_value(admission).expect("a shared admission");
+    document.admissions.insert("gate".to_owned(), admission);
+    document.bindings[0].admission = Some("gate".to_owned());
+    let stages = config.stage_table(stages_of_the_count(
+        &ServerConfig::minimal(config.clone()),
+        None,
+    ));
+    let spec = config
+        .hosted_policy(&document, &stages)
+        .expect("a valid policy");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let policies = Arc::new(PolicyRegistry::of_config(&config));
+    policies.set_engine(engine);
+    assert!(engine.awaits_hosts());
+
+    let state = probe(&policies);
+    let registry = WorkerRegistry::new();
+    let first = "http://first:8080";
+    let old = registry
+        .register(http_worker(first, WorkerStatus::Ready))
+        .expect("register");
+    let (_feed, channel) = watch::channel(reports(&registry, &[first]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    let status = || {
+        recompute(&state, &registry, &config);
+        state.readiness_response()
+    };
+    let response = status();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(response).await["reason"], NO_COUNT_OF_GATEWAYS);
+    assert!(
+        state.readiness().startup_complete,
+        "the first worker reported"
+    );
+
+    registry.remove(&old);
+    registry
+        .register(http_worker("http://second:8080", WorkerStatus::Ready))
+        .expect("register");
+    status();
+    engine.set_hosts(std::num::NonZeroU32::MIN);
+    engine.sweep(std::time::Instant::now());
+    assert!(!engine.awaits_hosts());
+    let response = status();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_of(response).await["reason"],
+        "load report not yet kept"
+    );
+
+    advance(FIRST_REPORT_WAIT).await;
+    assert_eq!(status().status(), StatusCode::OK);
+    assert_eq!(status().status(), StatusCode::OK);
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("first load report is late"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!("expected one late warning, got {n}")),
+        }
+    });
+}

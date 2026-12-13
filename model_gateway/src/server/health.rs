@@ -531,6 +531,21 @@ impl ProbeState {
         otherwise_ready && waiting.is_empty()
     }
 
+    /// Whether startup has completed for good: the last recompute found it
+    /// complete, and the gateway does not wait for a first count of gateways
+    /// or the bound on first reports has run out. While a count is awaited
+    /// `/readiness` answers 503 whatever the snapshot says, so each recompute
+    /// judges the reports of the workers then, and a worker that replaces a
+    /// reported one is waited for when the count arrives.
+    fn startup_latched(&self) -> bool {
+        self.readiness.load().startup_complete
+            && (!self.awaits_hosts()
+                || self
+                    .ready_since
+                    .lock()
+                    .is_some_and(|since| since.elapsed() >= FIRST_REPORT_WAIT))
+    }
+
     fn awaits_hosts(&self) -> bool {
         let policies = self.policies.as_ref().and_then(Weak::upgrade);
         let engine = policies.and_then(|policies| policies.engine());
@@ -580,7 +595,7 @@ impl ProbeState {
         router_config: &RouterConfig,
         tokenizer_registered: impl Fn(&str) -> bool,
     ) {
-        if self.readiness.load().startup_complete || self.ready_since.lock().is_none() {
+        if self.startup_latched() || self.ready_since.lock().is_none() {
             return;
         }
         let outage = batch.lagged
@@ -685,7 +700,7 @@ impl ProbeState {
                     );
                 }
             }
-            previous.startup_complete
+            self.startup_latched()
         };
 
         // A card refresh can drop a model that the index still routes to this worker.
@@ -907,7 +922,7 @@ pub fn spawn_readiness_maintainer(
                     match event {
                         Ok(event) => {
                             let mut events = EventBatch::keeping(
-                                !probe_state.readiness.load().startup_complete,
+                                !probe_state.startup_latched(),
                             );
                             events.note(event);
                             drain_pending(&mut rx, &mut events);
