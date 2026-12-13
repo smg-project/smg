@@ -6911,33 +6911,24 @@ mod tests {
     /// through three roads: the dispatched resize, the plain passes (both on
     /// the path [`torch_cubic_path`] chooses) and the kept passes whatever the
     /// path (every form, even where the path is the nesting). The cases:
-    /// every pair of whole ratios from 1 to 6 on the width and on the height,
-    /// onto 70 columns (a part of a run of [`CUBIC_COLUMNS`]) and 64 rows, so
-    /// the forms of strides 1 to 6 with rows shared and with none; strides 7
-    /// to 9 with and without rows shared; strides 10 and 16 at height strides
-    /// 1 to 4 (the stride read at run time); widths of whole runs and a part
-    /// of one at strides 1, 2, 4 and 5, one over a source of six rows where
-    /// the next run's first output row reads a row the last run read; the 2x
-    /// and 4x of the Phi-3 canvases; ratios that are not whole, upscales and
-    /// single pixels. It fails on any value whose bits differ; which path a
-    /// resize takes is [`the_cubic_path_is_chosen_by_both_strides`]'s.
+    /// every pair of a whole width ratio from 1 to 11 and a whole height ratio
+    /// from 1 to 6, onto 70 columns (a part of a run of [`CUBIC_COLUMNS`]) and
+    /// 64 rows, so every form (strides 1 to 9 and the stride read at run time)
+    /// at every height stride [`torch_cubic_path`] tells apart, on both sides
+    /// of each of its bounds; stride 16 at height strides 1 and 7; widths of
+    /// whole runs and a part of one at strides 1, 2, 4 and 5, one over a
+    /// source of six rows where the next run's first output row reads a row
+    /// the last run read; the 2x and 4x of the Phi-3 canvases; ratios that are
+    /// not whole, upscales and single pixels. It fails on any value whose bits
+    /// differ; which path a resize takes, which no value shows, is
+    /// [`the_cubic_path_is_chosen_by_both_strides`]'s.
     #[test]
     fn the_cubic_resize_writes_the_bits_of_the_value_by_value_nesting() {
         // (w, h, out_w, out_h)
-        let mut cases: Vec<(usize, usize, usize, usize)> = (1..=6)
+        let mut cases: Vec<(usize, usize, usize, usize)> = (1..=11)
             .flat_map(|x_ratio| (1..=6).map(move |y_ratio| (x_ratio * 70, y_ratio * 64, 70, 64)))
             .collect();
         cases.extend([
-            (7 * 70, 3 * 64, 70, 64),
-            (8 * 70, 2 * 64, 70, 64),
-            (9 * 70, 64, 70, 64),
-            (7 * 70, 4 * 64, 70, 64),
-            (8 * 70, 5 * 64, 70, 64),
-            (9 * 70, 6 * 64, 70, 64),
-            (10 * 70, 64, 70, 64),
-            (10 * 70, 2 * 64, 70, 64),
-            (10 * 70, 3 * 64, 70, 64),
-            (10 * 70, 4 * 64, 70, 64),
             (16 * 70, 64, 70, 64),
             (16 * 20, 7 * 5, 20, 5),
             (2 * 1100, 2 * 8, 1100, 8),
@@ -7026,9 +7017,9 @@ mod tests {
     /// Which path the Phi-3 global view's canvases take (columns x rows of
     /// 336-pixel tiles onto 336 x 336), on each side of every bound of
     /// [`torch_cubic_path`]: the width stride against the height stride, the
-    /// widths that are not whole ratios, and the fewest values. It fails where
-    /// a bound moves by one, where the fall-back condition is turned around,
-    /// or where a path keeps what the measurements sent to the nesting.
+    /// widths that are not whole ratios, and the fewest values. Both paths
+    /// write the same bits, so no test of the output can see these: this one
+    /// fails where a bound moves by one or a resize takes the other path.
     #[test]
     fn the_cubic_path_is_chosen_by_both_strides() {
         let canvas =
