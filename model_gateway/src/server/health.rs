@@ -135,6 +135,73 @@ use crate::{
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_REPORT_WAIT: Duration = Duration::from_secs(30);
 
+/// Whether `healthy`, out of the registered `workers`, meets the gateway's
+/// worker thresholds, with the per-role counts of a PD or EPD gateway.
+fn roles_ready(
+    router_config: &RouterConfig,
+    workers: &[Arc<dyn Worker>],
+    healthy: &[&Arc<dyn Worker>],
+) -> (bool, Option<ReadinessRolesSnapshot>) {
+    let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
+        let registered_workers = workers
+            .iter()
+            .filter(|worker| *worker.worker_type() == worker_type)
+            .count();
+        let healthy_count = healthy
+            .iter()
+            .filter(|worker| *worker.worker_type() == worker_type)
+            .count();
+        let required_workers = threshold.required_workers();
+        ReadinessRoleSnapshot {
+            healthy_workers: healthy_count,
+            registered_workers,
+            expected_workers: threshold.expected_workers,
+            min_healthy_workers: threshold.min_healthy_workers,
+            min_healthy_percent: threshold.min_healthy_percent,
+            required_workers,
+            ready: healthy_count >= required_workers,
+        }
+    };
+
+    // PD/EPD capacity gates take precedence over the IGW shortcut. Service
+    // discovery automatically enables IGW, so checking IGW first would
+    // silently reduce configured role thresholds back to "any healthy
+    // worker" in the deployment mode that needs them most.
+    match &router_config.mode {
+        RoutingMode::PrefillDecode { .. } => {
+            let thresholds = router_config.pd_readiness.unwrap_or_default();
+            let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
+            let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
+            (
+                prefill.ready && decode.ready,
+                Some(ReadinessRolesSnapshot {
+                    encode: None,
+                    prefill,
+                    decode,
+                }),
+            )
+        }
+        RoutingMode::EncodePrefillDecode { .. } => {
+            let thresholds = router_config.pd_readiness.unwrap_or_default();
+            let encode = role_snapshot(WorkerType::Encode, Default::default());
+            let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
+            let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
+            (
+                encode.ready && prefill.ready && decode.ready,
+                Some(ReadinessRolesSnapshot {
+                    encode: Some(encode),
+                    prefill,
+                    decode,
+                }),
+            )
+        }
+        RoutingMode::Regular { .. }
+        | RoutingMode::OpenAI { .. }
+        | RoutingMode::Anthropic { .. }
+        | RoutingMode::Gemini { .. } => (!healthy.is_empty(), None),
+    }
+}
+
 /// The reason `/readiness` gives while a gateway under a controller has
 /// taken no first snapshot of the controller's worker list.
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
@@ -322,12 +389,12 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
-    /// When each healthy worker, keyed by its address, entered readiness
-    /// while workers and tokenizers were ready: the bound on its first load
-    /// report. All entries go when workers and tokenizers stop being ready,
-    /// a worker's own entry when it leaves readiness
+    /// When workers and tokenizers last became ready: startup waits for
+    /// first load reports at most [`FIRST_REPORT_WAIT`] from then, however
+    /// many workers join later. It restarts when workers or tokenizers stop
+    /// being ready, seen by a recompute or inside a batch of events
     /// ([`Self::restart_first_report_bound`]).
-    waiting_since: Mutex<HashMap<usize, Instant>>,
+    ready_since: Mutex<Option<Instant>>,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -370,7 +437,7 @@ impl ProbeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
-            waiting_since: Mutex::new(HashMap::new()),
+            ready_since: Mutex::new(None),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
@@ -408,27 +475,20 @@ impl ProbeState {
                 (worker, models)
             })
             .collect();
-        // Each worker has its own bound, so churn on one worker never delays
-        // the naming of another as late.
-        let mut since = self.waiting_since.lock();
-        if otherwise_ready {
-            let now = Instant::now();
-            let present: HashSet<usize> = workers
-                .iter()
-                .map(|(worker, _)| Arc::as_ptr(worker).addr())
-                .collect();
-            since.retain(|addr, _| present.contains(addr));
-            for addr in present {
-                since.entry(addr).or_insert(now);
+        // One bound for the whole fleet: a worker that joins late gets what is
+        // left of it, and once it runs out every missing report is late at
+        // once, so startup completes and each late worker is named once.
+        let late = {
+            let mut since = self.ready_since.lock();
+            if otherwise_ready {
+                since.get_or_insert_with(Instant::now).elapsed() >= FIRST_REPORT_WAIT
+            } else {
+                *since = None;
+                false
             }
-        } else {
-            since.clear();
-        }
+        };
         let mut waiting = HashSet::new();
         engine.missing_load_reports(workers, |worker, models| {
-            let late = since
-                .get(&std::ptr::from_ref(worker).addr())
-                .is_some_and(|entered| entered.elapsed() >= FIRST_REPORT_WAIT);
             if late {
                 warn!(worker = %worker.redacted_url(), "first load report is late");
             } else {
@@ -473,19 +533,30 @@ impl ProbeState {
         self.readiness.load_full()
     }
 
-    /// Restart the bound on the first load report of the workers a batch of
-    /// events took out of readiness, or of every worker when events were
-    /// lost. The maintainer folds a batch into one recompute, which sees only
-    /// the batch's end, so a worker that left readiness and came back within
-    /// one batch would otherwise keep its old start.
-    fn restart_first_report_bound(&self, left: &LeftReadiness) {
-        let mut since = self.waiting_since.lock();
-        if left.all {
-            since.clear();
-        } else {
-            for addr in &left.workers {
-                since.remove(addr);
-            }
+    /// Restart the bound on first load reports when a batch of events may
+    /// have taken the workers out of readiness, or when events were lost.
+    /// The maintainer folds a batch into one recompute, which sees only the
+    /// batch's end, so an outage inside the batch would otherwise keep the
+    /// old start. The batch is taken to have caused one when the workers it
+    /// names not counted leave too few healthy workers: any of them may have
+    /// been out at the same moment. The model check of a SGLang EPD gateway
+    /// is left to the recompute.
+    fn restart_first_report_bound(
+        &self,
+        batch: &BatchWorkers,
+        worker_registry: &WorkerRegistry,
+        router_config: &RouterConfig,
+    ) {
+        let outage = batch.lagged || {
+            let workers = worker_registry.get_routing_workers();
+            let steady: Vec<_> = workers
+                .iter()
+                .filter(|w| w.is_healthy() && !batch.workers.contains(&Arc::as_ptr(w).addr()))
+                .collect();
+            !roles_ready(router_config, &workers, &steady).0
+        };
+        if outage {
+            *self.ready_since.lock() = None;
         }
     }
 
@@ -531,65 +602,7 @@ impl ProbeState {
     ) {
         let workers = worker_registry.get_routing_workers();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
-
-        let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
-            let registered_workers = workers
-                .iter()
-                .filter(|worker| *worker.worker_type() == worker_type)
-                .count();
-            let healthy_count = healthy_workers
-                .iter()
-                .filter(|worker| *worker.worker_type() == worker_type)
-                .count();
-            let required_workers = threshold.required_workers();
-            ReadinessRoleSnapshot {
-                healthy_workers: healthy_count,
-                registered_workers,
-                expected_workers: threshold.expected_workers,
-                min_healthy_workers: threshold.min_healthy_workers,
-                min_healthy_percent: threshold.min_healthy_percent,
-                required_workers,
-                ready: healthy_count >= required_workers,
-            }
-        };
-
-        // PD/EPD capacity gates take precedence over the IGW shortcut. Service
-        // discovery automatically enables IGW, so checking IGW first would
-        // silently reduce configured role thresholds back to "any healthy
-        // worker" in the deployment mode that needs them most.
-        let (workers_ready, roles) = match &router_config.mode {
-            RoutingMode::PrefillDecode { .. } => {
-                let thresholds = router_config.pd_readiness.unwrap_or_default();
-                let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
-                let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
-                (
-                    prefill.ready && decode.ready,
-                    Some(ReadinessRolesSnapshot {
-                        encode: None,
-                        prefill,
-                        decode,
-                    }),
-                )
-            }
-            RoutingMode::EncodePrefillDecode { .. } => {
-                let thresholds = router_config.pd_readiness.unwrap_or_default();
-                let encode = role_snapshot(WorkerType::Encode, Default::default());
-                let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
-                let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
-                (
-                    encode.ready && prefill.ready && decode.ready,
-                    Some(ReadinessRolesSnapshot {
-                        encode: Some(encode),
-                        prefill,
-                        decode,
-                    }),
-                )
-            }
-            RoutingMode::Regular { .. }
-            | RoutingMode::OpenAI { .. }
-            | RoutingMode::Anthropic { .. }
-            | RoutingMode::Gemini { .. } => (!healthy_workers.is_empty(), None),
-        };
+        let (workers_ready, roles) = roles_ready(router_config, &workers, &healthy_workers);
 
         // A worker reports healthy (engine SERVING) as soon as its process is
         // up, but the gateway autoloads each gRPC-pipeline worker's tokenizer
@@ -843,19 +856,24 @@ pub fn spawn_readiness_maintainer(
         checkpoint.tick().await; // skip first immediate tick
 
         loop {
+            let mut batch = None;
+            // Events first: when queued events and a due checkpoint are both
+            // ready, the recompute must follow the events' restart of the
+            // bound. Every event iteration recomputes too, so the checkpoint
+            // is never starved.
             tokio::select! {
+                biased;
                 event = rx.recv() => {
                     match event {
                         Ok(event) => {
-                            let mut left = LeftReadiness::default();
-                            left.note(&event);
-                            drain_pending(&mut rx, &mut left);
-                            probe_state.restart_first_report_bound(&left);
+                            let mut workers = BatchWorkers::default();
+                            workers.note(&event);
+                            drain_pending(&mut rx, &mut workers);
+                            batch = Some(workers);
                         }
                         Err(RecvError::Lagged(n)) => {
                             warn!("readiness maintainer lagged by {n} worker events, recomputing");
-                            let all = LeftReadiness { workers: Vec::new(), all: true };
-                            probe_state.restart_first_report_bound(&all);
+                            batch = Some(BatchWorkers { workers: Vec::new(), lagged: true });
                         }
                         Err(RecvError::Closed) => {
                             debug!("worker broadcast closed, readiness maintainer stopping");
@@ -877,57 +895,54 @@ pub fn spawn_readiness_maintainer(
                 debug!("worker registry dropped, readiness maintainer stopping");
                 break;
             };
+            if let Some(batch) = &batch {
+                probe_state.restart_first_report_bound(batch, &workers, &router_config);
+            }
             probe_state.recompute(&workers, &tokenizers, &router_config);
         }
     })
 }
 
-/// The workers, by address, that a batch of events took out of readiness,
-/// or `all` when events were lost to lag.
+/// The workers, by address, that a batch of events names, any of which may
+/// have been out of readiness at some moment inside the batch, or `lagged`
+/// when events were lost.
 #[derive(Debug, Default)]
-struct LeftReadiness {
+struct BatchWorkers {
     workers: Vec<usize>,
-    all: bool,
+    lagged: bool,
 }
 
-impl LeftReadiness {
-    /// Note the worker the event can take out of readiness: a removed one,
-    /// the old one of a replacement (the new one starts its own life), or
-    /// one whose status changed away from `Ready`.
+impl BatchWorkers {
+    /// Note every worker the event names: a worker that joined, left or
+    /// changed status inside the batch was not healthy all through it.
     fn note(&mut self, event: &WorkerEvent) {
-        let worker = match event {
-            WorkerEvent::Registered { .. } => return,
-            WorkerEvent::Removed { worker, .. } => worker,
-            WorkerEvent::Replaced { old, .. } => old,
-            WorkerEvent::StatusChanged {
-                worker,
-                old_status,
-                new_status,
-                ..
-            } => {
-                if *old_status != WorkerStatus::Ready || *new_status == WorkerStatus::Ready {
-                    return;
-                }
-                worker
+        match event {
+            WorkerEvent::Registered { worker, .. }
+            | WorkerEvent::Removed { worker, .. }
+            | WorkerEvent::StatusChanged { worker, .. } => {
+                self.workers.push(Arc::as_ptr(worker).addr());
             }
-        };
-        self.workers.push(Arc::as_ptr(worker).addr());
+            WorkerEvent::Replaced { old, new, .. } => {
+                self.workers.push(Arc::as_ptr(old).addr());
+                self.workers.push(Arc::as_ptr(new).addr());
+            }
+        }
     }
 }
 
 /// Drain every event already queued behind the one just received so a burst
 /// collapses into a single recompute. The recompute reads live registry
 /// state, which shows only the burst's end, so the drain notes each worker a
-/// drained event took out of readiness (or that events were lost to lag):
-/// the bound on those workers' first load reports then restarts.
-fn drain_pending(rx: &mut Receiver<WorkerEvent>, left: &mut LeftReadiness) {
+/// drained event names (or that events were lost to lag), for
+/// [`ProbeState::restart_first_report_bound`].
+fn drain_pending(rx: &mut Receiver<WorkerEvent>, batch: &mut BatchWorkers) {
     loop {
         match rx.try_recv() {
-            Ok(event) => left.note(&event),
+            Ok(event) => batch.note(&event),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(n)) => {
                 warn!("readiness maintainer lagged by {n} worker events while draining");
-                left.all = true;
+                batch.lagged = true;
             }
         }
     }

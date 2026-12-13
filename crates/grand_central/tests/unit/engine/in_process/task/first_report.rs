@@ -48,9 +48,7 @@ fn limited(mut document: PolicySpec, limits: Value) -> PolicySpec {
 }
 
 fn engine(document: &PolicySpec) -> InProcess {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid policy");
     InProcess::new(spec)
 }

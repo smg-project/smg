@@ -592,9 +592,9 @@ async fn the_late_bound_restarts_when_a_batch_hides_a_lost_worker() {
     handle.abort();
 }
 
-/// Churn on one worker restarts only that worker's bound: a worker that never
-/// reports is named late 30 s after it turned ready, however often another
-/// worker leaves readiness and comes back.
+/// Churn on one worker that never takes the fleet out of readiness leaves the
+/// bound alone: a worker that never reports is named late 30 s after the
+/// fleet turned ready, however often another worker leaves and comes back.
 #[tokio::test(start_paused = true)]
 async fn churn_on_one_worker_never_delays_naming_another_late() {
     let mut document = single("enforce");
@@ -644,5 +644,101 @@ async fn churn_on_one_worker_never_delays_naming_another_late() {
         StatusCode::OK,
         "the silent worker is named late 30 s after it turned ready"
     );
+    handle.abort();
+}
+
+/// The bound is the fleet's, not each worker's: workers that keep joining
+/// without a report cannot hold startup past 30 s, and each late worker is
+/// named once.
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn staggered_workers_cannot_extend_the_bound() {
+    let (policies, _) = engine_under(&single("enforce"));
+    let state = probe(&policies);
+    let registry = WorkerRegistry::new();
+    let status = || {
+        recompute(&state, &registry, &regular_config());
+        state.readiness_response().status()
+    };
+    for (at, url) in [(0, "http://first:8080"), (20, "http://second:8080")] {
+        advance(Duration::from_secs(at)).await;
+        let worker = http_worker(url, WorkerStatus::Ready);
+        registry.register(worker).expect("register");
+        assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    advance(Duration::from_secs(9)).await;
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        status(),
+        StatusCode::OK,
+        "30 s after the fleet turned ready"
+    );
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(status(), StatusCode::OK);
+    logs_assert(|lines: &[&str]| {
+        let late = lines
+            .iter()
+            .filter(|line| line.contains("first load report is late"))
+            .count();
+        if late == 2 {
+            Ok(())
+        } else {
+            Err(format!("expected one warning per late worker, got {late}"))
+        }
+    });
+}
+
+/// A batch of events that hides an outage of the fleet restarts the bound
+/// for every worker: here the sole decode worker leaves and comes back
+/// while a prefill worker still waits for its report.
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_hides_a_fleet_outage_restarts_every_wait() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let mut decode = None;
+    for (url, role) in [
+        ("http://prefill:8080", WorkerType::Prefill),
+        ("http://decode:8080", WorkerType::Decode),
+    ] {
+        let member = worker(url, "m", role, ConnectionMode::Http, WorkerStatus::Ready);
+        let id = registry.register(member).expect("register side");
+        if role == WorkerType::Decode {
+            decode = Some(id);
+        }
+    }
+    let decode = decode.expect("the decode worker");
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
+    let limit = json!({ "prefill": [running_and_sent()] });
+    let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
+    let (policies, _) = engine_under(&document);
+    let state = probe(&policies);
+    let pd = config(RoutingMode::PrefillDecode {
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        prefill_policy: None,
+        decode_policy: None,
+    });
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        pd,
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&decode, WorkerStatus::NotReady);
+    registry.transition_status(&decode, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the prefill worker's wait restarted with the outage"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
     handle.abort();
 }
