@@ -8,11 +8,10 @@ use std::cell::Cell;
 use super::*;
 use crate::engine::RefusalBlock;
 
-/// The engine of `document` under a host that states each request's band,
-/// holds requests and answers by a written block.
+/// The engine of `document` under a host that holds requests and answers
+/// by a written block.
 fn answering(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin()
-        .stating_priorities()
         .holding_requests()
         .answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
