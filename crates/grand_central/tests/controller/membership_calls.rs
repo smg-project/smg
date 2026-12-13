@@ -146,6 +146,31 @@ async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
     (addr, stop)
 }
 
+/// The leader's row for `url` once it carries a running window, within
+/// `bound`.
+async fn engine_window_within(
+    operator: &mut GrandCentralClient<Channel>,
+    url: &str,
+    bound: Duration,
+) -> proto::WorkerRow {
+    let started = Instant::now();
+    loop {
+        let mut asked = proto::SnapshotRequest::default();
+        asked.slices = vec![proto::snapshot_request::Slice::Workers.into()];
+        let snapshot = operator
+            .get_snapshot(stated(asked))
+            .await
+            .expect("the snapshot is served")
+            .into_inner();
+        let row = snapshot.workers.into_iter().find(|row| row.url == url);
+        match row {
+            Some(row) if row.max_running > 0 => return row,
+            row => assert!(started.elapsed() < bound, "no window on {row:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A checked worker nobody dials: it stays pending.
 fn spec(url: &str) -> proto::WorkerSpec {
     let mut worker_spec = proto::WorkerSpec::default();
@@ -319,6 +344,10 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         ready.pairing.as_ref().map(|pairing| pairing.bootstrap_port),
         Some(8_998)
     );
+    // The engine's running window, read after it turned ready, is one more
+    // write: wait for it so the epochs below do not race it.
+    let windowed = engine_window_within(&mut operator, &engine_url, Duration::from_secs(10)).await;
+    assert_eq!(windowed.revision, 2, "{windowed:?}");
 
     // A second add is refused; an equal upsert writes nothing; a label is a
     // change in place; a replace is the next incarnation.
@@ -332,7 +361,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .await
         .expect("answered")
         .into_inner();
-    assert_eq!((row_of(&same), same.membership_epoch), (rows[0].clone(), 5));
+    assert_eq!((row_of(&same), same.membership_epoch), (rows[0].clone(), 6));
     let mut labelled = spec(&phantom(1));
     labelled.labels = [("tier".to_owned(), "gold".to_owned())].into();
     let moved = operator
@@ -350,7 +379,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
             row_of(&moved).id,
             moved.membership_epoch
         ),
-        (2, rows[0].id, 6)
+        (2, rows[0].id, 7)
     );
     let replaced = operator
         .register_worker(stated(ask(spec(&phantom(2)), Mode::Replace)))
@@ -364,7 +393,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     let new = replaced.new.expect("the new row");
     assert_eq!(
         (new.incarnation, new.revision),
-        (later(rows[0].incarnation, 6), 1)
+        (later(rows[0].incarnation, 7), 1)
     );
     assert_ne!(new.id, rows[1].id);
 

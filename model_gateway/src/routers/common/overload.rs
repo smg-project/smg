@@ -236,8 +236,9 @@ const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_t
 
 /// Refuse a plan that no decode the request can pair with could ever hold:
 /// `widest` is the widest of their windows and `rooms` what the plan needs on
-/// that decode. A gateway that follows a controller never sends it: the
-/// windows it was told may still grow, so it sheds such a plan instead.
+/// that decode. A gateway that follows a controller sends it only when each
+/// such decode's window is a registration label: a count it was told may
+/// still grow, so it sheds such a plan instead.
 pub(crate) fn refuse_wider_than_decode_window(
     model_id: &str,
     widest: usize,

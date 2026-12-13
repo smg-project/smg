@@ -223,6 +223,18 @@ async fn assert_admission(
 }
 
 async fn grpc_pair(runtime: RuntimeType, window: Option<u16>) -> [Arc<dyn Worker>; 2] {
+    grpc_pair_shaped(runtime, |decode| match window {
+        Some(window) => decode.label("max_num_seqs", window.to_string()),
+        None => decode,
+    })
+    .await
+}
+
+/// A gRPC pair whose decode `shape` finishes.
+async fn grpc_pair_shaped(
+    runtime: RuntimeType,
+    shape: impl FnOnce(BasicWorkerBuilder) -> BasicWorkerBuilder,
+) -> [Arc<dyn Worker>; 2] {
     let wire = match runtime {
         RuntimeType::Sglang => SchedulerWire::Sglang,
         RuntimeType::Vllm => SchedulerWire::Vllm,
@@ -240,10 +252,7 @@ async fn grpc_pair(runtime: RuntimeType, window: Option<u16>) -> [Arc<dyn Worker
     };
     let worker = |port, role| grpc_worker(port, role, runtime, ModelCard::new(MODEL));
     let prefill = worker(engine().await, WorkerType::Prefill);
-    let mut decode = worker(engine().await, WorkerType::Decode);
-    if let Some(window) = window {
-        decode = decode.label("max_num_seqs", window.to_string());
-    }
+    let decode = shape(worker(engine().await, WorkerType::Decode));
     [Arc::new(prefill.build()), Arc::new(decode.build())]
 }
 
@@ -498,15 +507,25 @@ async fn a_plan_wider_than_a_provisional_window_waits_for_the_count_to_settle() 
 
 /// A gateway that follows a controller was told each window as a plain
 /// count, which the controller may still hold as provisional. A plan wider
-/// than it is a 503 with a retry hint there, never the 400; a gateway that
-/// holds the window itself keeps the 400.
+/// than a told count is a 503 with a retry hint there, never the 400. A
+/// registration label does not grow, so a plan wider than it is the 400 on
+/// every gateway, as is a told count on a gateway that holds it itself.
 #[tokio::test]
 async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
-    for (told, expected) in [
-        (true, StatusCode::SERVICE_UNAVAILABLE),
-        (false, StatusCode::BAD_REQUEST),
+    for (told, labelled, expected) in [
+        (true, false, StatusCode::SERVICE_UNAVAILABLE),
+        (true, true, StatusCode::BAD_REQUEST),
+        (false, false, StatusCode::BAD_REQUEST),
+        (false, true, StatusCode::BAD_REQUEST),
     ] {
-        let workers = grpc_pair(RuntimeType::TokenSpeed, Some(4)).await;
+        let workers = grpc_pair_shaped(RuntimeType::TokenSpeed, |decode| {
+            if labelled {
+                decode.label("max_num_seqs", "4")
+            } else {
+                decode.reported_window(Some(4))
+            }
+        })
+        .await;
         pd_admission::set_pd_admission_wait_secs(0);
         let config = grpc_router_config()
             .prefill_decode_mode(vec![], vec![])
@@ -517,7 +536,7 @@ async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
         context.worker_registry.set_windows_told(told);
         let router = grpc_router(&context, workers.to_vec()).await;
         let request = completion_request(vec!["Hello"; 5], 1);
-        let case = format!("told {told}");
+        let case = format!("told {told}, labelled {labelled}");
         assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
     }
 }

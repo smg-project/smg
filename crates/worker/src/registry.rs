@@ -732,6 +732,8 @@ impl<G: Generation> WorkerRegistry<G> {
     /// A count the controller still holds as provisional (a later rank may
     /// grow it) arrives as a plain number, so no refusal rests on it: a
     /// plan wider than it is shed with a retry hint, never refused outright.
+    /// A window from a registration label does not grow and is refused as
+    /// on any gateway.
     pub fn windows_told(&self) -> bool {
         self.windows_told.load(Ordering::Relaxed)
     }
