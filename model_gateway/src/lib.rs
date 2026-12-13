@@ -42,6 +42,11 @@ pub mod routers;
 pub mod secrets;
 pub mod server;
 pub mod tenant;
+/// Test-only TLS certificate generator for unit and integration tests
+/// (re-exported by `smg_test_harness::test_certs`).
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_certs;
 pub mod version;
 pub mod wasm;
 pub mod worker_peer_tls;

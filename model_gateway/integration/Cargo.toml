@@ -1,0 +1,134 @@
+[package]
+name = "smg-gateway-tests"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Integration tests for the model gateway, split from `smg` so its unit-test binary compiles in parallel with the `smg` rlib."
+autobins = false
+autobenches = false
+autoexamples = false
+
+# Mirrors the `smg` features the integration tests gate on.
+[features]
+# `smg/default` (and `smg/providers` below) add no code beyond the features
+# beside them: they keep those feature names on `smg` so the rlib built by
+# `gateway-integration` matches `cargo test -p smg --doc --features smg/test-util`.
+default = ["smg/default", "grpc-client", "jemalloc-stats", "providers"]
+gateway-api = ["smg/gateway-api"]
+tokenizers-v1 = ["smg/tokenizers-v1"]
+grpc-client = ["smg/grpc-client"]
+jemalloc-stats = ["smg/jemalloc-stats", "dep:tikv-jemalloc-ctl"]
+jemalloc-profiling = [
+    "smg/jemalloc-profiling",
+    "dep:tikv-jemalloc-ctl",
+    "tikv-jemalloc-ctl/profiling",
+]
+provider-openai = ["smg/provider-openai", "smg-test-harness/provider-openai"]
+provider-anthropic = ["smg/provider-anthropic"]
+provider-gemini = ["smg/provider-gemini"]
+providers = ["smg/providers", "provider-openai", "provider-anthropic", "provider-gemini"]
+
+# The gateway executable the startup tests launch (`CARGO_BIN_EXE_smg-test-gateway`);
+# a distinct name keeps it from colliding with the shipped `smg` binary.
+[[bin]]
+name = "smg-test-gateway"
+path = "../src/main.rs"
+test = false
+doc = false
+
+[dependencies]
+# `default-features = false` so `--no-default-features` lint legs (self-hosted,
+# anthropic-only) do not pull default provider routers back in through `smg`.
+smg = { path = "..", default-features = false, features = ["test-util"] }
+
+[dev-dependencies]
+smg-test-harness = { path = "../test_harness" }
+
+# Workspace dependencies
+anyhow.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["macros", "multipart", "ws", "tracing"] }
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["stream", "blocking", "json", "rustls-no-provider", "multipart", "http2"] }
+serde = { workspace = true, features = ["derive"] }
+serde_yaml.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["serde", "fast-rng"] }
+
+# Workspace crates
+engine-zmq-client = { workspace = true, features = ["mock-engine"] }
+kv-index.workspace = true
+llm-multimodal = { workspace = true, features = ["hf-hub"] }
+llm-tokenizer.workspace = true
+mock-worker = { path = "../../crates/mock_worker" }
+openai-protocol = { workspace = true, features = ["axum"] }
+openapi-gen = { path = "../../clients/openapi-gen" }
+smg-auth.workspace = true
+smg-data-connector.workspace = true
+smg-external-router.workspace = true
+smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower", "test-util"] }
+smg-grpc-client.workspace = true
+smg-mcp.workspace = true
+smg-mesh.workspace = true
+# The TLS crate's test support: an authority that issues test certificates,
+# and the files of each side of a connection under the peer rules.
+smg-peer-tls = { workspace = true, features = ["test-util"] }
+smg-rl.workspace = true
+smg-service-discovery = { workspace = true, features = ["consul", "file", "fs-watch", "kubernetes", "slurm", "test-util"] }
+smg-symphony.workspace = true
+smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "workflow", "test-util"] }
+wfaas.workspace = true
+
+# External dependencies (matching `model_gateway/Cargo.toml`)
+base64 = "0.23"
+futures-util = "0.3"
+http-body = "1.0"
+http-body-util = "0.1"
+image = { version = "0.25.10", default-features = false }
+# Same features as `smg-auth` (crates/auth/Cargo.toml): enabling `default` here would
+# change the `jsonwebtoken` -> `smg-auth` -> `smg` hashes so `cargo test -p smg --doc`
+# could not reuse this rlib.
+jsonwebtoken = { version = "12.0", default-features = false, features = ["use_pem", "rust_crypto"] }
+k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
+kube = { version = "4.2.1", features = ["runtime", "derive"] }
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+openssl = "0.10.81"
+opentelemetry = "0.32"
+opentelemetry-proto = { version = "0.33", features = ["gen-tonic"] }
+portpicker = "0.1"
+regex = "1.12"
+rsa = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "raw_value"] }
+serial_test = "3.5"
+tempfile = "3.27"
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.29.0"
+toml = "1.1"
+tower = { version = "0.5", features = ["full"] }
+tracing-opentelemetry = "0.33"
+url = "2.5.8"
+validator = "0.20.0"
+wasm-encoder = "0.263"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zip = "9.0"
+
+[target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
+tikv-jemallocator = { workspace = true }
+tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+smg-grand-central = { workspace = true, features = ["controller"] }
+
+[lints]
+workspace = true

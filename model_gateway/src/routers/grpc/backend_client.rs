@@ -2225,7 +2225,7 @@ mod tests {
             sources.len()
         );
         for known in [
-            "tests/api_tests.rs",
+            "integration/tests/api_tests.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
             "../bindings/golang/src/lib.rs",
