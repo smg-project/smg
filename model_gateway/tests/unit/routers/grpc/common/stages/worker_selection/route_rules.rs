@@ -169,6 +169,24 @@ async fn a_later_decode_that_lost_the_cache_field_gets_no_lease() {
 
 #[tokio::test]
 async fn a_later_decode_too_narrow_for_the_request_gets_no_lease() {
+    // A pair's selection states the bounds; an encode selection states
+    // none, and its decode holds the prompt or the prefill's expansion.
+    let pair = ContextRequirements::of_demand(6, false, None);
+    let encode = ContextRequirements::default();
+    for (bounds, tokens, prefill_prompt_tokens) in [
+        (pair, &[1; 3][..], 0),
+        (encode, &[1; 6][..], 0),
+        (encode, &[1; 3][..], 6),
+    ] {
+        a_later_decode_too_narrow_for(bounds, tokens, prefill_prompt_tokens).await;
+    }
+}
+
+async fn a_later_decode_too_narrow_for(
+    bounds: ContextRequirements,
+    tokens: &[u32],
+    prefill_prompt_tokens: u32,
+) {
     let served = served_under(picking_the_decode_later()).await;
     // Only the controller's rows state a window; the cards state none.
     let worker = |url, role, labels: &[(&str, &str)], window| {
@@ -206,12 +224,15 @@ async fn a_later_decode_too_narrow_for_the_request_gets_no_lease() {
     let narrow = worker("grpc://127.0.0.1:8486", WorkerType::Decode, salt, 4);
     let narrow_row = served.tell(narrow.as_ref());
     joined(&app, 3).await;
-    // The bounds a pair's selection states; an encode selection states none.
-    routing.context_requirements = ContextRequirements::of_demand(6, false, None);
+    routing.context_requirements = bounds;
 
     let asking = asking(&stage);
     let ledger = AttemptLedger::default();
-    let request = request_again(&routing, &ledger, wire_of(&workers));
+    let request = RequestAgain {
+        tokens,
+        prefill_prompt_tokens,
+        ..request_again(&routing, &ledger, wire_of(&workers))
+    };
     let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
     let before = served.page().await;
     let wait = stage.ask_decode(&asking, &request, chosen);
