@@ -71,7 +71,9 @@ bindings:
 
 /// The binary's whole answer to `args`.
 fn run(args: &[&str]) -> io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_smg")).args(args).output()
+    Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
+        .args(args)
+        .output()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -196,7 +198,7 @@ fn a_closed_stdout_pipe_leaves_a_passing_check_successful() {
     let path = file.path().to_str().expect("a UTF-8 path");
     let (reader, writer) = io::pipe().expect("a stdout pipe");
     drop(reader);
-    let answer = Command::new(env!("CARGO_BIN_EXE_smg"))
+    let answer = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(line(path, &["--check-policy-spec"]))
         .stdout(writer)
         .output()

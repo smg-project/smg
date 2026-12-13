@@ -13,7 +13,7 @@ use smg_grand_central::document::PolicySpec;
 
 /// The binary's whole answer to `args` and the print option.
 fn print(args: &[&str]) -> io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_smg"))
+    Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(args)
         .arg("--print-policy-spec")
         .output()
@@ -180,7 +180,7 @@ fn the_print_reports_a_failed_stdout_write() {
         .write(true)
         .open("/dev/full")
         .expect("a full device");
-    let answer = Command::new(env!("CARGO_BIN_EXE_smg"))
+    let answer = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .arg("--print-policy-spec")
         .stdout(full)
         .output()

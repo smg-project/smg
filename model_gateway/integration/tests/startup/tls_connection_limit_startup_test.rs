@@ -64,7 +64,7 @@ impl Gateway {
     /// the data listener answers `GET /health` over TLS.
     fn start(args: &[String], data: SocketAddr, certs: &TestCertificates, log: &Path) -> Self {
         let file = File::create(log).expect("log file");
-        let child = Command::new(env!("CARGO_BIN_EXE_smg"))
+        let child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
             .args(args)
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())

@@ -12,7 +12,7 @@ use crate::gateway_launch::{
 #[test]
 fn a_controller_address_and_explicit_igw_print_the_same_policy() -> Result<()> {
     let print = |flags: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_smg"))
+        Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
             .args(flags)
             .arg("--print-policy-spec")
             .output()

@@ -76,7 +76,7 @@ async fn leader(source: &Path, check: impl AsyncFnOnce(SocketAddr) -> Result<()>
 }
 
 fn client(url: &str, principal: &str) -> Command {
-    let mut client = Command::new(env!("CARGO_BIN_EXE_smg"));
+    let mut client = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"));
     client
         .args(["spec", "--controller", url, "--principal", principal])
         .env("SMG_API_KEY_FILE", "/missing/gateway-secret")
@@ -434,7 +434,7 @@ async fn spec_rejects_invalid_principals_before_reading_files() -> Result<()> {
 async fn spec_after_gateway_options_shows_the_required_order() -> Result<()> {
     let url = "http://127.0.0.1:1";
     for flag in ["--prefill", "--encode"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_smg"))
+        let output = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
             .args([flag, url, "spec"])
             .args(["--controller", url, "--principal", "operator", "get"])
             .output()

@@ -1540,7 +1540,7 @@ mod cache_tests {
             let body = loads_body(&ctx, uri).await;
             assert_eq!(
                 body["version"],
-                concat!("smg-", env!("CARGO_PKG_VERSION")),
+                format!("smg-{}", smg::version::VERSION),
                 "{uri}"
             );
         }
