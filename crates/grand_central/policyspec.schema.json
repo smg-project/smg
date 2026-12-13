@@ -529,7 +529,10 @@
           "maxProperties": 1,
           "propertyNames": {
             "not": {
-              "const": "has-room"
+              "enum": [
+                "has-room",
+                "has-capacity"
+              ]
             }
           },
           "additionalProperties": {
@@ -645,11 +648,11 @@
       ]
     },
     "HasCapacityParams": {
-      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, the profile's own\nscorers and picker choose among those workers.",
+      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, it leaves that to\nthe binding's other profiles and its overload block.",
       "type": "object",
       "properties": {
         "refuse_when_all_overloaded": {
-          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out or false, the profile's own\nscorers and picker choose among them.",
+          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
         }
       },

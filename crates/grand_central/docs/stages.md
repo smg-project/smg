@@ -31,7 +31,8 @@ No filter takes a parameter under its bare name.
 - With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
   The profiles of one binding, and that block, must not say different words.
-- A request a sessions rule pins or places goes to the worker with the fewest requests in flight there, and the pick pins no key.
+  A bare `has-capacity` says nothing, so one profile's `true` refuses for the whole binding.
+- A request a sessions rule pins or places, or under a `manual` picker, goes to the worker with the fewest requests in flight, and the pick pins no key.
 - A profile that lists neither filter does no overload steering or refusal.
 
 ### `not-overloaded`

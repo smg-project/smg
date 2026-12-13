@@ -4099,7 +4099,12 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 }
                 _ => {}
             }
-            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+            let verdict = if refuses_overloaded(&refused) {
+                PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
+            } else {
+                PlacementFailure::Unavailable
+            };
+            return Err(fail(WorkerRole::Decode, verdict));
         }
         Err(unplaced) => {
             // A pair that the gateway's own engine shed while a worker of
@@ -4382,12 +4387,22 @@ fn pair_unplaced(
     let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
         // The engine's word, for the line of a role whose side is neither
         // empty nor shed whole for overload.
+        (PlacementFailure::Unavailable, _) if refuses_overloaded(unplaced) => {
+            PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
+        }
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }
         (verdict, _) => verdict,
     };
     fail(role, verdict)
+}
+
+/// Whether the engine shed `unplaced` as saturated: a spec that refuses a
+/// pool over on every worker, answered as the overload refusal with no
+/// worker flag asked. The pair and encode routes ask it.
+fn refuses_overloaded(unplaced: &Unplaced) -> bool {
+    matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::Saturated)
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement

@@ -770,3 +770,28 @@ fn an_overload_refusal_does_not_need_a_worker_flag() {
     assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(refusal.headers().contains_key("retry-after"));
 }
+
+/// A pair the engine shed as saturated is the same overload refusal, with
+/// no worker flagged and the shed flag off; the encode route asks the same.
+#[test]
+fn a_pair_shed_as_saturated_is_the_overload_refusal() {
+    let registry = one_pair();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let pairs = pairs_of(&registry, &policies);
+    let inputs = PlacementInputs::default();
+    let saturated = shed(ShedReason::Saturated, "not-overloaded", 1);
+    assert!(refuses_overloaded(&saturated));
+    assert!(!refuses_overloaded(&shed(
+        ShedReason::NoEndpoints,
+        "healthy",
+        1
+    )));
+    let PairFailure { verdict, .. } = *pair_unplaced(
+        &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
+    );
+    let refusal = match verdict {
+        PlacementFailure::AllOverloaded(refusal) => refusal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

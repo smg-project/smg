@@ -1388,10 +1388,9 @@ impl Engine {
     /// its own place on the ring the request lends
     /// ([`Self::side_ring_profile`]), asked of `lends` behind the filter
     /// half of its run ([`run_side_lent`]): a shadow whose set the filters
-    /// emptied, which the all-vetoed rule steers or sheds, asks nothing.
-    /// Neither does the pair's default that a side's shadow follows, where
-    /// no filter of the profile declares the ring need: no step of it
-    /// scores.
+    /// emptied and that the all-vetoed rule sheds asks nothing. The pair's
+    /// default that a side's shadow follows asks it too: past the overload
+    /// veto its steps score.
     ///
     /// A shadow profile with a filter that declares the ring need
     /// ([`Filter::needs`]) asks ahead of the filter half of its run,
@@ -1655,10 +1654,10 @@ impl Engine {
                         None
                     };
                     let live_decode_facts = whole.as_ref().unwrap_or(&decode_facts);
-                    // The shadow's own hard filters are asked there on the
-                    // facts its run showed them, as the limit's test asks
-                    // them.
-                    let stated = with_lent(&prefill_facts, ahead_lent());
+                    // The shadow's own stages are asked there with the
+                    // place its lender answers: past the overload veto
+                    // the step scores.
+                    let stated = with_lent(&prefill_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&prefill_facts);
                     let sides = [
                         Half::new(profile, index, shown, prefills, cx),
@@ -1735,16 +1734,14 @@ impl Engine {
                     }
                 } else {
                     // The pair's default made the live pair: its decode is
-                    // the live prefill's usable partner of the fewest
-                    // requests, in the pass of the tier the mark names.
-                    // The shadow's is that step's answer over the decodes
-                    // its own profile's hard filters keep in that pass,
-                    // every partner alike. Where one of them declares the
-                    // ring need, they read what the shadow's lender
-                    // answers, as the filters of its own run do. The
-                    // lender is asked here: no run of the shadow's stands
-                    // beside such a pair.
-                    let stated = with_lent(&decode_facts, ahead_lent());
+                    // a usable partner of the live prefill, in the pass of
+                    // the tier the mark names. The shadow's is that step's
+                    // answer over the decodes its own profile's hard
+                    // filters keep in that pass. Its stages read what the
+                    // shadow's lender answers, as those of its own run do.
+                    // The lender is asked here: no run of the shadow's
+                    // stands beside such a pair.
+                    let stated = with_lent(&decode_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&decode_facts);
                     let half = Half::new(profile, index, shown, decodes, decode_cx);
                     half.usable(defaulted, steers, &mut scratch.decode);

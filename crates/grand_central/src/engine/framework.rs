@@ -3497,7 +3497,9 @@ fn run_ranked(
     let profile = &engine.profiles[usize::from(index)];
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
     }
     rank_survivors(engine, index, facts, pool, candidates, buf)
 }
@@ -3725,10 +3727,10 @@ fn single_survivors(
     let emptied_by = filter(profile, facts, cx, buf, set)?;
     let rows = set.candidates;
     if !buf.is_empty() {
-        return Some(vetoed::steered(None, index, facts, pool, rows, buf));
+        return Some(vetoed::steered(None, index, facts, pool, rows, buf, None));
     }
     Some(single_emptied(
-        profile, index, facts, pool, rows, emptied_by, buf,
+        profile, index, facts, pool, rows, emptied_by, buf, None,
     ))
 }
 
@@ -3742,6 +3744,10 @@ fn single_survivors(
 /// pass that keeps a row sets up nothing for this call.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shed's arguments, then the decode a pair's decision named"
+)]
 fn single_emptied(
     profile: &Profile,
     index: u16,
@@ -3750,9 +3756,10 @@ fn single_emptied(
     candidates: &[Candidate],
     emptied_by: &'static str,
     buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
 ) -> Decision {
     if !buf.is_empty() {
-        return vetoed::steered(Some(profile), index, facts, pool, candidates, buf);
+        return vetoed::steered(Some(profile), index, facts, pool, candidates, buf, first);
     }
     shed(
         reason_of(emptied_by),
@@ -4538,7 +4545,9 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
                     profile, index, facts, pool, candidates, emptied_by, buf, room,
                 );
             }
-            *room = single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
+            *room = single_emptied(
+                profile, index, facts, pool, candidates, emptied_by, buf, first,
+            );
             return;
         }
     }
@@ -4665,7 +4674,9 @@ fn side_emptied<const TOP: bool>(
     room: &mut Decision,
 ) {
     let Some(targets) = TURNLESS_PICK.take() else {
-        *room = single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
+        *room = single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
         return;
     };
     let scores = if TOP || targets.is_empty() {
@@ -5081,8 +5092,8 @@ fn with_lent<'f>(
 /// Under a profile none of whose filters declares the ring need
 /// ([`Filter::needs`]), `lent` is asked between the two halves, behind the
 /// filter half. A set the filters emptied ends where every side's does
-/// ([`single_emptied`]), in the all-vetoed rule's pick or in a shed, and
-/// asks nothing: no stage would read the place. The filter half reads
+/// ([`single_emptied`]): a shed asks nothing, as no stage would read the
+/// place, and the all-vetoed rule's pick is scored on it. The filter half reads
 /// `facts` as they stand, with no ring and no place, and the scoring half
 /// reads them with the ring and the places `lent` answers, where it
 /// answers any. Under a profile with such a filter (`ahead`), `lent` is
@@ -5110,11 +5121,19 @@ fn run_side_lent<'l>(
     let state = || with_lent(facts, lent());
     let stated = if ahead { state() } else { None };
     let shown = stated.as_ref().unwrap_or(facts);
-    if let Some(emptied_by) = filter(profile, shown, cx, buf, set) {
-        return single_emptied(profile, index, shown, pool, candidates, emptied_by, buf);
+    let emptied = filter(profile, shown, cx, buf, set);
+    if let Some(emptied_by) = emptied.filter(|_| buf.is_empty()) {
+        return single_emptied(
+            profile, index, shown, pool, candidates, emptied_by, buf, None,
+        );
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
+    if let Some(emptied_by) = emptied {
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, first,
+        );
+    }
     score_survivors(profile, index, facts, pool, candidates, buf, first)
 }
 
@@ -5175,7 +5194,9 @@ fn run_single(
 ) -> Decision {
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
     }
     score_survivors(profile, index, facts, pool, candidates, buf, None)
 }

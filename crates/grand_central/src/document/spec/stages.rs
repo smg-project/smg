@@ -867,15 +867,17 @@ impl FilterStage {
 const HAS_CAPACITY: &str = "has-capacity";
 
 /// `has-capacity` with what its profile does where the filter refuses
-/// every worker it may take on overload. Written bare, the profile's own
-/// scorers and picker choose among those workers.
+/// every worker it may take on overload. Written bare, it leaves that to
+/// the binding's other profiles and its overload block.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HasCapacityParams {
     /// Return HTTP 503 when the load limits of their role close every
-    /// worker the profile may take. Left out or false, the profile's own
-    /// scorers and picker choose among them.
+    /// worker the profile may take. Left out, the binding's other profiles
+    /// and its overload block decide. False, the profile's own scorers and
+    /// picker choose among them, and no other profile of the binding may
+    /// say true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub refuse_when_all_overloaded: Option<bool>,
@@ -1411,7 +1413,7 @@ impl JsonSchema for FilterSpec {
                     "type": "object",
                     "minProperties": 1,
                     "maxProperties": 1,
-                    "propertyNames": { "not": { "const": HasRoomRule::NAME } },
+                    "propertyNames": { "not": { "enum": [HasRoomRule::NAME, HAS_CAPACITY] } },
                     "additionalProperties": { "type": "object" }
                 }
             ]

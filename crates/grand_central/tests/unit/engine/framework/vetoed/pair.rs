@@ -2,6 +2,7 @@
 //! facts, first partners, and a decode asked again behind its prefill.
 
 use super::*;
+use crate::policies::round_robin::RoundRobin;
 
 /// A pair's prefill pool nobody is usable in is shed by the stage that
 /// refuses its workers. The prefill side's own run is put to no rule,
@@ -1058,4 +1059,75 @@ fn an_overloaded_pair_uses_both_profiles() {
     let decision = decide_pair(&engine, &prefills, &decodes);
     assert_eq!(pair_of(&decision), (1, 1));
     assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+}
+
+/// A pair whose prefill profile picks by `prefill` and decode profile by
+/// `decode`, each behind [`vetoes`] and under no scorer.
+fn pair_engine_picking(prefill: Box<dyn Picker>, decode: Box<dyn Picker>) -> Engine {
+    let side = |name: &str, picker| Profile {
+        name: name.into(),
+        filters: vetoes(),
+        scorers: vec![],
+        picker,
+    };
+    Engine::new(
+        vec![side("prefill", prefill), side("decode", decode)],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::PdPair,
+            profile: 0,
+            decode_profile: Some(1),
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    )
+}
+
+/// A prefill profile placed by assignment picks nobody past the overload
+/// veto, so the pair's default takes the prefill of fewest requests.
+#[test]
+fn an_overloaded_pair_under_an_assigned_prefill_profile_is_placed() {
+    let engine = pair_engine_picking(Box::new(Manual), Box::new(Best));
+    let prefills = [classed(over(0, 3), 1), classed(over(1, 1), 1)];
+    let decodes = [classed(free(0, 4), 1), classed(free(1, 1), 1)];
+    let decision = decide_pair(&engine, &prefills, &decodes);
+    assert_eq!(
+        decision.pick().map(|pick| pick.targets.is_empty()),
+        Some(false)
+    );
+    assert_eq!(pair_of(&decision).0, 1);
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+}
+
+/// A rotating decode asked again past the overload veto keeps the decode
+/// the pair's first decision named, so the rotation turns once a request.
+#[test]
+fn an_overloaded_decode_asked_again_keeps_its_first_decode() {
+    let engine = pair_engine_picking(Box::new(Best), Box::new(RoundRobin::new()));
+    let prefills = [classed(free(0, 0), 1)];
+    let decodes = [classed(over(0, 0), 1), classed(over(1, 0), 1)];
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for named in [0, 1, 1, 0] {
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let first = Some((decodes[named].id, decodes[named].dp_rank));
+        let held = prefills[0].id;
+        let again = engine.decide_decode(
+            &facts(1),
+            &pool,
+            pools,
+            held,
+            first,
+            &cx,
+            &mut Scratch::new(),
+        );
+        assert_eq!(pair_of(&again), (0, named as u32), "named {named}");
+        assert_eq!(again.trace().lifted, LiftedVeto::Overload);
+    }
 }

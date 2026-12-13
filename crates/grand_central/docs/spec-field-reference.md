@@ -108,7 +108,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `refuse_when_all_overloaded` | boolean | Equal on every profile of a binding and its overload block | `false` | Answer 503 where load limits close every worker; unset, the profile picks among them. |
+| `refuse_when_all_overloaded` | boolean | Equal on every profile of a binding and its overload block | unset | Answer 503 where load limits close every worker. Unset, the binding's other profiles decide; false, the profile picks among them. |
 
 ### `has-room` with a rule
 

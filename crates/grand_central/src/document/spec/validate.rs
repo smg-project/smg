@@ -14,7 +14,7 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
-    overload::{check_overload_filters, sheds_all_overloaded},
+    overload::{check_overload_filters, implicit_binding_sheds, sheds_all_overloaded},
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
@@ -3114,6 +3114,9 @@ impl PolicySpec {
         )?;
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
+            if implicit_binding_sheds(&self.profiles)? {
+                sheds.push(bindings.len());
+            }
             bindings.push(Binding {
                 model: "*".into(),
                 plan: Plan::Single,

@@ -33,7 +33,7 @@ use crate::{
     engine::{
         decision::{Decision, LiftedVeto, Pick, Placing, Targets, Trace},
         sticky_sessions::SessionVerdict,
-        view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role},
+        view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
     },
     stages::{
         filters::{HasCapacity, Healthy, NotOverloaded, NotTried},
@@ -219,7 +219,7 @@ pub(super) fn lifted(
     };
     let emptied_by = filter(profile, facts, &lifted, buf, set)?;
     if !buf.is_empty() {
-        return Some(steered(None, index, facts, pool, set.candidates, buf));
+        return Some(steered(None, index, facts, pool, set.candidates, buf, None));
     }
     Some(single_emptied(
         profile,
@@ -229,6 +229,7 @@ pub(super) fn lifted(
         set.candidates,
         emptied_by,
         buf,
+        None,
     ))
 }
 
@@ -573,9 +574,11 @@ fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
 
 /// The rule's pick among the rows its lifted pass kept (`buf.kept`). Past the
 /// overload veto the profile handed chooses, as over any survivors
-/// ([`score_survivors`]). Past the liveness veto, and for a request a
-/// sessions rule pins or places (no profile handed: the rule's picker may
-/// place nobody), the pick is the engine's: the fewest requests in flight, ties drawn by the decision's
+/// ([`score_survivors`]), keeping `first` (a pair's decode decided again)
+/// where it stands. Past the liveness veto, for a request a sessions rule
+/// pins or places (no profile handed), and under a picker that places by
+/// assignment, the pick is the engine's: those pickers may place nobody.
+/// It is the fewest requests in flight, ties drawn by the decision's
 /// seed, the next fewest as alternates. Neither pins a session key. The trace says
 /// the veto the rule lifted for those rows ([`LiftedVeto`], as [`emptied`] left
 /// it in `buf.lifted`): the mark a host counts its steered picks from, each
@@ -587,9 +590,14 @@ pub(super) fn steered(
     pool: &PoolFacts<'_>,
     candidates: &[Candidate],
     buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
 ) -> Decision {
-    if let Some(profile) = profile.filter(|_| buf.lifted == LiftedVeto::Overload) {
-        let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, None);
+    let scores = |profile: &&Profile| !profile.picker.by_assignment();
+    if let Some(profile) = profile
+        .filter(scores)
+        .filter(|_| buf.lifted == LiftedVeto::Overload)
+    {
+        let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, first);
         if let Decision::Pick(pick) = &mut decision {
             pick.trace.lifted = LiftedVeto::Overload;
         }
@@ -887,6 +895,7 @@ impl<'a> Half<'a> {
             pool,
             self.rows,
             buf,
+            None,
         )
     }
 
