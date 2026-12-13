@@ -2177,10 +2177,13 @@ impl<G: Generation> WorkerMonitor<G> {
     /// loop a reconcile starts for it asks its workers at its first beat.
     /// Nor is any loop told of a worker that is not `Ready`: a tick asks
     /// `Ready` workers alone, and the turn of a `Pending` worker to `Ready`
-    /// is said here.
+    /// is said here, and where its loads are wanted it starts idle.
     fn ask_joined(&self, worker: &Arc<dyn Worker>) {
         if worker.status() != WorkerStatus::Ready {
             return;
+        }
+        if self.loads_wanted(std::slice::from_ref(worker)) {
+            self.load_state.start_idle(worker);
         }
         let handles = self.group_handles.lock();
         for key in group_keys_for_worker(worker) {

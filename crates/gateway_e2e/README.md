@@ -184,6 +184,7 @@ The engine enters a worker in a load limit's pool at a request's first ask, from
 The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
 After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
 Once #11676 is fixed, the cells drop that first request.
+`admissions/queue-depth` starts without it: a worker that joins counts as idle until its first load report.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
 So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.

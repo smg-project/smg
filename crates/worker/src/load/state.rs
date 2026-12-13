@@ -37,6 +37,11 @@
 //!   ([`LoadSnapshot::report_or_kept`]) takes it only while it states a
 //!   running or waiting request, and no further than the first tick of its
 //!   group that finds the sample 30 seconds old.
+//! - **A worker starts idle.** A worker that joins a group whose loads are
+//!   wanted gets a starting record in the side table, sampled at the join:
+//!   no request running or waiting, no KV cache in use. Like a kept report,
+//!   only [`LoadSnapshot::report_for`] reads it, and it ends at the
+//!   worker's first answer or its leave. A failed fetch keeps it.
 
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -58,7 +63,7 @@ use crate::identity::basic::BasicWorker;
 use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
-    worker::{WorkerLoadResponse, WorkerStatus},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
 };
 
 /// Subscription handle to the published load snapshots. `borrow().clone()`
@@ -151,6 +156,7 @@ impl LoadSnapshot {
 
     /// The live or retained report of `worker`, with its sample instant, only
     /// if `worker` produced it. A failed poll retains any report, idle or not.
+    /// A worker that joined holds an idle starting record until it answers.
     pub fn report_for(&self, worker: &Arc<dyn Worker>) -> Option<(&WorkerLoadResponse, Instant)> {
         self.sample_for(worker).map(|(load, at, _)| (load, at))
     }
@@ -293,7 +299,7 @@ pub fn one_rank_load(
     WorkerLoadResponse {
         timestamp: String::new(),
         dp_rank_count: 1,
-        loads: vec![crate::worker::SchedulerLoadSnapshot {
+        loads: vec![SchedulerLoadSnapshot {
             dp_rank: 0,
             num_running_reqs: 1,
             num_waiting_uncached_tokens,
@@ -317,6 +323,29 @@ pub fn one_rank_load_reqs_only(
     let mut load = one_rank_load(0, token_usage, gen_throughput);
     load.loads[0].num_waiting_reqs = num_waiting_reqs;
     load
+}
+
+/// An idle load of each rank `worker` stands for: no request running or
+/// waiting, no KV cache or resident token in use. It lists every rank it
+/// counts, so a reader sums it as a whole report of zeros.
+fn idle_load(worker: &dyn Worker) -> WorkerLoadResponse {
+    let ranks = match (worker.dp_rank(), worker.dp_size()) {
+        (Some(rank), _) => rank..rank + 1,
+        (None, Some(size)) => 0..size.max(1),
+        (None, None) => 0..1,
+    };
+    let loads: Vec<SchedulerLoadSnapshot> = ranks
+        .map(|rank| SchedulerLoadSnapshot {
+            dp_rank: i32::try_from(rank).unwrap_or(i32::MAX),
+            num_resident_tokens: Some(0),
+            ..Default::default()
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+        loads,
+        ..Default::default()
+    }
 }
 
 /// Publication side of the shared load view. Owned by `WorkerMonitor`.
@@ -498,6 +527,32 @@ impl<G: Generation> LoadState<G> {
         replaced
     }
 
+    /// Keep an idle starting record of `worker`, which joined a group, beside
+    /// the entries, where the snapshot holds no report of it yet and it is
+    /// the registry's `Ready` worker at its URL.
+    pub(crate) fn start_idle(&self, worker: &Arc<dyn Worker>) {
+        let published_at = Instant::now();
+        self.rebuild(|entries, kept| {
+            let url = worker.url();
+            let reported = entries
+                .get(url)
+                .is_some_and(|entry| entry.came_from(worker))
+                || kept.get(url).is_some_and(|old| old.entry.came_from(worker));
+            if reported || !self.is_current_incarnation(worker) {
+                return false;
+            }
+            let load = Arc::new(idle_load(worker.as_ref()));
+            let source = Arc::downgrade(worker);
+            let entry = LoadEntry::new(source, load, published_at, next_publication());
+            let starting = Retained {
+                entry,
+                for_scoring: false,
+            };
+            kept.insert(Arc::from(url), starting);
+            true
+        });
+    }
+
     /// Whether `worker` is the `Ready` worker the registry holds at its URL
     /// now, by pointer. One test for every place that asks it: the publish
     /// fence and a tick's series, the pushers a reset keeps, the eviction
@@ -663,9 +718,8 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
-    use crate::{
-        test_support::{ready_worker, Members, WorkerRegistry},
-        worker::SchedulerLoadSnapshot,
+    use crate::test_support::{
+        no_health_check, ready_worker, BasicWorkerBuilder, Members, WorkerRegistry,
     };
 
     /// The load state over the gateway's registry.
@@ -718,6 +772,85 @@ mod tests {
             let _ = state.publish(&urls, vec![], &[]);
             assert!(state.snapshot().report_for(&worker).is_none());
         }
+    }
+
+    /// Whether `report_for` alone gives the worker's report, and it is idle.
+    fn idle_for_admission_alone(snapshot: &LoadSnapshot, worker: &Arc<dyn Worker>) -> bool {
+        let url = worker.url();
+        let unscored = snapshot.get(url).is_none()
+            && snapshot.report(url).is_none()
+            && snapshot.report_or_kept(url).is_none()
+            && snapshot.report_or_kept_for(worker).is_none();
+        let idle = snapshot.report_for(worker).is_some_and(|(load, _)| {
+            load.lists_every_rank()
+                && load.total_running_reqs() == 0
+                && load.total_waiting_reqs() == 0
+                && load.total_waiting_uncached_tokens() == 0
+                && load.total_resident_tokens() == Some(0)
+                && load.loads.iter().all(|rank| rank.token_usage == 0.0)
+        });
+        unscored && idle
+    }
+
+    #[test]
+    fn a_joined_worker_starts_idle_until_its_first_answer_or_its_leave() {
+        let (registry, state) = setup();
+        let urls = ["http://w1:8080".to_string()];
+        let worker = ready_worker(&urls[0], "m");
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        state.start_idle(&worker);
+        assert!(idle_for_admission_alone(&state.snapshot(), &worker));
+        let at = state.snapshot().report_for(&worker).expect("idle").1;
+        let _ = state.publish(&urls, vec![], std::slice::from_ref(&worker));
+        let kept = state.snapshot();
+        assert!(idle_for_admission_alone(&kept, &worker), "a failed fetch");
+        assert_eq!(kept.report_for(&worker).map(|(_, time)| time), Some(at));
+
+        let _ = state.publish_group(&urls, vec![(Arc::clone(&worker), load(3))]);
+        state.start_idle(&worker);
+        let reported = state.snapshot();
+        let first = reported.report_for(&worker).expect("its first report");
+        assert_eq!(first.0.total_waiting_uncached_tokens(), 3);
+        let _ = state.publish(&urls, vec![], &[]);
+        assert!(state.snapshot().report_for(&worker).is_none(), "no row");
+
+        let ranked: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://dp:8080")
+                .dp_config(2, 4)
+                .health_config(no_health_check())
+                .build(),
+        );
+        ranked.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&ranked)).expect("registered");
+        state.start_idle(&ranked);
+        assert!(idle_for_admission_alone(&state.snapshot(), &ranked));
+        let snapshot = state.snapshot();
+        let (idle, _) = snapshot.report_for(&ranked).expect("idle");
+        assert_eq!((idle.dp_rank_count, idle.loads[0].dp_rank), (1, 2));
+
+        state.start_idle(&worker);
+        registry.remove(&id);
+        let successor = ready_worker(&urls[0], "m");
+        registry
+            .register(Arc::clone(&successor))
+            .expect("registered");
+        let inherited = state.snapshot();
+        assert!(inherited.report_for(&worker).is_some());
+        assert!(inherited.report_for(&successor).is_none(), "not inherited");
+        state.start_idle(&successor);
+        state.enqueue_eviction(Arc::clone(&worker));
+        let _ = state.apply_pending_evictions();
+        assert!(idle_for_admission_alone(&state.snapshot(), &successor));
+
+        successor.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&successor));
+        let _ = state.apply_pending_evictions();
+        assert!(state.snapshot().report_for(&successor).is_none(), "a leave");
+        state.start_idle(&successor);
+        assert!(
+            state.snapshot().report_for(&successor).is_none(),
+            "not ready"
+        );
     }
 
     #[test]

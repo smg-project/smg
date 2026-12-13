@@ -1,3 +1,4 @@
+mod joined;
 mod prom_scrape;
 mod worker_load_manager;
 
