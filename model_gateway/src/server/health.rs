@@ -23,8 +23,8 @@
 //!    `StatusChanged` (`ActivateWorkersStep`, the worker manager's health
 //!    state machine, the mesh inbound refresh in
 //!    `WorkerRegistry::on_remote_worker_state`), so the checkpoint covers
-//!    what no event carries: tokenizer registrations and removals. (A
-//!    lagged broadcast recomputes in the event arm itself.)
+//!    tokenizer changes and first load reports. A lagged broadcast also
+//!    triggers a recompute.
 //!
 //! 2. **Dedicated probe listener.** When `--health-check-port` (config
 //!    `health_check_port`) is set, `/liveness`, `/readiness`, and `/health`
@@ -76,8 +76,12 @@
 //! the list it last followed.
 
 use std::{
+    collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::Duration,
 };
 
@@ -94,12 +98,17 @@ use openai_protocol::{
     worker::{MmProcessingMode, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     pd::prepared_input,
-    registry::event::WorkerEvent,
+    registry::{
+        event::{Standing, WorkerEvent},
+        worker_model_ids,
+    },
+    runtime::RoutingState,
 };
 use tokio::{
     sync::broadcast::{
@@ -107,6 +116,7 @@ use tokio::{
         Receiver,
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tracing::{debug, error, info, warn};
 
@@ -119,22 +129,96 @@ use crate::{
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
     routers::{
-        common::{
-            overload,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
-        },
+        common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
-/// How often the maintainer re-derives readiness from the registry even
-/// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals, and the pairing mode and
-/// the shed word in force) and is deliberately
-/// shorter than the metrics collectors' 3s checkpoint: readiness gates
-/// traffic, so a flip should land within one probe interval.
+/// Recheck tokenizers, load reports, pairing and shedding even without worker events.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_REPORT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `healthy`, out of the registered `workers`, meets the gateway's
+/// worker thresholds, with the per-role counts of a PD or EPD gateway.
+fn roles_ready(
+    router_config: &RouterConfig,
+    workers: &[Arc<dyn Worker>],
+    healthy: &[&Arc<dyn Worker>],
+) -> (bool, Option<ReadinessRolesSnapshot>) {
+    let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
+        let registered_workers = workers
+            .iter()
+            .filter(|worker| *worker.worker_type() == worker_type)
+            .count();
+        let healthy_count = healthy
+            .iter()
+            .filter(|worker| *worker.worker_type() == worker_type)
+            .count();
+        let required_workers = threshold.required_workers();
+        ReadinessRoleSnapshot {
+            healthy_workers: healthy_count,
+            registered_workers,
+            expected_workers: threshold.expected_workers,
+            min_healthy_workers: threshold.min_healthy_workers,
+            min_healthy_percent: threshold.min_healthy_percent,
+            required_workers,
+            ready: healthy_count >= required_workers,
+        }
+    };
+
+    // PD/EPD capacity gates take precedence over the IGW shortcut. Service
+    // discovery automatically enables IGW, so checking IGW first would
+    // silently reduce configured role thresholds back to "any healthy
+    // worker" in the deployment mode that needs them most.
+    match &router_config.mode {
+        RoutingMode::PrefillDecode { .. } => {
+            let thresholds = router_config.pd_readiness.unwrap_or_default();
+            let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
+            let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
+            (
+                prefill.ready && decode.ready,
+                Some(ReadinessRolesSnapshot {
+                    encode: None,
+                    prefill,
+                    decode,
+                }),
+            )
+        }
+        RoutingMode::EncodePrefillDecode { .. } => {
+            let thresholds = router_config.pd_readiness.unwrap_or_default();
+            let encode = role_snapshot(WorkerType::Encode, Default::default());
+            let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
+            let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
+            (
+                encode.ready && prefill.ready && decode.ready,
+                Some(ReadinessRolesSnapshot {
+                    encode: Some(encode),
+                    prefill,
+                    decode,
+                }),
+            )
+        }
+        RoutingMode::Regular { .. }
+        | RoutingMode::OpenAI { .. }
+        | RoutingMode::Anthropic { .. }
+        | RoutingMode::Gemini { .. } => (!healthy.is_empty(), None),
+    }
+}
+
+/// Whether every one of the `healthy` workers that rides the gRPC pipeline
+/// has its tokenizer registered, or the gateway manages no tokenizers.
+fn tokenizers_ready(
+    router_config: &RouterConfig,
+    healthy: &[&Arc<dyn Worker>],
+    tokenizer_registered: &impl Fn(&str) -> bool,
+) -> bool {
+    router_config.disable_tokenizer_autoload
+        || healthy
+            .iter()
+            .filter(|w| w.connection_mode().uses_grpc_pipeline())
+            .all(|w| tokenizer_registered(w.model_id()))
+}
 
 /// The reason `/readiness` gives while a gateway under a controller has
 /// taken no first snapshot of the controller's worker list.
@@ -157,6 +241,8 @@ pub struct ReadinessSnapshot {
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
     pub tokenizers_ready: bool,
+    /// Only startup waits for reports. Worker and tokenizer checks continue.
+    pub startup_complete: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
     /// Total number of registered workers (reported in the ready response
@@ -184,14 +270,14 @@ pub struct ReadinessSnapshot {
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
 /// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// of every healthy worker on the gRPC pipeline and any required load reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
     pub ready: bool,
     /// Why the model is not ready (`no_healthy_worker`, `draining` when every
     /// worker of it drains, `no_healthy_prefill_worker` and its encode and
-    /// decode siblings, `tokenizer_not_ready`); absent on a ready model.
+    /// decode siblings, `tokenizer_not_ready`, `load_report_not_kept`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     pub healthy_workers: usize,
@@ -210,6 +296,10 @@ impl ModelReadiness {
     /// pipeline is judged under them, so a model reads ready where its
     /// pairs are placed. With no policy spec they are the gateway's two
     /// settings. Under a spec they are the spec's own.
+    ///
+    /// `state_at` gives each worker's routing state: its live one for the
+    /// live entry, its status and overload veto at an earlier moment for
+    /// [`batch_left_readiness`]. Health counts and the pipeline check read it.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
@@ -217,12 +307,15 @@ impl ModelReadiness {
         pairing: PdPairingMode,
         shed: bool,
         tokenizer_registered: &impl Fn(&str) -> bool,
+        state_at: &impl Fn(&dyn Worker) -> RoutingState,
     ) -> Self {
+        let healthy = |worker: &dyn Worker| state_at(worker).healthy;
         let healthy_of = |role: Option<WorkerType>| {
             workers
                 .iter()
                 .filter(|worker| {
-                    worker.is_healthy() && role.is_none_or(|role| *worker.worker_type() == role)
+                    healthy(worker.as_ref())
+                        && role.is_none_or(|role| *worker.worker_type() == role)
                 })
                 .count()
         };
@@ -269,14 +362,14 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(workers, pairing, shed)
+            && !pipeline_ready_judging_by(workers, pairing, shed, state_at)
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
             && !workers
                 .iter()
                 .filter(|worker| {
-                    worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
+                    healthy(worker.as_ref()) && worker.connection_mode().uses_grpc_pipeline()
                 })
                 .all(|worker| tokenizer_registered(worker.model_id()))
         {
@@ -326,6 +419,15 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
+    /// When workers and tokenizers last became ready: startup waits for
+    /// first load reports at most [`FIRST_REPORT_WAIT`] from then, however
+    /// many workers join later. It restarts when workers or tokenizers stop
+    /// being ready, seen by a recompute or inside a batch of events
+    /// ([`Self::restart_first_report_bound`]).
+    ready_since: Mutex<Option<Instant>>,
+    /// Startup completed for good, written only by a recompute
+    /// ([`Self::startup_latched`]) and never cleared.
+    latched: AtomicBool,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -368,10 +470,91 @@ impl ProbeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
+            ready_since: Mutex::new(None),
+            latched: AtomicBool::new(false),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
         })
+    }
+
+    fn startup_ready(
+        &self,
+        healthy: &[&Arc<dyn Worker>],
+        mut indexed: HashMap<usize, Vec<String>>,
+        models: &mut [ModelReadiness],
+        otherwise_ready: bool,
+    ) -> bool {
+        let Some(engine) = self
+            .policies
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|p| p.engine())
+        else {
+            return otherwise_ready;
+        };
+        let workers: Vec<_> = healthy
+            .iter()
+            .copied()
+            .filter(|worker| !RoutingPool::External.matches(worker.as_ref()))
+            // Placement lends admission only the encoders it can pick.
+            .filter(|worker| {
+                *worker.worker_type() != WorkerType::Encode
+                    || RoutingPool::GrpcEncode.matches(worker.as_ref())
+            })
+            .map(|worker| {
+                let models = indexed
+                    .remove(&Arc::as_ptr(worker).addr())
+                    .unwrap_or_default();
+                (worker, models)
+            })
+            .collect();
+        // One bound for the whole fleet: a worker that joins late gets what is
+        // left of it, and once it runs out every missing report is late at
+        // once, so startup completes and each late worker is named once.
+        let late = {
+            let mut since = self.ready_since.lock();
+            if otherwise_ready {
+                since.get_or_insert_with(Instant::now).elapsed() >= FIRST_REPORT_WAIT
+            } else {
+                *since = None;
+                false
+            }
+        };
+        let mut waiting = HashSet::new();
+        engine.missing_load_reports(workers, |worker, models| {
+            if late {
+                warn!(worker = %worker.redacted_url(), "first load report is late");
+            } else {
+                waiting.extend(models);
+            }
+        });
+        for model in models {
+            if model.ready && waiting.contains(&model.model) {
+                model.ready = false;
+                model.reason = Some("load_report_not_kept");
+            }
+        }
+        otherwise_ready && waiting.is_empty()
+    }
+
+    /// Whether startup has completed for good. A recompute records it, once
+    /// it finds startup complete while the gateway does not wait for a first
+    /// count of gateways or the bound on first reports has run out, and
+    /// nothing clears it: a later reload that waits for a count holds
+    /// `/readiness` on the count alone.
+    ///
+    /// While a count is awaited `/readiness` answers 503 whatever the
+    /// snapshot says, so each recompute judges the reports of the workers
+    /// then, and a worker that replaces a reported one is waited for when the
+    /// count arrives. `/readiness` answers ready only once a recompute has
+    /// recorded completion, so a snapshot taken before the count never
+    /// answers for a worker that joined since. Only a recompute records the
+    /// bound's end: the events
+    /// queued ahead of it are still replayed, so an outage just before the
+    /// bound ran out restarts it.
+    fn startup_latched(&self) -> bool {
+        self.latched.load(Ordering::Acquire)
     }
 
     fn awaits_hosts(&self) -> bool {
@@ -407,6 +590,36 @@ impl ProbeState {
     /// Current readiness snapshot (single atomic pointer load).
     pub fn readiness(&self) -> Arc<ReadinessSnapshot> {
         self.readiness.load_full()
+    }
+
+    /// Restart the bound on first load reports when the fleet was out of
+    /// readiness at some moment inside a batch of events, or when events
+    /// were lost. The maintainer folds a batch into one recompute, which sees
+    /// only the batch's end, so an outage inside the batch would otherwise
+    /// keep the old start ([`batch_left_readiness`]). Nothing to do once
+    /// startup completed (the bound is read only before), nor before the
+    /// bound has started (a restart only clears it).
+    fn restart_first_report_bound(
+        &self,
+        batch: &EventBatch,
+        worker_registry: &WorkerRegistry,
+        router_config: &RouterConfig,
+        tokenizer_registered: impl Fn(&str) -> bool,
+    ) {
+        if self.startup_latched() || self.ready_since.lock().is_none() {
+            return;
+        }
+        let outage = batch.lagged
+            || batch_left_readiness(
+                &batch.events,
+                worker_registry,
+                router_config,
+                self.pairing_in_force(router_config),
+                &tokenizer_registered,
+            );
+        if outage {
+            *self.ready_since.lock() = None;
+        }
     }
 
     /// Re-derive the readiness snapshot from live state.
@@ -451,65 +664,7 @@ impl ProbeState {
     ) {
         let workers = worker_registry.get_routing_workers();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
-
-        let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
-            let registered_workers = workers
-                .iter()
-                .filter(|worker| *worker.worker_type() == worker_type)
-                .count();
-            let healthy_count = healthy_workers
-                .iter()
-                .filter(|worker| *worker.worker_type() == worker_type)
-                .count();
-            let required_workers = threshold.required_workers();
-            ReadinessRoleSnapshot {
-                healthy_workers: healthy_count,
-                registered_workers,
-                expected_workers: threshold.expected_workers,
-                min_healthy_workers: threshold.min_healthy_workers,
-                min_healthy_percent: threshold.min_healthy_percent,
-                required_workers,
-                ready: healthy_count >= required_workers,
-            }
-        };
-
-        // PD/EPD capacity gates take precedence over the IGW shortcut. Service
-        // discovery automatically enables IGW, so checking IGW first would
-        // silently reduce configured role thresholds back to "any healthy
-        // worker" in the deployment mode that needs them most.
-        let (workers_ready, roles) = match &router_config.mode {
-            RoutingMode::PrefillDecode { .. } => {
-                let thresholds = router_config.pd_readiness.unwrap_or_default();
-                let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
-                let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
-                (
-                    prefill.ready && decode.ready,
-                    Some(ReadinessRolesSnapshot {
-                        encode: None,
-                        prefill,
-                        decode,
-                    }),
-                )
-            }
-            RoutingMode::EncodePrefillDecode { .. } => {
-                let thresholds = router_config.pd_readiness.unwrap_or_default();
-                let encode = role_snapshot(WorkerType::Encode, Default::default());
-                let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
-                let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
-                (
-                    encode.ready && prefill.ready && decode.ready,
-                    Some(ReadinessRolesSnapshot {
-                        encode: Some(encode),
-                        prefill,
-                        decode,
-                    }),
-                )
-            }
-            RoutingMode::Regular { .. }
-            | RoutingMode::OpenAI { .. }
-            | RoutingMode::Anthropic { .. }
-            | RoutingMode::Gemini { .. } => (!healthy_workers.is_empty(), None),
-        };
+        let (workers_ready, roles) = roles_ready(router_config, &workers, &healthy_workers);
 
         // A worker reports healthy (engine SERVING) as soon as its process is
         // up, but the gateway autoloads each gRPC-pipeline worker's tokenizer
@@ -523,11 +678,8 @@ impl ProbeState {
         // wire. HTTP/proxy workers never autoload a local tokenizer and are
         // exempt; when autoload is disabled the gateway does not manage
         // tokenizers at all.
-        let tokenizers_ready = router_config.disable_tokenizer_autoload
-            || healthy_workers
-                .iter()
-                .filter(|w| w.connection_mode().uses_grpc_pipeline())
-                .all(|w| tokenizer_registered(w.model_id()));
+        let tokenizers_ready =
+            tokenizers_ready(router_config, &healthy_workers, &tokenizer_registered);
 
         // Under worker-side media placement, a model whose workers report a
         // vision encoder and none of which processes media references refuses
@@ -539,33 +691,7 @@ impl ProbeState {
         // would take the whole pod out of rotation for all of them.
         let media_unserved = models_without_media_processing(mm_processing, &workers);
 
-        // The per-model section, from the registry's model index (a worker
-        // that serves several models counts for each); the gateway's own
-        // wildcard id is not a model, and a model whose last worker left
-        // between the two reads has no entry (the removal's own recompute
-        // follows).
-        let mut model_ids = worker_registry.get_models();
-        model_ids.sort_unstable();
-        let pairing = self.pairing_in_force(router_config);
-        let shed = worker_registry.overload_shed_enabled();
-        let models: Vec<_> = model_ids
-            .into_iter()
-            .filter(|model| model != UNKNOWN_MODEL_ID)
-            .filter_map(|model| {
-                let of_model = worker_registry.get_by_model(&model);
-                (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(
-                        model,
-                        &of_model,
-                        router_config,
-                        pairing,
-                        shed,
-                        &tokenizer_registered,
-                    )
-                })
-            })
-            .collect();
-        {
+        let started = {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
                 if media_unserved.is_empty() {
@@ -585,12 +711,65 @@ impl ProbeState {
                     );
                 }
             }
-        }
+            self.startup_latched()
+        };
 
+        // A card refresh can drop a model that the index still routes to this worker.
+        let mut indexed: HashMap<_, Vec<String>> = HashMap::new();
+        let mut model_ids = worker_registry.get_models();
+        model_ids.sort_unstable();
+        let pairing = self.pairing_in_force(router_config);
+        let shed = worker_registry.overload_shed_enabled();
+        let mut models: Vec<_> = model_ids
+            .into_iter()
+            .filter(|model| model != UNKNOWN_MODEL_ID)
+            .filter_map(|model| {
+                let of_model = worker_registry.get_by_model(&model);
+                if !started {
+                    for worker in of_model.iter() {
+                        indexed
+                            .entry(Arc::as_ptr(worker).addr())
+                            .or_default()
+                            .push(model.clone());
+                    }
+                }
+                (!of_model.is_empty()).then(|| {
+                    ModelReadiness::derive(
+                        model,
+                        &of_model,
+                        router_config,
+                        pairing,
+                        shed,
+                        &tokenizer_registered,
+                        &|worker: &dyn Worker| worker.routing_state(),
+                    )
+                })
+            })
+            .collect();
+
+        let workers_ready =
+            workers_ready && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready));
+        let startup_complete = started
+            || self.startup_ready(
+                &healthy_workers,
+                indexed,
+                &mut models,
+                workers_ready && tokenizers_ready,
+            );
+        if startup_complete
+            && !started
+            && (!self.awaits_hosts()
+                || self
+                    .ready_since
+                    .lock()
+                    .is_some_and(|since| since.elapsed() >= FIRST_REPORT_WAIT))
+        {
+            self.latched.store(true, Ordering::Release);
+        }
         self.readiness.store(Arc::new(ReadinessSnapshot {
-            workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+            workers_ready,
             tokenizers_ready,
+            startup_complete,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
             roles,
@@ -651,7 +830,14 @@ impl ProbeState {
         }
 
         let snapshot = self.readiness.load();
-        if snapshot.workers_ready && snapshot.tokenizers_ready {
+        // A snapshot taken while the count was awaited may read startup
+        // complete without the latch; once the count arrives, only the next
+        // recompute, which judges the workers then, may answer ready.
+        if snapshot.workers_ready
+            && snapshot.tokenizers_ready
+            && snapshot.startup_complete
+            && self.startup_latched()
+        {
             let mut body = json!({
                 "status": "ready",
                 "healthy_workers": snapshot.healthy_workers,
@@ -667,10 +853,12 @@ impl ProbeState {
             body["models"] = json!(snapshot.models);
             mark_probe((StatusCode::OK, Json(body)).into_response())
         } else {
-            let reason = if snapshot.workers_ready {
+            let reason = if !snapshot.workers_ready {
+                "insufficient healthy workers"
+            } else if !snapshot.tokenizers_ready {
                 "tokenizer not yet registered"
             } else {
-                "insufficient healthy workers"
+                "load report not yet kept"
             };
             let mut body = json!({"status": "not ready", "reason": reason});
             if let Some(roles) = snapshot.roles {
@@ -751,12 +939,28 @@ pub fn spawn_readiness_maintainer(
         checkpoint.tick().await; // skip first immediate tick
 
         loop {
+            let mut batch = None;
+            // Events first: when queued events and a due checkpoint are both
+            // ready, the recompute must follow the events' restart of the
+            // bound. Every event iteration recomputes too, so the checkpoint
+            // is never starved.
             tokio::select! {
+                biased;
                 event = rx.recv() => {
                     match event {
-                        Ok(_) => drain_pending(&mut rx),
+                        Ok(event) => {
+                            let mut events = EventBatch::keeping(
+                                !probe_state.startup_latched(),
+                            );
+                            events.note(event);
+                            drain_pending(&mut rx, &mut events);
+                            batch = Some(events);
+                        }
                         Err(RecvError::Lagged(n)) => {
                             warn!("readiness maintainer lagged by {n} worker events, recomputing");
+                            let mut events = EventBatch::keeping(false);
+                            events.lagged = true;
+                            batch = Some(events);
                         }
                         Err(RecvError::Closed) => {
                             debug!("worker broadcast closed, readiness maintainer stopping");
@@ -765,8 +969,7 @@ pub fn spawn_readiness_maintainer(
                     }
                 }
                 _ = checkpoint.tick() => {
-                    // Catch what no event carries: tokenizer registrations
-                    // and removals, and the two words in force.
+                    // Recheck state that has no worker event.
                 }
             }
 
@@ -779,21 +982,193 @@ pub fn spawn_readiness_maintainer(
                 debug!("worker registry dropped, readiness maintainer stopping");
                 break;
             };
+            if let Some(batch) = &batch {
+                probe_state.restart_first_report_bound(batch, &workers, &router_config, |model| {
+                    tokenizers.get(model).is_some()
+                });
+            }
             probe_state.recompute(&workers, &tokenizers, &router_config);
         }
     })
 }
 
+/// The events of one batch, in order, kept only while startup is
+/// incomplete, or `lagged` when events were lost.
+#[derive(Debug)]
+struct EventBatch {
+    keep: bool,
+    events: Vec<WorkerEvent>,
+    lagged: bool,
+}
+
+impl EventBatch {
+    fn keeping(keep: bool) -> Self {
+        Self {
+            keep,
+            events: Vec::new(),
+            lagged: false,
+        }
+    }
+
+    fn note(&mut self, event: WorkerEvent) {
+        if self.keep {
+            self.events.push(event);
+        }
+    }
+}
+
+/// Whether the fleet was out of readiness at some moment inside the batch of
+/// `events`. The registry holds the batch's end, which the recompute judges;
+/// undoing the events from the last back gives each earlier moment, and
+/// each is judged by the recompute's rule: the role thresholds, the
+/// tokenizers, and under SGLang EPD a model that holds a compatible
+/// pipeline.
+///
+/// Each member carries what it had at the moment: whether its status was
+/// Ready, and the models it was indexed under (the live index for a member
+/// of the end, its own model list for one that left). A worker replaced or
+/// removed takes the status and overload veto its event read before the
+/// change ([`Standing`]), since both can change then without an event of
+/// their own. The circuit breaker, the liveness veto and the overload veto
+/// of a worker no such event names are read live.
+fn batch_left_readiness(
+    events: &[WorkerEvent],
+    worker_registry: &WorkerRegistry,
+    router_config: &RouterConfig,
+    pairing: PdPairingMode,
+    tokenizer_registered: &impl Fn(&str) -> bool,
+) -> bool {
+    struct Member {
+        worker: Arc<dyn Worker>,
+        healthy: bool,
+        /// The overload veto an event read, else `None`: read live.
+        overloaded: Option<bool>,
+        models: Vec<String>,
+    }
+    let epd = router_config.is_sglang_epd();
+    let mut indexed: HashMap<usize, Vec<String>> = HashMap::new();
+    if epd {
+        for model in worker_registry.get_models() {
+            for worker in worker_registry.get_by_model(&model).iter() {
+                indexed
+                    .entry(Arc::as_ptr(worker).addr())
+                    .or_default()
+                    .push(model.clone());
+            }
+        }
+    }
+    let mut fleet: HashMap<usize, Member> = worker_registry
+        .get_routing_workers()
+        .iter()
+        .map(|w| {
+            let addr = Arc::as_ptr(w).addr();
+            let member = Member {
+                worker: Arc::clone(w),
+                healthy: w.is_healthy(),
+                overloaded: None,
+                models: indexed.remove(&addr).unwrap_or_default(),
+            };
+            (addr, member)
+        })
+        .collect();
+    let enter = |fleet: &mut HashMap<usize, Member>, worker: &Arc<dyn Worker>, before: Standing| {
+        let models = if epd {
+            worker_model_ids(worker)
+        } else {
+            Vec::new()
+        };
+        fleet.insert(
+            Arc::as_ptr(worker).addr(),
+            Member {
+                worker: Arc::clone(worker),
+                healthy: before.status == WorkerStatus::Ready,
+                overloaded: Some(before.overloaded),
+                models,
+            },
+        );
+    };
+    let shed = worker_registry.overload_shed_enabled();
+    for event in events.iter().rev() {
+        match event {
+            WorkerEvent::Registered { worker, .. } => {
+                fleet.remove(&Arc::as_ptr(worker).addr());
+            }
+            WorkerEvent::Removed { worker, before, .. } => enter(&mut fleet, worker, *before),
+            WorkerEvent::Replaced {
+                old, new, before, ..
+            } => {
+                fleet.remove(&Arc::as_ptr(new).addr());
+                enter(&mut fleet, old, *before);
+            }
+            WorkerEvent::StatusChanged {
+                worker, old_status, ..
+            } => {
+                if let Some(member) = fleet.get_mut(&Arc::as_ptr(worker).addr()) {
+                    member.healthy = *old_status == WorkerStatus::Ready;
+                }
+            }
+        }
+        let workers: Vec<_> = fleet.values().map(|m| Arc::clone(&m.worker)).collect();
+        let healthy: Vec<_> = fleet
+            .values()
+            .filter(|m| m.healthy)
+            .map(|m| &m.worker)
+            .collect();
+        let ready = roles_ready(router_config, &workers, &healthy).0
+            && tokenizers_ready(router_config, &healthy, tokenizer_registered)
+            && (!epd || {
+                let state_then = |worker: &dyn Worker| {
+                    let live = worker.routing_state();
+                    let then = fleet.get(&std::ptr::from_ref(worker).addr());
+                    RoutingState {
+                        healthy: then.is_some_and(|m| m.healthy),
+                        overloaded: then.and_then(|m| m.overloaded).unwrap_or(live.overloaded),
+                        ..live
+                    }
+                };
+                let models: HashSet<&str> = fleet
+                    .values()
+                    .flat_map(|m| m.models.iter().map(String::as_str))
+                    .filter(|model| *model != UNKNOWN_MODEL_ID)
+                    .collect();
+                models.into_iter().any(|model| {
+                    let members: Vec<_> = fleet
+                        .values()
+                        .filter(|m| m.models.iter().any(|of| of == model))
+                        .map(|m| Arc::clone(&m.worker))
+                        .collect();
+                    ModelReadiness::derive(
+                        model.to_owned(),
+                        &members,
+                        router_config,
+                        pairing,
+                        shed,
+                        tokenizer_registered,
+                        &state_then,
+                    )
+                    .ready
+                })
+            });
+        if !ready {
+            return true;
+        }
+    }
+    false
+}
+
 /// Drain every event already queued behind the one just received so a burst
 /// collapses into a single recompute. The recompute reads live registry
-/// state, so dropped/lagged event payloads are irrelevant.
-fn drain_pending(rx: &mut Receiver<WorkerEvent>) {
+/// state, which shows only the burst's end, so the drain keeps each drained
+/// event (or notes that events were lost to lag), for
+/// [`ProbeState::restart_first_report_bound`].
+fn drain_pending(rx: &mut Receiver<WorkerEvent>, batch: &mut EventBatch) {
     loop {
         match rx.try_recv() {
-            Ok(_) => {}
+            Ok(event) => batch.note(event),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(n)) => {
                 warn!("readiness maintainer lagged by {n} worker events while draining");
+                batch.lagged = true;
             }
         }
     }
@@ -948,18 +1323,38 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
-/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
-/// and a decode under the contracts, the pairing rule and the overload fallback that
-/// request placement applies.
+/// [`pipeline_ready_judging_by`] with each worker's live routing state: the
+/// form the placement tests ask.
+#[cfg(test)]
 pub(crate) fn prepared_pipeline_ready(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
     overload_shed: bool,
 ) -> bool {
+    pipeline_ready_judging_by(workers, mode, overload_shed, &|w: &dyn Worker| {
+        w.routing_state()
+    })
+}
+
+/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
+/// and a decode under the contracts, the pairing rule and the overload fallback that
+/// request placement applies. `state_at` gives each worker's routing state, so a
+/// moment inside an event batch is judged by the state the worker had then
+/// ([`batch_left_readiness`]).
+fn pipeline_ready_judging_by(
+    workers: &[Arc<dyn Worker>],
+    mode: PdPairingMode,
+    overload_shed: bool,
+    state_at: &impl Fn(&dyn Worker) -> RoutingState,
+) -> bool {
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| {
+            let state = state_at(*w);
+            state.eligible()
+                || (!overload_shed && state.overloaded && state.eligible_ignoring_overload())
+        })
         .filter(|w| w.prepared_input().is_some())
         .collect();
     let of = |pool: RoutingPool| -> Vec<&dyn Worker> {
