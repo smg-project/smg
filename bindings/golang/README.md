@@ -236,8 +236,6 @@ Examples automatically detect the server endpoint and tokenizer path via environ
 
 ### ClientConfig
 
-`NewClient` connects to a worker. It requires `Endpoint` and `TokenizerPath` and rejects gateway settings.
-
 ```go
 type ClientConfig struct {
     // Endpoint is the gRPC endpoint URL (e.g., "grpc://localhost:20000")
@@ -248,20 +246,26 @@ type ClientConfig struct {
     // tokenizer configuration files (e.g., tokenizer.json, or vocab.json with merges.txt)
     // Required field.
     TokenizerPath string
+}
+```
 
+### GatewayConfig
+
+```go
+type GatewayConfig struct {
     GrandCentralAnswerWaitMs *int
 }
 ```
 
-`GatewayCommand` prepares a command to run the `smg` executable on your path under a controller.
+`GatewayConfig.Command` prepares a command to run the `smg` executable on your path under a controller.
 Set `GrandCentralAnswerWaitMs` to pass `--grand-central-answer-wait-ms` or leave it nil for the 5 ms default.
 Each reply gets a wait of 1 to 50 milliseconds. A controller ticket can extend it.
 
 ```go
 func runGateway(ctx context.Context) error {
     wait := 37
-    config := smg.ClientConfig{GrandCentralAnswerWaitMs: &wait}
-    cmd, err := config.GatewayCommand(ctx, "controller:30100")
+    config := smg.GatewayConfig{GrandCentralAnswerWaitMs: &wait}
+    cmd, err := config.Command(ctx, "controller:30100")
     if err != nil {
         return err
     }

@@ -7386,7 +7386,18 @@ mod tests {
                     assert_eq!([prefill.as_str(), decode.url()], PAIR);
                     (ahead, decode)
                 };
-                let (ahead, decode) = first_controller_pick(&counted, &turn).await;
+                // The turn the controller's answer places times one answered
+                // pair ask; a late answer leaves that turn to the gateway.
+                let timed_turn = || async {
+                    let [answered, unanswered] = asks_timed(&counted, "pair");
+                    let pick = turn().await;
+                    if counted_for_the_controller(&counted) {
+                        let after = asks_timed(&counted, "pair");
+                        assert_eq!(after, [answered + 1, unanswered], "one pair ask");
+                    }
+                    pick
+                };
+                let (ahead, decode) = first_controller_pick(&counted, &timed_turn).await;
                 let (load, count) = ahead.sent();
                 count.count();
                 drop((load, decode));

@@ -8,23 +8,16 @@ import (
 	"testing"
 )
 
-func TestGrandCentralAnswerWaitRejectsOutOfRangeValues(t *testing.T) {
+func TestGatewayAnswerWaitRejectsOutOfRangeValues(t *testing.T) {
 	for _, wait := range []int{-1, 0, 51} {
-		config := ClientConfig{
-			Endpoint:                 "grpc://localhost:20000",
-			TokenizerPath:            "/path/to/tokenizer",
-			GrandCentralAnswerWaitMs: &wait,
-		}
-		if _, err := NewClient(config); err == nil || !strings.Contains(err.Error(), "1 to 50") {
-			t.Errorf("wait %d: expected the allowed range, got %v", wait, err)
-		}
-		if _, err := config.GatewayCommand(t.Context(), "controller:30100"); err == nil || !strings.Contains(err.Error(), "1 to 50") {
+		config := GatewayConfig{GrandCentralAnswerWaitMs: &wait}
+		if _, err := config.Command(t.Context(), "controller:30100"); err == nil || !strings.Contains(err.Error(), "1 to 50") {
 			t.Errorf("gateway wait %d: expected the allowed range, got %v", wait, err)
 		}
 	}
 }
 
-func TestGrandCentralAnswerWaitReachesGatewayLaunch(t *testing.T) {
+func TestGatewayAnswerWaitReachesGatewayLaunch(t *testing.T) {
 	low, custom, high := 1, 37, 50
 	for _, tc := range []struct {
 		wait *int
@@ -35,8 +28,8 @@ func TestGrandCentralAnswerWaitReachesGatewayLaunch(t *testing.T) {
 		{&custom, "37"},
 		{&high, "50"},
 	} {
-		config := ClientConfig{GrandCentralAnswerWaitMs: tc.wait}
-		cmd, err := config.GatewayCommand(t.Context(), "controller:30100")
+		config := GatewayConfig{GrandCentralAnswerWaitMs: tc.wait}
+		cmd, err := config.Command(t.Context(), "controller:30100")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,19 +43,7 @@ func TestGrandCentralAnswerWaitReachesGatewayLaunch(t *testing.T) {
 	}
 }
 
-func TestWorkerClientRejectsGatewayWait(t *testing.T) {
-	wait := 37
-	config := ClientConfig{
-		Endpoint:                 "grpc://localhost:20000",
-		TokenizerPath:            "/path/to/tokenizer",
-		GrandCentralAnswerWaitMs: &wait,
-	}
-	if _, err := NewClient(config); err == nil || !strings.Contains(err.Error(), "GatewayCommand") {
-		t.Errorf("expected a gateway-only setting error, got %v", err)
-	}
-}
-
-func TestGrandCentralAnswerWaitIsOmittedUnlessSet(t *testing.T) {
+func TestGatewayAnswerWaitIsOmittedUnlessSet(t *testing.T) {
 	zero, low, high := 0, 1, 50
 	for _, tc := range []struct {
 		wait *int
@@ -73,7 +54,7 @@ func TestGrandCentralAnswerWaitIsOmittedUnlessSet(t *testing.T) {
 		{&low, "1"},
 		{&high, "50"},
 	} {
-		data, err := json.Marshal(ClientConfig{GrandCentralAnswerWaitMs: tc.wait})
+		data, err := json.Marshal(GatewayConfig{GrandCentralAnswerWaitMs: tc.wait})
 		if err != nil {
 			t.Fatal(err)
 		}

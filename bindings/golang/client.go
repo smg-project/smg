@@ -51,12 +51,15 @@ type Client struct {
 	mu            sync.RWMutex
 }
 
-// ClientConfig holds settings for NewClient or GatewayCommand.
+// ClientConfig holds configuration for creating a new client.
 type ClientConfig struct {
-	// NewClient requires a worker endpoint with its scheme and port, e.g. "grpc://localhost:20000".
+	// Endpoint is the gRPC endpoint URL (e.g., "grpc://localhost:20000").
+	// Required field. Must include the scheme (grpc://) and port number.
 	Endpoint string
 
-	// NewClient requires the directory that holds the worker's tokenizer files.
+	// TokenizerPath is the path to the tokenizer directory containing
+	// tokenizer configuration files (e.g., tokenizer.json, vocab.json).
+	// Required field.
 	TokenizerPath string
 
 	// ChannelBufferSizes configures buffer sizes for internal channels.
@@ -66,23 +69,19 @@ type ClientConfig struct {
 	// Timeouts configures timeout values for various operations.
 	// If nil, default values will be used.
 	Timeouts *Timeouts
+}
 
+// GatewayConfig holds settings for launching an smg gateway under a controller.
+type GatewayConfig struct {
 	// GrandCentralAnswerWaitMs sets the wait per controller reply from 1 to 50 ms. Leave nil for 5 ms.
 	GrandCentralAnswerWaitMs *int `json:"grand_central_answer_wait_ms,omitempty"`
 }
 
-func (config ClientConfig) validateAnswerWait() error {
+// Command prepares smg launch under a controller at host:port.
+// Call Run or Start on the returned command.
+func (config GatewayConfig) Command(ctx context.Context, controllerAddress string) (*exec.Cmd, error) {
 	if wait := config.GrandCentralAnswerWaitMs; wait != nil && (*wait < 1 || *wait > 50) {
-		return fmt.Errorf("grand_central_answer_wait_ms must be 1 to 50 milliseconds, got %d", *wait)
-	}
-	return nil
-}
-
-// GatewayCommand prepares smg launch under a controller at host:port.
-// It uses only GrandCentralAnswerWaitMs. Call Run or Start on the returned command.
-func (config ClientConfig) GatewayCommand(ctx context.Context, controllerAddress string) (*exec.Cmd, error) {
-	if err := config.validateAnswerWait(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("grand_central_answer_wait_ms must be 1 to 50 milliseconds, got %d", *wait)
 	}
 	args := []string{"launch", "--grand-central", "on", "--grand-central-address", controllerAddress}
 	if wait := config.GrandCentralAnswerWaitMs; wait != nil {
@@ -123,14 +122,11 @@ func defaultTimeouts() Timeouts {
 // The client maintains a long-lived connection to the SGLang server and should
 // be reused for multiple requests. Call Close() to release resources.
 //
-// NewClient returns an error for invalid settings or a failed connection.
+// Returns an error if:
+// - Endpoint is empty
+// - TokenizerPath is empty
+// - Connection to the server fails
 func NewClient(config ClientConfig) (*Client, error) {
-	if err := config.validateAnswerWait(); err != nil {
-		return nil, err
-	}
-	if config.GrandCentralAnswerWaitMs != nil {
-		return nil, errors.New("grand_central_answer_wait_ms applies only to ClientConfig.GatewayCommand")
-	}
 	if config.Endpoint == "" {
 		return nil, errors.New("endpoint is required")
 	}
