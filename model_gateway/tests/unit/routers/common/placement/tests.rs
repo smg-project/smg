@@ -4583,7 +4583,7 @@ fn a_decision_the_engine_refuses_is_written_at_warn() {
         Stated::nothing,
     );
     let miss = placed.expect_err("a refused decision places no worker");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Refused));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Refused));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::DecisionFailed(refusal) => refusal,
@@ -4641,9 +4641,9 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
             side: None,
         })
     };
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
+    let unbound = SingleMiss::unnamed(Unnamed::Unbound);
     assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
-    let profile = SingleMiss::Unnamed(Unnamed::Profile);
+    let profile = SingleMiss::unnamed(Unnamed::Profile);
     assert_eq!(shed(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
     let named = SingleMiss::Shed("a-picker");
     assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
@@ -4663,7 +4663,7 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     let refused = Unplaced::Refused(DecisionRefused::PairSide);
     assert_eq!(
         SingleMiss::of(&refused),
-        SingleMiss::Unnamed(Unnamed::Refused)
+        SingleMiss::unnamed(Unnamed::Refused)
     );
 }
 
@@ -4685,11 +4685,11 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     let registry = http_registry(&["http://h:1", "http://h:2"]);
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     let pool = pool.as_slice();
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
-    let refused = SingleMiss::Unnamed(Unnamed::Refused);
+    let unbound = || SingleMiss::unnamed(Unnamed::Unbound);
+    let refused = || SingleMiss::unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound, refused, shed] {
-        let verdict = miss_failure(miss, &[], MODEL, false);
+    for miss in [SingleMiss::UNSAID, unbound(), refused(), shed.clone()] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, false);
         assert!(
             matches!(verdict, PlacementFailure::NoCandidates),
             "{miss:?}: {verdict:?}"
@@ -4700,12 +4700,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
     );
-    let refusal = match miss_failure(unbound, pool, MODEL, false) {
+    let refusal = match miss_failure(unbound(), pool, MODEL, false) {
         PlacementFailure::NoPlanBound(refusal) => refusal,
         other => panic!("{other:?}"),
     };
@@ -4714,7 +4714,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         refusal_reason(&refusal),
         Some("the policy spec in force binds no single-request plan for model 'm'")
     );
-    let verdict = miss_failure(refused, pool, MODEL, false);
+    let verdict = miss_failure(refused(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::DecisionFailed(_)),
         "{verdict:?}"
@@ -4722,12 +4722,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     // The engine's own verdict, whatever the pool's state and the shed's
     // switch.
     let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound, pool, MODEL, shedding);
+        let verdict = miss_failure(unbound(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::NoPlanBound(_)),
             "{state}: {verdict:?}"
         );
-        let verdict = miss_failure(refused, pool, MODEL, shedding);
+        let verdict = miss_failure(refused(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::DecisionFailed(_)),
             "{state}: {verdict:?}"
@@ -4742,7 +4742,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
@@ -4753,7 +4753,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     }
     engines_own("a pool overloaded whole", true);
     for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss, pool, MODEL, true);
+        let verdict = miss_failure(miss.clone(), pool, MODEL, true);
         assert!(
             matches!(verdict, PlacementFailure::AllOverloaded(_)),
             "{miss:?}: {verdict:?}"
@@ -4804,7 +4804,7 @@ fn a_single_request_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_poo
         Stated::nothing,
     );
     let miss = placed.expect_err("no single-request plan binds the model");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Unbound));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Unbound));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::NoPlanBound(refusal) => refusal,
@@ -7589,7 +7589,7 @@ fn a_request_names_its_profile_by_its_header() {
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     for name in ["nobody", "Turns", "turns .", long.as_str()] {
         let miss = placed(&allowed, &naming(name)).expect_err(name);
-        assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Profile), "{name}");
+        assert_eq!(miss, SingleMiss::unnamed(Unnamed::Profile), "{name}");
         let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
             PlacementFailure::Refused(answer) => answer,
             other => panic!("{name}: {other:?}"),

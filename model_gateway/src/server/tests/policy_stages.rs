@@ -827,7 +827,7 @@ async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
             assert!(place(Some(&system)).is_ok(), "{scheduler}");
             assert_eq!(
                 place(None).err(),
-                Some(SingleMiss::Unnamed(Unnamed::Unbound))
+                Some(SingleMiss::Unnamed(Some(Box::new(Unnamed::Unbound))))
             );
         }
     }
