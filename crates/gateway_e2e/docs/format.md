@@ -71,7 +71,7 @@ So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of i
 So does one whose stream holds an event whose data is no JSON, other than `[DONE]`.
 So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
 Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
-So is one that holds a choice whose `finish_reason` is `error`.
+So is one that holds a choice whose `finish_reason` is `abort`, `error` or `failed`.
 An event whose data is over 64 KiB fails its request too: the harness keeps no more of one.
 A cell reads the refusals it expects with a send that is not open.
 

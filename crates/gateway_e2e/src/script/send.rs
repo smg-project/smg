@@ -34,7 +34,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
-/// until the workers have counted them.
+/// until the workers have counted them. A held send waits for no count: it
+/// leaves in `held` the count of requests held before it, and how many it sends.
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
