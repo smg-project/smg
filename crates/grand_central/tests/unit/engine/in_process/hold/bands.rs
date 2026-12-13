@@ -329,7 +329,11 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
             "reserved_share": 0.75,
         },
     ]);
-    let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
+    let mut document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
+    document.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
     let engine = hosted(&document);
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {

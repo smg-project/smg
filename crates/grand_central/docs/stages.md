@@ -15,8 +15,8 @@ A *soft* filter steps aside when it would drop the last ones.
 | Name | Kind | What it reads | What it keeps |
 |---|---|---|---|
 | `healthy` | Hard | The ready, draining, breaker and stall flags, and the asking host's veto mask. | Ready workers clear of those vetoes. |
-| `not-overloaded` | Hard | The latched overload bit and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
-| `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
+| `not-overloaded` | Hard | The worker's overload verdict and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
+| `has-capacity` | Hard | The same verdict and the host's prefill slot. | Workers that pass `not-overloaded` and have a slot where required. |
 | `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
 <!-- filters: end -->
@@ -26,10 +26,10 @@ No filter takes a parameter under its bare name.
 
 ### `not-overloaded`
 
-- No policy spec names an overload threshold.
-  A worker's registration states the worker's thresholds.
+- If the binding's admission lists [load limits](admission.md#the-load-limits) for a role, any closed limit makes that worker overloaded.
+  Other roles use the worker's overload flag.
 
-- Without them a worker takes its program's default: 8 queued requests and 0.8 active KV usage, unless the program sets others.
+- For that flag, registered thresholds override the program defaults of 8 queued requests and 0.8 active KV usage.
 
 - A worker of the `external` runtime takes no default when it registers.
   A standalone controller judges it by its registration's thresholds alone.

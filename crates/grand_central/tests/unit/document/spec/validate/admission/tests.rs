@@ -247,15 +247,15 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
             "written",
         ),
         (
-            admission(json!({ "load_limits": { "single": listed(5) } })),
+            admission(json!({ "load_limits": { "single": listed(7) } })),
             "load_limits",
-            "5 load limits",
+            "7 load limits",
         ),
         // The count is over all roles.
         (
-            admission(json!({ "load_limits": { "single": listed(3), "decode": listed(2) } })),
+            admission(json!({ "load_limits": { "single": listed(4), "decode": listed(3) } })),
             "load_limits",
-            "5 load limits",
+            "7 load limits",
         ),
         (
             queued(json!({ "timeout_ms": null })),
@@ -350,8 +350,8 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         // A queue's priority is any whole number that a band may be.
         queued(json!({ "priority": i32::MIN })),
         queued(json!({ "priority": i32::MAX })),
-        admission(json!({ "load_limits": { "single": listed(4) } })),
-        admission(json!({ "load_limits": { "single": listed(2), "decode": listed(2) } })),
+        admission(json!({ "load_limits": { "single": listed(6) } })),
+        admission(json!({ "load_limits": { "single": listed(3), "decode": listed(3) } })),
         queued(json!({ "timeout_ms": 1 })),
         queued(json!({ "timeout_ms": 3_599_999 })),
         queued(json!({ "size": 1 })),
@@ -600,11 +600,46 @@ fn the_load_limits_are_listed_by_role_in_one_order() {
     assert_eq!(listed, in_order);
 }
 
-/// A report that grew stale closes a load limit's gate, so a load limit
-/// that reads a load report needs the view's age limit, and a load limit
-/// that reads a signal, in its sum or as its limit, needs that signal's.
-/// The check is of an admission's shape: it holds for one that no binding
-/// names.
+fn reports_only() -> Value {
+    json!({ "load_limits": { "single": [{ "limit": 3, "metrics": [{ "name": "load.queued" }] }] } })
+}
+
+#[test]
+fn a_report_only_admission_needs_no_scheduler() {
+    let document = holding(reports_only());
+    assert!(taken_where_built(&document, &StageRegistry::builtin()));
+}
+
+#[test]
+fn six_role_limits_fit_and_a_seventh_is_refused() {
+    let two = vec![reports_only()["load_limits"]["single"][0].clone(); 2];
+    let mut limits = json!({ "encode": two, "prefill": two, "decode": two });
+    let binding = json!({
+        "plan": "epd", "profile": { "encode": "p", "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let epd = |limits: &Value| {
+        document(
+            json!({ "held": { "load_limits": limits } }),
+            json!([binding]),
+        )
+    };
+    assert!(taken_where_built(&epd(&limits), &StageRegistry::builtin()));
+    limits["encode"] = json!([two[0], two[1], two[0]]);
+    let told = bad("admissions.held.load_limits", "7 load limits");
+    assert_eq!(refused_field(&epd(&limits)), told);
+}
+
+#[test]
+fn a_report_limit_without_an_age_names_the_missing_age() {
+    let mut document = holding(reports_only());
+    document.view.max_report_age_ms = None;
+    let missing = bad("view.max_report_age_ms", "unset");
+    assert_eq!(refused_field(&document), missing);
+    document.view.max_report_age_ms = Some(1);
+    assert!(taken_where_built(&document, &StageRegistry::builtin()));
+}
+
 #[test]
 fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
     let under = |signals: Value, admissions: Value| -> PolicySpec {
@@ -1076,13 +1111,8 @@ fn an_admission_states_load_limits_rate_limits_or_both() {
     assert_eq!(refused_field(&none), bad("admissions.held.share", "1.5"));
 }
 
-/// A load limit and a scheduler come together. A scheduler says nothing in
-/// an admission with no load limit: it is refused where it is written,
-/// whatever it states, beside a rate limit or with no limit at all. And an
-/// admission with a load limit that states no scheduler is refused at the
-/// scheduler's path.
 #[test]
-fn a_load_limit_and_a_scheduler_come_together() {
+fn a_limit_on_sends_and_a_scheduler_come_together() {
     let alone = |scheduler: Value| {
         listing(json!({
             "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
@@ -1113,7 +1143,7 @@ fn a_load_limit_and_a_scheduler_come_together() {
     let bare = listing(bare);
     assert_eq!(refused_field(&bare), bad(path, "unset"));
     let words = refusal(&bare).to_string();
-    let states = "an admission with a load limit states one";
+    let states = "an admission with a `sent.` metric states one";
     assert!(words.contains(states), "{words}");
 }
 
