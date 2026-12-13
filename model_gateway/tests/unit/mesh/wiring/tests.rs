@@ -1500,3 +1500,77 @@ async fn heterogeneous_block_size_peer_applies_subsequent_deltas_without_repeate
         "evicting the aligned node must invalidate its remote hash alias"
     );
 }
+
+#[tokio::test]
+async fn truncated_prefill_alias_does_not_suppress_repair_for_evicted_finer_decode_policy() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    let decode_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    policy_registry.set_prefill_policy(prefill_32.clone());
+    policy_registry.set_decode_policy(decode_16.clone());
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+
+    let tokens_48: Vec<u32> = (1..=48).collect();
+    let hash_48 = hash_token_path(&tokens_48);
+    let page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens_48.clone(),
+            tenants: vec![(Arc::from("http://d0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(handle.apply_repair_page(&page), 2);
+
+    // While decode holds the exact 48-token node, deltas hit canonically and
+    // do not trigger repair.
+    assert!(handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://d1:8000"));
+
+    // Once the 16-token decode tree evicts the 48-token path while the 32-token
+    // prefill tree still holds its truncated alias, the next delta must return
+    // `false` so TreeSyncAdapter requests repair to restore decode's full path.
+    decode_16.evict_cache(0);
+    assert!(
+        !handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://d2:8000"),
+        "truncated prefill alias must not suppress repair when a finer decode policy missed"
+    );
+    assert!(
+        decode_16
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+            .is_none(),
+        "decode tree still lacks the evicted 48-token path before repair"
+    );
+
+    // After repair repopulates decode, subsequent deltas hit canonically again.
+    assert_eq!(handle.apply_repair_page(&page), 2);
+    assert!(handle.apply_known_remote_insert("glm-5", TreeKind::Token, hash_48, "http://d3:8000"));
+    match decode_16
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+        .expect("repaired 16-token decode policy restores exact 48-token entry")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, tokens_48);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert!(urls.contains(&"http://d0:8000"));
+            assert!(urls.contains(&"http://d3:8000"));
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}

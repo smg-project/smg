@@ -232,15 +232,44 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         // Apply the delta to every tree-mode cache-aware policy in the chain
         // that knows this hash so PD/EPD deployments keep both prefill and
         // decode trees updated when a shared or decode-only prefix gains a
-        // new worker.
+        // new worker. If only a coarser policy's truncated alias matched while
+        // a finer-grained policy capable of storing a longer prefix of that
+        // remote path missed, return `false` so repair restores the full path.
         self.with_tree_policies(model_id, true, |policies| {
-            let mut applied = false;
-            for policy in policies {
-                if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
-                    applied = true;
+            let mut any_exact = false;
+            let mut best_alias: Option<(usize, usize)> = None;
+            let mut missed_block_sizes: Vec<usize> = Vec::new();
+            for &policy in policies {
+                match policy
+                    .apply_known_remote_insert_outcome(model_id, tree_kind, node_hash, worker_url)
+                {
+                    kv_index::HashInsertOutcome::Exact => any_exact = true,
+                    kv_index::HashInsertOutcome::Alias { remote_len } => {
+                        let block = policy.block_size();
+                        let aligned = (remote_len / block) * block;
+                        best_alias = Some(match best_alias {
+                            Some((prev_len, prev_aligned)) => {
+                                (prev_len.max(remote_len), prev_aligned.max(aligned))
+                            }
+                            None => (remote_len, aligned),
+                        });
+                    }
+                    kv_index::HashInsertOutcome::Miss => {
+                        missed_block_sizes.push(policy.block_size());
+                    }
                 }
             }
-            applied
+            if any_exact {
+                return true;
+            }
+            let Some((remote_len, best_aligned)) = best_alias else {
+                return false;
+            };
+            let finer_policy_missed = tree_kind == TreeKind::Token
+                && missed_block_sizes
+                    .into_iter()
+                    .any(|block| (remote_len / block) * block > best_aligned);
+            !finer_policy_missed
         })
     }
 

@@ -465,6 +465,48 @@ impl CacheAwarePolicy {
         self.instance_id
     }
 
+    /// Configured KV cache block size (clamped to at least 1), used by mesh
+    /// wiring to detect when a finer-grained policy can store more of an
+    /// aliased remote token prefix than a coarser policy that only hit via alias.
+    pub(crate) fn block_size(&self) -> usize {
+        self.config.block_size.max(1)
+    }
+
+    /// Apply a remote tenant delta and report whether it resolved against a
+    /// canonical aligned node ([`kv_index::HashInsertOutcome::Exact`]) or an
+    /// unaligned remote alias ([`kv_index::HashInsertOutcome::Alias`]).
+    pub(crate) fn apply_known_remote_insert_outcome(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) -> kv_index::HashInsertOutcome {
+        if !self.uses_prefix_tree() {
+            return kv_index::HashInsertOutcome::Miss;
+        }
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => {
+                let hit = self
+                    .trees
+                    .string_tree(model_id)
+                    .is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url));
+                if hit {
+                    kv_index::HashInsertOutcome::Exact
+                } else {
+                    kv_index::HashInsertOutcome::Miss
+                }
+            }
+            TreeKind::Token => self
+                .trees
+                .token_tree(model_id)
+                .map_or(kv_index::HashInsertOutcome::Miss, |tree| {
+                    tree.insert_tenant_by_hash_outcome(node_hash, worker_url)
+                }),
+        }
+    }
+
     /// Whether this policy stores prefix state in radix trees (`Tree` mode)
     /// rather than the TTL'd `placement_index` (`Hash` mode). Hash-mode
     /// policies never sweep `self.trees`, so mesh tree sync skips them.
@@ -1189,14 +1231,14 @@ impl TreeHandle for CacheAwarePolicy {
                             if aligned > 0 {
                                 let aligned_tokens = &tokens[..aligned];
                                 let path_hash = kv_index::hash_token_path(aligned_tokens);
-                                let alias_hash = (aligned < tokens.len())
-                                    .then(|| kv_index::hash_token_path(tokens));
+                                let alias = (aligned < tokens.len())
+                                    .then(|| (kv_index::hash_token_path(tokens), tokens.len()));
                                 for (tenant, _epoch) in tenants {
                                     tree.insert_tokens_with_hash_unless_named_and_alias(
                                         aligned_tokens,
                                         tenant,
                                         path_hash,
-                                        alias_hash,
+                                        alias,
                                     );
                                 }
                             }
@@ -3670,15 +3712,15 @@ impl CacheAwarePolicy {
 
         // One fused descent: match first, choose and credit the final worker
         // from the affinity/spill candidate set in one LeastLoad call, then
-        // insert only that worker before the closure returns. Filter matched
-        // tenants to eligible healthy workers before the cap so cross-role or
-        // unhealthy holders on the same node cannot crowd out cached workers.
-        let mut eligible = EligibleWorkers::new(workers, healthy_indices);
+        // insert only that worker before the closure returns. Probe eligible
+        // healthy workers directly against the matched node before capping so
+        // cross-role or unhealthy holders cannot crowd out cached workers and
+        // no per-request HashSet allocation is needed.
         let mut selected_idx: Option<usize> = None;
-        let result = tree.match_and_insert_with_hash_filtered(
+        let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
-            |url| eligible.contains(url),
+            healthy_indices.iter().map(|&idx| workers[idx].url()),
             |result| {
                 let matched = result.matched_token_count.saturating_sub(marker_len);
                 let input = result.input_token_count.saturating_sub(marker_len);
@@ -3764,12 +3806,11 @@ impl CacheAwarePolicy {
         let body = if marker_len == 0 { keyed } else { text };
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
-        let mut eligible = EligibleWorkers::new(workers, healthy_indices);
         let mut selected_idx: Option<usize> = None;
-        let result = tree.match_and_insert_with_hash_filtered(
+        let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
-            |url| eligible.contains(url),
+            healthy_indices.iter().map(|&idx| workers[idx].url()),
             |result| {
                 let matched_chars = result.matched_char_count.saturating_sub(marker_len);
                 // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
@@ -3837,44 +3878,6 @@ impl CacheAwarePolicy {
             );
         }
         Some(idx)
-    }
-}
-
-/// Eligibility lookup over `healthy_indices` for filtering radix-tree tenant
-/// candidates before `MATCHED_TENANTS_CAP` is applied. Linear-scans small pools
-/// without allocating and lazily builds a `HashSet` for larger pools.
-struct EligibleWorkers<'a> {
-    workers: &'a [Arc<dyn Worker>],
-    healthy_indices: &'a [usize],
-    url_set: Option<HashSet<&'a str>>,
-}
-
-impl<'a> EligibleWorkers<'a> {
-    const LINEAR_SCAN_LIMIT: usize = 32;
-
-    fn new(workers: &'a [Arc<dyn Worker>], healthy_indices: &'a [usize]) -> Self {
-        Self {
-            workers,
-            healthy_indices,
-            url_set: None,
-        }
-    }
-
-    fn contains(&mut self, url: &str) -> bool {
-        if self.healthy_indices.len() <= Self::LINEAR_SCAN_LIMIT {
-            self.healthy_indices
-                .iter()
-                .any(|&idx| self.workers[idx].url() == url)
-        } else {
-            self.url_set
-                .get_or_insert_with(|| {
-                    self.healthy_indices
-                        .iter()
-                        .map(|&idx| self.workers[idx].url())
-                        .collect()
-                })
-                .contains(url)
-        }
     }
 }
 

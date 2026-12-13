@@ -3586,7 +3586,7 @@ fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
 }
 
 #[test]
-fn match_and_insert_with_hash_filtered_applies_filter_before_cap() {
+fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let tree = Tree::new();
     let text = "shared-pd-prefix";
     let hash = crate::hash_node_path(text);
@@ -3597,10 +3597,10 @@ fn match_and_insert_with_hash_filtered_applies_filter_before_cap() {
     tree.insert_text_with_hash(text, "http://d0:8000", hash);
 
     let mut seen_matched = Vec::new();
-    let result = tree.match_and_insert_with_hash_filtered(
+    let result = tree.match_and_insert_with_hash_for_candidates(
         text,
         Some(hash),
-        |url| url == "http://d0:8000" || url == "http://d1:8000",
+        ["http://d1:8000", "http://d0:8000", "http://d0:8000"],
         |matched| {
             seen_matched = matched
                 .matched_tenants
@@ -3614,16 +3614,17 @@ fn match_and_insert_with_hash_filtered_applies_filter_before_cap() {
     assert_eq!(
         seen_matched,
         vec!["http://d0:8000".to_string()],
-        "eligible tenant must not be crowded out by >8 ineligible holders"
+        "eligible tenant must be found directly without duplicates or crowding by >8 ineligible holders"
     );
 
     for idx in 1..=12 {
         tree.insert_text_with_hash(text, &format!("http://d{idx}:8000"), hash);
     }
-    let capped = tree.match_and_insert_with_hash_filtered(
+    let eligible: Vec<String> = (0..=12).map(|idx| format!("http://d{idx}:8000")).collect();
+    let capped = tree.match_and_insert_with_hash_for_candidates(
         text,
         Some(hash),
-        |url| url.starts_with("http://d"),
+        eligible.iter().map(String::as_str),
         |_| None,
     );
     assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);

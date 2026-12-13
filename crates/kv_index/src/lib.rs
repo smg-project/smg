@@ -59,7 +59,7 @@ pub use string_tree::Tree;
 pub use string_tree::{
     PrefixMatchResult as StringMatchResult, PrefixMatchResult, Tree as StringTree,
 };
-pub use token_tree::{PrefixMatchResult as TokenMatchResult, TokenTree};
+pub use token_tree::{HashInsertOutcome, PrefixMatchResult as TokenMatchResult, TokenTree};
 
 /// Trait for radix tree implementations.
 ///

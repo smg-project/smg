@@ -356,16 +356,34 @@ impl Node {
             .collect()
     }
 
-    /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node satisfying `allow`,
-    /// filtered before applying the cap so ineligible holders (for example
-    /// cross-role or unhealthy workers) cannot crowd out eligible ones.
-    fn matched_tenants_matching(&self, allow: &mut dyn FnMut(&str) -> bool) -> Vec<TenantId> {
-        self.tenant_last_access_time
-            .iter()
-            .filter(|entry| allow(entry.key().as_ref()))
-            .take(MATCHED_TENANTS_CAP)
-            .map(|entry| Arc::clone(entry.key()))
-            .collect()
+    /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node drawn from
+    /// `candidates`, probing the node's tenant map directly per candidate URL
+    /// and stopping as soon as the cap (or node tenant count) is reached.
+    fn matched_tenants_for_candidates(
+        &self,
+        candidates: &mut dyn Iterator<Item = &str>,
+    ) -> Vec<TenantId> {
+        let cap = MATCHED_TENANTS_CAP.min(self.tenant_last_access_time.len());
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<TenantId> = Vec::with_capacity(cap);
+        for url in candidates {
+            if let Some(entry) = self.tenant_last_access_time.get(url) {
+                let tenant = Arc::clone(entry.key());
+                drop(entry);
+                if !out
+                    .iter()
+                    .any(|existing| existing.as_ref() == tenant.as_ref())
+                {
+                    out.push(tenant);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Attach `tenant` with `timestamp` unless already present. Returns true
@@ -1246,23 +1264,26 @@ impl Tree {
         })
     }
 
-    /// [`Self::match_and_insert_with_hash`], filtering `matched_tenants` with
-    /// `allow_tenant` before applying `MATCHED_TENANTS_CAP` so ineligible
-    /// holders on the same node cannot crowd out eligible candidates.
+    /// [`Self::match_and_insert_with_hash`], probing the matched node's tenant
+    /// map directly for each candidate URL in `candidates` until
+    /// `MATCHED_TENANTS_CAP` eligible holders are found so ineligible holders
+    /// cannot crowd out eligible ones and small pools avoid scanning every
+    /// tenant on the node.
     #[inline]
-    pub fn match_and_insert_with_hash_filtered<'t, P, F>(
+    pub fn match_and_insert_with_hash_for_candidates<'t, 'c, I, F>(
         &self,
         text: &str,
         path_hash: Option<u64>,
-        mut allow_tenant: P,
+        candidates: I,
         select: F,
     ) -> PrefixMatchResult
     where
-        P: FnMut(&str) -> bool,
+        I: IntoIterator<Item = &'c str>,
         F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
     {
+        let mut candidates = candidates.into_iter();
         let mut select = Some(select);
-        self.match_and_insert_dyn(text, path_hash, Some(&mut allow_tenant), &mut |result| {
+        self.match_and_insert_dyn(text, path_hash, Some(&mut candidates), &mut |result| {
             select.take().and_then(|select| select(result))
         })
     }
@@ -1271,11 +1292,11 @@ impl Tree {
     /// not generic over the closure: a generic walk is monomorphized into
     /// every calling crate and compiled at that crate's optimization level,
     /// whereas this body is compiled once, here, at this crate's.
-    fn match_and_insert_dyn<'t>(
+    fn match_and_insert_dyn<'t, 'c>(
         &self,
         text: &str,
         path_hash: Option<u64>,
-        allow_tenant: Option<&mut dyn FnMut(&str) -> bool>,
+        candidates: Option<&mut dyn Iterator<Item = &'c str>>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
         // ---- Phase 1: MATCH descent (mirrors match_prefix_with_counts) ----
@@ -1359,7 +1380,7 @@ impl Tree {
             match_slow,
             matched_chars,
             input_char_count,
-            allow_tenant,
+            candidates,
         );
 
         // ---- Decide the insert tenant from the match result ----
@@ -1489,7 +1510,7 @@ impl Tree {
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
-        allow_tenant: Option<&mut dyn FnMut(&str) -> bool>,
+        candidates: Option<&mut dyn Iterator<Item = &str>>,
     ) -> PrefixMatchResult {
         // On the slow path the original resolution populates the cache.
         if took_slow_path {
@@ -1512,8 +1533,8 @@ impl Tree {
             matched_char_count: matched_chars,
             input_char_count,
             matched_tenants: if matched_chars > 0 {
-                match allow_tenant {
-                    Some(allow) => match_node.matched_tenants_matching(allow),
+                match candidates {
+                    Some(candidates) => match_node.matched_tenants_for_candidates(candidates),
                     None => match_node.matched_tenants(),
                 }
             } else {

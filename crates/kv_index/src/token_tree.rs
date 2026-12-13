@@ -13,7 +13,7 @@
 //! - Reduced hash table overhead (1 lookup per PAGE_SIZE tokens)
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     sync::{
         atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
@@ -22,7 +22,7 @@ use std::{
 };
 
 use dashmap::{mapref::entry::Entry, DashMap};
-use parking_lot::RwLock as ParkingLotRwLock;
+use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
 use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
@@ -56,6 +56,32 @@ const ROOT_SHARD_COUNT: usize = 32;
 /// holders read of every match allocates once per shard, and every shard is
 /// a cache-padded lock in every node. Two is dashmap's minimum.
 const NODE_SHARD_COUNT: usize = 2;
+
+/// Upper bound on unaligned remote hash aliases retained by a single
+/// [`TokenTree`] so many distinct suffixes sharing one live aligned prefix
+/// cannot grow the alias table without bound while the tree stays under its
+/// token budget.
+pub(crate) const MAX_REMOTE_HASH_ALIASES: usize = 4096;
+
+/// Result of applying a remote tenant delta by path hash on a [`TokenTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashInsertOutcome {
+    /// No live canonical or alias node matched the hash.
+    Miss,
+    /// Matched the node's canonical page-aligned path hash.
+    Exact,
+    /// Matched an unaligned remote alias for a path of `remote_len` tokens
+    /// truncated to a coarser local `page_size`.
+    Alias {
+        /// Original remote token length that produced the alias hash.
+        remote_len: usize,
+    },
+}
+
+struct RemoteHashAlias {
+    node: Weak<Node>,
+    remote_len: usize,
+}
 
 /// Eviction policy matching SGLang's scheduler options.
 /// The gateway should use the same policy as the backend worker to stay in sync.
@@ -360,16 +386,34 @@ impl Node {
             .collect()
     }
 
-    /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node satisfying `allow`,
-    /// filtered before applying the cap so ineligible holders (for example
-    /// cross-role or unhealthy workers) cannot crowd out eligible ones.
-    fn matched_tenants_matching(&self, allow: &mut dyn FnMut(&str) -> bool) -> Vec<TenantId> {
-        self.tenant_last_access_time
-            .iter()
-            .filter(|entry| allow(entry.key().as_ref()))
-            .take(MATCHED_TENANTS_CAP)
-            .map(|entry| Arc::clone(entry.key()))
-            .collect()
+    /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node drawn from
+    /// `candidates`, probing the node's tenant map directly per candidate URL
+    /// and stopping as soon as the cap (or node tenant count) is reached.
+    fn matched_tenants_for_candidates(
+        &self,
+        candidates: &mut dyn Iterator<Item = &str>,
+    ) -> Vec<TenantId> {
+        let cap = MATCHED_TENANTS_CAP.min(self.tenant_last_access_time.len());
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<TenantId> = Vec::with_capacity(cap);
+        for url in candidates {
+            if let Some(entry) = self.tenant_last_access_time.get(url) {
+                let tenant = Arc::clone(entry.key());
+                drop(entry);
+                if !out
+                    .iter()
+                    .any(|existing| existing.as_ref() == tenant.as_ref())
+                {
+                    out.push(tenant);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Update tenant access and cache (with probabilistic update to reduce contention).
@@ -471,12 +515,15 @@ pub struct TokenTree {
     /// second copy of the tokens; an entry leaves with its node, under the
     /// same eviction (see [`TokenTree::cleanup_empty_ancestors_with_parent`]).
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
-    /// Eviction-aware alias map from remote unaligned path hashes (e.g., a
-    /// 48-token hash from a 16-token peer) to the locally aligned node (e.g.,
-    /// 32 tokens) for delta application only. [`TokenTree::entry_by_hash`]
+    /// Bounded, eviction-aware alias map from remote unaligned path hashes
+    /// (e.g., a 48-token hash from a 16-token peer) to the locally aligned node
+    /// (e.g., 32 tokens) for delta application only. [`TokenTree::entry_by_hash`]
     /// ignores this map so exact-path repair lookups never return a truncated
     /// prefix for a longer hash.
-    remote_hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
+    remote_hashed: DashMap<u64, RemoteHashAlias, FxBuildHasher>,
+    /// FIFO eviction order capping [`Self::remote_hashed`] at
+    /// `MAX_REMOTE_HASH_ALIASES` even while the tree stays under its token budget.
+    remote_hashed_order: ParkingLotMutex<VecDeque<u64>>,
     /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
     /// stop instead of walking subtrees unlinked by clearing the root.
     clear_epoch: Arc<AtomicU64>,
@@ -537,6 +584,7 @@ impl TokenTree {
             page_size,
             hashed: DashMap::with_hasher(FxBuildHasher),
             remote_hashed: DashMap::with_hasher(FxBuildHasher),
+            remote_hashed_order: ParkingLotMutex::new(VecDeque::new()),
             clear_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -593,22 +641,73 @@ impl TokenTree {
         self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash));
     }
 
-    /// [`Self::insert_tokens_with_hash_unless_named`], and when `alias_hash`
-    /// names a distinct non-zero remote hash (such as a longer prefix hash
-    /// received from a peer with a smaller `page_size`), records an
-    /// eviction-aware alias for [`Self::insert_tenant_by_hash`] without
-    /// altering the node's canonical [`Self::entry_by_hash`] key.
+    /// [`Self::insert_tokens_with_hash_unless_named`], and when `alias`
+    /// names a distinct non-zero remote `(hash, remote_len)` pair (such as a
+    /// longer prefix hash received from a peer with a smaller `page_size`),
+    /// records a bounded, eviction-aware alias for
+    /// [`Self::insert_tenant_by_hash`] without altering the node's canonical
+    /// [`Self::entry_by_hash`] key.
     pub fn insert_tokens_with_hash_unless_named_and_alias(
         &self,
         tokens: &[TokenId],
         tenant: &str,
         path_hash: u64,
-        alias_hash: Option<u64>,
+        alias: Option<(u64, usize)>,
     ) {
         if let Some(end) = self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash))
         {
-            if let Some(alias) = alias_hash.filter(|&alias| alias != 0 && alias != path_hash) {
-                self.remote_hashed.insert(alias, Arc::downgrade(&end));
+            if let Some((alias_hash, remote_len)) =
+                alias.filter(|&(alias_hash, _)| alias_hash != 0 && alias_hash != path_hash)
+            {
+                self.record_remote_hash_alias(alias_hash, &end, remote_len);
+            }
+        }
+    }
+
+    fn record_remote_hash_alias(&self, alias_hash: u64, end: &NodeRef, remote_len: usize) {
+        if let Some(existing) = self.remote_hashed.get(&alias_hash) {
+            if existing.remote_len == remote_len
+                && existing
+                    .node
+                    .upgrade()
+                    .is_some_and(|node| Arc::ptr_eq(&node, end))
+            {
+                return;
+            }
+        }
+        let mut order = self.remote_hashed_order.lock();
+        let was_absent = self
+            .remote_hashed
+            .insert(
+                alias_hash,
+                RemoteHashAlias {
+                    node: Arc::downgrade(end),
+                    remote_len,
+                },
+            )
+            .is_none();
+        if was_absent {
+            order.push_back(alias_hash);
+        }
+        while self.remote_hashed.len() > MAX_REMOTE_HASH_ALIASES {
+            let Some(victim) = order.pop_front() else {
+                break;
+            };
+            if victim != alias_hash {
+                self.remote_hashed.remove(&victim);
+            }
+        }
+        if order.len() > MAX_REMOTE_HASH_ALIASES * 2 {
+            order.retain(|hash| self.remote_hashed.contains_key(hash));
+        }
+    }
+
+    fn retain_live_remote_hashes(&self) {
+        if !self.remote_hashed.is_empty() {
+            self.remote_hashed
+                .retain(|_, alias| alias.node.strong_count() > 0);
+            if self.remote_hashed.is_empty() {
+                self.remote_hashed_order.lock().clear();
             }
         }
     }
@@ -623,6 +722,13 @@ impl TokenTree {
     /// as any other sequence, so the attach meets every split and eviction
     /// rule once, there.
     pub fn insert_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
+        self.insert_tenant_by_hash_outcome(path_hash, tenant) != HashInsertOutcome::Miss
+    }
+
+    /// [`Self::insert_tenant_by_hash`], returning whether the delta resolved
+    /// against the node's canonical aligned hash ([`HashInsertOutcome::Exact`])
+    /// or an unaligned remote alias ([`HashInsertOutcome::Alias`]).
+    pub fn insert_tenant_by_hash_outcome(&self, path_hash: u64, tenant: &str) -> HashInsertOutcome {
         if let Some(node) = self
             .hashed
             .get(&path_hash)
@@ -630,30 +736,32 @@ impl TokenTree {
         {
             if let Some(path) = self.path_of(&node) {
                 self.insert_tokens_hashed(&path, tenant, Naming::Newest(path_hash));
-                return true;
+                return HashInsertOutcome::Exact;
             }
         }
-        let Some(node) = self
-            .remote_hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())
-        else {
+        let Some((node, remote_len)) = self.remote_hashed.get(&path_hash).and_then(|entry| {
+            entry
+                .value()
+                .node
+                .upgrade()
+                .map(|node| (node, entry.value().remote_len))
+        }) else {
             if !self.remote_hashed.is_empty() {
                 self.remote_hashed
-                    .remove_if(&path_hash, |_, weak| weak.strong_count() == 0);
+                    .remove_if(&path_hash, |_, alias| alias.node.strong_count() == 0);
             }
-            return false;
+            return HashInsertOutcome::Miss;
         };
         let Some(path) = self.path_of(&node) else {
-            self.remote_hashed.remove_if(&path_hash, |_, weak| {
-                std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&node))
+            self.remote_hashed.remove_if(&path_hash, |_, alias| {
+                std::ptr::eq(alias.node.as_ptr(), Arc::as_ptr(&node))
             });
-            return false;
+            return HashInsertOutcome::Miss;
         };
         // Keep the node's canonical aligned hash intact while applying the
         // remote alias delta to its aligned prefix.
         self.insert_tokens_hashed(&path, tenant, Naming::None);
-        true
+        HashInsertOutcome::Alias { remote_len }
     }
 
     /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
@@ -1373,23 +1481,26 @@ impl TokenTree {
         })
     }
 
-    /// [`Self::match_and_insert_with_hash`], filtering `matched_tenants` with
-    /// `allow_tenant` before applying `MATCHED_TENANTS_CAP` so ineligible
-    /// holders on the same node cannot crowd out eligible candidates.
+    /// [`Self::match_and_insert_with_hash`], probing the matched node's tenant
+    /// map directly for each candidate URL in `candidates` until
+    /// `MATCHED_TENANTS_CAP` eligible holders are found so ineligible holders
+    /// cannot crowd out eligible ones and small pools avoid scanning every
+    /// tenant on the node.
     #[inline]
-    pub fn match_and_insert_with_hash_filtered<'t, P, F>(
+    pub fn match_and_insert_with_hash_for_candidates<'t, 'c, I, F>(
         &self,
         tokens: &[TokenId],
         path_hash: Option<u64>,
-        mut allow_tenant: P,
+        candidates: I,
         select: F,
     ) -> PrefixMatchResult
     where
-        P: FnMut(&str) -> bool,
+        I: IntoIterator<Item = &'c str>,
         F: FnOnce(&PrefixMatchResult) -> Option<&'t str>,
     {
+        let mut candidates = candidates.into_iter();
         let mut select = Some(select);
-        self.match_and_insert_dyn(tokens, path_hash, Some(&mut allow_tenant), &mut |result| {
+        self.match_and_insert_dyn(tokens, path_hash, Some(&mut candidates), &mut |result| {
             select.take().and_then(|select| select(result))
         })
     }
@@ -1398,11 +1509,11 @@ impl TokenTree {
     /// not generic over the closure: a generic walk is monomorphized into
     /// every calling crate and compiled at that crate's optimization level,
     /// whereas this body is compiled once, here, at this crate's.
-    fn match_and_insert_dyn<'t>(
+    fn match_and_insert_dyn<'t, 'c>(
         &self,
         tokens: &[TokenId],
         path_hash: Option<u64>,
-        mut allow_tenant: Option<&mut dyn FnMut(&str) -> bool>,
+        mut candidates: Option<&mut dyn Iterator<Item = &'c str>>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
         let page_size = self.page_size;
@@ -1563,18 +1674,20 @@ impl TokenTree {
 
         // ---- Decide the insert tenant from the match result ----
         let collect_matched =
-            |node: &NodeRef, allow: &mut Option<&mut dyn FnMut(&str) -> bool>| match allow {
-                Some(allow) => node.matched_tenants_matching(*allow),
-                None => node.matched_tenants(),
+            |node: &NodeRef, candidates: &mut Option<&mut dyn Iterator<Item = &'c str>>| {
+                match candidates {
+                    Some(candidates) => node.matched_tenants_for_candidates(*candidates),
+                    None => node.matched_tenants(),
+                }
             };
         let (tenant, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Arc::clone(t), collect_matched(node, &mut allow_tenant)),
+            (Some((node, t)), _) => (Arc::clone(t), collect_matched(node, &mut candidates)),
             (None, Some(i)) => (
                 path[i]
                     .stamped
                     .as_ref()
                     .map_or_else(|| intern_tenant("empty"), Arc::clone),
-                collect_matched(&path[i].node, &mut allow_tenant),
+                collect_matched(&path[i].node, &mut candidates),
             ),
             (None, None) => (intern_tenant("empty"), Vec::new()),
         };
@@ -1836,9 +1949,7 @@ impl TokenTree {
         self.sub_tenant_tokens(tenant, evicted);
         drop(heap);
         drop(leaf_data);
-        if !self.remote_hashed.is_empty() {
-            self.remote_hashed.retain(|_, node| node.strong_count() > 0);
-        }
+        self.retain_live_remote_hashes();
 
         debug!(
             tenant = %tenant.as_ref(),
@@ -2065,6 +2176,7 @@ impl TokenTree {
         self.total_token_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
         self.remote_hashed.clear();
+        self.remote_hashed_order.lock().clear();
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.
         self.clear_epoch.fetch_add(1, Ordering::Release);
@@ -2132,9 +2244,7 @@ impl TokenTree {
         }
         self.drop_count_at_zero(tenant_id);
         drop(nodes);
-        if !self.remote_hashed.is_empty() {
-            self.remote_hashed.retain(|_, node| node.strong_count() > 0);
-        }
+        self.retain_live_remote_hashes();
     }
 
     /// The passes one purge makes at most: its first, and one more for each
@@ -2265,9 +2375,7 @@ impl TokenTree {
         // that crossed the node's detach) leaves here, so the map never
         // outgrows the tree's hashed nodes by more than one eviction pass.
         self.hashed.retain(|_, node| node.strong_count() > 0);
-        if !self.remote_hashed.is_empty() {
-            self.remote_hashed.retain(|_, node| node.strong_count() > 0);
-        }
+        self.retain_live_remote_hashes();
 
         debug!(
             evicted = initial_total.saturating_sub(self.total_token_size()),
