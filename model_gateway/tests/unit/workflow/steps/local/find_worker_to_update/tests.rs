@@ -59,8 +59,8 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
 }
 
 /// A handle found before a same-URL replacement shares its revision with the replacement, so
-/// its write guard names no worker: the rebuild of the found handle cannot overwrite the
-/// replacement. The replacement's own handle still guards a write.
+/// a refresh's write guard for it names no worker: the rebuild of the found handle cannot
+/// overwrite the replacement. The replacement's own handle still guards a write.
 #[test]
 fn a_handle_replaced_since_it_was_found_guards_no_write() {
     let url = "http://worker:8000";
@@ -79,14 +79,42 @@ fn a_handle_replaced_since_it_was_found_guards_no_write() {
     assert_eq!(found.revision(), replacement.revision());
 
     let [(stale_id, stale_revision)] =
-        <[_; 1]>::try_from(write_guards(&registry, &[found])).expect("one guard");
+        <[_; 1]>::try_from(write_guards(&registry, &[found], true).expect("a refresh skips"))
+            .expect("one guard");
     assert!(!registry.replace_claiming_local(&stale_id, build(), stale_revision));
     assert!(registry
         .get(&id)
         .is_some_and(|held| std::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(&replacement))));
 
     let [(current_id, current_revision)] =
-        <[_; 1]>::try_from(write_guards(&registry, &[replacement])).expect("one guard");
+        <[_; 1]>::try_from(write_guards(&registry, &[replacement], false).expect("current"))
+            .expect("one guard");
     assert_eq!(current_id, id);
     assert!(registry.replace_claiming_local(&current_id, build(), current_revision));
+}
+
+/// An update of two ranks whose second was replaced since it was found fails before either is
+/// rebuilt, so the first rank does not take a key the second never gets.
+#[test]
+fn an_update_fails_whole_when_one_found_rank_was_replaced() {
+    let build = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        )
+    };
+    let registry = WorkerRegistry::new();
+    let first = build("http://worker:8000@0");
+    let second = build("http://worker:8000@1");
+    registry.register(Arc::clone(&first)).expect("registered");
+    let second_id = registry.register(Arc::clone(&second)).expect("registered");
+    assert!(registry.replace(&second_id, build("http://worker:8000@1")));
+
+    let error = write_guards(&registry, &[first, second], false).expect_err("refused");
+
+    assert!(
+        error.to_string().contains("no worker was updated"),
+        "{error}"
+    );
 }

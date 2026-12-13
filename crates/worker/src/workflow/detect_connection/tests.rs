@@ -394,6 +394,49 @@ async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     received.try_iter().collect()
 }
 
+/// A gRPC engine still loading answers no gRPC probe, but its HTTP/2 server answers a GET the
+/// way a gRPC server does. On either HTTP version the keyless request reads it as gRPC, and no
+/// request carries the key, the address's userinfo or its query.
+#[tokio::test]
+async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
+    for upstream_http2 in [false, true] {
+        let (sent, received) = mpsc::channel();
+        let answer = move |uri: http::Uri, headers: HeaderMap| {
+            let _ = sent.send((uri.path_and_query().map(ToString::to_string), headers));
+            async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/grpc"), ("grpc-status", "12")],
+                )
+            }
+        };
+        let base = serve(axum::Router::new().fallback(answer)).await;
+        let addr = base.trim_start_matches("http://");
+        let mut spec = WorkerSpec::new(format!("user:secret@{addr}?token=made-up-token"));
+        spec.api_key = Some("host-key".to_owned());
+        spec.health.timeout_secs = Some(1);
+        let host = ProbingHost::new(upstream_http2, grpc_engine(false));
+        let mut ctx = local_context(host, spec);
+
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("not healthy"), "{err}");
+        let requests: Vec<_> = received.try_iter().collect();
+        assert!(!requests.is_empty(), "upstream_http2 {upstream_http2}");
+        for (uri, headers) in &requests {
+            assert_eq!(
+                uri.as_deref(),
+                Some("/health"),
+                "upstream_http2 {upstream_http2}"
+            );
+            assert!(!headers.contains_key(AUTHORIZATION), "{headers:?}");
+        }
+    }
+}
+
 /// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
 /// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
 /// goes over HTTP/2 too.

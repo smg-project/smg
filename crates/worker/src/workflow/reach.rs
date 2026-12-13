@@ -158,15 +158,16 @@ pub(super) async fn http_reachable_with(
     Ok(())
 }
 
-/// Whether an HTTP server, not a gRPC one, answers the health route of `url`, with any status.
-/// It sends no credential, neither the key nor the address's userinfo, so a registration learns
-/// the transport before it sends one.
-pub(super) async fn answers_http(
-    url: &str,
-    timeout_secs: u64,
-    client: &Client,
-) -> Result<(), String> {
-    let mut health = url::Url::parse(&http_health_url(url)?).map_err(|_| {
+/// The health route of `url` with no credential in it: no userinfo, no query and no fragment,
+/// `/health` joined to the address's path. A scheme the HTTP probe does not take is refused.
+fn uncredentialed_health_url(url: &str) -> Result<url::Url, String> {
+    // It refuses any scheme but HTTP's and HTTPS's, the address masked.
+    http_health_url(url)?;
+    let address = match url_scheme(url) {
+        Some(_) => url.to_owned(),
+        None => format!("http://{url}"),
+    };
+    let mut health = url::Url::parse(&address).map_err(|_| {
         format!(
             "Health check failed: invalid URL {}",
             Endpoint::redacted_str(url)
@@ -175,6 +176,22 @@ pub(super) async fn answers_http(
     // Setting them fails only on an address that cannot hold a userinfo, which has none.
     let _ = health.set_username("");
     let _ = health.set_password(None);
+    health.set_query(None);
+    health.set_fragment(None);
+    let path = format!("{}/health", health.path().trim_end_matches('/'));
+    health.set_path(&path);
+    Ok(health)
+}
+
+/// Whether an HTTP server, not a gRPC one, answers the health route of `url`, with any status.
+/// It sends no credential, neither the key nor the address's userinfo or query, so a
+/// registration learns the transport before it sends one.
+pub(super) async fn answers_http(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+) -> Result<(), String> {
+    let health = uncredentialed_health_url(url)?;
     let answer = client
         .get(health)
         .timeout(Duration::from_secs(timeout_secs))

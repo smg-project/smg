@@ -71,7 +71,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         context.data.snapshot = Some(write_guards(
             &app_context.worker_registry,
             &workers_to_update,
-        ));
+            context.data.refresh_discovered_labels,
+        )?);
 
         context.data.workers_to_update = Some(workers_to_update);
 
@@ -88,10 +89,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
 /// handle already replaced matches its replacement: the registry must still hold the very
 /// handle found, at that revision, checked under the worker's lock. A worker replaced or gone
 /// before this check gets an id nothing matches, and its write is refused.
+///
+/// An update fails here when any found worker is already replaced or gone, before any is
+/// rebuilt: the ranks of one address take a new key all together or not at all. A refresh
+/// takes the empty id and skips that worker alone.
 pub(crate) fn write_guards(
     registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],
-) -> Vec<(WorkerId, u64)> {
+    refresh: bool,
+) -> WorkflowResult<Vec<(WorkerId, u64)>> {
     workers
         .iter()
         .map(|worker| {
@@ -106,10 +112,18 @@ pub(crate) fn write_guards(
                     })
                     .is_some_and(|(held_is_found, _)| held_is_found)
             });
-            (
-                id.unwrap_or_else(|| WorkerId::from_string(String::new())),
-                revision,
-            )
+            match id {
+                Some(id) => Ok((id, revision)),
+                None if refresh => Ok((WorkerId::from_string(String::new()), revision)),
+                None => Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("find_worker_to_update"),
+                    message: format!(
+                        "worker {} was replaced or removed while this update found it, so no \
+                         worker was updated",
+                        worker.redacted_url()
+                    ),
+                }),
+            }
         })
         .collect()
 }
