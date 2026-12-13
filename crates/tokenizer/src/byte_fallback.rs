@@ -23,15 +23,21 @@ use crate::{
 
 /// What an id contributes to a decode. The two kinds a decode always reads
 /// stand ahead of the two it can skip: the skip test a window step asks of
-/// every id is then one compare of the kind.
+/// every id is then one compare of the kind. A `<0xHH>` token the added
+/// vocabulary calls special is a `Special` piece whose text is its token:
+/// skipped, it is a special token like any other (the `tokenizers` decode
+/// drops it before `ByteFallback` reads the run, so the bytes on its two
+/// sides meet); kept, the readers of a kept special token read that text as
+/// the byte it stands for, which is what the chain reads it as.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Piece {
     /// A piece of text (its bytes in the table).
     Text,
     /// A `<0xHH>` token: one byte of a byte run.
     Byte(u8),
-    /// A special added token: text when kept, nothing when
-    /// `skip_special_tokens` strips it.
+    /// A special added token: text when kept (one byte of a byte run when
+    /// the text is a `<0xHH>` token), nothing when `skip_special_tokens`
+    /// strips it.
     Special,
     /// Not in the vocabulary: the decode skips it.
     Absent,
@@ -54,10 +60,7 @@ const WORD_MARKER: char = '\u{2581}';
 impl PieceTable {
     /// `None` unless the decoder is an optional `Replace(U+2581 -> " ")`,
     /// then `ByteFallback` and `Fuse`, then an optional `Strip(" ", 1, 0)`;
-    /// any other chain keeps the `tokenizers` decode. `None` too where the
-    /// added vocabulary calls a `<0xHH>` token special: the `tokenizers`
-    /// decode drops such a byte under `skip_special_tokens` before
-    /// `ByteFallback` reads the run, and the table has no kind for it.
+    /// any other chain keeps the `tokenizers` decode.
     pub(crate) fn build(tokenizer: &HfTokenizer) -> Option<Arc<Self>> {
         Self::build_with_max_id(tokenizer, None, None)
     }
@@ -102,8 +105,8 @@ impl PieceTable {
         for entry in decode_entries(tokenizer, listing, max_id) {
             let kind = match entry {
                 None => Piece::Absent,
-                Some((token, special)) => match byte_token(&token) {
-                    Some(_) if special => return None,
+                // A special byte token keeps its text: see `Piece`.
+                Some((token, special)) => match byte_token(&token).filter(|_| !special) {
                     Some(byte) => Piece::Byte(byte),
                     None => {
                         for ch in token.chars() {
@@ -172,7 +175,8 @@ impl PieceTable {
                 Piece::Absent => {}
                 Piece::Special if skip_special_tokens => {}
                 Piece::Byte(byte) => run.push(byte),
-                Piece::Text | Piece::Special => {
+                Piece::Special => self.push_kept_special(id, out, run),
+                Piece::Text => {
                     if !run.is_empty() {
                         close_run(out, run);
                     }
@@ -183,6 +187,26 @@ impl PieceTable {
         close_run(out, run);
         if self.strips_leading_space && out[start..].starts_with(' ') {
             out.remove(start);
+        }
+    }
+
+    /// A kept special token in [`Self::render_into`]: a byte of the run when
+    /// its text is a `<0xHH>` token, else its text. Out of the walk's loop: a
+    /// decode meets a special token a few times at most, and every other id
+    /// keeps the loop's code as it is without this case (a fifth kind of
+    /// piece, or a test of the token in the loop, measured more instructions
+    /// a token or a call).
+    #[cold]
+    #[inline(never)]
+    fn push_kept_special(&self, id: TokenIdType, out: &mut String, run: &mut Vec<u8>) {
+        let text = self.text_of(id);
+        if let Some(byte) = byte_token(text) {
+            run.push(byte);
+        } else {
+            if !run.is_empty() {
+                close_run(out, run);
+            }
+            out.push_str(text);
         }
     }
 
@@ -198,16 +222,22 @@ impl PieceTable {
     }
 
     /// The text `id` adds to a window that has nothing pending, when that is
-    /// all a step needs to know: a plain piece (or a kept special token) with
-    /// text that does not end in a replacement character, which the step
-    /// algorithm would hold as a possibly incomplete character.
+    /// all a step needs to know: a plain piece (or a kept special token that
+    /// is no byte token) with text that does not end in a replacement
+    /// character, which the step algorithm would hold as a possibly
+    /// incomplete character.
     pub(crate) fn plain_text(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&str> {
-        match self.piece(id) {
-            Piece::Text => {}
-            Piece::Special if !skip_special_tokens => {}
+        let text = match self.piece(id) {
+            Piece::Text => self.text_of(id),
+            Piece::Special if !skip_special_tokens => {
+                let text = self.text_of(id);
+                if byte_token(text).is_some() {
+                    return None;
+                }
+                text
+            }
             Piece::Absent | Piece::Special | Piece::Byte(_) => return None,
-        }
-        let text = self.text_of(id);
+        };
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
 
@@ -225,7 +255,8 @@ impl PieceTable {
     /// Whether the text [`Self::render`] gives ends in a replacement
     /// character whenever `id` is the last of the ids: a piece of text (or a
     /// kept special token) whose own text ends in one. A byte token answers
-    /// no: what its run renders depends on the run.
+    /// no: what its run renders depends on the run (a special one's text,
+    /// its token, ends in `>`).
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         match self.piece(id) {
             Piece::Text => {}

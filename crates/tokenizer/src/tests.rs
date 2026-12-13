@@ -41,6 +41,19 @@ fn byte_fallback_full_with(
     extra_decoders: Vec<serde_json::Value>,
     extra_tokens: &[(&str, u32)],
 ) -> Arc<dyn crate::TokenizerTrait> {
+    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(
+        byte_fallback_full_native(extra_decoders, extra_tokens, &[]),
+    ))
+}
+
+/// The full-byte fixture as the `tokenizers` crate reads it, with
+/// `extra_tokens` beside its own and the byte tokens of `special_bytes`
+/// among its added tokens, special.
+fn byte_fallback_full_native(
+    extra_decoders: Vec<serde_json::Value>,
+    extra_tokens: &[(&str, u32)],
+    special_bytes: &[u8],
+) -> tokenizers::Tokenizer {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
@@ -56,17 +69,22 @@ fn byte_fallback_full_with(
         serde_json::json!({"type": "Fuse"}),
     ];
     decoders.extend(extra_decoders);
-    let definition = serde_json::json!({
-        "version": "1.0", "added_tokens": [{
-            "id": 258, "content": "[EOS]", "special": true, "single_word": false,
+    let special = |id: u32, content: String| {
+        serde_json::json!({
+            "id": id, "content": content, "special": true, "single_word": false,
             "lstrip": false, "rstrip": false, "normalized": false
-        }],
+        })
+    };
+    let mut added = vec![special(258, "[EOS]".into())];
+    for &byte in special_bytes {
+        added.push(special(u32::from(byte) + 2, format!("<0x{byte:02X}>")));
+    }
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": added,
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
         "decoder": {"type": "Sequence", "decoders": decoders}
     });
-    let native =
-        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
+    tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap()
 }
 
 /// The byte tokens of `text` in the full-byte fixture.
@@ -2618,7 +2636,8 @@ fn lost_run_is_told_through_an_id_without_a_token() {
 
 #[test]
 fn replacement_token_run_costs_each_token_no_render() {
-    // 4,096 tokens whose own text is U+FFFD behind one token of text: the
+    // 4,096 tokens whose own text is U+FFFD behind one token of text (in a
+    // byte fallback vocabulary also where one byte token is special): the
     // step holds each as a possibly incomplete character (the rule of the
     // `tokenizers` stream), so the run's text comes out with the token that
     // ends it. The window step takes each without a render, so the ids the
@@ -2633,6 +2652,14 @@ fn replacement_token_run_costs_each_token_no_render() {
         (
             "byte fallback",
             byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
+            1,
+            259,
+        ),
+        (
+            "byte fallback, a byte token special",
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(
+                byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0x81]),
+            )) as Arc<dyn crate::TokenizerTrait>,
             1,
             259,
         ),
@@ -2825,9 +2852,7 @@ fn byte_fallback_marking_bytes_special() -> tokenizers::Tokenizer {
 /// skipped special token before it fuses the bytes, so the bytes on its two
 /// sides meet), with special tokens kept and skipped. So does an ordinary
 /// special token inside such a run. The whole decode, the incremental
-/// decoder and `DecodeStream` are each held to it. The piece table has no
-/// kind for such a byte and declines the file; a table that rendered the
-/// byte would put it back where the decode skips it.
+/// decoder and `DecodeStream` are each held to it, through the piece table.
 #[test]
 fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
     use crate::{
@@ -2835,7 +2860,7 @@ fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
         StopSequenceDecoder,
     };
     let native = byte_fallback_marking_bytes_special();
-    assert!(PieceTable::build(&native).is_none(), "no piece table");
+    assert!(PieceTable::build(&native).is_some(), "the piece table");
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
     let (a, b, low_a, z, eos) = (1u32, 2, 3, 9, 10);
@@ -2890,4 +2915,77 @@ fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
         }
     }
     assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// Each step's text of the stop-sequence decoder and of `DecodeStream`, and
+/// the text each gives in all, for `ids` streamed from the start.
+fn steps_of_both_streams(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    ids: &[u32],
+    skip: bool,
+) -> [(Vec<String>, String); 2] {
+    use crate::{
+        stream::DecodeStream, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), skip);
+    let mut stop = (Vec::new(), String::new());
+    for &id in ids {
+        let text = match decoder.process_token(id).unwrap() {
+            SequenceDecoderOutput::Text(text) => text,
+            _ => String::new(),
+        };
+        stop.1.push_str(&text);
+        stop.0.push(text);
+    }
+    if let SequenceDecoderOutput::Text(text) = decoder.finish().unwrap() {
+        stop.1.push_str(&text);
+    }
+    let mut stream = DecodeStream::new(tokenizer.clone(), &[], skip);
+    let mut streamed = (Vec::new(), String::new());
+    for &id in ids {
+        let text = stream.step(id).unwrap().unwrap_or_default();
+        streamed.1.push_str(&text);
+        streamed.0.push(text);
+    }
+    streamed.1.extend(stream.flush().unwrap());
+    [stop, streamed]
+}
+
+/// A file that marks a byte token special and has a special token whose
+/// normalized spelling (`<up>`, under a lowercasing normalizer) the added
+/// vocabulary does not call special: the `tokenizers` decode keeps it.
+/// Streamed from the start with special tokens skipped, through the piece
+/// table, both streaming decoders keep it too.
+#[test]
+fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads_it() {
+    use crate::byte_fallback::PieceTable;
+    let mut native = byte_fallback_full_native(vec![], &[], &[0x81]);
+    native
+        .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+        .unwrap();
+    native
+        .add_special_tokens([tokenizers::AddedToken::from("<UP>", true).normalized(true)])
+        .unwrap();
+    assert!(PieceTable::build(&native).is_some(), "the piece table");
+    let up = native.token_to_id("<UP>").unwrap();
+    assert_eq!(native.id_to_token(up).as_deref(), Some("<up>"));
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let cases = [
+        vec![up, 1],
+        vec![up],
+        vec![0x81 + 2, up, 1],
+        vec![1, up, 0x81 + 2, 1],
+    ];
+    for ids in &cases {
+        let whole = native.decode(ids, true).unwrap();
+        assert!(whole.contains("<up>"), "{ids:?}: {whole:?}");
+        for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+            .into_iter()
+            .zip(steps_of_both_streams(&tokenizer, ids, true))
+        {
+            assert_eq!(all, whole, "{ids:?} {path}");
+        }
+    }
 }
