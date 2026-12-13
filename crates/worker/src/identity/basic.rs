@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -316,6 +316,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Get the current load (number of active requests)
     fn load(&self) -> usize;
+
+    /// Best-known local in-flight count at `at`, defaulting to the live
+    /// [`Self::load`] for worker implementations that do not keep a timeline.
+    fn load_at(&self, _at: Instant) -> usize {
+        self.load()
+    }
 
     /// Increment the load counter
     fn increment_load(&self);
@@ -1861,6 +1867,10 @@ impl Worker for BasicWorker {
 
     fn load(&self) -> usize {
         self.runtime.load().load()
+    }
+
+    fn load_at(&self, at: Instant) -> usize {
+        self.runtime.load().load_at(at)
     }
 
     fn increment_load(&self) {

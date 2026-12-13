@@ -2226,14 +2226,18 @@ impl ZmqEngineClient {
     /// has not reported yet has no entry. An entry is numbered by its
     /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
-        let loads: Vec<SchedulerLoadSnapshot> = self
-            .engines()
+        let engines = self.engines();
+        let expected_ranks = engines
+            .iter()
+            .filter(|engine| engine.engine_id.engine_index().is_some())
+            .count();
+        let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
             .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
         WorkerLoadResponse {
             timestamp: String::new(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             loads,
             ..Default::default()
         }
@@ -2250,12 +2254,13 @@ impl ZmqEngineClient {
         };
         // The rank table was read off the engines of this connection: every
         // index it holds is a connected engine's.
+        let expected_ranks = self.meta.tokenspeed.ranks.len();
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
             self.reported_load(index)
         });
         WorkerLoadResponse {
             timestamp: String::new(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             loads,
             ..Default::default()
         }
@@ -3902,6 +3907,99 @@ mod tests {
             assert_eq!(compared(), listed.len(), "{count} engines, no engine");
         }
         assert_eq!(compared_by_both_reads, [(2, 0), (8, 0), (32, 0)]);
+    }
+
+    #[tokio::test]
+    async fn partial_zmq_get_loads_reports_expected_connected_rank_count() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        let count = 4_u32;
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ranks = (0..count).map(|index| {
+            connect_to_frontend(
+                &handshake,
+                EngineId::from_engine_index(index),
+                EngineCoreReadyResponse {
+                    data_parallel_rank: index,
+                    ..default_ready_response()
+                },
+            )
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                count as usize,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        let client = client.expect("adapter connect");
+        let mut engines: Vec<MockEngine> = engines
+            .into_iter()
+            .map(|engine| engine.expect("mock engine"))
+            .collect();
+
+        // Only rank 0 reports idle: both get_loads and get_loads_by_rank must
+        // advertise dp_rank_count == 4 so lists_every_rank() stays false.
+        let report0 = BatchTokenIDOutSlim {
+            engine_index: 0,
+            num_running: 0,
+            kv_total_pages: 1,
+            ..Default::default()
+        };
+        engines[0]
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&report0).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.engine_load(0).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rank 0 load arrives");
+
+        let partial = client.get_loads();
+        assert_eq!(partial.loads.len(), 1);
+        assert_eq!(partial.dp_rank_count, 4);
+        assert!(!partial.lists_every_rank());
+
+        let partial_by_rank = client.get_loads_by_rank();
+        assert_eq!(partial_by_rank.loads.len(), 1);
+        assert_eq!(partial_by_rank.dp_rank_count, 4);
+        assert!(!partial_by_rank.lists_every_rank());
+
+        for (index, engine) in (1..count).zip(&mut engines[1..]) {
+            let report = BatchTokenIDOutSlim {
+                engine_index: index,
+                num_running: 0,
+                kv_total_pages: 1,
+                ..Default::default()
+            };
+            engine
+                .send_output(vec![bytes::Bytes::from(encode_msgpack(&report).unwrap())])
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while (0..count).any(|index| client.engine_load(index).is_none()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all rank loads arrive");
+
+        assert!(client.get_loads().lists_every_rank());
+        assert!(client.get_loads_by_rank().lists_every_rank());
     }
 
     /// The handshake's role string, typed once: no role, `null` and an empty

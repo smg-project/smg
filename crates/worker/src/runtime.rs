@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -180,6 +180,49 @@ pub(super) fn routing_state_series(
     }
 }
 
+/// Maximum number of `(Instant, load)` transitions retained per worker so
+/// [`WorkerRuntime::load_at`] can reconcile a delayed load report's `sampled_at`
+/// against this router's in-flight count at that instant.
+const LOAD_TIMELINE_CAP: usize = 512;
+
+/// Bounded, chronologically ordered log of this router's `load_counter`
+/// transitions on one worker. Empty until the first load change (zero heap
+/// cost for idle workers).
+#[derive(Debug, Default)]
+struct LoadTimeline {
+    entries: VecDeque<(Instant, usize)>,
+    wrapped: bool,
+}
+
+impl LoadTimeline {
+    fn record(&mut self, at: Instant, load: usize) {
+        if let Some(last) = self.entries.back_mut() {
+            if last.0 == at {
+                last.1 = load;
+                return;
+            }
+        }
+        if self.entries.len() >= LOAD_TIMELINE_CAP {
+            self.entries.pop_front();
+            self.wrapped = true;
+        }
+        self.entries.push_back((at, load));
+    }
+
+    fn load_at(&self, target: Instant, current: usize) -> usize {
+        for &(at, load) in self.entries.iter().rev() {
+            if at <= target {
+                return load;
+            }
+        }
+        if self.wrapped {
+            self.entries.front().map_or(current, |&(_, load)| load)
+        } else {
+            0
+        }
+    }
+}
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -189,6 +232,10 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    /// Recent `(Instant, load_counter)` transitions so delayed load reports
+    /// reconcile their local in-flight baseline at `sampled_at` rather than
+    /// publish time.
+    load_timeline: Mutex<LoadTimeline>,
     /// Bootstrap rooms the PD admission gate has claimed on this worker and
     /// not yet released. Separate from `load_counter` because admission must
     /// *claim* against the engine's running window rather than read it: two
@@ -721,6 +768,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
@@ -1138,8 +1186,26 @@ impl WorkerRuntime {
         self.load_counter.load(Ordering::Relaxed)
     }
 
+    /// Best-known local in-flight count on this worker at `at`, reconciled
+    /// from the recent transition timeline so completions or arrivals between
+    /// engine sampling (`sampled_at`) and snapshot publication do not skew
+    /// post-sample growth.
+    pub fn load_at(&self, at: Instant) -> usize {
+        let current = self.load();
+        self.load_timeline.lock().load_at(at, current)
+    }
+
+    fn record_load_transition(&self) {
+        let mut timeline = self.load_timeline.lock();
+        let at = Instant::now();
+        let load = self.load_counter.load(Ordering::Relaxed);
+        timeline.record(at, load);
+    }
+
     pub fn increment_load(&self) {
-        if self.load_counter.fetch_add(1, Ordering::Relaxed) == 0 {
+        let prev = self.load_counter.fetch_add(1, Ordering::Relaxed);
+        self.record_load_transition();
+        if prev == 0 {
             self.note_busy_started();
         }
     }
@@ -1151,10 +1217,14 @@ impl WorkerRuntime {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
             Ok(0) => {
+                self.record_load_transition();
                 self.note_busy_started();
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.record_load_transition();
+                true
+            }
             Err(_) => false,
         }
     }
@@ -1220,11 +1290,15 @@ impl WorkerRuntime {
                 current.checked_sub(1)
             }) {
             Ok(1) => {
+                self.record_load_transition();
                 // Idle again: nothing in flight to wait for.
                 self.busy_since_ms.store(0, Ordering::Relaxed);
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.record_load_transition();
+                true
+            }
             Err(_) => false,
         }
     }
@@ -2243,5 +2317,48 @@ mod tests {
         runtime.note_admitted();
         assert_eq!(runtime.warmup_growth(900), 0);
         assert_eq!(runtime.warmup_growth(1300), 400);
+    }
+
+    #[test]
+    fn load_at_reconciles_completions_and_arrivals_around_sample_instant() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let before_any = Instant::now();
+        assert_eq!(runtime.load_at(before_any), 0);
+
+        // 10 local requests start before `sampled_at`, then finish afterward.
+        for _ in 0..10 {
+            runtime.increment_load();
+        }
+        thread::sleep(Duration::from_millis(2));
+        let sampled_at = Instant::now();
+        thread::sleep(Duration::from_millis(2));
+        for _ in 0..10 {
+            assert!(runtime.try_decrement_load());
+        }
+        assert_eq!(runtime.load(), 0);
+        assert_eq!(
+            runtime.load_at(before_any),
+            0,
+            "before the first arrival, historical load was 0"
+        );
+        assert_eq!(
+            runtime.load_at(sampled_at),
+            10,
+            "completions after sampled_at must not lower the reconciled sample load"
+        );
+
+        // 8 new arrivals after a second sample must not raise that sample's load.
+        thread::sleep(Duration::from_millis(2));
+        let idle_sample = Instant::now();
+        thread::sleep(Duration::from_millis(2));
+        for _ in 0..8 {
+            runtime.increment_load();
+        }
+        assert_eq!(runtime.load(), 8);
+        assert_eq!(
+            runtime.load_at(idle_sample),
+            0,
+            "arrivals after sampled_at must not inflate the reconciled sample load"
+        );
     }
 }

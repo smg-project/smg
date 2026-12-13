@@ -556,6 +556,11 @@ pub trait LoadConsumer: Send + Sync {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
+    /// Minimum DP rank count expected from this pusher (1 for rank-pinned
+    /// workers; the worker's known `dp_size` clamped to `MAX_RANKS` for
+    /// unpinned grouped workers so partial pushed reports do not appear
+    /// complete via `lists_every_rank()`).
+    expected_dp_ranks: usize,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
     /// A record came while the pusher was not `Ready`: its rank is on file
@@ -568,6 +573,20 @@ struct PushedFile {
     queued: bool,
 }
 
+fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
+    if worker.dp_rank().is_some() {
+        return 1;
+    }
+    let declared = worker.dp_size().or_else(|| {
+        worker
+            .metadata()
+            .discovered_labels
+            .get("dp_size")
+            .and_then(|value| value.parse::<usize>().ok())
+    });
+    declared.unwrap_or(1).clamp(1, value_bounds::MAX_RANKS)
+}
+
 impl PushedFile {
     fn pushed_by(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.pusher, worker)
@@ -577,6 +596,7 @@ impl PushedFile {
     fn started_by(pusher: &Arc<dyn Worker>) -> Self {
         Self {
             report: WorkerLoadResponse::default(),
+            expected_dp_ranks: pushed_expected_dp_ranks(pusher),
             pusher: Arc::clone(pusher),
             samples: Vec::new(),
             series_held: false,
@@ -1107,7 +1127,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+                report.dp_rank_count =
+                    i32::try_from(report.loads.len().max(file.expected_dp_ranks))
+                        .unwrap_or(i32::MAX);
                 // A row that is new on the file has had nothing stated.
                 file.samples.insert(at, RankSample::default());
                 at
@@ -7635,6 +7657,53 @@ mod native_loads_tests {
         assert_eq!(
             NativeLoadsPath::Gateway.probe_url(&sni_pinned),
             "https://vllm.ml.svc:8443/loads?model=llama"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_pushed_dp_report_preserves_expected_rank_count_until_all_ranks_report() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://grouped.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .discovered_labels(HashMap::from([("dp_size".to_string(), "4".to_string())]))
+                .build(),
+        );
+        grouped.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grouped)).unwrap();
+
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&grouped, 0, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let partial = monitor
+            .load_state
+            .snapshot()
+            .get(grouped.url())
+            .expect("partial pushed report")
+            .clone();
+        assert_eq!(partial.loads.len(), 1);
+        assert_eq!(partial.dp_rank_count, 4);
+        assert!(
+            !partial.lists_every_rank(),
+            "one of four pushed DP ranks must not appear complete"
+        );
+
+        for rank in 1..4 {
+            monitor.apply_pushed_load(&grouped, rank, &PushedRecord::requests(0, 0), t0);
+        }
+        monitor.flush_pushed();
+        let complete = monitor
+            .load_state
+            .snapshot()
+            .get(grouped.url())
+            .expect("complete pushed report")
+            .clone();
+        assert_eq!(complete.loads.len(), 4);
+        assert_eq!(complete.dp_rank_count, 4);
+        assert!(
+            complete.lists_every_rank(),
+            "once all four DP ranks push, the report must read as complete"
         );
     }
 }
