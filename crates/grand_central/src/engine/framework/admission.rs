@@ -441,10 +441,16 @@ fn running_window(
     reported.or_else(|| worker.max_running_requests().map(u32::from))
 }
 
-/// Whether `worker`'s runtime serves no load report: an endpoint of
-/// another party's API (the `external` runtime).
+/// Whether `worker`'s runtime may serve no load report: an endpoint of
+/// another party's API (the `external` runtime), a backend whose engine
+/// was not identified (`generic`), or one of no runtime stated. A runtime
+/// known to report load has no such pass: it has no capacity until its
+/// first report.
 fn serves_no_report(worker: &dyn Worker) -> bool {
-    worker.metadata().spec.runtime_type == RuntimeType::External
+    matches!(
+        worker.metadata().spec.runtime_type,
+        RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified
+    )
 }
 
 /// One load limit as its document writes it.
@@ -1515,9 +1521,10 @@ impl Held {
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-                    // A worker of a runtime that serves no load report is not
-                    // judged by a limit of reports alone until it reports.
-                    let unheard = silent && rule.loads && !rule.reads_sends();
+                    // A worker of a runtime that may serve no load report is
+                    // not judged by a limit of reports alone until it reports:
+                    // a report's load fields and its signals alike.
+                    let unheard = silent && rule.reads_report() && !rule.reads_sends();
                     if !unheard
                         && (!load_limits.counts_nothing(rule)
                             || load_limits.needs_reports_to_hold())

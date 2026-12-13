@@ -11,10 +11,14 @@ use std::{
 };
 
 use smg_worker::{
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{ConnectionMode, Worker},
+        builder::BasicWorkerBuilder,
+    },
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
-    test_support::{no_health_check, ready_worker},
-    worker::{WorkerSpec, WorkerStatus},
+    model_card::ModelCard,
+    test_support::no_health_check,
+    worker::{RuntimeType, WorkerSpec, WorkerStatus, WorkerType},
 };
 
 use super::{
@@ -123,7 +127,25 @@ struct Room {
 
 fn list(from: usize, workers: usize) -> Arc<[Arc<dyn Worker>]> {
     let urls = (from..from + workers).map(|at| format!("http://worker-{at}:8000"));
-    urls.map(|url| ready_worker(&url, MODEL)).collect()
+    urls.map(|url| ready(reporting(&url))).collect()
+}
+
+/// A worker at `url` of a runtime that reports load: a limit of reports
+/// judges it before its first report, as no capacity.
+fn reporting(url: &str) -> BasicWorkerBuilder {
+    <BasicWorkerBuilder>::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+}
+
+/// The worker `made` builds, ready.
+fn ready(made: BasicWorkerBuilder) -> Arc<dyn Worker> {
+    let worker = made.build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
 }
 
 fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {

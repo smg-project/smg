@@ -1,7 +1,5 @@
 //! A load limit whose limit is each worker's own running window (`load.max_running`).
 
-use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard, worker::WorkerType};
-
 use super::*;
 use crate::{
     document::spec::AppliedSpec,
@@ -21,17 +19,11 @@ const SENT: CostTerm = CostTerm::SentRequests;
 
 /// A ready worker at `place` whose label states the running window `window`, if any.
 fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
-    let mut made = <BasicWorkerBuilder>::new(format!("http://worker-{place}:8000"))
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Http)
-        .model(ModelCard::new(MODEL))
-        .health_config(no_health_check());
+    let mut made = reporting(&format!("http://worker-{place}:8000"));
     if let Some(window) = window {
         made = made.label("max_running_requests", window.to_string());
     }
-    let worker = made.build();
-    worker.set_status(WorkerStatus::Ready);
-    Arc::new(worker)
+    ready(made)
 }
 
 /// A room under `rule` limited at `rest` percent of each worker's window `stated`.

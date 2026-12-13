@@ -1800,8 +1800,9 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
 /// The gateway's overload thresholds as load limits: each threshold a limit
 /// of its own, under one admission a plan, over the roles that plan fills.
 /// Every binding names its plan's admission. The view reads a report up to
-/// three polls of `poll_ms` old. Nothing is written with both thresholds
-/// at none.
+/// three polls of `poll_ms` old. A worker over a limit is back as soon as
+/// it is under it, as a worker's threshold had it: no reopen band. Nothing
+/// is written with both thresholds at none.
 fn write_overload_limits(
     (waiting, usage): (Option<usize>, Option<f64>),
     poll_ms: u64,
@@ -1819,6 +1820,10 @@ fn write_overload_limits(
     ]
     .into_iter()
     .flatten()
+    .map(|limit| AdmissionLoadLimit {
+        reopen_at_percent: 100.0,
+        ..limit
+    })
     .collect();
     if limits.is_empty() {
         return;

@@ -661,7 +661,8 @@ A report remains fresh through `view.max_report_age_ms`, and a signal through it
 A limit on sends alone needs neither.
 So a worker with no report yet, such as one just registered, is overloaded under a `load.` limit; with no scheduler, no request waits for that report.
 So is a worker whose report went stale.
-A worker of the `external` runtime serves no load report: until it reports, a limit that reads reports alone does not judge it.
+A worker of the `external` runtime serves no load report, and one of the `generic` runtime or of no runtime stated may serve none: until it reports, a limit that reads reports alone does not judge it.
+Once it has reported, a report gone stale leaves it overloaded.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.

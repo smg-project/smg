@@ -115,6 +115,8 @@ That covers:
 A supplied spec states its own load limits.
 Without one, each threshold becomes a load limit of each binding's roles, under an admission named `worker_load_<plan>`.
 A load limit there reads a report up to three load polls old, and `--print-policy-spec` shows both.
+
+A worker over such a limit is back as soon as it is under it (`reopen_at_percent: 100`), as under the old thresholds.
 The command line refuses a replaced flag once you type it, even at its default value.
 For example, `--policy round_robin` with `--policy-spec` stops the start with exit 2:
 

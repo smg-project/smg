@@ -55,12 +55,12 @@ pub(crate) fn with_limits(
     }
     if let Some(waiting) = config.worker_overload_waiting_requests {
         let waiting = f64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
-        limits.push(json!({ "limit": waiting, "metrics": [{ "name": "load.queued" }] }));
+        limits.push(json!({ "limit": waiting, "metrics": [{ "name": "load.queued" }], "reopen_at_percent": 100.0 }));
     }
     if let Some(usage) = config.worker_overload_token_usage {
         let permille = (usage * 1000.0).round().max(1.0);
         limits
-            .push(json!({ "limit": permille, "metrics": [{ "name": "load.active_kv_permille" }] }));
+            .push(json!({ "limit": permille, "metrics": [{ "name": "load.active_kv_permille" }], "reopen_at_percent": 100.0 }));
     }
     if limits.is_empty() {
         return spec;

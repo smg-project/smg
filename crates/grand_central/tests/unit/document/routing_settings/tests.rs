@@ -74,8 +74,25 @@ fn cache_aware(
 
 /// The check a gateway passes a document through before it runs it, with
 /// the header a gateway keeps to itself denied to the view.
+/// The document as a host checks it. A build without the engine in process
+/// refuses every admission as not in it, and the load limits the overload
+/// settings write are an admission's: there the document is refused for that
+/// alone, and is checked again with no admission.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
-    AppliedSpec::validate_with(document, &["x-smg-tenant-id"])
+    let checked = AppliedSpec::validate_with(document, &["x-smg-tenant-id"]);
+    if cfg!(feature = "in-process") || document.admissions.is_empty() {
+        return checked;
+    }
+    assert!(
+        matches!(&checked, Err(SpecError::NotInBuild { path, .. }) if path.contains("admission")),
+        "an admission is not in this build: {checked:?}"
+    );
+    let mut plain = document.clone();
+    plain.admissions.clear();
+    for binding in &mut plain.bindings {
+        binding.admission = None;
+    }
+    AppliedSpec::validate_with(&plain, &["x-smg-tenant-id"])
 }
 
 fn config(policy: PolicySettings) -> RoutingSettings {

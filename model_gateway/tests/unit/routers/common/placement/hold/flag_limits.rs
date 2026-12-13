@@ -145,33 +145,36 @@ async fn a_flags_gateway_with_the_shed_flag_refuses_a_pool_over_everywhere() {
     assert_eq!(flagged, 0, "no worker carries the old flag");
 }
 
-/// Workers of the `external` runtime serve no load report: a limit of
-/// reports alone does not judge them, so under the shed flag their pool is
-/// served, not refused.
+/// Workers of the `external` runtime serve no load report, and those of the
+/// `generic` runtime (an engine that was not identified) may serve none: a
+/// limit of reports alone does not judge them before their first report, so
+/// under the shed flag their pool is served, not refused.
 #[tokio::test]
 async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
-    let registry = Arc::new(WorkerRegistry::new());
-    for url in ["http://w:1", "http://w:2"] {
-        let worker = BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(MODEL))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::External)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        registry
-            .register(Arc::new(worker))
-            .expect("worker registers");
+    for runtime in [RuntimeType::External, RuntimeType::Generic] {
+        let registry = Arc::new(WorkerRegistry::new());
+        for url in ["http://w:1", "http://w:2"] {
+            let worker = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build();
+            registry
+                .register(Arc::new(worker))
+                .expect("worker registers");
+        }
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        policies.set_engine(engine_under(&registry, &flags_spec(true)));
+        let mut served = placed(&registry, &policies, 4);
+        served.sort();
+        served.dedup();
+        assert_eq!(served, ["http://w:1", "http://w:2"], "{runtime:?}");
     }
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    policies.set_engine(engine_under(&registry, &flags_spec(true)));
-    let mut served = placed(&registry, &policies, 4);
-    served.sort();
-    served.dedup();
-    assert_eq!(served, ["http://w:1", "http://w:2"]);
 }
 
 /// A worker of a runtime that reports load has no capacity until its first

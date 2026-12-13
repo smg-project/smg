@@ -321,3 +321,17 @@ def test_a_host_print_ignores_a_schema_that_check_rejects(tmp_path, capfd, spec)
     )
     with pytest.raises(ValueError, match="Failed to parse schema config file"):
         check.start()
+
+
+def test_the_print_reads_the_load_poll_interval(capfd):
+    # A report three polls old is stale: the printed report age reads the poll interval given.
+    for interval, interval_ms, age in [(30, None, 90_000), (10, 250, 750)]:
+        router = _Router(
+            worker_urls=[],
+            print_policy_spec=True,
+            load_monitor_interval=interval,
+            load_monitor_interval_ms=interval_ms,
+        )
+        router.start()
+        printed = yaml.safe_load(capfd.readouterr().out)
+        assert printed["view"]["max_report_age_ms"] == age, (interval, interval_ms)

@@ -401,3 +401,46 @@ fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     room.send(&tally, 1, 1, at);
     assert_eq!(judged(), Some(Judged::WouldHold), "each at its own");
 }
+
+/// A worker of a runtime that may serve no load report (`external`,
+/// `generic`, or none stated) is not judged by a limit of reports before
+/// its first report, whether the limit reads a report's load, a signal, or
+/// both. One of a runtime known to report is, as no capacity.
+#[test]
+fn a_runtime_that_may_serve_no_report_is_judged_from_its_first_report() {
+    type Made = fn() -> LoadLimitRule;
+    let limits: [(&str, Made); 3] = [
+        ("load", || load_limit(&[(QUEUED, 1.0)], 4.0, None)),
+        ("signal", || reading(&[], Some(1.0), 100.0, None)),
+        ("both", || reading(&[(QUEUED, 1.0)], Some(1.0), 100.0, None)),
+    ];
+    let runtimes = [
+        (RuntimeType::Sglang, true),
+        (RuntimeType::Vllm, true),
+        (RuntimeType::External, false),
+        (RuntimeType::Generic, false),
+        (RuntimeType::Unspecified, false),
+    ];
+    for (named, rule) in limits {
+        for (runtime, over) in runtimes {
+            let mut room = naming(vec![rule()], 0);
+            let made = reporting("http://worker-0:8000").runtime_type(runtime);
+            room.workers = Arc::from([ready(made)]);
+            room.ids = room.workers.iter().map(|w| worker_id(&**w)).collect();
+            room.staffed(&LoadSnapshot::default(), Instant::now());
+            assert_eq!(room.overloaded(0), over, "{named}, {runtime:?}");
+        }
+    }
+    // Once it has reported, a report gone stale leaves it overloaded.
+    let mut stale = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 0);
+    let made = reporting("http://worker-0:8000").runtime_type(RuntimeType::Generic);
+    stale.workers = Arc::from([ready(made)]);
+    stale.ids = stale.workers.iter().map(|w| worker_id(&**w)).collect();
+    let start = Instant::now();
+    stale.staffed(&stale.loads(&[(0, 0)], start), start);
+    assert!(!stale.overloaded(0), "a fresh report under the limit");
+    stale
+        .admitted
+        .swept(&stale.clock, start + Duration::from_secs(1) + MAX_AGE);
+    assert!(stale.overloaded(0), "a report gone stale");
+}

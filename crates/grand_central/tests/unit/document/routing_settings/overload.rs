@@ -23,9 +23,10 @@ fn limits_of(document: &PolicySpec, plan: &str) -> Value {
     serde_json::to_value(admission).expect("an admission serializes")
 }
 
-/// One limit of `limit` on the report field `name`.
+/// One limit of `limit` on the report field `name`. A worker over it is
+/// back as soon as it is under it, as under a worker's threshold.
 fn limit(name: &str, limit: u32) -> Value {
-    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }] })
+    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }], "reopen_at_percent": 100.0 })
 }
 
 /// The settings that set none, overload protection at its defaults, write
