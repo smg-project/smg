@@ -3652,7 +3652,9 @@ impl HuggingFaceTokenizer {
         let complete = cut_start(&bytes);
         // A byte only the end reads (see `ByteTable::get_at_end`) is read
         // here only where its run completes and leaves the window: nothing
-        // of it stays for a later step or the end to read again.
+        // of it stays for a later step or the end to read again. (A seed
+        // whose decode does not end in U+FFFD has a complete trailing run, so
+        // no input reaches this branch with an open one: it states the rule.)
         let end_only = at
             .iter()
             .any(|&index| self.byte_fallback_value(ids[index]).is_none());
