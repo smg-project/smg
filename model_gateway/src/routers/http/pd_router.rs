@@ -601,7 +601,7 @@ impl PDRouter {
         headers: Option<Vec<(String, String)>>,
         max_payload_size: usize,
     ) -> Response {
-        let url = format!("{}/{endpoint}", worker.http_base_url());
+        let url = worker.endpoint_url(endpoint);
         let mut request_builder = worker.http_client().get(&url);
 
         // A public route outside the auth middleware: the allow-listed caller
@@ -5698,15 +5698,15 @@ mod tests {
     /// it, not as an error object of the gateway's own.
     #[tokio::test]
     async fn a_proxied_get_relays_the_workers_refusal() {
-        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+        let app = axum::Router::new().fallback(|req: Request| async move {
+            assert_eq!(req.uri(), "/get_server_info?token=v");
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(RETRY_AFTER, "7")],
                 r#"{"error":"busy"}"#,
             )
-        }));
-        let worker = ready_prefill_worker(spawn_stub(app).await);
-
+        });
+        let worker = ready_prefill_worker(format!("{}?token=v", spawn_stub(app).await));
         let response =
             PDRouter::proxy_to_worker(&worker, "get_server_info", None, usize::MAX).await;
 
@@ -7418,13 +7418,7 @@ mod tests {
         }
     }
 
-    /// The health-generate probe names the pair it tried with each address
-    /// masked, whether a side answers, answers an error or refuses the
-    /// connection: a worker registered with a password and a token in its
-    /// query is named by its scheme, host and port, and a refused
-    /// connection's entry carries the transport's reason without the
-    /// request's address. The route is public. The stubs answer every path:
-    /// the probe's route joins such an address after its query.
+    /// The public probe masks both addresses even when a connection fails.
     #[tokio::test]
     async fn health_generate_names_the_pair_it_tried_with_masked_addresses() {
         async fn probe(prefill: &str, decode: &str) -> (StatusCode, String) {
@@ -7445,7 +7439,11 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         }
         let answering = |status: StatusCode| {
-            spawn_stub(axum::Router::new().fallback(move || async move { status }))
+            let answer = move |req: Request| async move {
+                assert_eq!(req.uri().query(), Some("token=s3cret"));
+                status
+            };
+            spawn_stub(axum::Router::new().route("/health_generate", axum::routing::get(answer)))
         };
         let (healthy_prefill, healthy_decode) = (
             answering(StatusCode::OK).await,

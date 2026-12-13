@@ -1,5 +1,5 @@
 use axum::{
-    http::{header::LOCATION, StatusCode},
+    http::{header::LOCATION, StatusCode, Uri},
     routing::get,
     Json, Router,
 };
@@ -11,7 +11,8 @@ use crate::server::{http_client, worker_client_builder};
 
 #[tokio::test]
 async fn probe_models_owned_by_accepts_nvidia_as_local() {
-    async fn models() -> Json<serde_json::Value> {
+    async fn models(uri: Uri) -> Json<serde_json::Value> {
+        assert_eq!(uri.query(), Some("token=v"));
         Json(json!({
             "data": [{
                 "id": "test-model",
@@ -34,12 +35,11 @@ async fn probe_models_owned_by_accepts_nvidia_as_local() {
             .unwrap();
     });
 
-    let owned_by = probe_models_owned_by(&format!("http://{addr}"), 5, &http_client(), None)
-        .await
-        .unwrap();
+    let url = format!("http://{addr}?token=v#local");
+    let owned_by = probe_models_owned_by(&url, 5, &http_client(), None).await;
     server.abort();
 
-    assert_eq!(owned_by, "nvidia");
+    assert_eq!(owned_by.as_deref(), Some("nvidia"));
 }
 
 /// A `/v1/models` route that answers every request with `status`, a
