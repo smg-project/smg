@@ -4,10 +4,9 @@
 
 use super::*;
 
-/// A batch the cursor takes names the model's block size, whatever the
-/// worker stated at its registration: none, a narrower size or a wider
-/// one. A narrower store behind it moves nothing, and a batch the cursor
-/// skips names none.
+/// A batch the cursor takes names the model's block size, whatever the worker stated (none,
+/// narrower or wider). A narrower store behind it moves nothing; a batch the cursor skips names
+/// none.
 #[test]
 fn a_batch_the_store_takes_names_the_models_block_size() {
     for stated in [None, Some(16), Some(64)] {
@@ -27,7 +26,6 @@ fn a_batch_the_store_takes_names_the_models_block_size() {
             BatchOutcome::Applied
         );
         assert_eq!(f.tables.block_size(MODEL), Some(32));
-        // A duplicate of the batch the row holds is skipped.
         assert_eq!(
             sink.admit(f.row, 0, facts(2), &wide(4, 64)),
             BatchOutcome::Skipped
@@ -36,9 +34,8 @@ fn a_batch_the_store_takes_names_the_models_block_size() {
     }
 }
 
-/// A store the index passes over names no size. One on a tier the index
-/// does not track is wider than the engine's block here, and the size of
-/// record stays the indexed store's.
+/// A store the index passes over names no size. One on a tier the index does not track is wider
+/// than the engine's block here; the size of record stays the indexed store's.
 #[test]
 fn a_store_the_index_passes_over_names_no_block_size() {
     let f = Fixture::single(None);
@@ -52,12 +49,9 @@ fn a_store_the_index_passes_over_names_no_block_size() {
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
 
-/// A registration that names a wider size behind a stored block names
-/// nothing: the size of record stays the engines' own, which only rises.
-/// Another model's registration names its own size all the same. A model
-/// that left names its size anew: a registration's, until a stored block.
-/// A size raised at the tables themselves is put back by the next stored
-/// block, a prefix entry too.
+/// A registration that names a wider size behind a stored block names nothing: the size of record
+/// stays the engines' own, which only rises. Another model's registration names its own all the
+/// same.
 #[test]
 fn a_stored_block_keeps_the_size_of_record_the_engines_own() {
     let f = Fixture::single(None);
@@ -73,7 +67,6 @@ fn a_stored_block_keeps_the_size_of_record_the_engines_own() {
         f.tables.block_size(MODEL)
     };
     assert_eq!(stored(16), Some(16));
-    // Another worker of the model registers and states a wider size.
     sink.set_block_size(MODEL, 64);
     assert_eq!(f.tables.block_size(MODEL), Some(16));
     // A model with no stored block beside it takes its registration's.
@@ -86,23 +79,18 @@ fn a_stored_block_keeps_the_size_of_record_the_engines_own() {
     sink.set_block_size(MODEL, 64);
     assert_eq!(f.tables.block_size(MODEL), Some(64));
     assert_eq!(stored(16), Some(16));
-    // A wider block raises it.
     assert_eq!(stored(32), Some(32));
-    // A wider registration names nothing behind the engines' block.
     sink.set_block_size(MODEL, 64);
     assert_eq!(f.tables.block_size(MODEL), Some(32));
-    // A size raised at the tables, as another host over them raises it, is
-    // put back by the next stored block, a prefix entry too: to the
-    // engines' block, not the entry's width.
+    // A size raised at the tables, as another host raises it, is put back by the next stored block
+    // (a prefix entry too) to the engines' block, not the entry's width.
     f.tables.set_block_size(MODEL, 64);
     assert_eq!(f.tables.block_size(MODEL), Some(64));
     assert_eq!(stored(8), Some(32));
 }
 
-/// A worker that registers behind a stored block names no size: the size
-/// of record stays the engines' own, whether the stored block replaced the
-/// first worker's stated size or was of that very width. A stated size
-/// stood only while no stored block had named one.
+/// A worker that registers behind a stored block names no size: the size of record stays the
+/// engines' own, whether the stored block replaced the first worker's stated size or matched it.
 #[test]
 fn a_registration_behind_a_stored_block_names_no_size() {
     const SECOND: &str = "http://b:8000";
@@ -115,7 +103,6 @@ fn a_registration_behind_a_stored_block_names_no_size() {
             BatchOutcome::Applied
         );
         assert_eq!(f.tables.block_size(MODEL), Some(16));
-        // A second worker of the model registers and states 64.
         let second = WorkerFacts {
             key: SECOND.into(),
             engine: SECOND.into(),
@@ -213,9 +200,8 @@ fn a_row_the_adapter_never_fed_begins_from_nothing() {
     assert_eq!(f.tables.indexed_blocks(row, 0), 1);
 }
 
-/// The tables keep a row's lane at the row's own rank. A row the holder
-/// stands above rank 0 is its engine's rank 0 stream's. A ticket for
-/// it opens no feed, and what the tables keep of the row stands.
+/// The tables keep a row's lane at the row's own rank. A ticket for a row the holder stands above
+/// rank 0 (its engine's rank 0 stream's) opens no feed, and what the tables keep of it stands.
 #[test]
 fn a_ticket_for_a_row_above_rank_0_opens_no_feed() {
     let f = Fixture::new();
@@ -268,8 +254,7 @@ fn an_object_the_holder_replaced_opens_nothing() {
     let host = f.host();
     let registry = host.objects.registry();
     let old = registry.get_by_url(URL).expect("the worker's object");
-    // The row's facts move, so the holder lays another object in the
-    // place of the first.
+    // The row's facts move, so the holder lays another object.
     let moved = WorkerFacts {
         key: URL.into(),
         engine: URL.into(),
@@ -307,10 +292,8 @@ fn a_worker_the_holder_did_not_lay_opens_nothing() {
     assert!(host.open(ticket, &worker, MODEL).is_none());
 }
 
-/// A host over a holder that was handed no tables indexes nothing. The
-/// row's feed opens all the same, since a stream brings more than
-/// blocks. No row holds a lane, so its batch is passed over and no
-/// cursor stands for it.
+/// A host over a holder handed no tables indexes nothing. The row's feed opens all the same, since
+/// a stream brings more than blocks; no row holds a lane, so its batch is passed over.
 #[test]
 fn a_host_over_a_holder_handed_no_tables_indexes_nothing() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -388,11 +371,9 @@ fn a_model_that_left_names_its_block_size_anew() {
     let first = sink.admit(f.row, 0, facts(1), &wide(1, 32));
     assert_eq!(first, BatchOutcome::Applied);
     assert_eq!(f.tables.block_size(MODEL), Some(32));
-    // The model's one worker leaves, and the model with it.
     sink.removed(f.row);
     host.model_left(MODEL);
     assert_eq!(f.tables.block_size(MODEL), None);
-    // It returns on the same host with a narrower block.
     let worker = host
         .objects
         .registry()
@@ -421,10 +402,8 @@ fn a_batch_on_a_stream_no_feed_was_opened_for_is_passed_over() {
     assert!(unopened.rows.lock().written.is_empty());
 }
 
-/// A stream that left takes its feed's record with it, and a batch said
-/// behind its removal is passed over. It writes nothing: no block, no
-/// cursor and no entry of the adapter, and it names no size. The
-/// worker's next feed opens on the same row and begins it again: its
+/// A batch said behind its stream's removal is passed over: it writes no block, cursor or adapter
+/// entry and names no size. The worker's next feed opens on the same row and begins it again: its
 /// first batch is taken below the cursor the row held.
 #[test]
 fn a_batch_behind_its_streams_removal_is_passed_over() {
@@ -462,12 +441,9 @@ fn a_batch_behind_its_streams_removal_is_passed_over() {
     assert_eq!(f.tables.indexed_blocks(row, 0), 1);
 }
 
-/// A removal told twice for one row with no feed between. The first
-/// marks the row and waits at its release: the case holds the state it
-/// set aside. The second finds no record, so it goes on as a last
-/// removal, and it leaves the marked row to the first: the mark stands
-/// behind it, and the first removal's end forgets it. A feed that opens
-/// then begins the row.
+/// A removal told twice for one row with no feed between: the second finds no record, goes on as
+/// a last removal and leaves the marked row to the first, whose end forgets the mark. A feed that
+/// opens then begins the row.
 #[test]
 fn a_last_removal_leaves_a_marked_row_to_the_removal_that_marked_it() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -479,6 +455,7 @@ fn a_last_removal_leaves_a_marked_row_to_the_removal_that_marked_it() {
     let marked = || mark_of(&sink, row)?.then_some(());
     let outcome = std::thread::scope(|scope| {
         let held = state.lock();
+        // The first removal marks the row and waits at its release, on the state held here.
         let first = scope.spawn(|| sink.removed(row));
         // The case looks for the first removal's mark for ten seconds.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -487,14 +464,12 @@ fn a_last_removal_leaves_a_marked_row_to_the_removal_that_marked_it() {
             std::thread::yield_now();
             seen = marked();
         }
-        // The second removal is told on the mark, and the mark is looked
-        // for again behind it. Not where the mark was not seen.
+        // The second removal is told on the mark, which is looked for again behind it.
         let outcome = seen.map(|()| {
             sink.removed(row);
             marked().is_some()
         });
-        // The state is let go before any failure is said, so a case that
-        // fails ends: the first removal waits on nothing.
+        // Released before any failure is said, so a failing case ends.
         drop(held);
         first.join().expect("the first removal ends");
         outcome
@@ -510,16 +485,9 @@ fn a_last_removal_leaves_a_marked_row_to_the_removal_that_marked_it() {
     assert_eq!(kept, Some((row, false)));
 }
 
-/// A feed that opens while its row's last removal still runs waits for
-/// that removal, and is counted behind it. The removal stands still
-/// behind its marks, ahead of its clear: the case holds the state the
-/// removal releases there, so the row's cursor still stands. An opening
-/// on a thread of its own waits there: the case reads it parked, by the
-/// wake's own count. Then the removal goes on. The cursor the opening
-/// reads at its return is none: it read none that the clear takes away.
-/// On the mark it would read the row's old one, and the removal's clear
-/// would take every block behind it. The case looks for the removal's
-/// mark, and for the parked opening, for ten seconds each.
+/// A feed opening while its row's last removal runs waits for it and is counted behind it: it
+/// reads no cursor at its return (on the mark it would read the old one, and the clear would take
+/// every block behind it).
 #[test]
 fn an_opening_waits_for_the_removal_that_marks_its_row() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -530,8 +498,11 @@ fn an_opening_waits_for_the_removal_that_marks_its_row() {
     let (state, _) = sink.applied(row, (row, 0)).expect("the row's state");
     let marked = || mark_of(&sink, row)?.then_some(());
     let (waited, woke, at_return) = std::thread::scope(|scope| {
+        // The case holds the state the removal releases behind its marks, ahead of its clear, so
+        // the row's cursor still stands.
         let held = state.lock();
         let removal = scope.spawn(|| sink.removed(row));
+        // The case looks for the removal's mark and for the parked opening, up to ten seconds each.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while marked().is_none() && std::time::Instant::now() < deadline {
             std::thread::yield_now();
@@ -540,9 +511,9 @@ fn an_opening_waits_for_the_removal_that_marks_its_row() {
             let begun = sink.begin(row, (MODEL, URL), || true);
             (begun, KvEventSink::cursor(&*sink, row, 0))
         });
+        // The opening waits on the mark: the case reads it parked, by the wake's own count.
         let waited = parked(&sink, &[&opening]);
-        // The state is let go before any failure is said, so a case that
-        // fails ends: the removal waits on nothing.
+        // Released before any failure is said, so a failing case ends.
         drop(held);
         removal.join().expect("the removal ends");
         let woke = woken(&sink, row, &opening);
@@ -559,17 +530,8 @@ fn an_opening_waits_for_the_removal_that_marks_its_row() {
     assert_eq!(kept, Some((row, false)));
 }
 
-/// An opening is counted in the hold that begins its row. The records'
-/// lock is the probe: the case holds it. The opening says from inside
-/// its hold that it stands there, where the holder is asked, and then
-/// waits for the records' lock to count its feed. The case reads the
-/// rows' lock held behind that word: once at least, and again through
-/// fifty milliseconds. Counted behind its hold, an opening lets the
-/// rows' lock go first: a tree that counts so passes only where the
-/// opening stalls inside its hold through every read. So a removal told
-/// behind an opening is not the row's last: the row keeps its blocks and
-/// bears no mark, and its record counts the one feed left. The case
-/// waits for the opening's word for ten seconds.
+/// An opening is counted in the hold that begins its row, so a removal told behind it is not the
+/// row's last: the row keeps its blocks and bears no mark, and its record counts the one feed left.
 #[test]
 fn an_opening_is_counted_in_the_hold_that_begins_its_row() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -582,6 +544,8 @@ fn an_opening_is_counted_in_the_hold_that_begins_its_row() {
     // A second feed of the row begins, and nothing more is told of it.
     let (stood, said) = mpsc::channel();
     let (held, begun) = std::thread::scope(|scope| {
+        // The records' lock is the probe, held here. The opening says from inside its hold that it
+        // stands there, then waits for the lock to count its feed.
         let feeds = sink.feeds.lock();
         let opening = scope.spawn(|| {
             sink.begin(row, (MODEL, URL), || {
@@ -591,14 +555,15 @@ fn an_opening_is_counted_in_the_hold_that_begins_its_row() {
         });
         let inside = said.recv_timeout(std::time::Duration::from_secs(10));
         let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        // Read once at least, whatever the clock says by then.
+        // The rows' lock is read held behind that word, once at least and through fifty
+        // milliseconds. Counted behind its hold, an opening lets it go first: a tree that counts so
+        // passes only where the opening stalls inside its hold through every read.
         let mut held = inside.is_ok() && sink.rows.try_lock().is_none();
         while held && std::time::Instant::now() < until {
             std::thread::yield_now();
             held = sink.rows.try_lock().is_none();
         }
-        // The record is let go before any failure is said, so a case
-        // that fails ends: the opening waits on nothing.
+        // Released before any failure is said, so a failing case ends.
         drop(feeds);
         (held, opening.join().expect("the opening ends"))
     });
@@ -618,14 +583,8 @@ fn an_opening_is_counted_in_the_hold_that_begins_its_row() {
     assert_eq!(kept, Some((row, false)));
 }
 
-/// The marks a call made are forgotten where it unwinds, and an opening
-/// that waits one out is woken: its claim then clears the row before
-/// its feed writes. The tables' clear has no road to an unwind that a
-/// case can take, so the case drives the guard itself: the row is marked
-/// by hand, as a last removal marks it, with one row more, and the guard
-/// of both marks is dropped by an unwind. Each row is forgotten, the
-/// opening's last. So the case holds what the guard does where a call
-/// unwinds, and not where `leave` makes the guard.
+/// The marks a call made are forgotten where it unwinds, and an opening that waits one out is
+/// woken: its claim then clears the row before its feed writes.
 #[test]
 fn an_unwound_call_forgets_its_marks_and_wakes_the_opening_that_waits() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -653,6 +612,8 @@ fn an_unwound_call_forgets_its_marks_and_wakes_the_opening_that_waits() {
     let (waited, unwound, woke, begun) = std::thread::scope(|scope| {
         let opening = scope.spawn(|| sink.begin(row, (MODEL, URL), || true));
         let waited = parked(&sink, &[&opening]);
+        // The tables' clear has no unwind a case can take, so the guard is dropped by an unwind
+        // here, not where `leave` makes it.
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _forgotten = Marks {
                 adapter: &sink,
@@ -676,16 +637,8 @@ fn an_unwound_call_forgets_its_marks_and_wakes_the_opening_that_waits() {
     assert_eq!(kept, Some((row, false)));
 }
 
-/// Every opening that waits out a mark is woken where the mark is
-/// forgotten, and an opening woken for another row's mark waits on. Two
-/// openings of one row wait for its mark. The forget of another row's
-/// mark wakes both, and each reads its own row's mark again and waits.
-/// The probe of a parked opening wakes them too, so the case does not
-/// tell that forget's wake from the probe's: either shows that a woken
-/// opening reads its mark again.
-/// The forget of their row's mark ends both, and each is counted. The
-/// marks are made by hand and forgotten by the guard: the case holds the
-/// wake, and no removal.
+/// Every opening that waits out a mark is woken where the mark is forgotten, and one woken for
+/// another row's mark waits on. The marks are made by hand and forgotten by the guard: no removal.
 #[test]
 fn every_opening_that_waits_out_a_mark_is_woken_at_its_forget() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -715,6 +668,8 @@ fn every_opening_that_waits_out_a_mark_is_woken_at_its_forget() {
         let open = || sink.begin(row, (MODEL, URL), || true);
         let (first, second) = (scope.spawn(open), scope.spawn(open));
         let both = parked(&sink, &[&first, &second]);
+        // The probe of a parked opening wakes them too, so this does not tell that forget's wake
+        // from the probe's: either shows that a woken opening reads its mark again.
         forget(other);
         let again = parked(&sink, &[&first, &second]);
         forget(row);
@@ -734,11 +689,9 @@ fn every_opening_that_waits_out_a_mark_is_woken_at_its_forget() {
     assert_eq!(open, Some(3));
 }
 
-/// A last removal takes the rows' lock ahead of its record's. The
-/// record's own lock is the probe: the case holds it and sees the rows'
-/// lock held. `removed` is one call of `leave`, so that hold is the one
-/// that marks the rows. The case looks for that hold for ten seconds,
-/// and fails where it sees none.
+/// A last removal takes the rows' lock ahead of its record's. The record's lock is the probe: the
+/// case holds it and looks for the rows' lock held, for up to ten seconds. `removed` is one call
+/// of `leave`, so that hold is the one that marks the rows.
 #[test]
 fn a_last_removal_takes_its_record_in_the_hold_that_marks_its_rows() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -757,8 +710,7 @@ fn a_last_removal_takes_its_record_in_the_hold_that_marks_its_rows() {
             busy = sink.rows.try_lock().is_none();
             std::thread::yield_now();
         }
-        // The record is let go before any failure is said, so a case
-        // that fails ends: the removal waits on nothing.
+        // Released before any failure is said, so a failing case ends.
         drop(feeds);
         removal.join().expect("the removal ends");
         busy
@@ -769,9 +721,8 @@ fn a_last_removal_takes_its_record_in_the_hold_that_marks_its_rows() {
     assert!(sink.feeds.lock().is_empty());
 }
 
-/// A row's record counts its open feeds. With three open, the first
-/// two removals take nothing, and the third takes the record and the
-/// row.
+/// A row's record counts its open feeds: with three open, the first two removals take nothing and
+/// the third takes the record and the row.
 #[test]
 fn a_removal_takes_nothing_while_any_feed_of_its_row_stays_open() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -798,12 +749,9 @@ fn a_removal_takes_nothing_while_any_feed_of_its_row_stays_open() {
     assert_eq!(f.tables.indexed_blocks(row, 0), 0);
 }
 
-/// A batch reads its feed's record where it begins and learns at its
-/// end. One that began ahead of its stream's removal and learns behind it
-/// names no size: the feed is its row's no longer, and the model's
-/// departure cleared the size in between. A feed opened anew for the row
-/// is another feed, so the old batch's learning is not its either, and
-/// its own learning names the size.
+/// A batch begun ahead of its stream's removal and learning behind it names no size: its feed is
+/// its row's no longer, and the model's departure cleared the size in between. A feed opened anew
+/// is another feed, so only its own learning names the size.
 #[test]
 fn a_learning_behind_its_streams_removal_names_no_block_size() {
     let f = Fixture::single(None);
@@ -815,7 +763,6 @@ fn a_learning_behind_its_streams_removal_names_no_block_size() {
     sink.learn(f.row, &began, 32);
     assert_eq!(f.tables.block_size(MODEL), None);
     assert!(sink.sizes.lock().is_empty());
-    // The model returns on the same host, under the same row.
     let worker = host
         .objects
         .registry()
@@ -830,22 +777,19 @@ fn a_learning_behind_its_streams_removal_names_no_block_size() {
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
 
-/// A model's departure takes the engine's word and the tables' size in
-/// one hold of the lock a learning holds, so no row of the model learns
-/// between the two. The table's own lock is the probe: the case holds
-/// it, and the departure cannot get past its call of the tables.
+/// A model's departure takes the engine's word and the tables' size in one hold of the lock a
+/// learning holds, so no row of the model learns between the two. The tables' lock is the probe:
+/// the case holds it, so the departure stops at its call of the tables.
 #[test]
 fn a_models_departure_holds_the_learnings_lock_through_both_removals() {
     let f = Fixture::single(None);
     let (host, sink) = opened(&f);
     let first = sink.admit(f.row, 0, facts(1), &wide(1, 32));
     assert_eq!(first, BatchOutcome::Applied);
-    // The engine's words, looked at while the departure stands at the
-    // tables. Free, with the model's word gone: the departure let the
-    // lock go ahead of the tables. Free, with the word still there: the
-    // departure has not begun. Held at every look over a quarter second,
-    // which is long against a removal's own hold: the departure holds
-    // them, at the tables or still ahead of them.
+    // The lock of sizes, looked at while the departure stands at the tables. Free, word gone: the
+    // lock was let go ahead of the tables. Free, word there: the departure has not begun. Held at
+    // every look over a quarter second, long against a removal's own hold: the departure holds it,
+    // at the tables or ahead.
     let held_at_the_tables = || {
         let window = std::time::Instant::now() + std::time::Duration::from_millis(250);
         loop {
@@ -879,18 +823,16 @@ fn a_models_departure_holds_the_learnings_lock_through_both_removals() {
     assert!(sink.sizes.lock().is_empty());
 }
 
-/// A registration reads the model's word and writes its size in one hold
-/// of the lock a learning holds, so no learning writes the tables and
-/// keeps its word between the two. The table's own lock is the probe: the
-/// case holds it, and the registration cannot get past its write there.
+/// A registration reads the model's word and writes its size in one hold of the lock a learning
+/// holds, so no learning writes the tables and keeps its word between. The tables' lock is the
+/// probe: the case holds it, so the registration stops at its write there.
 #[test]
 fn a_registration_holds_the_learnings_lock_at_the_tables() {
     let f = Fixture::single(None);
     let (_host, sink) = opened(&f);
-    // The lock of sizes, looked at while the registration stands at the
-    // tables. Free at a look: the registration has not begun, or holds no
-    // lock there. Held at every look over a quarter second, which is long
-    // against a registration's own hold: it holds the lock at the tables.
+    // The lock of sizes, looked at while the registration stands at the tables. Free at a look: the
+    // registration has not begun, or holds no lock there. Held at every look over a quarter second,
+    // long against a registration's own hold: it holds the lock at the tables.
     let held_at_the_tables = || {
         let window = std::time::Instant::now() + std::time::Duration::from_millis(250);
         loop {
@@ -922,9 +864,8 @@ fn a_registration_holds_the_learnings_lock_at_the_tables() {
     assert_eq!(f.tables.block_size(MODEL), Some(64));
 }
 
-/// What a case's own subscriber read at each line of a learned size:
-/// whether the lock of sizes was free. Where it was, the subscriber named
-/// a size on the same adapter, as a host's handler for the line may.
+/// What a case's own subscriber read at each learned-size line: whether the lock of sizes was free.
+/// Where it was, it named a size on the same adapter, as a host's handler for the line may.
 struct AtTheLearnedLine {
     sink: Arc<KvAdapter>,
     free: Arc<Mutex<Vec<bool>>>,
@@ -951,13 +892,8 @@ impl tracing::Subscriber for AtTheLearnedLine {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// A learning says its log line with the lock of sizes let go, so a
-/// subscriber whose handler for the line names a size on the same adapter
-/// returns. The case's subscriber reads the lock at the line and names
-/// its size only where the lock is free: a line said under the hold fails
-/// the case and hangs nothing. Its size comes behind the stored block, so
-/// it is passed over. A second block of that width moves no size and says
-/// no line.
+/// A learning says its log line with the lock of sizes let go, so a subscriber that names a size on
+/// the same adapter returns: a line said under the hold fails the case and hangs nothing.
 #[test]
 fn a_learning_says_its_log_line_behind_its_hold() {
     let f = Fixture::single(None);
@@ -971,6 +907,8 @@ fn a_learning_says_its_log_line_behind_its_hold() {
     // alone a line is on or off by the thread that reaches it first, and a
     // case beside this one reaches it under none.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    // The subscriber's size comes behind the stored block, so it is passed over; a second block of
+    // that width moves no size and says no line.
     let stored = || {
         let first = sink.admit(f.row, 0, facts(1), &wide(1, 16));
         (first, sink.admit(f.row, 0, facts(2), &wide(2, 16)))
