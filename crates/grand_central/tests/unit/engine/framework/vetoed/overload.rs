@@ -2,29 +2,75 @@
 //! steer, the binding's word that sheds, and what the rule leaves alone.
 
 use super::*;
+use crate::document::spec::{FilterStage, HasCapacityParams};
 
-/// Every preset whose stages this build carries steers a pool that is
-/// over its thresholds on every worker to the fewest requests in flight,
-/// whatever its own stages would pick, and names the next fewest as
-/// alternates.
+/// A pool over its thresholds on every worker is placed by the profile's
+/// own picker: round robin turns through the three workers, where the
+/// fewest in flight would take worker 1 each time.
 #[test]
-fn a_pool_over_on_every_worker_goes_to_the_fewest_in_flight_under_every_preset() {
+fn an_overloaded_pool_uses_round_robin() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
-    for preset in [
-        "random",
-        "round_robin",
-        "passthrough",
-        "power_of_two",
-        "least_load",
-    ] {
-        let engine = engine_of(preset, false);
-        for seed in 1..=8 {
+    let engine = engine_of("round_robin", false);
+    let mut firsts: Vec<u32> = (1..=3)
+        .map(|seed| {
             let decision = decide(&engine, &facts(seed), &pool);
-            assert_eq!(order(&decision), vec![1, 2, 0], "{preset}, seed {seed}");
             let pick = decision.pick().expect("a pick");
-            assert_eq!(pick.trace.survivors.get(), Some(3), "{preset}");
-            assert_eq!(pick.session_verdict, SessionVerdict::None, "{preset}");
+            assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+            assert_eq!(pick.trace.survivors.get(), Some(3));
+            assert_eq!(pick.session_verdict, SessionVerdict::None);
+            order(&decision)[0]
+        })
+        .collect();
+    firsts.sort_unstable();
+    assert_eq!(firsts, [0, 1, 2]);
+}
+
+/// A profile that scores by requests in flight still places by them past
+/// the overload test: the positive control of the case above.
+#[test]
+fn an_overloaded_pool_uses_its_own_scores() {
+    let pool = [over(0, 3), over(1, 1), over(2, 2)];
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    for profile in spec.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
+    }
+    let engine = spec.validate().expect("the document builds");
+    for seed in 1..=4 {
+        let decision = decide(&engine, &facts(seed), &pool);
+        assert_eq!(order(&decision)[0], 1, "seed {seed}");
+    }
+}
+
+/// `has-capacity` with `refuse_when_all_overloaded` sheds the same pool as
+/// saturated with no overload block on the binding; written bare, it steers.
+#[test]
+fn a_profile_that_refuses_sheds_a_pool_over_on_every_worker() {
+    let mut pool = [over(0, 3), over(1, 1)];
+    for row in &mut pool {
+        row.has_capacity = true;
+    }
+    let refusing = |refuse: Option<bool>| {
+        let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+        let capacity = HasCapacityParams {
+            refuse_when_all_overloaded: refuse,
+            ..HasCapacityParams::default()
+        };
+        for profile in spec.profiles.values_mut() {
+            profile.filter = vec![
+                "healthy".into(),
+                FilterStage::HasCapacity(capacity.clone()).into(),
+            ];
         }
+        spec.validate().expect("the document builds")
+    };
+    assert_eq!(
+        shed_of(&decide(&refusing(Some(true)), &facts(1), &pool)),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+    for word in [None, Some(false)] {
+        let decision = decide(&refusing(word), &facts(1), &pool);
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload, "{word:?}");
     }
 }
 
@@ -161,7 +207,7 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
 /// rows alone: a row that holds more is never drawn.
 #[test]
 fn a_tie_is_drawn_by_the_seed_over_the_tied_rows_alone() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 2), over(1, 2), over(2, 5)];
     let mut firsts = [0u32; 3];
     for seed in 1..=600 {
@@ -210,7 +256,7 @@ fn a_worker_under_its_thresholds_keeps_the_profiles_own_pick() {
 /// attempt tried is taken again when it holds the fewest requests.
 #[test]
 fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
     let tried = [WorkerId(101)];
     let retry = RequestFacts {
@@ -226,7 +272,7 @@ fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
 /// one stands, whatever it holds, and takes it as the last resort.
 #[test]
 fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
     let steer = |unreachable: &[WorkerId]| {
         let cx = Constraints {
@@ -250,8 +296,7 @@ fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
 
 /// Under every preset a retry is steered past the workers its host
 /// failed to reach: three attempts over a pool over on every worker
-/// take its three workers by their requests in flight, and each pick
-/// says the lifted veto.
+/// take its three workers, one each, and each pick says the lifted veto.
 #[test]
 fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -295,8 +340,12 @@ fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
         }
         read.push((preset, firsts));
     }
+    // Each attempt takes a worker no earlier attempt failed to reach.
+    for (_, firsts) in &mut read {
+        firsts.sort_unstable();
+    }
     assert!(
-        read.iter().all(|(_, firsts)| firsts == &[1, 2, 0]),
+        read.iter().all(|(_, firsts)| firsts == &[0, 1, 2]),
         "{read:?}"
     );
 }
@@ -306,14 +355,14 @@ fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
 /// none, and so does the shed of a binding that sheds.
 #[test]
 fn a_steered_pick_says_the_veto_it_lifted() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let steered = decide(&engine, &facts(1), &[over(0, 3), over(1, 1)]);
     assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
     let mut under = over(1, 1);
     under.health.overloaded = false;
     let kept = decide(&engine, &facts(1), &[over(0, 3), under]);
     assert_eq!(kept.trace().lifted, LiftedVeto::None);
-    let shedding = engine_of("round_robin", true);
+    let shedding = by_load(true);
     let shed = decide(&shedding, &facts(1), &[over(0, 3), over(1, 1)]);
     assert_eq!(shed.trace().lifted, LiftedVeto::None);
 }
@@ -323,7 +372,7 @@ fn a_steered_pick_says_the_veto_it_lifted() {
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "is not built"))]
 fn a_binding_the_engine_does_not_hold_is_refused_in_a_debug_build() {
-    let mut engine = engine_of("round_robin", false);
+    let mut engine = by_load(false);
     engine.shed_when_all_vetoed(7);
 }
 
@@ -349,7 +398,7 @@ fn a_hosts_lift_keeps_the_profiles_own_pick() {
 
 /// A pool a picker draws from ends in the same rule. The rows the draw
 /// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the fewest in flight, or the
+/// either, and the binding's word answers: the profile's pick, or the
 /// shed.
 #[test]
 fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
@@ -367,12 +416,8 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
         let shedding = engine_of(preset, true);
         for seed in 1..=8 {
             let steered = decide(&steering, &facts(seed), &pool);
-            assert_eq!(
-                order(&steered).first(),
-                Some(&(rows - 1)),
-                "{preset}, seed {seed}"
-            );
             let pick = steered.pick().expect("a pick");
+            assert_eq!(pick.trace.lifted, LiftedVeto::Overload, "{preset}");
             assert_eq!(pick.trace.survivors.get(), Some(rows), "{preset}");
             assert_eq!(
                 shed_of(&decide(&shedding, &facts(seed), &pool)),
@@ -386,8 +431,8 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
 /// A request that names rows ends in the same rule. Under a picker the
 /// rows named join, the draw is asked for such a request: the rows it
 /// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the fewest in flight, which
-/// no name stands on, or the shed.
+/// either, and the binding's word answers: the profile's pick, or the
+/// shed.
 #[test]
 fn a_request_that_names_rows_ends_in_the_same_rule() {
     let rows = u32::try_from(DRAW_FROM).expect("a small count") + 4;
@@ -420,8 +465,8 @@ fn a_request_that_names_rows_ends_in_the_same_rule() {
             ..facts(seed)
         };
         let steered = decide(&steering, &naming, &pool);
-        assert_eq!(order(&steered).first(), Some(&(rows - 1)), "seed {seed}");
         let pick = steered.pick().expect("a pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload, "seed {seed}");
         assert_eq!(pick.trace.survivors.get(), Some(rows), "seed {seed}");
         assert_eq!(
             shed_of(&decide(&shedding, &naming, &pool)),
@@ -470,8 +515,8 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
                 ..facts(1)
             };
             assert_eq!(
-                order(&decide(&engine, &steered, &pool)).first(),
-                Some(&(rows - 1)),
+                decide(&engine, &steered, &pool).trace().lifted,
+                LiftedVeto::Overload,
                 "{rows} rows, the shedding binding first: {shedding_first}"
             );
             let shed = RequestFacts {

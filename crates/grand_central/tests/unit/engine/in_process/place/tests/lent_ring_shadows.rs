@@ -726,11 +726,11 @@ fn a_decode_decided_again_walks_the_lent_ring_once_more() {
 
 /// A decode's shadow the all-vetoed rule steers, none of whose filters
 /// declares the ring need, is stated no place: every partner of the
-/// prefill stands over its thresholds, the rule picks among them for the
-/// shadow as it does for the live decode, and no stage reads a place. The
-/// lender is not asked, at the pair's decision or at the decode decided
-/// again: a ring that panics where it is asked counts no fault, and the
-/// shadow agrees both times.
+/// prefill stands over its thresholds, each profile picks among them, and
+/// no stage reads a place. The lender is not asked, at the pair's decision
+/// or at the decode decided again: a ring that panics where it is asked
+/// counts no fault. The shadow's ring picks another decode than the live
+/// side's load both times.
 #[test]
 fn a_steered_decodes_shadow_asks_the_lender_nothing() {
     let plain = "consistent_hashing";
@@ -749,7 +749,7 @@ fn a_steered_decodes_shadow_asks_the_lender_nothing() {
     for worker in decodes.iter() {
         worker.set_overloaded(true);
     }
-    // One decode the busier: the rule's pick is the other, for both.
+    // One decode the busier: the live side's pick is the other.
     for _ in 0..8 {
         decodes[1].increment_load();
     }
@@ -765,13 +765,17 @@ fn a_steered_decodes_shadow_asks_the_lender_nothing() {
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
     let seen = || (sides_said(engine), engine.faults());
-    let agreed = [1, 0, 0, 0];
+    let another = [0, 1, 0, 0];
     let mut placement = engine.place(&request).expect("a pair");
-    assert_eq!(seen(), ([[0; 4], agreed, [0; 4]], 0), "the pair's decision");
+    assert_eq!(
+        seen(),
+        ([[0; 4], another, [0; 4]], 0),
+        "the pair's decision"
+    );
     placement.sent(Side::Prefill);
     let decided = placement.decode_again(&request);
     assert!(decided.is_ok(), "the decode decided again");
-    assert_eq!(seen(), ([[0; 4], agreed, agreed], 0), "the later call");
+    assert_eq!(seen(), ([[0; 4], another, another], 0), "the later call");
 }
 
 /// The prefix form of the ring as a shadow behind a live profile that
@@ -948,8 +952,9 @@ fn a_filter_that_declares_the_ring_need_is_shown_the_ring_a_sides_shadow_is_lent
 /// place of the request's key on it in those steps too, as it is in the
 /// shadow's own run: the prefill's shadow in the default's first step,
 /// the decode's in its second. Every worker is overloaded, so no prefill
-/// stands but for the veto and the pair is made past it. Each side's
-/// shadow agrees with its live side, and neither faults. The lender is
+/// stands but for the veto and the pair is made past it. The prefill's
+/// shadow picks by the ring where its live side picks by load, each is
+/// compared, and neither faults. The lender is
 /// asked once for each side's shadow: for the prefill's in its run, for
 /// the decode's in the default's step.
 #[test]
@@ -993,9 +998,11 @@ fn a_filter_that_declares_the_ring_need_is_shown_the_lent_ring_in_the_defaults_s
     };
     let maker = Recorded(Made::new(engine, &request, &[]), RefCell::default());
     assert!(engine.decide_at(&maker, Instant::now).is_ok(), "a pair");
-    let agreed = [1, 0, 0, 0];
-    let said = (sides_said(engine), engine.faults());
-    assert_eq!(said, ([agreed, agreed, [0; 4]], 0), "the sides' words");
+    let [prefill, decode, again] = sides_said(engine);
+    assert_eq!((again, engine.faults()), ([0; 4], 0));
+    for side in [prefill, decode] {
+        assert_eq!((side.iter().sum::<u64>(), side[3]), (1, 0), "compared");
+    }
     let shown = [0, 1].map(|at| std::mem::take(&mut *cells[at].lock()));
     let placed = Shown::from([(true, vec![ring.position("conv-1")])]);
     assert_eq!(shown, [placed.clone(), placed], "each side's filter");

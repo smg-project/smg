@@ -10,8 +10,8 @@ use super::{canary_names, StageRegistry};
 use super::{Engine, HashDepths, SignalColumn};
 use crate::{
     document::spec::{
-        BindingSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames, ProfileSpec,
-        ShadowSpec, SpecError,
+        BindingSpec, FilterSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames,
+        ProfileSpec, ShadowSpec, SpecError,
     },
     engine::framework::Filter as _,
     stages::filters::NotOverloaded,
@@ -43,6 +43,48 @@ pub(super) fn check_overload_filters(
         }
     }
     Ok(())
+}
+
+/// Whether `binding` sheds a pool the overload test empties: its overload
+/// block says so, or a profile its requests are decided by lists
+/// `has-capacity` with `refuse_when_all_overloaded: true`. A bare
+/// `has-capacity` says nothing.
+///
+/// # Errors
+///
+/// A profile whose word differs from an earlier profile's of the binding,
+/// or is `false` beside a block that sheds.
+pub(super) fn sheds_all_overloaded(
+    binding: &BindingSpec,
+    profiles: &BTreeMap<String, ProfileSpec>,
+) -> Result<bool, SpecError> {
+    let block = binding.overload.as_ref();
+    let mut word = block
+        .is_some_and(|block| block.shed_when_all_vetoed)
+        .then_some(true);
+    let own = binding.profile.iter().flat_map(ProfileNames::names);
+    for name in own.chain(canary_names(binding)) {
+        let filters = profiles.get(name).map(|profile| &profile.filter);
+        for (at, filter) in filters.into_iter().flatten().enumerate() {
+            let FilterSpec::Params(stage) = filter else {
+                continue;
+            };
+            let Some(said) = stage.refuses_when_all_overloaded() else {
+                continue;
+            };
+            if word.is_some_and(|word| word != said) {
+                return Err(SpecError::BadField {
+                    path: format!(
+                        "profiles.{name}.filter[{at}].has-capacity.refuse_when_all_overloaded"
+                    ),
+                    value: said.to_string(),
+                    reason: "the word of the binding's other profiles and its overload block",
+                });
+            }
+            word = Some(said);
+        }
+    }
+    Ok(word == Some(true))
 }
 
 /// Whether `binding`'s overload block switches the veto on or sheds.

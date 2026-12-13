@@ -2227,7 +2227,7 @@ fn cache_aware_policy() -> PolicyConfig {
     PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
 }
 
-fn http_registry(urls: &[&str]) -> WorkerRegistry {
+pub(crate) fn http_registry(urls: &[&str]) -> WorkerRegistry {
     let typed: Vec<_> = urls
         .iter()
         .map(|url| (*url, ConnectionMode::Http, RuntimeType::Sglang))
@@ -4652,15 +4652,14 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
     let target = SingleMiss::Shed(TARGET_WORKER);
     assert_eq!(shed(ShedReason::NoEndpoints, TARGET_WORKER), target);
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, "health"),
-        SingleMiss::Shed("health")
-    );
+    let health = SingleMiss::Shed("health");
+    assert_eq!(shed(ShedReason::NoEndpoints, "health"), health);
     // A shed under `binding` for another reason is no unbound plan.
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, BINDING),
-        SingleMiss::Shed(BINDING)
-    );
+    let other = SingleMiss::Shed(BINDING);
+    assert_eq!(shed(ShedReason::NoEndpoints, BINDING), other);
+    // A shed as saturated keeps no name: it is the overload refusal.
+    let saturated = SingleMiss::Unnamed(Unnamed::Saturated);
+    assert_eq!(shed(ShedReason::Saturated, "has-capacity"), saturated);
     assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
     assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
     let refused = Unplaced::Refused(DecisionRefused::PairSide);

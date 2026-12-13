@@ -6,7 +6,7 @@
 //! document states: the records gain fields, and a pattern of one ends with
 //! `..`. No record a document states says so in its own doc, because that doc
 //! is the record's description in the published schema. How such a caller
-//! comes to nineteen of them:
+//! comes to twenty of them:
 //!
 //! - Ten have no start: [`ResidentWorkParams`], [`LeastCostParams`],
 //!   [`BestParams`], [`BestWithTemperatureParams`], [`HasRoomParams`],
@@ -15,9 +15,10 @@
 //!   one, or takes one in a spec the crate made. A [`Bounds`] of a caller's
 //!   own type needs that type's read. A start comes the day a caller needs
 //!   one.
-//! - Seven start from their `Default`, and the caller assigns what it states
+//! - Eight start from their `Default`, and the caller assigns what it states
 //!   otherwise: [`IndexSpec`], [`BucketParams`], [`CostMargin`], [`Match`],
-//!   [`OverloadSpec`], [`KeySourceSpec`] and [`BindingSpec`].
+//!   [`OverloadSpec`], [`KeySourceSpec`], [`HasCapacityParams`] and
+//!   [`BindingSpec`].
 //! - Two start from a call that takes the one field a document must write:
 //!   [`ProfileSpec::of`] and [`RoutingKeySpec::of`].
 
@@ -38,15 +39,15 @@ pub use spec::{
     AdmissionScheduler, AffinitySource, Assignment, BestParams, BestWithTemperatureParams,
     BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity,
     ConsistentHashParams, CostMargin, DecodePick, Digest, ExplainSpec, FilterSpec, FilterStage,
-    HasRoomParams, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
-    LeastCostParams, LeastLoadParams, LoadLimitMetric, Match, NamedPlugin, Needs, OverloadSpec,
-    OverloadSwitch, OverloadWord, OverloadWordDiffers, Override, Pairing, PdPairPlanSpec, PickSpec,
-    PickStage, PlanName, PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, PrioritySpec,
-    ProfileNames, ProfileSpec, QueueOrder, QueuePreemptible, RateLimitBy, Recovery, RefusalSpec,
-    ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec,
-    ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams, TenantSpec, Unreported,
-    ViewListPositions, ViewLists, ViewSpec, WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS,
-    FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES,
-    MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES, OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS,
-    SCORERS,
+    HasCapacityParams, HasRoomParams, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec,
+    KvPressureParams, LeastCostParams, LeastLoadParams, LoadLimitMetric, Match, NamedPlugin, Needs,
+    OverloadSpec, OverloadSwitch, OverloadWord, OverloadWordDiffers, Override, Pairing,
+    PdPairPlanSpec, PickSpec, PickStage, PlanName, PlansSpec, PluginFailure, PolicySpec,
+    PrefixAffinityParams, PrioritySpec, ProfileNames, ProfileSpec, QueueOrder, QueuePreemptible,
+    RateLimitBy, Recovery, RefusalSpec, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec,
+    ScoreStage, SessionsSpec, ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams,
+    TenantSpec, Unreported, ViewListPositions, ViewLists, ViewSpec, WarmupSliceParams, Weight,
+    API_VERSION, DENIED_HEADERS, FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS,
+    MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
+    OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };

@@ -154,8 +154,8 @@ impl Engine {
     /// prefill of which stood without the lift says that veto in its trace.
     ///
     /// Where that run sheds, a pool whose every usable worker is vetoed
-    /// goes to the pair's default: the usable prefill and partner of the
-    /// least load, the pairs the overload veto alone refuses first, with the
+    /// goes to the pair's default: a usable prefill and partner its two
+    /// profiles pick, the pairs the overload veto alone refuses first, with the
     /// admission limit asked of the prefill taken. A prefill pool refused
     /// whole pairs so, and so does a decode pool the liveness veto refuses
     /// on every worker. Each side's workers are those at the places its
@@ -613,7 +613,7 @@ impl Engine {
             if let Decision::Shed(prefill_shed) = &prefill {
                 if prefill_shed.reason != ShedReason::PolicyDeclined {
                     // A refused pool vetoed on every usable worker goes to
-                    // the pair of the least load ([`vetoed::paired`]). The
+                    // the pair's default ([`vetoed::paired`]). The
                     // default reads the classes with an open partner, so it
                     // is asked before they are written over.
                     let (first, second) = (prefill_index, decode_index);

@@ -81,3 +81,51 @@ profiles:
     };
     assert_eq!(shed.emptied_by, "min-free");
 }
+
+/// A document whose one binding decides by a profile with `filter` written in.
+fn capacity_document(filter: &str, overload: &str) -> Result<PolicySpec, serde_yaml::Error> {
+    serde_yaml::from_str(&format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter: [healthy, {filter}]
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+{overload}"
+    ))
+}
+
+#[test]
+fn capacity_accepts_a_refusal_and_refuses_unknown_keys() {
+    let refusing = "{has-capacity: {refuse_when_all_overloaded: true}}";
+    let document = capacity_document(refusing, "").expect("the parameter form parses");
+    let written = serde_yaml::to_string(&document.profiles["default"].filter).expect("writes");
+    assert!(
+        written.contains("refuse_when_all_overloaded: true"),
+        "{written}"
+    );
+    document.validate().expect("the parameter form builds");
+    let unknown = capacity_document("{has-capacity: {refuse: true}}", "")
+        .expect_err("an unknown key is refused")
+        .to_string();
+    assert!(unknown.contains("unknown field `refuse`"), "{unknown}");
+}
+
+#[test]
+fn a_refusal_that_differs_from_the_bindings_shed_word_is_refused() {
+    let shed = "    overload: { shed_when_all_vetoed: true }\n";
+    let steering = "{has-capacity: {refuse_when_all_overloaded: false}}";
+    let document = capacity_document(&format!("not-overloaded, {steering}"), shed).expect("parses");
+    let refused = document.validate().expect_err("two words for one binding");
+    assert!(
+        refused.to_string().contains("refuse_when_all_overloaded"),
+        "{refused}"
+    );
+    let agreeing = "{has-capacity: {refuse_when_all_overloaded: true}}";
+    capacity_document(&format!("not-overloaded, {agreeing}"), shed)
+        .expect("parses")
+        .validate()
+        .expect("one word");
+}

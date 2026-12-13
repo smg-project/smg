@@ -327,9 +327,9 @@ fn a_decodes_shadow_takes_its_ruled_run_behind_a_prefills_that_asked_the_default
         decodes[busier].in_flight = 4;
         let ((prefill, decode), twins) = said(decodes);
         assert_eq!(prefill, 0);
-        // The prefill's shadow took the default's prefill, and the
-        // decode's shadow the live decode.
-        assert_eq!(twins, [1, decode]);
+        // The prefill's shadow took the default's prefill, which its own
+        // stages place on the holder, and the decode's shadow the live decode.
+        assert_eq!(twins, [0, decode]);
     }
 }
 
@@ -391,16 +391,17 @@ fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
     let own = shadow_beside([room(free(0, 0), 2), room(over(1, 0), 1)], open);
     assert_eq!((order(&own)[0], own.trace().lifted), (0, LiftedVeto::None));
     // Every prefill is over: that run sheds too, and the shadow takes
-    // the default's prefill, the one of the least pair.
+    // the default's prefill, the one its profile picks.
     let default = shadow_beside([room(over(0, 1), 2), room(over(1, 5), 1)], open);
     let taken = (order(&default)[0], default.trace().lifted);
     assert_eq!(taken, (0, LiftedVeto::Overload));
-    // That prefill is at its limit: the shadow's answer is the limit's
-    // shed of the default, which names the prefill side and no lifted
-    // veto. The run's own refusal was the overload veto's.
+    // That prefill is at its limit: the default keeps the profile's slot
+    // check and takes the prefill that has a slot.
     let full = shadow_beside([classed(over(0, 1), 2), room(over(1, 5), 1)], open);
-    assert_eq!(sided(&full), (limit, Some(PairSide::Prefill)));
-    assert_eq!(full.trace().lifted, LiftedVeto::None);
+    assert_eq!(
+        (order(&full)[0], full.trace().lifted),
+        (1, LiftedVeto::Overload)
+    );
     // Every decode is over, so the default would pair past the overload
     // veto. The prefill of the other open class stands but for its
     // limit: the default answers nothing, and the run's own refusal
