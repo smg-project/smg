@@ -2,7 +2,8 @@ use std::sync::{Condvar, Mutex};
 
 use llm_multimodal::{
     types::{ImageDetail, ImageSize},
-    ImageSource, PixelNorm, Tokenizer, TransformError, TransparencyPolicy, VisionPreProcessor,
+    ImageSource, ModelSpecificValue, PixelNorm, Tokenizer, TransformError, TransparencyPolicy,
+    VisionPreProcessor,
 };
 use ndarray::{s, Array2};
 
@@ -1208,12 +1209,58 @@ impl VisionPreProcessor for FixedOutput {
         &self,
         _: &[&image::DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        Ok(PreprocessedEncoderInputs::new(
+        use ModelSpecificValue::{
+            FloatVec, IntTensor, IntVec, Tensor, TupleVec, UintTensor, UintVec,
+        };
+
+        let shape = || with_spare_capacity([2, 4]);
+        let extras = [
+            (
+                "patch_pixel_values",
+                Tensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            (
+                "int tensor",
+                IntTensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            (
+                "uint tensor",
+                UintTensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            ("int list", IntVec(in_spare_storage(8))),
+            ("uint list", UintVec(in_spare_storage(8))),
+            ("float list", FloatVec(in_spare_storage(8))),
+            ("tuple list", TupleVec(with_spare_capacity([(2, 4)]))),
+        ];
+        let mut output = PreprocessedEncoderInputs::new(
             (self.output)(),
-            vec![1],
-            vec![(1, 1)],
-        ))
+            with_spare_capacity([1]),
+            with_spare_capacity([(1, 1)]),
+        );
+        output
+            .model_specific
+            .extend(extras.map(|(key, value)| (key.to_string(), value)));
+        Ok(output)
     }
+}
+
+fn with_spare_capacity<T, const N: usize>(items: [T; N]) -> Vec<T> {
+    let mut values = Vec::with_capacity(2 * N);
+    values.extend(items);
+    values
+}
+
+fn spare_capacity<T>(values: &Vec<T>) -> usize {
+    values.capacity() - values.len()
 }
 
 /// `len` values counting from zero, in a buffer of twice as many: what a
@@ -1224,7 +1271,6 @@ fn in_spare_storage<T: From<u8>>(len: u8) -> Vec<T> {
     values
 }
 
-/// The per-image cache charges an entry by its length: its storage holds its values alone.
 #[tokio::test]
 async fn a_one_image_entry_holds_no_storage_beyond_its_values() {
     const NORM: PixelNorm = PixelNorm {
@@ -1267,11 +1313,24 @@ async fn a_one_image_entry_holds_no_storage_beyond_its_values() {
                     .into()
             },
         },
+        FixedOutput {
+            form: "wire bytes",
+            output: || {
+                EncoderInput::wire(
+                    in_spare_storage(16),
+                    EncoderDtype::BFloat16,
+                    with_spare_capacity([1, 8]),
+                    NORM,
+                )
+                .unwrap()
+            },
+        },
     ];
+    let none = Vec::<(&str, usize)>::new();
     let mut spare = Vec::new();
     for processor in processors {
         let form = processor.form;
-        let expected = (processor.output)().flat_f32().into_owned();
+        let expected = processor.preprocess(&[]).unwrap();
         let (components, _, _) = setup(false, false);
         let config = config_with(processor, PreProcessorConfig::default());
         let entry = {
@@ -1302,21 +1361,65 @@ async fn a_one_image_entry_holds_no_storage_beyond_its_values() {
         };
         // Its cache dropped, the entry is this test's alone.
         drop(components);
-        let input = Arc::into_inner(entry).unwrap().preprocessed.encoder_input;
-        assert_eq!(input.flat_f32().into_owned(), expected, "{form}");
+        let cached = Arc::into_inner(entry).unwrap().preprocessed;
+        let mut spare_metadata = vec![
+            (
+                "feature token counts",
+                spare_capacity(&cached.feature_token_counts),
+            ),
+            ("item sizes", spare_capacity(&cached.item_sizes)),
+        ];
+        assert_eq!(cached.feature_token_counts, expected.feature_token_counts);
+        assert_eq!(cached.item_sizes, expected.item_sizes);
+        assert_eq!(cached.model_specific.len(), expected.model_specific.len());
+        for (key, value) in &expected.model_specific {
+            let actual = &cached.model_specific[key];
+            assert_eq!(format!("{actual:?}"), format!("{value:?}"), "{key}");
+            let spare = match actual {
+                ModelSpecificValue::Tensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::IntTensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::UintTensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::IntVec(values) => spare_capacity(values),
+                ModelSpecificValue::UintVec(values) => spare_capacity(values),
+                ModelSpecificValue::FloatVec(values) => spare_capacity(values),
+                ModelSpecificValue::TupleVec(values) => spare_capacity(values),
+                value => panic!("unexpected model-specific value {value:?}"),
+            };
+            spare_metadata.push((key.as_str(), spare));
+        }
+        let input = cached.encoder_input;
+        assert_eq!(input.shape(), expected.encoder_input.shape(), "{form}");
+        assert_eq!(
+            input.flat_f32(),
+            expected.encoder_input.flat_f32(),
+            "{form}"
+        );
+        let shared_capacity = input.shared_allocation().map(|(_, capacity)| capacity);
         let (len, capacity) = match input {
             EncoderInput::F32(array) => (array.len(), array.into_raw_vec_and_offset().0.capacity()),
             EncoderInput::U8 { patches, .. } => (
                 patches.len(),
                 patches.into_raw_vec_and_offset().0.capacity(),
             ),
-            wire => panic!("{form}: cached as {wire:?}"),
+            EncoderInput::SharedWire { bytes, shape, .. } => {
+                spare_metadata.push(("wire shape", spare_capacity(&shape)));
+                (bytes.len(), shared_capacity.unwrap())
+            }
+            wire @ EncoderInput::Wire { .. } => panic!("{form}: cached as {wire:?}"),
         };
         if capacity != len {
             spare.push((form, capacity - len));
         }
+        spare_metadata.retain(|&(_, spare)| spare != 0);
+        spare_metadata.sort_unstable();
+        assert_eq!(spare_metadata, none, "{form}: spare metadata capacity");
     }
-    let none = Vec::<(&str, usize)>::new();
     assert_eq!(spare, none, "storage beyond the values, by form");
 }
 

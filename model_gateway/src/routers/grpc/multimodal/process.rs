@@ -15,9 +15,9 @@ use llm_multimodal::{
     vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
     AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, EncoderInput,
     FrameSampling, ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata,
-    ModelProcessorSpec, PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs,
-    PromptReplacement, TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip,
-    VideoClipOptions, VisionPreProcessor,
+    ModelProcessorSpec, ModelSpecificValue, PlaceholderRange, PreProcessorConfig,
+    PreprocessedEncoderInputs, PromptReplacement, TrackedMedia, TrackerOutput, TransformError,
+    TransparencyPolicy, VideoClip, VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
 use ndarray::ArrayD;
@@ -1302,11 +1302,8 @@ async fn preprocess_image_cached(
     // dtype was resolved (twice the neutral bytes at the half widths, four
     // times at float32, against the same budget), so a hit skips the write
     // pass; the neutral patches otherwise. Shared, the wire is viewed by
-    // the request rather than copied for it, hit or miss. A pooled buffer
-    // can be larger than the values in it, so `preprocess_image_batch`
-    // shrank the storage to its exact length and the shared entry is
-    // charged by its length, as an owned one is. An allocation that fills
-    // the budget leaves no room for its entry: it stays owned.
+    // the request rather than copied for it, hit or miss. A full-budget
+    // allocation leaves no room for its entry, so it stays owned.
     preprocessed
         .encoder_input
         .share_wire(cache.max_bytes().saturating_sub(1));
@@ -1331,7 +1328,8 @@ fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
     Ok(())
 }
 
-/// The images preprocessed on the blocking pool, into storage of the output's exact length.
+/// On the blocking pool, trim vectors and arrays the per-image cache charges by length.
+/// The cache charges shared wire backing by capacity.
 async fn preprocess_image_batch(
     model_id: &str,
     vision_processors: Arc<VisionProcessors>,
@@ -1352,10 +1350,38 @@ async fn preprocess_image_batch(
         let processor = vision_processors.image()?;
         let mut preprocessed = preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)?;
         match &mut preprocessed.encoder_input {
-            EncoderInput::Wire { bytes, .. } => bytes.shrink_to_fit(),
+            EncoderInput::Wire { bytes, shape, .. } => {
+                bytes.shrink_to_fit();
+                shape.shrink_to_fit();
+            }
             EncoderInput::F32(array) => shrink_to_fit(array)?,
             EncoderInput::U8 { patches, .. } => shrink_to_fit(patches)?,
-            EncoderInput::SharedWire { .. } => {}
+            EncoderInput::SharedWire { shape, .. } => shape.shrink_to_fit(),
+        }
+        preprocessed.feature_token_counts.shrink_to_fit();
+        preprocessed.item_sizes.shrink_to_fit();
+        for value in preprocessed.model_specific.values_mut() {
+            match value {
+                ModelSpecificValue::Tensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::UintTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::UintVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::FloatVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::TupleVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::Int(_)
+                | ModelSpecificValue::Float(_)
+                | ModelSpecificValue::Bool(_) => {}
+            }
         }
         Ok(preprocessed)
     })
