@@ -3,11 +3,17 @@
 use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard, worker::WorkerType};
 
 use super::*;
-use crate::engine::framework::admission::{
-    booked::Measure,
-    edges::{self, Said},
-    put_out::Carried,
-    Since, OVER,
+use crate::{
+    document::spec::AppliedSpec,
+    engine::{
+        framework::admission::{
+            booked::Measure,
+            edges::{self, Said},
+            put_out::Carried,
+            Since, OVER,
+        },
+        records::{Live, PoolRecords},
+    },
 };
 
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
@@ -102,6 +108,93 @@ fn stated(room: &Room, worker: usize, rule: usize) -> ((f64, f64), f64) {
 }
 
 #[test]
+fn a_limit_of_sends_needs_no_report() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(SENT, 1.0)], 1.0, Some(&tally));
+    let reports = load_limit(&[(RUNNING, 1.0)], 4.0, None);
+    let room = room(vec![sends, reports], 1);
+    let at = Instant::now();
+    room.staffed(&LoadSnapshot::default(), at);
+    assert!(room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+    room.send(&tally, 0, 1, at);
+    assert_eq!(judged(&room), Some(Judged::WouldHold));
+}
+
+#[test]
+fn a_role_limit_replaces_the_worker_flag_only_on_that_side() {
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
+    let at = Instant::now();
+    let loads = stating(&room, &[(0, 1, 8)], at);
+    assert!(room.workers[0].set_overloaded(true));
+    room.staffed(&loads, at);
+    let spec = AppliedSpec::unbound();
+    let records = PoolRecords::new(&room.workers, &spec, &room.clock);
+    let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
+    let live = Live::at(spec.engine(), &room.clock, at, Some(&loads), None);
+    let mut rows = Vec::new();
+    for (role, expected) in [(Role::Prefill, false), (Role::Decode, true)] {
+        let read = live.judged_by(role, Some(&verdicts));
+        let row = records.read(&room.workers, &read, 0).expect("one worker");
+        assert_eq!(row.health.overloaded, expected);
+        let (all, _) = records.write(&room.workers, &read, &mut rows);
+        assert_eq!(all[0].health.overloaded, expected);
+    }
+}
+
+#[test]
+fn a_controller_takes_over_the_report_but_the_host_still_counts_its_sends() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(SENT, 1.0)], 1.0, Some(&tally));
+    let mixed = load_limit(&[(RUNNING, 1.0), (SENT, 1.0)], 4.0, Some(&tally));
+    let room = room(vec![sends, mixed], 1);
+    let at = Instant::now();
+    room.staffed(&stating(&room, &[(0, 4, 8)], at), at);
+    assert!(room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::WouldHold));
+
+    room.admitted.hear_no_report();
+    room.admitted.refresh(&room.clock, at);
+    assert!(!room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+    room.send(&tally, 0, 1, at);
+    assert!(room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::WouldHold));
+}
+
+/// Under a controller the host books queue turns only on pools it counts by itself:
+/// a decode limit that also reads a report reserves no decode for a ticket.
+#[test]
+fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let prefills = load_limit(&[(SENT, 1.0)], 1.0, Some(&tally));
+    let decodes = LoadLimitRule {
+        role: "decode",
+        pool: 1,
+        ..queued_and_sent(4.0)
+    };
+    let room = room(vec![prefills, decodes], 2);
+    let decoders = list(2, 1);
+    let decode_ids: Vec<_> = decoders.iter().map(|worker| worker_id(&**worker)).collect();
+    let at = Instant::now();
+    room.admitted.hear_no_report();
+    room.staffed(&LoadSnapshot::default(), at);
+    let list = (&decoders, &*decode_ids, None);
+    let none = LoadSnapshot::default();
+    room.admitted
+        .staffed(&room.load_limits, 1, list, Some(&none), &room.clock, at);
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    assert!(room.load_limits.book(part, FIRST | DECODES));
+    assert!(
+        room.load_limits.book(part, FIRST | DECODES),
+        "a second prefill is free"
+    );
+}
+
+#[test]
 fn a_worker_is_held_to_the_window_that_its_report_states() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
     let start = Instant::now();
@@ -109,15 +202,15 @@ fn a_worker_is_held_to_the_window_that_its_report_states() {
         let at = start + Duration::from_secs(second);
         let loads = stating(&room, &[(0, running, window)], at);
         room.admitted.reported(&loads, &room.clock, at);
-        (room.first(), judged(&room))
+        (room.first(), room.overloaded(0))
     };
     room.staffed(&stating(&room, &[(0, 7, 8)], start), start);
     assert_eq!(room.first(), (7.0, 8.0, 1));
     assert_eq!(judged(&room), Some(Judged::Passed));
-    let full = ((8.0, 8.0, 1), Some(Judged::WouldHold));
+    let full = ((8.0, 8.0, 1), true);
     assert_eq!(told(8, 8, 1), full, "8 running of a window of 8");
     // 8 of 16 stands at the reopen mark of these cases, a half.
-    let wider = ((8.0, 16.0, 1), Some(Judged::Passed));
+    let wider = ((8.0, 16.0, 1), false);
     assert_eq!(told(8, 16, 2), wider, "the window its report states now");
 }
 
@@ -139,7 +232,7 @@ fn a_shrunk_window_closes_at_its_own_ceiling() {
     room.admitted
         .reported(&stating(&room, &[(0, 1, 1)], at), &room.clock, at);
     assert_eq!(room.first(), (0.7, 0.7, 1), "70 percent of 1");
-    assert_eq!(judged(&room), Some(Judged::WouldHold));
+    assert!(room.overloaded(0));
 }
 
 /// One warning names a worker that states no window, whatever the count of its restates.
@@ -205,13 +298,17 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
     assert_eq!(word(&room, 1) & OVER, 0);
     // The second states a window, and stands at half of it.
     let half = ((12.0, 10.0, 2), Some(Judged::Passed));
-    assert_eq!(told(&[(1, 3, 6)], 1), half, "3 of its own 6");
+    assert_eq!(told(&[(0, 9, 4), (1, 3, 6)], 1), half, "3 of its own 6");
     assert_eq!(without_window(&room), 0, "it states one now");
     let closed = ((15.0, 10.0, 2), Some(Judged::WouldHold));
-    assert_eq!(told(&[(1, 6, 6)], 2), closed, "each over its own");
+    assert_eq!(
+        told(&[(0, 9, 4), (1, 6, 6)], 2),
+        closed,
+        "each over its own"
+    );
     // It states none again: it has room with no fall of what it runs.
     let open = ((9.0, 4.0, 2), Some(Judged::Passed));
-    assert_eq!(told(&[(1, 6, 0)], 3), open);
+    assert_eq!(told(&[(0, 9, 4), (1, 6, 0)], 3), open);
     // It leaves the pool: the first worker alone is judged.
     room.workers[1].set_status(WorkerStatus::NotReady);
     room.admitted
@@ -235,8 +332,9 @@ fn a_stale_worker_leaves_once_and_the_last_to_leave_crosses_the_limit() {
         "the second states none, and is in neither sum"
     );
     let later = start + MAX_AGE;
-    room.admitted
-        .reported(&stating(&room, &[(0, 1, 0)], later), &room.clock, later);
+    let loads = room.loads_each(&[(0, 0, later), (1, 0, start)]);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert_eq!(room.first().2, 2, "both fresh at the age bound");
     let stale = later + Duration::from_millis(1);
     room.admitted.swept(&room.clock, stale);
     assert_eq!(
@@ -250,7 +348,8 @@ fn a_stale_worker_leaves_once_and_the_last_to_leave_crosses_the_limit() {
     let gone = later + MAX_AGE + Duration::from_millis(2);
     room.admitted.swept(&room.clock, gone);
     assert_eq!(room.first(), (0.0, 0.0, 0), "the last report grew stale");
-    assert_eq!(judged(&room), Some(Judged::WouldHold), "it counts nobody");
+    assert!(room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::Passed));
     room.admitted
         .reported(&stating(&room, &[(0, 1, 0)], gone), &room.clock, gone);
     assert_eq!(room.first(), (1.0, 4.0, 1));
@@ -313,7 +412,8 @@ fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     let start = Instant::now();
     room.staffed(&LoadSnapshot::default(), start);
     assert_eq!(room.first(), (0.0, 0.0, 0), "no report yet");
-    assert_eq!(judged(&room), Some(Judged::WouldHold), "it counts nobody");
+    assert!(room.overloaded(0));
+    assert_eq!(judged(&room), Some(Judged::Passed));
     let at = start + Duration::from_secs(1);
     room.admitted
         .reported(&stating(&room, &[(0, 1, 0)], at), &room.clock, at);
@@ -348,12 +448,18 @@ fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     assert!(room.load_limits.fits(of(3), FIRST), "its room");
     assert!(!room.load_limits.fits(of(4), FIRST), "one token over it");
     let at = start + Duration::from_secs(1);
-    room.admitted
-        .reported(&stating(&room, &[(0, 12, 4)], at), &room.clock, at);
+    room.admitted.reported(
+        &stating(&room, &[(0, 12, 4), (1, 3, 6)], at),
+        &room.clock,
+        at,
+    );
     assert!(turns(&room).is_empty(), "12 over its own 4: no line");
     let at = at + Duration::from_secs(1);
-    room.admitted
-        .reported(&stating(&room, &[(1, 3, 0)], at), &room.clock, at);
+    room.admitted.reported(
+        &stating(&room, &[(0, 12, 4), (1, 3, 0)], at),
+        &room.clock,
+        at,
+    );
     assert_eq!(room.load_limits.measure(0), Measure::NONE);
     assert!(room.load_limits.fits(large, FIRST), "no window sizes it");
     assert!(turns(&room).is_empty());

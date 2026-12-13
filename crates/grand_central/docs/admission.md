@@ -8,8 +8,7 @@ What the table still lists is not built.
 
 | Part of this page | What the target design does with it |
 |---|---|
-| [The load limits](#the-load-limits) | The filter `has-capacity` reads a load limit too. |
-| [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
+| [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
 | [A scheduler by band](#a-scheduler-by-band) | A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
@@ -65,11 +64,12 @@ No build has the rest, and this page removes, renames and changes no flag.
    An admission that a binding names is on: its queues' priorities say which bands it may hold, beside its pools' load limits.
    A load limit says at what load a worker of a pool is overloaded.
 
-2. A request outside those bands never meets the step.
-   It is placed or shed as today.
+2. A request outside those bands skips the queue.
+   Its profile still checks the worker's load if it lists `has-capacity` or `not-overloaded`.
 
-3. A request in a held band is placed at once while each pool on its road has a worker with capacity and no ticket waits ahead of it.
-   A worker has capacity while it is overloaded under no load limit: [A turn](#a-requests-part-a-turn-and-a-pick) says how many waiting requests go at once.
+3. A request in a held band passes when each required pool has room and no ticket waits ahead.
+   The queue needs a worker with room under every limit that counts sends.
+   [A turn](#a-requests-part-a-turn-and-a-pick) explains how many requests can leave the queue at once.
 
 4. Otherwise the decision answers a queue ticket.
    The host keeps the request and sends its client nothing.
@@ -88,8 +88,8 @@ No build has the rest, and this page removes, renames and changes no flag.
 ```mermaid
 flowchart TD
     A[A request reaches its binding] --> B{Is its admission on, and the band held?}
-    B -- no --> P[The profile places it, as today]
-    B -- yes --> C{Has a worker of each pool capacity, with no ticket ahead?}
+    B -- no --> P[The profile applies its filters and picks a worker]
+    B -- yes --> C{Room under limits that count sends, with no ticket ahead?}
     C -- yes --> P
     C -- no --> D{Is the scheduler at its cap of tickets?}
     D -- yes --> F[Refused: the hold is full]
@@ -365,9 +365,10 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 ## The load limits
 
 **A load limit is read on each worker of one pool by itself.**
-It is the rule of the filter [`has-room`](route-by-load.md#keep-workers-from-overfilling): what the worker carries, against what it can hold.
-An admission lists one to four load limits, by role.
-Each states the values that make a worker's load (`metrics`) and the most for one worker (`limit`).
+An admission lists up to six limits across its roles.
+Each limit gives the measurements (`metrics`) and the bound (`limit`) for one worker.
+The filter `has-capacity` uses all of that worker's limits.
+The scheduler uses only those that count sends.
 
 ### The values and the pool
 
@@ -408,22 +409,10 @@ Each states the values that make a worker's load (`metrics`) and the most for on
   The request's booking ends, and the ask that its call makes again keeps none.
   So its part stands on no worker until its prefill's send.
 
-- **The encoders' load limit.**
-  A load limit of the `encode` role reads what the encoders report, and only gates.
-  Its sum names no `sent.` metric, and it takes no part of a request.
-  Every request of the held bands reads it, with an item or with none.
-
-- **Who staffs it.**
-  It counts the encoders that a request's host lends with its pair's lists.
-  Until a request lends them it counts no worker, and closes nothing.
-  An SMG gateway and the standalone service lend them only with a request that states an item.
-
-- **Between two lists of the encoders it closes nothing either**, until the next such request.
-  A request with no item passes by its pair's load limits alone through those stretches: the load limit guards nothing there.
-
-- **Under a model with no encoder it closes nothing.**
-  A request with no item is judged by its pair's load limits: it needs no encoder.
-  One with an item passes, and its decision finds it no encoder.
+- **Encoder limits steer requests with media.**
+  The gateway and standalone service supply encoder lists for requests with items.
+  An encoder reports load but has no tally of sends, so its limits never hold a ticket.
+  A request with no item needs no encoder.
 
 ### Each worker's load, and the workers that count
 
@@ -438,13 +427,13 @@ Each states the values that make a worker's load (`metrics`) and the most for on
   No sum over a pool judges a request.
 
 - **Overloaded, and capacity again.**
-  A worker is *overloaded* once its load has reached its ceiling.
-  It *has capacity* again once its load is at or under the `reopen_at_percent` mark: that percent of the ceiling.
-  The word is a load limit's here: the step reads no overload verdict.
+  A worker is *overloaded* when any limit for its role closes at the request's priority.
+  A limit closes at its ceiling and reopens at or below the `reopen_at_percent` mark, strictly below the ceiling.
 
 - **When a request waits.**
-  A request of a held band waits only while a pool on its road counts no worker with capacity.
-  A pair needs a prefill worker and a decode worker with capacity.
+  Each required pool needs one worker with room under all limits that count sends.
+  A mixed limit such as `load.queued` plus `sent.requests` counts sends.
+  A separate limit on KV usage never holds the queue.
 
 - **A signal in a load limit.**
   A `signal.<name>` metric reads each worker's value, which lands with its report.
@@ -465,7 +454,7 @@ Each states the values that make a worker's load (`metrics`) and the most for on
 - **A worker that states no window is counted and not bound.**
   Its ceiling is infinite, so the limit never finds it overloaded: it always has capacity under that limit.
   The pool's other workers are judged by their own windows.
-  So a role that counts such a worker holds nobody while no other limit finds that worker overloaded.
+  This worker can take a turn if it has room under the other limits that count sends.
   The gauge `smg_policy_admission_load_limit_workers_without_window` counts such workers, and the engine logs one warning for each, by its name.
   The limit's use ratio leaves such a worker out of both of its sums.
   Under a metric of the load report, a worker with no fresh report is left out, as under every such limit.
@@ -603,9 +592,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   The fourth goes once one of the three has been placed or given up, if three workers still have capacity then.
 
 - **The rule of a turn.**
-  A turn is a waiting request's.
-  A ticket whose turn comes counts as out on each pool of its road, until its placing call picks its workers.
-  One waiting request goes for each worker that has capacity.
+  Each pool that counts sends reserves one place for the ticket until placement.
+  Only limits that count sends decide how many workers have room for a turn.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -619,9 +607,9 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   The part stays there until its send enters the tally, or until the request is given up.
   A pair's decode worker keeps it until the decode's send.
 
-- **The profile picks, as with no admission.**
-  It may pick a worker that is overloaded where another has capacity.
-  That worker's load rises by the part, and its next restate reads it.
+- **The profile picks the worker.**
+  The filters `has-capacity` and `not-overloaded` read the worker's verdict.
+  A profile without either filter can pick an overloaded worker even when another has capacity.
 
 - **Under a `share`.**
   With `share` under 1 a gateway keeps to its part on each worker.
@@ -632,8 +620,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A gateway with nothing of its own on a worker reads that worker's whole load against its ceiling: its first request there goes whatever the share.
 
 - **Several load limits.**
-  A worker has capacity while it is overloaded under no load limit of its pool.
-  A load limit that only gates takes no part of a request: its workers are overloaded or have capacity by their reports alone.
+  A worker has capacity for placement while every limit for its role is open.
+  The queue tests only limits that count sends.
 
 - **A booking** is a ticket's turn and, from a request's pick on, that request's part on the picked workers.
   A request of a held band that is placed keeps one.
@@ -651,9 +639,9 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 - **Under a controller that return is not built yet.**
   A decode call that sends to nobody puts no part on a worker again there.
 
-- **A load limit that only gates.**
-  A load limit with no `sent.` metric, as one on KV usage, opens and closes and takes no part of a request.
-  An admission needs at least one load limit with a `sent.` metric.
+- **Limits without sends.**
+  If every limit reads only reports or signals, omit `scheduler`.
+  These limits steer placement even on a host that supplies no priority bands.
 
 ### How the gate closes and opens
 
@@ -668,11 +656,11 @@ A report ends the count of the sends before it, and such a load limit reads noth
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 
-**Stale or missing reports close the gate, for the held bands alone.**
-A worker with no fresh value is not counted.
-A pool that counts no worker has none with capacity, so the held bands wait, up to their longest wait.
-The filter `has-room` is soft there and lets every worker stand: a load limit is not.
-No other request reads a load limit.
+**Missing or stale measurements close the limits that need them.**
+A failed poll leaves the last sample and its original time intact.
+A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
+A limit on sends alone needs neither.
+So a worker with no report yet, such as one just registered, is overloaded under a `load.` limit; with no scheduler, no request waits for that report.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.
@@ -698,11 +686,9 @@ It restates a worker at four events: a load report lands, a send is counted, a w
 A report restates its own worker alone.
 The engine writes a worker's word in one step, then updates its pool's counts.
 
-Time has no event, so the engine's upkeep finds the stale reports.
-It runs once a second, and a gate can close that much late.
-A turn can come that much late too: an end restates nothing, and the pass finds the capacity it freed.
-Of the four events, only a send's count is on a request's road, for a request of any band.
-For each pool its worker stands in, it adds the request and its tokens to the worker's own count, behind one lookup of the worker.
+Each decision checks the next expiry against its clock.
+After that instant the engine checks the affected workers before judging the request.
+The periodic check also runs once a second.
 
 A request's end is none of the four: it restates nothing.
 It adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
@@ -720,11 +706,10 @@ A controller already sums each model's workers for autoscalers: by zone, over ev
 A load limit reads one side's pool, by the names its spec picks, at each event and in any host.
 It starts from the workers that frame counts.
 
-**"No threshold in a spec" stands.**
-That rule is the overload block's.
-A worker's registration states its overload thresholds, and one monitor judges each worker once for every binding.
-A load limit is a spec's word about a pool, as the rule of `has-room` already is in a profile.
-The step reads no overload verdict and changes none.
+**The worker's own overload flag.**
+When the admission lists limits for a role, they supply the verdict for that role in place of the worker's flag.
+Other roles keep the flag.
+The host still checks its prefill slots.
 
 ## The spec
 
@@ -736,7 +721,8 @@ This section is a host's own process.
 [Under a controller](#under-a-controller) says what changes there.
 
 - **Issue.**
-  A request of a held band takes a ticket where a pool on its road has no worker with capacity, or where a ticket waits ahead of it.
+  A request in a held band takes a ticket if a required pool has no room under limits that count sends.
+  It also waits behind earlier tickets.
   The ticket states the longest wait left.
 
 - **Wait.**
@@ -891,7 +877,7 @@ Built too: a controller's side: it names the request's lease to the gateway that
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to eight queues.
-A queue's words are a hold's words, so a scheduler and a load limit come together.
+Write a scheduler exactly when a load limit counts sends.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 
@@ -1021,10 +1007,9 @@ Decision 57 gave the block these three parts.
   It goes on in the call that ends the victim's placement, or sooner where a report let the victim's send go.
   That end restates the victim's own workers first, so their loads read the victim no more.
 
-- **Under a load limit that reads a `load.` metric** a victim that its worker's last report states frees no room at its end.
-  The room is owed until the upkeep's pass behind that worker's next report.
-
-- Where the load limit names a `sent.` metric too, a victim sent behind its worker's last report hands its room on in the call.
+- **A limit that reads only reports never causes preemption.**
+  A limit that sums `load.` and `sent.` metrics can count the victim in the last report until the next one arrives.
+  Ending a request sent after the last report can free room immediately.
 
 - **So that room can come late**: one report interval and a second at the most.
   A ticket of a shorter `timeout_ms` gives up first, though it put a request out.
@@ -1054,9 +1039,6 @@ Decision 57 gave the block these three parts.
 - **A request can be put out for nothing.**
   Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.
   The arrival that put it out waits on.
-
-- **Under a load limit with no `sent.` metric** a request put out frees nothing at once.
-  Room comes at its worker's next report at the earliest, and none where the report in force did not yet state the request.
 
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or its report grew stale, or it left the list.
@@ -1195,10 +1177,10 @@ Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 | `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the queue's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
-A ticket *fits* where a turn would stand for it now: each pool that a load limit reads has a worker with capacity for its band, beyond the turns out.
+A ticket *fits* when each pool with a limit on sends has a worker free for its band beyond the turns already out.
 `fifo`, `smallest-first` and `tenant-fair` ask no more: under them a ticket that fits is a *candidate*.
 `first-fit` and `best-fit` add the request's size: a candidate's part must also fit one worker's remaining capacity, in each pool of its road.
-One worker must have room under all the pool's limits at once.
+The same worker must have room under all limits that count sends.
 A look checks current worker loads, including the parts booked by picks awaiting dispatch.
 A part over a worker's whole ceiling fits where that worker stands at or under its `reopen_at_percent` mark.
 
@@ -1582,12 +1564,10 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   A first ask that cannot leave takes no ticket, and that engine decides it too.
 
-- **That engine judges such a request by its own load limits where they read nothing but `sent.` metrics**, as a gateway alone does, by `share`.
-  Where one of them reads a `load.` name or a signal, it holds the request under none: no load report reaches that gateway.
-
-- So it is for a request that the gateway's own engine places with no ask, as the pair router's token count.
-  Such a load limit holds it on no ticket.
-  `smg_policy_admission_requests_total` counts no answer of either request, under `enforce` or `count-only`.
+- **A gateway under a controller receives no load reports.**
+  When deciding alone it can still hold a request on an independent limit of sends.
+  It skips limits that require a local report.
+  The same rule applies when the gateway makes no ask, as for a token count.
 
 - The ask names the ticket it has, and waits as long as that ticket has left.
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
@@ -1955,7 +1935,7 @@ Log lines come at an edge, and none at a request:
 | A burst meets an open gate. | Arrivals read the latch alone, so requests that arrive together all pass, and can pick one worker. Tickets go one for each worker with capacity. |
 | Several gateways release at once. | Under a controller one engine judges. Without one, `share` bounds each gateway to its part on each worker. A skew of one round of reports remains. |
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
-| The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `load_limit_workers` at zero is the alarm. |
+| The load feed stops. | Once a sample expires, the worker fails the limits that need it. Only limits that also count sends can keep a request waiting. |
 | Requests end sooner than reports come. | A load limit lets a send go at its request's end, and its worker has capacity again between two reports. With no end told, it holds until the next report. |
 | A worker's load figures lag behind its work. | A report sampled behind a send ends its count and may not state it: the load limit reads low until one does. [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above the lag keeps it counted. |
 | `sent_report_delay_ms` is longer than a worker's lag. | A send counts on beside the report that states it. The load limit reads high by each until a report sampled past the delay, and holds requests that could go. |
@@ -2073,7 +2053,7 @@ Log lines come at an edge, and none at a request:
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
-  The upkeep takes stale workers out, once a second.
+  A decision checks for expired reports before using the limits, even between upkeep passes.
 
 - **The tally.**
   A load limit with a `sent.` metric makes its side's profiles keep the tally.
@@ -2581,7 +2561,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, and built first, with the fact, in a host's own process.
     The cost: every request of a spec that writes it pays that lookup.
 
-52. One criterion of fit for every order: a ticket's part fits every load limit now, each load limit by its own size.
+52. Every queue order checks that a ticket fits each limit that counts sends.
     Recommended: yes.
     As built, a ticket fits where a turn would stand for it now, and `first-fit` and `best-fit` also set its part against one worker's remaining capacity.
 

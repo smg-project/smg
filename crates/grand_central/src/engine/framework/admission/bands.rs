@@ -347,6 +347,15 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    pub(crate) const NONE: Self = Self {
+        enforce: false,
+        share: 1.0,
+        queue_timeout_ms: 0,
+        queue_size: 0,
+        retry_after_s: (0, 0),
+        entries: BandEntries::NONE,
+    };
+
     /// A fixed share is positive. Zero makes the gateway count determine the share.
     pub(crate) const FOLLOWS: f64 = 0.0;
 

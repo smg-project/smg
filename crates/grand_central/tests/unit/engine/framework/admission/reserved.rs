@@ -17,7 +17,7 @@ fn reserving() -> Room {
         entries: BandEntries::of([entry((-50, -11)), entry((-10, -1))]),
         ..COUNT_ONLY
     };
-    let rules = |_: &mut Admitted| vec![load_limit(&[(QUEUED, 1.0)], 8.0, None)];
+    let rules = |_: &mut Admitted| vec![queued_and_sent(8.0)];
     room_holding(hold, rules, 1)
 }
 
@@ -46,7 +46,8 @@ fn a_report_over_the_smallest_reserved_ceiling_keeps_the_lower_band_closed() {
     };
     let rule = LoadLimitRule {
         reopen: 90,
-        ..load_limit(&[(QUEUED, 1.15e-30)], percent_of(1e-12, 1), None)
+        terms: Coefficients::of(&[(QUEUED, 1.15e-30), (CostTerm::SentRequests, 1.0)]),
+        ..queued_and_sent(percent_of(1e-12, 1))
     };
     let room = room_holding(hold, |_| vec![rule], 1);
     let start = Instant::now();
@@ -66,7 +67,17 @@ fn a_worker_is_overloaded_and_has_room_again_for_a_band_by_the_bands_own_mark() 
     let room = reserving();
     let start = Instant::now();
     // A band of the first entry, one of the second, and one under both.
-    let each = || [-5, -20, -100].map(|band| passes(&room.load_limits, band));
+    let each = || {
+        [-5, -20, -100].map(|band| {
+            let open = passes(&room.load_limits, band);
+            let verdicts = room.admitted.verdicts(&room.load_limits, Some(band));
+            assert_eq!(
+                verdicts.overloaded(Role::Single, (room.ids[0], 0)),
+                Some(!open)
+            );
+            open
+        })
+    };
     let judged = |queued, second| {
         let at = start + Duration::from_secs(second);
         room.admitted

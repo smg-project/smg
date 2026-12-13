@@ -113,7 +113,7 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
     );
     // The first worker's report states its two sends.
     let later = sent + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 2)], later);
+    let loads = room.loads_each(&[(0, 2, later), (1, 0, start)]);
     room.admitted.reported(&loads, &room.clock, later);
     assert_eq!(
         [room.stated(0), room.stated(1)],
