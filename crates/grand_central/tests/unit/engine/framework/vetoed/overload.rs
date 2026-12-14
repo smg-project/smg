@@ -542,6 +542,92 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
     }
 }
 
+/// Rows: the standing `shared`, the audited profiles, and whether each binding's shadow sheds.
+#[cfg(all(
+    feature = "in-process",
+    feature = "operator",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
+    use crate::{
+        document::operator::{spec_store::SpecStore, DocumentManager, Format},
+        engine::framework::vetoed::AllVetoed,
+        store::MemoryStore,
+    };
+
+    let profile =
+        |capacity: &str, pick: &str| format!("{{ filter: [healthy, {capacity}], pick: {pick} }}");
+    let says = |refuses| format!("{{has-capacity: {{refuse_when_all_overloaded: {refuses}}}}}");
+    let bare = profile("has-capacity", "round-robin");
+    let random = profile("has-capacity", "random");
+    let refuse = profile(&says(true), "round-robin");
+    let steer = profile(&says(false), "round-robin");
+    // `manual` on both sides of the pair is no override: its rule covers the prefill alone.
+    let manual_refuse = profile(&says(true), "manual");
+    let manual_steer = profile(&says(false), "manual");
+    let revision = |profiles: &[(&str, &str)], prefill: &str| {
+        let profiles: String = profiles
+            .iter()
+            .map(|(name, profile)| format!("  {name}: {profile}\n"))
+            .collect();
+        format!(
+            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id] }}\n\
+             sessions:\n  sticky: {{ sticky_header: x-session-id, sides: [prefill] }}\n\
+             profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: shared }}\n  \
+             - {{ match: {{ model: \"*\" }}, plan: pd-pair, sessions: sticky, override: allowed, \
+             profile: {{ prefill: {prefill}, decode: dec }} }}\n"
+        )
+    };
+    let dir = tempfile::tempdir().expect("a spec directory");
+    let store = Arc::new(MemoryStore::new());
+    let catalog = Arc::new(StageRegistry::builtin().naming_profiles());
+    let manager = DocumentManager::new(Arc::clone(&store), Arc::clone(&catalog), Vec::new());
+    let files = SpecStore::open(dir.path().to_owned()).expect("a spec store");
+    manager
+        .bind_store(files, || false)
+        .expect("the store binds");
+    let live_rules = |engine: &Engine| -> Vec<AllVetoed> {
+        engine.bindings.iter().map(|entry| entry.vetoed).collect()
+    };
+    let rule = |sheds| {
+        if sheds {
+            AllVetoed::Shed
+        } else {
+            AllVetoed::Steer
+        }
+    };
+    for (shared, audited, sheds) in [
+        (&bare, [&bare, &steer, &manual_refuse], [true, false]),
+        (&bare, [&bare, &random, &refuse], [true, true]),
+        (&refuse, [&refuse, &random, &manual_steer], [false, true]),
+    ] {
+        let standing = revision(&[("shared", shared), ("dec", &bare)], "shared");
+        manager
+            .enforce("", standing.into_bytes(), Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect("the standing revision");
+        let [renamed, dec, shared] = audited.map(String::as_str);
+        let audited = revision(
+            &[("renamed", renamed), ("dec", dec), ("shared", shared)],
+            "renamed",
+        );
+        let alone: PolicySpec = serde_yaml::from_str(&audited).expect("a revision");
+        let lives = live_rules(&alone.validate_in(&catalog, &[]).expect("a valid revision"));
+        manager
+            .audit("", audited.clone().into_bytes(), Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect(&audited);
+        let composed = store.snapshot();
+        let shadow_rules = composed.spec().engine().shadow_rules.iter();
+        let shadows: Vec<_> = shadow_rules.map(|rule| rule.1).collect();
+        assert_eq!(shadows, lives, "{audited}");
+        assert_eq!(shadows, sheds.map(rule), "{audited}");
+    }
+}
+
 /// Under the binding's word the same pool is shed as saturated, by the
 /// overload filter's name.
 #[test]

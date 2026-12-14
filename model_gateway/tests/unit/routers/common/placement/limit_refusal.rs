@@ -962,45 +962,56 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
     }
 }
 
+/// Rows: the engine's side, whether the request may use the prefill and the
+/// decode, and the role answered. Only a pair whose both sides it may use is
+/// refused for overload, and only that refusal counts a shed.
 #[test]
-fn a_saturated_pair_keeps_its_side_without_reading_the_pools_again() {
+fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_request() {
     let registry = one_pair();
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let pairs = pairs_of(&registry, &policies);
-    let reads = AtomicUsize::new(0);
-    let count = |worker: &dyn Worker| {
-        reads.fetch_add(1, Ordering::Relaxed);
-        worker.worker_type() == &WorkerType::Decode
-    };
-    let inputs = PlacementInputs {
-        candidate_filter: Some(&count),
-        ..PlacementInputs::default()
-    };
     assert!(!refuses_overloaded(&shed(
         ShedReason::NoEndpoints,
         "healthy",
         1
     )));
-    for (side, expected) in [
-        (Some(PairSide::Prefill), WorkerRole::Prefill),
-        (Some(PairSide::Decode), WorkerRole::Decode),
-        (None, WorkerRole::Decode),
+    for (side, takes, expected) in [
+        (Some(PairSide::Prefill), [true, true], WorkerRole::Prefill),
+        (Some(PairSide::Decode), [true, true], WorkerRole::Decode),
+        (None, [true, true], WorkerRole::Decode),
+        (Some(PairSide::Prefill), [true, false], WorkerRole::Decode),
+        (Some(PairSide::Decode), [false, true], WorkerRole::Prefill),
     ] {
+        let filter =
+            |worker: &dyn Worker| takes[usize::from(worker.worker_type() == &WorkerType::Decode)];
+        let inputs = PlacementInputs {
+            candidate_filter: Some(&filter),
+            ..PlacementInputs::default()
+        };
         let saturated = Unplaced::Shed {
             reason: ShedReason::Saturated,
             emptied_by: "not-overloaded",
             retry_after_secs: 1,
             side,
         };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let PairFailure { role, verdict } = *pair_unplaced(
             &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
         );
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-        assert_eq!(role, expected);
-        let PlacementFailure::AllOverloaded(refusal) = verdict else {
-            panic!("{verdict:?}");
-        };
-        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(hint(&refusal).is_some());
+        assert_eq!(role, expected, "{takes:?}");
+        let page = recorder.handle().render();
+        let counted = page
+            .lines()
+            .any(|line| line.starts_with("smg_worker_overload_shed_total"));
+        match verdict {
+            PlacementFailure::AllOverloaded(refusal) if takes == [true, true] => {
+                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(hint(&refusal).is_some());
+                assert!(counted);
+            }
+            PlacementFailure::ShedUnder(_) if takes != [true, true] => assert!(!counted),
+            other => panic!("{takes:?}: {other:?}"),
+        }
     }
 }

@@ -4334,6 +4334,12 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let admitted = |worker: &Arc<dyn Worker>| {
+        WireConstraint::admits(wire, worker.as_ref())
+            && inputs
+                .candidate_filter
+                .is_none_or(|accepts| accepts(worker.as_ref()))
+    };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -4350,7 +4356,11 @@ fn pair_unplaced(
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
-        _ if refuses_overloaded(unplaced) => {
+        // A side that holds no worker the request may use answers first.
+        _ if refuses_overloaded(unplaced)
+            && pairs.prefill.iter().any(admitted)
+            && pairs.decode_pool.iter().any(admitted) =>
+        {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
             let refusal = overload::refuse_all_overloaded(model_id);
@@ -4358,12 +4368,6 @@ fn pair_unplaced(
         }
         _ => {}
     }
-    let admitted = |worker: &Arc<dyn Worker>| {
-        WireConstraint::admits(wire, worker.as_ref())
-            && inputs
-                .candidate_filter
-                .is_none_or(|accepts| accepts(worker.as_ref()))
-    };
     // A side stands open where a worker of it that the request may use is
     // available. Where the sides' own reads close one, both stand open
     // over a pair that stands over the vetoes alone. The pairs are walked
