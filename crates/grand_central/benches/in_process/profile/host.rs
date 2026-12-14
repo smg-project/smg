@@ -5,7 +5,7 @@
 //! (`docs/extending.md`, "A stage with parameters"): a scorer, a filter and
 //! a picker, each registered through the calls a host has
 //! ([`StageRegistry::scorer_with`] and its two siblings) in a catalog of
-//! its own ([`validated`]). A cell's document is a preset with one of them
+//! its own ([`catalog`]). A cell's document is a preset with one of them
 //! added ([`scorer`], [`filter`]) or put in the picker's place
 //! ([`picker`]).
 //!
@@ -31,9 +31,7 @@
 use serde::Deserialize;
 use serde_json::json;
 use smg_grand_central::{
-    document::{
-        AppliedSpec, FilterSpec, Needs, PickSpec, PolicySpec, ProfileSpec, ScoreSpec, ScoreStage,
-    },
+    document::{FilterSpec, Needs, PickSpec, PolicySpec, ProfileSpec, ScoreSpec, ScoreStage},
     engine::{
         Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand, WorkerId,
         MAX_TARGETS,
@@ -273,13 +271,9 @@ pub(super) const SILENT_PICKER: &str = "past-first-silent";
 /// The scorer that places a keyed request by itself.
 const OWNER: &str = "owns-head";
 
-/// A cell's document validated as its host validates it: over the stock
-/// catalog and the seven stages of this file. The catalog holds a binding's
-/// labels, as every cell's does (`--labels N`), and says a later decode's
-/// word, by which a pair's cell takes a canary (`--canary N`).
-pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
-    let stages = StageRegistry::builtin().holding_labels();
-    let mut stages = stages.following_first_decisions();
+/// The host can still match labels and honor a pair's first canary decision.
+pub(super) fn catalog() -> StageRegistry {
+    let mut stages = super::labelled::catalog();
     let added = stages
         .scorer_with(SCORER, |build| {
             Ok(Box::new(build.params::<PreferWorker>()?))
@@ -313,7 +307,7 @@ pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
         })
         .and_then(|stages| stages.scorer(OWNER, || Box::new(OwnsHead)));
     added.expect("seven free names");
-    super::priority::applied(document, stages)
+    stages
 }
 
 /// A host scorer or picker means the ring no longer decides the pick alone.
