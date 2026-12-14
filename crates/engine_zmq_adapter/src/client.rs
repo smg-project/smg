@@ -76,10 +76,9 @@ use crate::{
         caps_stop_token_ids, constraint_ref as vllm_constraint_ref, fan_out_requests, has_media,
         kv_transfer_params, now_secs, pulls_on_do_remote_prefill, ranked_candidate_count,
         refuse_greedy_choices, refuse_too_many_stop_token_ids,
-        send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, stop_token_ids_cap,
-        translate_media, translate_request_with_media, translated_from_processed,
-        validate_token_ids, ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
-        MAX_STOP_TOKEN_IDS_ENV,
+        send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
+        translate_request_with_media, translated_from_processed, validate_token_ids,
+        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
     },
 };
 
@@ -268,11 +267,10 @@ pub(crate) struct ZmqConnectionMeta {
     tokenspeed: TokenSpeedHandshakes,
     /// Shared by all requests on this connection when idle-child demotion is enabled.
     tokenspeed_session_cache: OnceLock<SessionCache>,
-    /// The engine's cap on distinct stop ids that the vLLM requests of this
-    /// connection are held to, read once at connect: none unless a rank
-    /// reported a release from 0.35 on ([`caps_stop_token_ids`]), else the
-    /// cap this process's environment sets ([`stop_token_ids_cap`]).
-    max_stop_token_ids: Option<usize>,
+    /// Whether the vLLM requests of this connection are held to the engine's
+    /// cap on distinct stop ids, read once from the releases the ranks
+    /// reported at their handshakes ([`caps_stop_token_ids`]).
+    stop_token_ids_capped: bool,
     /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
     /// by the tests alone.
     #[cfg(test)]
@@ -739,13 +737,12 @@ impl ZmqEngineClient {
                 TokenSpeedHandshakes::declared(&[])
             }
         };
-        let max_stop_token_ids = caps_stop_token_ids(
+        let stop_token_ids_capped = caps_stop_token_ids(
             transport
                 .engines
                 .iter()
                 .map(|engine| engine.ready_response.vllm_version.as_str()),
-        )
-        .then(|| stop_token_ids_cap(std::env::var(MAX_STOP_TOKEN_IDS_ENV).ok().as_deref()));
+        );
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -772,7 +769,7 @@ impl ZmqEngineClient {
                 per_image,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
-                max_stop_token_ids,
+                stop_token_ids_capped,
                 #[cfg(test)]
                 engines_compared: AtomicUsize::new(0),
             }),
@@ -1289,10 +1286,11 @@ impl ZmqEngineClient {
             // `validate_token_ids`, which judges the caller's ids before the
             // translation. Every choice carries the same stop ids: a request
             // over the cap is refused on its first, before any is sent.
-            if let (Some(max), Some(sp)) = (self.meta.max_stop_token_ids, &request.sampling_params)
-            {
-                refuse_too_many_stop_token_ids(&sp.stop_token_ids, max)
-                    .map_err(tonic::Status::invalid_argument)?;
+            if self.meta.stop_token_ids_capped {
+                if let Some(sp) = &request.sampling_params {
+                    refuse_too_many_stop_token_ids(&sp.stop_token_ids)
+                        .map_err(tonic::Status::invalid_argument)?;
+                }
             }
             request.trace_headers.clone_from(&trace_headers);
             // The engine returns the sampled/prompt token's logprob

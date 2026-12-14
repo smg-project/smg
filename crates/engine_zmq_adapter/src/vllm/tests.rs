@@ -2570,34 +2570,15 @@ const TOO_MANY_STOP_IDS: &str = "Too many stop_token_ids: 129. The max number is
 #[test]
 fn at_most_128_distinct_stop_ids_pass() {
     let ids = |n: u32| (0..n).collect::<Vec<u32>>();
-    assert_eq!(refuse_too_many_stop_token_ids(&ids(128), 128), Ok(()));
+    assert_eq!(refuse_too_many_stop_token_ids(&ids(128)), Ok(()));
     assert_eq!(
-        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat(), 128),
+        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat()),
         Ok(())
     );
     assert_eq!(
-        refuse_too_many_stop_token_ids(&ids(129), 128),
+        refuse_too_many_stop_token_ids(&ids(129)),
         Err(TOO_MANY_STOP_IDS.to_string())
     );
-}
-
-/// `VLLM_MAX_STOP_TOKEN_IDS` lowers the cap and never raises it: 128 when it
-/// is unset, above 128, or names no count, which vLLM refuses at startup.
-#[test]
-fn vllm_max_stop_token_ids_only_lowers_the_cap() {
-    for (configured, cap) in [
-        (None, 128),
-        (Some("64"), 64),
-        (Some(" 64\n"), 64),
-        (Some("256"), 128),
-        (Some("many"), 128),
-    ] {
-        assert_eq!(stop_token_ids_cap(configured), cap, "{configured:?}");
-    }
-    let ids = (0..65).collect::<Vec<u32>>();
-    assert!(refuse_too_many_stop_token_ids(&ids, 64)
-        .unwrap_err()
-        .starts_with("Too many stop_token_ids: 65. The max number is 64."));
 }
 
 /// The cap holds from vLLM 0.35 on, for a connection with any engine there;
