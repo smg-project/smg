@@ -96,9 +96,9 @@ pub(crate) struct PendingLogprobs {
 impl PendingLogprobs {
     // A cumulative token count can come with per-chunk scores. Only a score
     // list longer than its chunk proves the lists cumulative; each such list
-    // must repeat the last one before its new rows. A chunk owns only the new
-    // rows that align with its IDs from the end. `None` when a list changed
-    // an earlier row, so none of its rows can be placed.
+    // keeps the last one's final row, perhaps after filling in earlier rows.
+    // A chunk owns only rows after that row that align with its IDs from the
+    // end. `None` when the row is gone, so none of the list can be placed.
     fn first_new(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
@@ -116,10 +116,11 @@ impl PendingLogprobs {
         let (previous, last) = std::mem::replace(&mut self.previous, (count, row(count - 1)));
         let ids = chunk.token_ids();
         self.cumulative |= count > ids.len();
-        let start = if self.cumulative { previous } else { 0 };
-        if start > count || (start > 0 && row(start - 1) != last) {
-            return None;
-        }
+        let start = if self.cumulative && previous > 0 {
+            (previous - 1..count).find(|&at| row(at) == last)? + 1
+        } else {
+            0
+        };
         Some(count - latest_score_positions(ids, scores, start).count())
     }
 
@@ -256,7 +257,7 @@ impl ChunkEnds {
         if !decoder.rests_string_stops() && !decoder.is_stopped() {
             return None;
         }
-        let current = ChunkEnd {
+        let mut current = ChunkEnd {
             tokens: self.latest.tokens + chunk.token_ids().len(),
             prompt: chunk.prompt_tokens(),
             cached: chunk.cached_tokens(),
@@ -266,6 +267,8 @@ impl ChunkEnds {
         if !decoder.rests_string_stops() {
             return Some(current);
         }
+        // A worker's running count can lag the IDs it has already sent.
+        current.completion = completion.max(current.tokens as u32);
         let resolved = decoder.tokens_resolved();
         // An empty chunk cannot introduce a second end at the same token.
         if self.latest.tokens >= resolved

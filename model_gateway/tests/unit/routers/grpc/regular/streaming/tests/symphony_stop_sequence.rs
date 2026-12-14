@@ -1128,7 +1128,8 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
             ..Default::default()
         }
     };
-    // A frame may send no scores, and a later list may fill in an earlier row.
+    // A frame may send no scores. A later list may fill in earlier rows, so
+    // only rows after the previous list's last row can be its chunk's.
     for (chunks, expected) in [
         (
             &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abd")][..],
@@ -1136,6 +1137,9 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
         ),
         (&[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")], "abd"),
         (&[("abc", "a"), ("d", "ad"), ("d!x", "abcd")], "ad"),
+        (&[("ab", "b"), ("c", "abc")], "bc"),
+        (&[("ab", "a"), ("c", "abc")], "ac"),
+        (&[("a", "a"), ("b", "ab"), ("c", "xc")], "ab"),
     ] {
         let mut spec = streaming_spec("<|im_start|>assistant\n", "z", 0, 1);
         spec.logprobs = true;
@@ -1396,8 +1400,9 @@ async fn events_with_stop(
 async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-    // Rows with no second chunk count the prompt on the Complete alone. The
-    // last one's Complete also counts an end token trimmed past the stop.
+    // Rows with no second chunk count the prompt on the Complete alone. A
+    // Complete of 4 counts an end token trimmed past the stop. In the last
+    // two rows the stop's chunk reports a count of one for its three IDs.
     let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
@@ -1409,15 +1414,17 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
         })),
         ..Default::default()
     };
-    for (next, count, reasoning, complete) in [
-        (Some("x<think>abcd</think>"), 10, 5, false),
-        (Some("t"), 4, 2, true),
-        (Some("t"), 4, 2, false),
-        (None, 3, 1, true),
-        (None, 4, 1, true),
+    for (reported, next, count, reasoning, complete) in [
+        (3, Some("x<think>abcd</think>"), 10, 5, false),
+        (3, Some("t"), 4, 2, true),
+        (3, Some("t"), 4, 2, false),
+        (3, None, 3, 1, true),
+        (3, None, 4, 1, true),
+        (1, None, 3, 1, true),
+        (1, None, 4, 1, true),
     ] {
         let prompt = u32::from(next.is_some());
-        let mut frames = vec![frame("a</think><", 3, 1, prompt)];
+        let mut frames = vec![frame("a</think><", reported, 1, prompt)];
         frames.extend(next.map(|text| frame(text, count, reasoning, prompt)));
         if complete {
             frames.push(sglang::GenerateResponse {
@@ -1457,7 +1464,8 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                 "chat={chat} {next:?} {complete}"
             );
             if chat {
-                for event in &events {
+                // The role chunk shows the count the worker reported with it.
+                for event in &events[usize::from(reported != 3)..] {
                     let usage = &event["usage"];
                     assert_eq!(usage["completion_tokens"], 3, "{event}");
                     assert_eq!(
