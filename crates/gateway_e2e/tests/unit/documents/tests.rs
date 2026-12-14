@@ -1,16 +1,19 @@
-use std::{env, os::unix::fs::PermissionsExt, path::Component};
+use std::{
+    env,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::Component,
+};
 
 use super::*;
 
-fn built_gateway() -> Result<Option<PathBuf>> {
+fn built_gateway() -> Result<PathBuf> {
     // Test executables live in the profile's deps folder, one level below smg.
     let here = env::current_exe()?;
     let profile = here
         .parent()
         .and_then(Path::parent)
         .context("finding the build folder")?;
-    let gateway = profile.join("smg");
-    Ok(gateway.try_exists()?.then_some(gateway))
+    bed::program(&profile.join("smg"))
 }
 
 /// `path` written from the current folder.
@@ -70,11 +73,10 @@ fn a_selection_keeps_each_name_once_and_rejects_unknown_names() -> Result<()> {
 }
 
 #[tokio::test]
-async fn every_document_case_reads_and_runs_when_smg_is_built() -> Result<()> {
+#[ignore = "requires smg in the test profile"]
+async fn every_document_case_passes_against_smg() -> Result<()> {
     let cases = load(&[])?;
-    let Some(gateway) = built_gateway()? else {
-        return Ok(());
-    };
+    let gateway = built_gateway()?;
     let out = tempfile::tempdir()?;
     let count = cases.len();
     let outcomes = run_cases(cases, &gateway, out.path(), 4).await?;
@@ -90,6 +92,7 @@ async fn every_document_case_reads_and_runs_when_smg_is_built() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires smg in the test profile"]
 async fn changing_one_expected_text_fails_each_of_five_refusals() -> Result<()> {
     let names = [
         "syntax/unknown-key",
@@ -100,12 +103,12 @@ async fn changing_one_expected_text_fails_each_of_five_refusals() -> Result<()> 
     ]
     .map(str::to_owned);
     let mut cases = load(&names)?;
-    let Some(gateway) = built_gateway()? else {
-        return Ok(());
-    };
+    let gateway = built_gateway()?;
     let out = tempfile::tempdir()?;
     for (name, case) in &mut cases {
-        case.check(&gateway, &out.path().join("original").join(name))
+        let dir = out.path().join("original").join(name);
+        fs::create_dir_all(&dir)?;
+        case.check(&gateway, &dir)
             .await
             .with_context(|| format!("original case {name}"))?;
         let Case::Refused { contains, .. } = case else {
@@ -145,13 +148,69 @@ async fn a_relative_gateway_path_reaches_each_case_folder_whole() -> Result<()> 
 }
 
 #[tokio::test]
+async fn io_errors_abort_while_an_observed_mismatch_fails_a_case() -> Result<()> {
+    for (name, mode, script, expected) in [
+        (
+            "syntax/unknown-key",
+            0o600,
+            "#!/bin/sh\nexit 1",
+            Err("starting smg"),
+        ),
+        (
+            "flags/resident-tokens",
+            0o700,
+            "#!/no-such-interpreter\nexit 1",
+            Err("starting smg"),
+        ),
+        (
+            "syntax/unknown-key",
+            0o700,
+            "#!/bin/sh\n/bin/rm check.stderr || exit 3\nexit 1",
+            Err("check.stderr"),
+        ),
+        (
+            "syntax/unknown-key",
+            0o700,
+            "#!/bin/sh\n/bin/rm check.stderr && /bin/mkdir check.stderr || exit 3\nexit 1",
+            Err("check.stderr"),
+        ),
+        (
+            "syntax/unknown-key",
+            0o700,
+            "#!/bin/sh\nexit 3",
+            Ok(suite::A_CELL_FAILED),
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        let gateway = root.path().join("smg");
+        fs::write(&gateway, script)?;
+        fs::set_permissions(&gateway, fs::Permissions::from_mode(mode))?;
+        let out = root.path().join("out");
+        let result = run(&gateway, &[name.to_owned()], Some(&out), Some(1)).await;
+        match expected {
+            Err(message) => {
+                let error = result.expect_err("an I/O error must fail the run");
+                assert!(error.is::<io::Error>(), "{error:#}");
+                assert!(format!("{error:#}").contains(message), "{error:#}");
+            }
+            Ok(code) => {
+                let (_, _, outcomes) = result?;
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(suite::exit_code(&outcomes), code);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_named_run_folder_is_made_kept_and_refused_once_it_holds_files() -> Result<()> {
     let (programs, root) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let gateway = stand_in(programs.path(), "exit 1")?;
     let out = root.path().join("runs").join("documents");
     let names = ["syntax/unknown-key".to_owned()];
     let (dir, made, outcomes) = run(&gateway, &names, Some(&out), Some(1)).await?;
-    assert_eq!(dir, out);
+    assert_eq!(dir, out.canonicalize()?);
     assert!(made.is_none(), "a named folder has no cleanup handle");
     let [outcome] = outcomes.as_slice() else {
         bail!("expected one result, got {outcomes:?}");
@@ -162,6 +221,96 @@ async fn a_named_run_folder_is_made_kept_and_refused_once_it_holds_files() -> Re
         bail!("a run folder that holds files was accepted");
     };
     assert!(error.to_string().contains("is not empty"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn a_named_run_folder_must_be_apart_from_the_fixtures() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let fixtures = root.path().join("fixtures");
+    fs::create_dir(&fixtures)?;
+    let alias = root.path().join("alias");
+    symlink(&fixtures, &alias)?;
+    for (out, overlaps) in [
+        (root.path().to_path_buf(), true),
+        (fixtures.clone(), true),
+        (fixtures.join("results"), true),
+        (alias.join("results"), true),
+        (root.path().join("fixtures-results"), false),
+        (fixtures.join("missing/group/../../../results"), false),
+    ] {
+        let error = new_or_empty(&out, &fixtures).err();
+        let reason = error.as_ref().map(ToString::to_string);
+        assert_eq!(
+            reason.as_ref().map(|text| text.contains("are not apart")),
+            overlaps.then_some(true),
+            "{}: {error:?}",
+            out.display()
+        );
+    }
+    assert!(fs::read_dir(&fixtures)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_named_run_folder_distinguishes_an_entry_from_a_read_error() -> Result<()> {
+    let out = Path::new("output");
+    for (entries, expected) in [
+        (Ok(None), None),
+        (Ok(Some(Ok(()))), Some("is not empty")),
+        (
+            Err(io::Error::other("cannot open folder")),
+            Some("cannot open folder"),
+        ),
+        (
+            Ok(Some(Err(io::Error::other("cannot read entry")))),
+            Some("cannot read entry"),
+        ),
+    ] {
+        let error = require_empty(out, entries.map(Option::into_iter)).err();
+        match expected {
+            None => assert!(error.is_none(), "{error:?}"),
+            Some(expected) => {
+                let error = error.context("expected the folder check to fail")?;
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_case_folder_is_ready_before_any_gateway_command_starts() -> Result<()> {
+    for blocked in [None, Some("a"), Some("z")] {
+        let root = tempfile::tempdir()?;
+        let out = root.path().join("out");
+        fs::create_dir(&out)?;
+        if let Some(group) = blocked {
+            fs::write(out.join(group), "")?;
+        }
+        let gateway = stand_in(root.path(), ": > \"$0.started\"\necho reason >&2\nexit 1")?;
+        let cases = ["a/check", "z/check"]
+            .into_iter()
+            .map(|name| {
+                let case = Case::Refused {
+                    input: "input.yaml",
+                    bytes: Vec::new(),
+                    exit: 1,
+                    contains: vec!["reason".to_owned()],
+                };
+                (name.to_owned(), case)
+            })
+            .collect();
+        let result = run_cases(cases, &gateway, &out, 1).await;
+        let reason = result.as_ref().err().map(ToString::to_string);
+        let expected =
+            blocked.map(|group| format!("creating {}", out.join(group).join("check").display()));
+        assert_eq!(reason, expected, "{result:?}");
+        assert_eq!(
+            gateway.with_extension("started").exists(),
+            blocked.is_none()
+        );
+    }
     Ok(())
 }
 
@@ -179,8 +328,10 @@ exit: 1
 contains: [missing_field]
 ",
     )?;
+    let dir = out.path().join("missing_field");
+    fs::create_dir(&dir)?;
     let error = read_case(out.path())?
-        .check(&gateway, &out.path().join("missing_field"))
+        .check(&gateway, &dir)
         .await
         .expect_err("a filename alone cannot supply the reason");
     assert!(
@@ -196,31 +347,46 @@ contains: [missing_field]
 async fn refusals_require_the_exact_status_and_every_phrase_on_stderr() -> Result<()> {
     let out = tempfile::tempdir()?;
     let gateway = stand_in(out.path(), "echo reason\necho 'bad field' >&2\nexit 1")?;
-    let refusal = |exit, text: &str| Case::Refused {
-        input: "input.yaml",
-        bytes: b"unknown: field".to_vec(),
-        exit,
-        contains: vec!["bad".to_owned(), text.to_owned()],
-    };
-    let cases = BTreeMap::from([
-        ("bad-status".to_owned(), refusal(2, "field")),
-        ("only-on-stdout".to_owned(), refusal(1, "reason")),
-        ("pass".to_owned(), refusal(1, "field")),
-    ]);
+    let rows = [
+        ("bad-status", 2, ["bad", "field"], Some("expected exit 2")),
+        (
+            "missing-first",
+            1,
+            ["reason", "field"],
+            Some("stderr did not contain \"reason\""),
+        ),
+        (
+            "missing-last",
+            1,
+            ["bad", "reason"],
+            Some("stderr did not contain \"reason\""),
+        ),
+        ("pass", 1, ["bad", "field"], None),
+    ];
+    let cases = rows
+        .iter()
+        .map(|&(name, exit, contains, _)| {
+            let case = Case::Refused {
+                input: "input.yaml",
+                bytes: b"unknown: field".to_vec(),
+                exit,
+                contains: contains.map(str::to_owned).into(),
+            };
+            (name.to_owned(), case)
+        })
+        .collect();
     let outcomes = run_cases(cases, &gateway, out.path(), 1).await?;
-    let [bad_status, only_on_stdout, pass] = outcomes.as_slice() else {
-        bail!("expected all three results, got {outcomes:?}");
-    };
-    assert!(pass.passed(), "{pass:?}");
     assert_eq!(suite::exit_code(&outcomes), suite::A_CELL_FAILED);
-    for (outcome, missing) in [
-        (bad_status, "expected exit 2"),
-        (only_on_stdout, "stderr did not contain \"reason\""),
-    ] {
-        assert!(
-            matches!(&outcome.findings[..], [reason] if reason.contains(missing)),
-            "{outcome:?}"
-        );
+    assert_eq!(outcomes.len(), rows.len());
+    for (outcome, (name, _, _, expected)) in outcomes.iter().zip(rows) {
+        assert_eq!(outcome.name, name);
+        match expected {
+            None => assert!(outcome.passed(), "{outcome:?}"),
+            Some(expected) => assert!(
+                matches!(&outcome.findings[..], [reason] if reason.contains(expected)),
+                "{outcome:?}"
+            ),
+        }
     }
     Ok(())
 }
@@ -264,12 +430,14 @@ esac
         expected,
     };
     let pass = out.path().join("pass");
+    fs::create_dir(&pass)?;
     case(serde_yaml::from_str("a: 1\nb: 2")?)
         .check(&gateway, &pass)
         .await?;
     assert!(files::log_holds(&pass.join("check.stdout"), "checked"));
 
     let fail = out.path().join("fail");
+    fs::create_dir(&fail)?;
     let changed: Value = serde_yaml::from_str("a: '1'\nb: 2")?;
     let error = case(changed.clone())
         .check(&gateway, &fail)

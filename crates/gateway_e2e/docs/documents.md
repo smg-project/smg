@@ -4,7 +4,8 @@
 flags produce. Each case runs `smg` once or twice. It needs no worker,
 listener, controller or traffic. Run this command separately from
 `gateway-e2e run`, which runs the behaviour cells. The `gateway-cells` CI
-job runs both against the `smg` it builds, and a failed case fails it.
+job runs both against the `smg` it builds. A failed case or cell fails the
+job on a pull request and produces a warning on other events.
 
 From the repository root on Unix, build the two binaries and run all cases
 or name the ones to run.
@@ -26,11 +27,15 @@ Each command has 30 seconds to exit.
 It also tests the runner with short shell programs. A wrong status and a
 phrase written only to stdout must both fail. The next case must still run.
 
-Build `smg` in the same profile first to exercise both tests that use the
-real gateway. One runs every case and keeps the run directory on failure.
+Build `smg` in the same profile first, then add `-- --include-ignored` to
+exercise both tests that use the real gateway. One runs every case and
+keeps the run directory if a case fails.
 The other checks five refusals twice. Each must pass as written, then fail
 when the test replaces the last required phrase with the case name.
 The failure must identify that missing phrase.
+
+After the document cases pass, the `gateway-cells` job runs these two tests
+explicitly. A failure at this step fails the job on every event.
 
 ## Add a case
 
@@ -111,12 +116,12 @@ stdout to the policy check without the routing flags. Both commands must exit 0.
 
 The result lines and exit codes follow `gateway-e2e run`. Each case gets an
 `ok` or `FAIL` line. The summary counts cases as cells. Exit 0 means all
-passed, 1 means a case failed, and 2 means the run could not start, for
-example because a name was unknown.
+passed, 1 means a case failed, and 2 means the harness could not run the
+checks, for example because a name was unknown or `smg` could not start.
 
 A passing run removes its private temporary directory. A failed run prints
 its location. `--out DIR` names the run directory instead. The run keeps it,
-and it must be new or empty.
+and it must be separate from the fixtures and either new or empty.
 
 Look under `<group>/<case>/` for `input.yaml` or `input.json`
 on a refusal, or for `printed.yaml` and `print.stderr` on a print.

@@ -78,17 +78,20 @@ pub(crate) fn log_end(path: &Path) -> String {
 
 /// Whether the log at `path` holds `text` anywhere, read a part at a time.
 pub(crate) fn log_holds(path: &Path, text: &str) -> bool {
-    let (text, Ok(mut file)) = (text.as_bytes(), open_file(path)) else {
-        return false;
-    };
+    try_log_holds(path, text).unwrap_or_default()
+}
+
+pub(crate) fn try_log_holds(path: &Path, text: &str) -> io::Result<bool> {
+    let text = text.as_bytes();
+    let mut file = open_file(path)?;
     let mut seen = Vec::new();
     loop {
         // The tail of the part before is kept, for a `text` that spans two.
         seen.drain(..seen.len().saturating_sub(text.len()));
-        match (&mut file).take(LOG_PART).read_to_end(&mut seen) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) if seen.windows(text.len()).any(|at| at == text) => return true,
-            Ok(_) => {}
+        match (&mut file).take(LOG_PART).read_to_end(&mut seen)? {
+            0 => return Ok(false),
+            _ if seen.windows(text.len()).any(|at| at == text) => return Ok(true),
+            _ => {}
         }
     }
 }

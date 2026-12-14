@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     num::NonZeroU8,
     path::{Path, PathBuf},
     process::Stdio,
@@ -135,8 +135,8 @@ fn load(names: &[String]) -> Result<BTreeMap<String, Case>> {
     Ok(cases)
 }
 
-/// Runs the named cases, or all, in `out` or else a new private folder, whose handle
-/// it returns. Each case creates its files anew, so `out` must be new or empty.
+/// Runs the named cases, or all, in `out` or a new private folder, whose handle
+/// it returns. A named folder must be separate from the fixtures and either new or empty.
 pub async fn run(
     gateway: &Path,
     names: &[String],
@@ -151,27 +151,38 @@ pub async fn run(
         (cores / 2).clamp(1, 8)
     });
     let (out, made) = match out {
-        Some(out) => {
-            new_or_empty(out)?;
-            (out.to_path_buf(), None)
-        }
+        Some(out) => (new_or_empty(out, Path::new(DOCUMENTS))?, None),
         None => {
             let (out, folder) = suite::new_run_folder()?;
             (out, Some(folder))
         }
     };
-    let outcomes = run_cases(cases, &gateway, &out, jobs).await?;
+    let outcomes = run_cases(cases, &gateway, &out, jobs)
+        .await
+        .with_context(|| format!("document run in {}", out.display()))?;
     Ok((out, made, outcomes))
 }
 
-fn new_or_empty(out: &Path) -> Result<()> {
+fn new_or_empty(out: &Path, fixtures: &Path) -> Result<PathBuf> {
+    let out = suite::whole(out)?;
+    suite::apart(&out, fixtures)?;
     files::own_folders()
         .recursive(true)
-        .create(out)
+        .create(&out)
         .with_context(|| format!("creating {}", out.display()))?;
-    let mut entries = fs::read_dir(out).with_context(|| format!("reading {}", out.display()))?;
+    require_empty(&out, fs::read_dir(&out))?;
+    Ok(out)
+}
+
+fn require_empty<T>(
+    out: &Path,
+    entries: io::Result<impl Iterator<Item = io::Result<T>>>,
+) -> Result<()> {
+    let first = entries
+        .and_then(|mut entries| entries.next().transpose())
+        .with_context(|| format!("reading {}", out.display()))?;
     ensure!(
-        entries.next().is_none(),
+        first.is_none(),
         "the run folder {} is not empty: name a new or empty folder",
         out.display()
     );
@@ -184,6 +195,14 @@ async fn run_cases(
     out: &Path,
     jobs: usize,
 ) -> Result<Vec<Outcome>> {
+    let mut folders = files::own_folders();
+    folders.recursive(true);
+    for name in cases.keys() {
+        let dir = out.join(name);
+        folders
+            .create(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
     let mut outcomes = Vec::with_capacity(cases.len());
     let mut running = JoinSet::new();
     let mut pending = cases.into_iter();
@@ -198,29 +217,31 @@ async fn run_cases(
         let Some(joined) = running.join_next().await else {
             break;
         };
-        outcomes.push(joined.context("a document case ended unexpectedly")?);
+        outcomes.push(joined.context("a document case ended unexpectedly")??);
     }
     outcomes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(outcomes)
 }
 
 impl Case {
-    async fn run(self, name: String, gateway: PathBuf, dir: PathBuf) -> Outcome {
+    async fn run(self, name: String, gateway: PathBuf, dir: PathBuf) -> Result<Outcome> {
         let start = Instant::now();
         let findings = match self.check(&gateway, &dir).await {
             Ok(()) => Vec::new(),
+            Err(error) if error.is::<io::Error>() => {
+                return Err(error).with_context(|| format!("document case {name}"));
+            }
             Err(error) => vec![format!("{error:#}")],
         };
-        Outcome {
+        Ok(Outcome {
             name,
             findings,
             took: start.elapsed(),
             dir,
-        }
+        })
     }
 
     async fn check(&self, gateway: &Path, dir: &Path) -> Result<()> {
-        files::own_folders().recursive(true).create(dir)?;
         let (spec, exit, required) = match self {
             Self::Refused {
                 input,
@@ -248,7 +269,8 @@ impl Case {
             .context(CHECK)?;
         for text in required {
             ensure!(
-                files::log_holds(&stderr, text),
+                files::try_log_holds(&stderr, text)
+                    .with_context(|| format!("reading {}", stderr.display()))?,
                 "{CHECK} stderr did not contain {text:?}: {}",
                 files::log_end(&stderr).trim()
             );
@@ -277,16 +299,22 @@ async fn print_spec(gateway: &Path, dir: &Path, flags: &[String], expected: &Val
 }
 
 async fn invoke(command: &mut Command, stdout: &Path, stderr: &Path, exit: u8) -> Result<()> {
+    let log = |path: &Path| {
+        files::create_own_file(path).with_context(|| format!("creating {}", path.display()))
+    };
     // The startup check would otherwise read the caller's configured secret files.
-    command
+    let mut child = command
         .env_clear()
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .stdout(files::create_own_file(stdout)?)
-        .stderr(files::create_own_file(stderr)?);
-    let status = timeout(Duration::from_secs(30), command.status())
+        .stdout(log(stdout)?)
+        .stderr(log(stderr)?)
+        .spawn()
+        .context("starting smg")?;
+    let status = timeout(Duration::from_secs(30), child.wait())
         .await
-        .context("smg did not exit within 30 s")??;
+        .context("smg did not exit within 30 s")?
+        .context("waiting for smg")?;
     ensure!(
         status.code() == Some(i32::from(exit)),
         "expected exit {exit}, got {status}: {}",

@@ -68,8 +68,8 @@ EXPECTED = {
     "build times out": ("failure", "failure", (BEFORE,), False, True, True),
     "harness exit 0": ("success", "success", (), False, False, True),
     "harness exit 1": ("failure", "success", (CELLS,), True, True, True),
-    "harness exit 2": ("failure", "failure", ("the harness exited 2", TAIL), False, True, True),
-    "harness exit 101": ("failure", "failure", ("the harness exited 101", TAIL), False, True, True),
+    "harness exit 2": ("failure", "failure", ("status 2", TAIL), False, True, True),
+    "harness exit 101": ("failure", "failure", ("status 101", TAIL), False, True, True),
     "log file unwritable, harness 0": ("failure", "failure", (NO_LOG,), False, True, True),
     "log file unwritable, harness 1": ("failure", "failure", (NO_LOG,), False, True, True),
     "job log unwritable": ("failure", "failure", (NO_LOG,), False, True, True),
@@ -122,12 +122,25 @@ def workspace(tmp_path, code, with_scripts=True):
     harness.parent.mkdir(parents=True)
     harness.write_text(f"#!/bin/sh\nprintf '%s' '{CELL_LOG}'\nexit {code}\n")
     harness.chmod(harness.stat().st_mode | stat.S_IEXEC)
+    stub_cargo(tmp_path, 0)
+
+
+def stub_cargo(tmp_path, code):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(f'#!/bin/sh\necho "$*" >> "$0.calls"\nexit {code}\n')
+    cargo.chmod(cargo.stat().st_mode | stat.S_IEXEC)
+    calls = cargo.with_suffix(".calls")
+    calls.touch()
+    return calls
 
 
 def step_run(tmp_path, script, env, output, summary, closed_stdout=False):
     step_file = tmp_path / "step.sh"
     step_file.write_text(script)
     full = dict(os.environ, RUNNER_TEMP=str(tmp_path), **env)
+    full["PATH"] = str(tmp_path / "bin") + os.pathsep + os.environ["PATH"]
     full["GITHUB_OUTPUT"] = str(output)
     full["GITHUB_STEP_SUMMARY"] = str(summary)
     readonly = tmp_path / "readonly"
@@ -231,7 +244,8 @@ def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
 def test_every_event_and_outcome(tmp_path):
     for name, (event, _, _) in EVENTS.items():
         for outcome, (on_pr, off_pr, texts, warns, uploads, reports) in EXPECTED.items():
-            case = tmp_path / f"{name}-{outcome}".replace(" ", "-").replace(",", "")
+            case_name = f"{name}-{outcome}".replace(",", "").replace(":", "-")
+            case = tmp_path / case_name.replace(" ", "-")
             case.mkdir()
             conclusion, summary, warned, uploaded, reported = play(case, event, outcome)
             label = f"{name} / {outcome}"
@@ -245,38 +259,84 @@ def test_every_event_and_outcome(tmp_path):
             assert reported == reports, label
 
 
-# The statuses of the two harness commands, the one the run step reports, and whether the cells
-# ran: a documents run that could not be made ends the step with its error last in the log.
-BOTH = {
-    (0, 0): (0, True),
-    (1, 0): (1, True),
-    (0, 1): (1, True),
-    (2, 0): (2, False),
-    (101, 0): (101, False),
-    (1, 2): (2, True),
-    (0, 101): (101, True),
+# Document, verification and cell statuses, with the reported status and whether cells ran.
+RUN_OUTCOMES = {
+    (0, 0, 0): (0, True),
+    (0, 101, 0): (2, False),
+    (1, 101, 0): (1, True),
+    (0, 0, 1): (1, True),
+    (1, 0, 1): (1, True),
+    (2, 0, 0): (2, False),
+    (101, 0, 0): (101, False),
+    (1, 0, 2): (2, True),
+    (0, 0, 101): (101, True),
 }
 
 
-def test_the_run_step_runs_the_documents_and_the_cells_and_reports_the_worse(tmp_path):
-    for (documents, cells), (status, cells_ran) in BOTH.items():
-        case = tmp_path / f"documents-{documents}-cells-{cells}"
+def test_both_runs_keep_their_own_results_and_report_the_worse_status(tmp_path):
+    for (documents, verification, cells), (status, cells_ran) in RUN_OUTCOMES.items():
+        case = tmp_path / f"documents-{documents}-verification-{verification}-cells-{cells}"
         case.mkdir()
         (case / "scripts").symlink_to(REPO / "scripts")
+        cargo_calls = stub_cargo(case, verification)
         harness = case / "target" / "debug" / "gateway-e2e"
         harness.parent.mkdir(parents=True)
         harness.write_text(
             "#!/bin/sh\n"
             'echo "$@" >> "$0.calls"\n'
-            f'case "$1" in documents) exit {documents} ;; run) exit {cells} ;; esac\n'
-            "exit 64\n"
+            f'case "$1" in documents) name=syntax/a; status={documents} ;;\n'
+            f"              run) name=plans/a; status={cells} ;;\n"
+            "              *) exit 64 ;; esac\n"
+            'case "$status" in\n'
+            "    0) echo '1 cell: 1 passed, 0 failed' ;;\n"
+            '    1) echo "FAIL $name"; echo "     - a finding"; '
+            "echo '1 cell: 0 passed, 1 failed' ;;\n"
+            '    *) echo "could not run $name" ;;\n'
+            "esac\n"
+            'exit "$status"\n'
         )
         harness.chmod(harness.stat().st_mode | stat.S_IEXEC)
-        output = case / "output"
-        step_run(case, RUN, {"CELL_FAILURE_IS_ADVISORY": "false"}, output, case / "summary")
-        label = (documents, cells)
-        assert output.read_text() == f"harness={status}\n", label
         out = case / "gateway-e2e-run"
-        calls = harness.with_name("gateway-e2e.calls").read_text()
         ran = f"documents --out {out}/documents\n" + (f"run --out {out}\n" if cells_ran else "")
-        assert calls == ran, label
+        calls = harness.with_name("gateway-e2e.calls")
+        for advisory in (False, True):
+            label = (documents, verification, cells, advisory)
+            calls.write_text("")
+            cargo_calls.write_text("")
+            output = case / f"output-{advisory}"
+            summary = case / f"summary-{advisory}"
+            env = {"CELL_FAILURE_IS_ADVISORY": str(advisory).lower()}
+            result = step_run(case, RUN, env, output, summary)
+            expected_cargo = (
+                "test --locked --profile dev -p gateway-e2e --lib documents::tests -- --ignored\n"
+                if documents == 0
+                else ""
+            )
+            assert cargo_calls.read_text() == expected_cargo, label
+            assert result.returncode == (0 if advisory and status == 1 else status), label
+            assert output.read_text() == f"harness={status}\n", label
+            assert calls.read_text() == ran, label
+            if status == 0:
+                continue
+            outcome = "success" if result.returncode == 0 else "failure"
+            result = step_run(case, SUMMARY, {"CELLS_OUTCOME": outcome}, output, summary)
+            assert result.returncode == 0, label
+            lines = summary.read_text().splitlines()
+            if status == 1:
+                expected = ["### Gateway end-to-end checks", "```text"]
+                for title, name, code in (
+                    ("Policy documents:", "syntax/a", documents),
+                    ("Behaviour cells:", "plans/a", cells),
+                ):
+                    expected.append(title)
+                    if code == 1:
+                        expected.extend((f"FAIL {name}", "     - a finding"))
+                    expected.append(f"1 cell: {1 - code} passed, {code} failed")
+                assert lines == [*expected, "```"], label
+                assert "::warning::A gateway end-to-end check failed." in result.stdout, label
+            else:
+                if documents == 0 and verification != 0:
+                    assert lines[-2] == "The real-gateway document tests failed.", label
+                else:
+                    assert lines[-2] == f"could not run {'plans/a' if cells_ran else 'syntax/a'}", label
+                assert result.stdout == "", label
