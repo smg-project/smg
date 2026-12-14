@@ -73,15 +73,23 @@ pub(crate) async fn connected_pair_in(
     dir: &Path,
     runtime: RuntimeType,
 ) -> (ZmqEngineClient, MockEngine) {
-    connected_pair_declaring_in(dir, runtime, default_ready_response()).await
+    connected_pair_declaring_in(
+        dir,
+        runtime,
+        default_ready_response(),
+        EosTokenIds::default(),
+    )
+    .await
 }
 
 /// [`connected_pair_in`] with the mock engine answering the handshake with
-/// `ready` (an engine that declares an output layout, a window, ...).
+/// `ready` (an engine that declares an output layout, a window, ...) and the
+/// client holding `eos` from its connect.
 pub(crate) async fn connected_pair_declaring_in(
     dir: &Path,
     runtime: RuntimeType,
     ready: EngineCoreReadyResponse,
+    eos: EosTokenIds,
 ) -> (ZmqEngineClient, MockEngine) {
     let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
     let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
@@ -92,7 +100,7 @@ pub(crate) async fn connected_pair_declaring_in(
             &output,
             1,
             "m".to_string(),
-            EosTokenIds::default(),
+            eos,
             runtime,
             Duration::from_secs(10)
         ),
@@ -116,7 +124,8 @@ pub(crate) async fn connected_pair_declaring(
     ready: EngineCoreReadyResponse,
 ) -> (ZmqEngineClient, MockEngine, TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let (client, engine) = connected_pair_declaring_in(dir.path(), runtime, ready).await;
+    let (client, engine) =
+        connected_pair_declaring_in(dir.path(), runtime, ready, EosTokenIds::default()).await;
     (client, engine, dir)
 }
 

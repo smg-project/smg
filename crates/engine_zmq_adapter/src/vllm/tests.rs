@@ -1,16 +1,27 @@
+use std::sync::Arc;
+
 use engine_zmq_client::{
-    mock_engine::EngineInbound,
-    protocol::vllm::{
-        logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
-        output::{EngineCoreOutputs, RequestBatchOutputs},
+    mock_engine::{default_ready_response, EngineInbound, MockEngine},
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::{
+            logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
+            output::{EngineCoreOutputs, RequestBatchOutputs},
+            request::EngineCoreRequestType,
+        },
     },
 };
+use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 use openai_protocol::worker::RuntimeType;
 
 use super::*;
 use crate::{
     eos::EosTokenIds,
-    test_support::{connected_pair, two_logprob_chunks_then_the_complete},
+    stops::take_vllm_string_stops,
+    test_support::{
+        connected_pair, connected_pair_declaring, connected_pair_declaring_in,
+        two_logprob_chunks_then_the_complete,
+    },
 };
 
 fn batch(
@@ -2545,5 +2556,139 @@ async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
             (StructuredOutputConstraint::StructuralTag(sent), None) => assert_eq!(sent, tag),
             (other, _) => panic!("{id}: the engine got {other:?}"),
         }
+    }
+}
+
+/// The refusal of 129 distinct stop ids: vLLM's words, then what the count
+/// holds.
+const TOO_MANY_STOP_IDS: &str = "Too many stop_token_ids: 129. The max number is 128. \
+    The count includes the model's EOS token ids and single-token stop strings, which are \
+    sent as stop_token_ids.";
+
+/// vLLM's own count: 128 distinct stop ids pass, 129 are refused, and a
+/// duplicate counts once.
+#[test]
+fn at_most_128_distinct_stop_ids_pass() {
+    let ids = |n: u32| (0..n).collect::<Vec<u32>>();
+    assert_eq!(refuse_too_many_stop_token_ids(&ids(128)), Ok(()));
+    assert_eq!(
+        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat()),
+        Ok(())
+    );
+    assert_eq!(
+        refuse_too_many_stop_token_ids(&ids(129)),
+        Err(TOO_MANY_STOP_IDS.to_string())
+    );
+}
+
+/// The cap holds from vLLM 0.35 on, for a connection with any engine there;
+/// a version that names no release is held to nothing new.
+#[test]
+fn stop_ids_are_capped_from_0_35_on() {
+    for (versions, capped) in [
+        (&["0.34.2"][..], false),
+        (&["dev"], false),
+        (&["0.35.0"], true),
+        (&["0.35.0rc1"], true),
+        (&["1.0.0"], true),
+        (&["0.34.0", "0.35.0"], true),
+    ] {
+        assert_eq!(
+            caps_stop_token_ids(versions.iter().copied()),
+            capped,
+            "{versions:?}"
+        );
+    }
+}
+
+fn ready_of(vllm_version: &str) -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: vllm_version.to_string(),
+        ..default_ready_response()
+    }
+}
+
+/// A request of the stop ids `ids` and the stop strings `stop`.
+fn stop_ids_req(request_id: &str, ids: Vec<u32>, stop: &[&str]) -> vllm::GenerateRequest {
+    vllm::GenerateRequest {
+        request_id: request_id.to_string(),
+        ..tokenized_req(vllm::SamplingParams {
+            max_tokens: Some(8),
+            stop_token_ids: ids,
+            stop: stop.iter().map(|stop| stop.to_string()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+/// The id of the next add-request the engine receives and how many distinct
+/// stop ids it carries, an abort of a dropped stream passed over. Read off
+/// the payload: from 0.34 on the prompt ids are an array the mock's typed
+/// decoder does not read.
+async fn received_stop_ids(engine: &mut MockEngine) -> (String, usize) {
+    loop {
+        let frames = engine.recv_request().await.unwrap();
+        if EngineCoreRequestType::from_frame(&frames[0]) != Some(EngineCoreRequestType::Add) {
+            continue;
+        }
+        let fields = decode_value(&frames[1]).unwrap();
+        let ids = fields[3]["stop_token_ids"].as_array().unwrap();
+        let distinct = ids.iter().map(|id| id.as_u64()).collect::<HashSet<_>>();
+        return (fields[0].as_str().unwrap().to_string(), distinct.len());
+    }
+}
+
+/// On a 0.35 engine the stop ids are counted as the engine counts them, on
+/// what it is sent: the extra EOS ids the client holds and a single-token stop
+/// string take a slot each. A request with 128 reaches the engine; one with
+/// 129 is the caller's error in vLLM's words, and is never sent.
+#[tokio::test]
+async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    // The extra EOS ids (500, 501) join every request.
+    let (client, mut engine) = connected_pair_declaring_in(
+        dir.path(),
+        RuntimeType::Vllm,
+        ready_of("0.35.0"),
+        EosTokenIds::new(Some(2), vec![500, 501]),
+    )
+    .await;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let caller_ids = |n: u32| (2000..2000 + n).collect::<Vec<u32>>();
+    // (rid, the caller's ids, stop strings, sent)
+    for (rid, ids, stop, sent) in [
+        ("ids-128", caller_ids(126), &[][..], true),
+        ("ids-129", caller_ids(127), &[], false),
+        ("string-129", caller_ids(126), &["."], false),
+    ] {
+        // As a caller prepares a request for this client.
+        let mut req = stop_ids_req(rid, ids, stop);
+        take_vllm_string_stops(req.sampling_params.as_mut().unwrap(), Some(&tokenizer));
+        let result = client.generate_vllm(req).await;
+        if sent {
+            let _stream = result.expect("sent");
+            assert_eq!(received_stop_ids(&mut engine).await, (rid.to_string(), 128));
+        } else {
+            let error = result.err().expect("refused");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{rid}");
+            assert_eq!(error.message(), TOO_MANY_STOP_IDS, "{rid}");
+        }
+    }
+}
+
+/// Before 0.35, and on a version that names no release, a request of 129
+/// distinct stop ids reaches the engine as it always has.
+#[tokio::test]
+async fn an_engine_not_of_0_35_is_sent_129_stop_ids() {
+    for version in ["0.34.0", "dev"] {
+        let (client, mut engine, _dir) =
+            connected_pair_declaring(RuntimeType::Vllm, ready_of(version)).await;
+        let req = stop_ids_req("r", (2000..2129).collect(), &[]);
+        let _stream = client.generate_vllm(req).await.expect("sent");
+        assert_eq!(
+            received_stop_ids(&mut engine).await,
+            ("r".to_string(), 129),
+            "{version}"
+        );
     }
 }

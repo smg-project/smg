@@ -3,7 +3,7 @@
 //! response mapping.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
@@ -23,6 +23,7 @@ use engine_zmq_client::{
         request::{EngineCoreRequest, MmFeaturesPayload, ReasoningParserKwargs},
         sampling::EngineCoreSamplingParams,
         structured_outputs::{StructuredOutputBackend, StructuredOutputsParams},
+        VllmLayout,
     },
 };
 use futures::Stream;
@@ -1215,6 +1216,41 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
                 return Err(format!("{name} must be non-negative or -1, got {value}"));
             }
         }
+    }
+    Ok(())
+}
+
+/// The most distinct `stop_token_ids` a vLLM engine takes from 0.35 on: the
+/// default of its `VLLM_MAX_STOP_TOKEN_IDS` (vllm-project/vllm#54721). An
+/// engine started with another value is not followed, nor a build between
+/// the releases that reports 0.34 but has the cap (`0.34.1rc0`).
+const MAX_STOP_TOKEN_IDS: usize = 128;
+
+/// Whether the requests of a connection to engines of `versions` are held to
+/// [`MAX_STOP_TOKEN_IDS`]: when any engine is of a release from 0.35 on, as
+/// the rank a request goes to is picked only as it is sent.
+pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str>) -> bool {
+    versions.any(|version| VllmLayout::release(version).is_some_and(|release| release >= (0, 35)))
+}
+
+/// vLLM's cap on a request's distinct stop ids (`SamplingParams` from 0.35),
+/// on the `stop_token_ids` the engine is sent. The engine applies it as it
+/// decodes the add-request, outside the handler that answers a refusal, so a
+/// request over it ends the engine's input thread and the engine takes no
+/// later request. The refusal is vLLM's message and then what was counted:
+/// a caller's own ids can be under the cap and the ids sent over it.
+pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32]) -> Result<(), String> {
+    // Never more distinct ids than ids: the common request is settled here.
+    if ids.len() <= MAX_STOP_TOKEN_IDS {
+        return Ok(());
+    }
+    let distinct = ids.iter().collect::<HashSet<_>>().len();
+    if distinct > MAX_STOP_TOKEN_IDS {
+        return Err(format!(
+            "Too many stop_token_ids: {distinct}. The max number is {MAX_STOP_TOKEN_IDS}. \
+             The count includes the model's EOS token ids and single-token stop strings, \
+             which are sent as stop_token_ids."
+        ));
     }
     Ok(())
 }
