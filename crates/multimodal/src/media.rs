@@ -6694,8 +6694,9 @@ impl std::error::Error for SharedGifError {
 /// `len / N` bytes) into the colour `table` gives each (257 colours of `N`
 /// bytes), in place, from the first pixel on. Pixel `i` writes bytes `N * i`
 /// to `N * i + N`, and index `i` sits at byte `tail + i`: a run of pixels is
-/// written while its bytes end at or before the first index not yet read,
-/// and the last few indices, which a run would reach, are copied out first.
+/// written while its bytes end at or before the first index not yet read;
+/// when no run fits any more, the indices left (fewer than 256) are copied
+/// out, and their pixels are written from the copy.
 /// Each of `outside` takes the colour behind the 256 of the indices.
 fn spread_indices_in_place<const N: usize>(
     table: &[u8],
