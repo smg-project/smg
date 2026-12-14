@@ -163,8 +163,18 @@ pub(super) fn journaled_at(
     let log = Arc::new(log);
     let feed = watch_workers::Feed::of(Arc::clone(&log), landed);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
-    let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
-    (Arc::new(store), log, feed)
+    let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(deciders));
+    let source = Arc::downgrade(&store);
+    log.track_limits(move |number| {
+        source.upgrade().is_some_and(|store| {
+            store.with_snapshot(|world| {
+                let spec = world.spec();
+                spec.generation() == number
+                    && spec.engine().admitted().is_some_and(|on| on.has_limits())
+            })
+        })
+    });
+    (store, log, feed)
 }
 
 /// The places a run's log may start after: below 2^48, drawn once a run.
@@ -530,13 +540,16 @@ impl Replication {
         Ok(Some((room.fill(Arc::clone(&cut), now, pages), cut)))
     }
 
-    /// Release stalled snapshots and split samples independently of stream polls.
+    /// Expire transfers without waiting for a poll or a scan of the tenant tables.
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = interval(BEAT);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                at = tick.tick() => self.cuts.sweep(at.into_std()),
+                at = tick.tick() => {
+                    self.cuts.sweep(at.into_std());
+                    self.release_old_samples();
+                }
                 _ = stop.wait_for(|stop| *stop) => break,
             }
         }

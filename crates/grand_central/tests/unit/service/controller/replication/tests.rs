@@ -219,7 +219,7 @@ fn a_decision_before_its_lease_must_finish_before_the_first_copy_lands() {
 
 #[tokio::test(start_paused = true)]
 async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_stream() {
-    use self::rate_limits::{follows_from, passes, source_with, standby, PLAIN, POLICY};
+    use self::rate_limits::{follows_from, passes, redial, source_with, standby, PLAIN, POLICY};
     use crate::service::controller::policy::generations::Format;
 
     #[derive(Debug)]
@@ -230,33 +230,32 @@ async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_strea
         Removal,
     }
 
-    for (later, frames, met) in [
-        (Later::Nothing, 1, false),
-        (Later::Nothing, 2, false),
-        (Later::Nothing, 3, true),
-        (Later::Spending, 3, false),
-        (Later::Spending, 4, true),
-        (Later::Policy, 1, false),
-        (Later::Policy, 4, true),
-        (Later::Removal, 1, false),
-        (Later::Removal, 2, true),
+    let prior = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    for (initial, later, frames, met) in [
+        (PLAIN, Later::Nothing, 1, false),
+        (PLAIN, Later::Nothing, 2, false),
+        (PLAIN, Later::Nothing, 3, true),
+        (PLAIN, Later::Spending, 3, false),
+        (PLAIN, Later::Spending, 4, true),
+        (PLAIN, Later::Policy, 1, false),
+        (PLAIN, Later::Policy, 4, true),
+        (PLAIN, Later::Removal, 1, false),
+        (PLAIN, Later::Removal, 2, true),
+        (prior.as_str(), Later::Removal, 1, false),
+        (prior.as_str(), Later::Removal, 2, true),
     ] {
         let leader = Leader::leading();
         let removing = matches!(later, Later::Removal);
-        let prior = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
-        let source = source_with(&leader, if removing { &prior } else { PLAIN });
+        let source = source_with(&leader, initial);
         let (store, follower) = standby();
         let mut feed = follows_from(&source, &leader, START, true);
-        follower
-            .apply(&batch(feed.look(leader.at)), leader.at)
-            .expect("the original policy");
+        let first = batch(feed.look(leader.at));
+        follower.apply(&first, leader.at).expect("original policy");
         let before = follower.place().seq;
         feed.ack(before);
         feed.backlog = 1;
-        let documents = source.documents.as_ref().expect("the door");
-        documents
-            .apply(POLICY.into(), Format::Yaml)
-            .expect("new limits");
+        let door = source.documents.as_ref().expect("the door");
+        door.apply(POLICY.into(), Format::Yaml).expect("limits");
         let target = leader.log.head();
         assert_eq!(target.seq, before + 1);
         let (result, ()) = tokio::join!(
@@ -265,11 +264,11 @@ async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_strea
             async {
                 if matches!(later, Later::Policy) {
                     let newer = POLICY.replace("round-robin", "random");
-                    documents.apply(newer.into_bytes(), Format::Yaml).expect("a later policy");
+                    door.apply(newer.into_bytes(), Format::Yaml).expect("a later policy");
                 }
                 assert!(passes(&leader.store, 7, 10, leader.at));
                 if removing {
-                    documents.apply(PLAIN.into(), Format::Yaml).expect("limits removed");
+                    door.apply(PLAIN.into(), Format::Yaml).expect("limits removed");
                     leader.writes(0);
                 }
                 for frame in 0..frames {
@@ -289,10 +288,15 @@ async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_strea
             }
         );
         let expected = if met { Ok(()) } else { Err(Unsynced::Behind) };
-        assert_eq!(result, expected, "later {later:?}, frames {frames}");
-        if removing && met {
-            assert_eq!(store.snapshot().spec().generation(), 3);
-            assert_eq!(follower.place().seq + 1, leader.log.head().seq);
+        assert_eq!(result, expected, "{later:?}, {frames} frames");
+        if removing {
+            let (policy, mark) = if met { (3, before + 2) } else { (1, before) };
+            assert_eq!(store.snapshot().spec().generation(), policy);
+            assert_eq!(feed.said.load(Ordering::Relaxed), mark);
+            assert_eq!(leader.log.head().seq - feed.place.seq, 3 - frames);
+            drop(feed);
+            let resumed = redial(&source, &leader, &follower);
+            assert_eq!(resumed.said.load(Ordering::Relaxed) >= target.seq, met);
         } else if met {
             assert!(election::taken(&store, leader.term + 1));
             assert!(!passes(&store, 7, 0, leader.at));

@@ -1,8 +1,6 @@
 //! The log: the last replicated writes of one store, each at its position
 //! and under its term, in one ring and one order of positions.
 
-#[cfg(feature = "controller")]
-use std::thread::{self, ThreadId};
 use std::{
     collections::{vec_deque, VecDeque},
     fmt, mem,
@@ -10,6 +8,11 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+};
+#[cfg(feature = "controller")]
+use std::{
+    sync::OnceLock,
+    thread::{self, ThreadId},
 };
 
 use parking_lot::Mutex;
@@ -108,7 +111,7 @@ struct Kept {
     /// restart's. The ring let go every number from it up to the floor's ([`Log::passed`]).
     #[cfg(feature = "controller")]
     since: u64,
-    /// The last copy or a later policy that can replace its spending.
+    /// Last copy or policy since limits first applied, even if removed before sampling.
     #[cfg(feature = "controller")]
     spending: Option<u64>,
 }
@@ -155,14 +158,20 @@ impl Kept {
         })
     }
 
-    /// Appends, letting the oldest go at `capacity`.
-    fn push(&mut self, capacity: usize, entry: Entry) {
-        #[cfg(feature = "controller")]
-        if matches!(entry.event, Event::RateLimits { .. })
-            || (self.spending.is_some() && matches!(entry.event, Event::Generation { .. }))
-        {
+    #[cfg(feature = "controller")]
+    fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
+        let counts = match entry.event {
+            Event::RateLimits { .. } => true,
+            Event::Generation { generation } => self.spending.is_some() || limited(generation),
+            _ => false,
+        };
+        if counts {
             self.spending = Some(entry.at.seq);
         }
+    }
+
+    /// Appends, letting the oldest go at `capacity`.
+    fn push(&mut self, capacity: usize, entry: Entry) {
         if self.events.len() >= capacity {
             // The event the ring lets go is the place before its oldest.
             if let Some(gone) = self.events.pop_front() {
@@ -278,6 +287,9 @@ impl Ring {
     }
 }
 
+#[cfg(feature = "controller")]
+type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
+
 /// The log of one store: its last replicated writes ([`Event`]) in one ring and one order of
 /// positions. A reader keeps its place for as long as the ring holds what follows it.
 ///
@@ -316,6 +328,8 @@ pub struct Log {
     led: AtomicU64,
     #[cfg(feature = "controller")]
     promotion: RwLock<()>,
+    #[cfg(feature = "controller")]
+    has_limits: OnceLock<LimitReader>,
 }
 
 // The layout the log's doc states: the lock is the first field, and on a
@@ -329,7 +343,7 @@ const _: () = {
             + size_of::<usize>()
             + size_of::<Option<Box<dyn Fn() + Send + Sync>>>();
         #[cfg(feature = "controller")]
-        let fields = fields + size_of::<RwLock<()>>();
+        let fields = fields + size_of::<RwLock<()>>() + size_of::<OnceLock<LimitReader>>();
         assert!(size_of::<Log>() == fields);
     }
 };
@@ -374,6 +388,8 @@ impl Log {
             led: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             promotion: RwLock::new(()),
+            #[cfg(feature = "controller")]
+            has_limits: OnceLock::new(),
         }
     }
 
@@ -422,6 +438,12 @@ impl Log {
     /// a cut of the rows stands: the rows are as that write left them.
     pub fn head(&self) -> Position {
         self.ring.lock().head
+    }
+
+    /// Bind one store. The reader runs under the ring lock and must take no other lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn track_limits(&self, has_limits: impl Fn(u64) -> bool + Send + Sync + 'static) {
+        let _ = self.has_limits.set(Box::new(has_limits));
     }
 
     #[cfg(feature = "controller")]
@@ -723,7 +745,12 @@ impl Log {
 
     fn append(&self, ring: &mut Ring, at: Position, event: Event) {
         ring.head = at;
-        ring.watched.push(self.watched, Entry { at, event });
+        let entry = Entry { at, event };
+        #[cfg(feature = "controller")]
+        ring.watched.record_spending(&entry, |generation| {
+            self.has_limits.get().is_some_and(|read| read(generation))
+        });
+        ring.watched.push(self.watched, entry);
         self.moved(ring);
     }
 

@@ -60,6 +60,12 @@ pub(crate) struct Samples {
 }
 
 impl Replication {
+    pub(in super::super) fn release_old_samples(&self) {
+        if let Some(mut published) = self.samples.try_lock() {
+            published.take_if(|set| set.term < self.log.term());
+        }
+    }
+
     pub(in super::super) fn sample(
         &self,
         term: u64,

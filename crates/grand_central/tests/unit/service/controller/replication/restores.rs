@@ -5,6 +5,103 @@ use std::cell::Cell;
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the_ticket() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use super::rate_limits::{policies, receive_baseline, source_with, POLICY};
+    use crate::{
+        engine::{
+            decision::{Decision, ShedReason},
+            view::{Role, WireModes},
+        },
+        service::{
+            controller::{
+                decision_slots::{
+                    tests::{frame, ready, taken_at, GATEWAY, MODEL},
+                    DecisionCall, Part,
+                },
+                frame_decision::{decide, issue, FrameBuffers},
+                wire::Checked,
+            },
+            proto::identity::Form,
+        },
+        store::GatewayId,
+    };
+
+    let policy = POLICY.replace(
+        "    rate_limits:",
+        "    load_limits:
+      single: [{ limit: 1, metrics: [{ name: sent.requests }] }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 2 }
+      queues: [{ priority: -1, size: 8, timeout_ms: 60000 }]
+    rate_limits:",
+    );
+    let ask = |replica: &Leader, gateway, tenant: u8, ticket| {
+        let (store, objects) = (&replica.store, &replica.objects);
+        let mut request = frame(tenant, u64::from(tenant));
+        request.holds_requests = true;
+        request.ticket = ticket;
+        let facts = request.facts.as_mut().expect("a request");
+        facts.priority = -100;
+        facts.tenant = Some(proto::Identity {
+            form: Some(Form::Hash(u64::from(tenant))),
+        });
+        let request = Checked::new(request).expect("a valid ask");
+        let now = stream_now();
+        let term = store.term();
+        let call = DecisionCall {
+            term,
+            ..taken_at(&request, gateway, (now, now), None)
+        };
+        let mut frames = FrameBuffers::default();
+        let loads = Arc::new(LoadSnapshot::default());
+        let own = Part::default();
+        store.deciding(|world| {
+            let answer = decide(store, world, objects, &call, &mut frames, &loads, &own);
+            let (decision, booked) = answer.expect("the controller decides");
+            issue(store, world, &call, term, &decision, booked).expect("file any pick");
+            decision
+        })
+    };
+    for snapshot in [false, true] {
+        let leader = Leader::leading();
+        let source = source_with(&leader, &policy);
+        ready(
+            &leader.store,
+            &leader.objects,
+            "w",
+            MODEL,
+            Role::Single,
+            WireModes::HTTP,
+        );
+        assert!(ask(&leader, GATEWAY, 1, None).pick().is_some());
+        let Decision::Queue(waiting) = ask(&leader, GATEWAY, 2, None) else {
+            panic!("the first request occupies the only place");
+        };
+        let ticket = Some(waiting.ticket);
+        let again = ask(&leader, GATEWAY, 2, ticket);
+        assert!(matches!(again, Decision::Queue(same) if same.ticket == waiting.ticket));
+
+        let next = Leader::elected();
+        let store = &next.store;
+        let follower =
+            standby::Follower::new(Arc::clone(store), Arc::clone(&next.log), next.objects())
+                .through(policies(store));
+        follower.expect_copies(true);
+        let copied = receive_baseline(&source, &leader, &follower, snapshot, stream_now());
+        assert_eq!(copied, Ok(true));
+        assert!(election::taken(store, leader.term + 1));
+        for (gateway, stated) in [(GATEWAY, None), (GatewayId(12), ticket)] {
+            let fresh = ask(&next, gateway, 2, stated);
+            assert!(matches!(fresh, Decision::Shed(shed) if shed.reason == ShedReason::FlowLimit));
+        }
+        assert!(ask(&next, GATEWAY, 3, None).pick().is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_page_of_a_sample_gets_the_longest_refill_seen_once() {
     use super::rate_limits::{passes, source_with, standby, POLICY};
 
@@ -512,7 +609,7 @@ fn a_part_taken_renews_its_hold() {
 
 #[tokio::test(start_paused = true)]
 async fn the_clock_releases_a_stalled_replay_then_a_renewed_snapshot_without_another_poll() {
-    let leader = Leader::leading();
+    let mut leader = Leader::leading();
     let source = rate_limits::source(&leader);
     let _replay = split_sample(&source, &leader, leader.log.head());
     let (mut parts, cut) = source
@@ -521,6 +618,7 @@ async fn the_clock_releases_a_stalled_replay_then_a_renewed_snapshot_without_ano
         .expect("room");
     let snapshot = Arc::downgrade(&cut);
     drop(cut);
+    let sample = Arc::downgrade(source.samples.lock().as_ref().expect("published"));
     let mut freed = source.cuts.freed.subscribe();
     let (stop, stopped) = watch::channel(false);
     let check = async {
@@ -528,12 +626,23 @@ async fn the_clock_releases_a_stalled_replay_then_a_renewed_snapshot_without_ano
         let (_, last) = parts.next(stream_now()).expect("the first snapshot part");
         assert!(last.is_none(), "the snapshot still owes its counters");
         assert_eq!(source.held(), 2);
+        assert!(source.samples.lock().is_some(), "still the same term");
+        assert!(leader.elector.release().expect("leave the sampled term"));
+        let next = Position {
+            term: leader.term + 1,
+            seq: leader.log.head().seq + 1,
+        };
+        let guard = leader.log.adopt(next).expect("the successor's term");
+        leader.store.follow_term(next);
+        assert!(guard.landed());
         for remaining in [1, 0] {
             tokio::time::timeout(STALLED + BEAT, freed.changed())
                 .await
                 .expect("the clock released a slot")
                 .expect("the leader still holds the sender");
             assert_eq!(source.held(), remaining);
+            assert!(source.samples.lock().is_none(), "the published term ended");
+            assert_eq!(sample.upgrade().is_some(), remaining == 1);
             assert_eq!(snapshot.upgrade().is_some(), remaining == 1);
         }
         stop.send_replace(true);

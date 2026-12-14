@@ -121,7 +121,7 @@ pub(super) fn receive_baseline(
     }
     assert!(first.resync_required);
     let mut staged = follower.staging();
-    let (cut, told, spending) = (0..3)
+    let (cut, told, spending) = (0..4)
         .find_map(|_| {
             staged
                 .take(&batch(feed.look(leader.at)), received)

@@ -573,25 +573,35 @@ fn a_read_that_stops_short_of_the_logs_end_sets_no_stamp() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn only_copies_and_policy_changes_after_spending_set_a_reconnect_boundary() {
-    for limited in [false, true] {
+fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log() {
+    for (policy, sampled, boundary) in [
+        (Some(false), false, None),
+        (None, true, Some(4)),
+        (Some(true), false, Some(2)),
+        (Some(true), true, Some(4)),
+    ] {
         let log = Log::new(1);
+        if let Some(limited) = policy {
+            log.track_limits(move |number| limited && number == 1);
+        }
         log.term_rose(1);
         log.generation(None, 1);
-        assert_eq!(log.spending_through(), None);
-        if limited {
+        assert_eq!(log.spending_through(), (policy == Some(true)).then_some(2));
+        if sampled {
             assert_eq!(log.publish_limits(1, 1, &[0, 1], || true), Some(3));
         }
-        let copied = limited.then_some(log.head().seq);
         status(&log, 1);
         status(&log, 2);
-        assert_eq!(log.spending_through(), copied, "the copies left the ring");
+        assert_eq!(log.spending_through(), boundary, "the entry left the ring");
         log.generation(None, 2);
-        let replaced = limited.then_some(log.head().seq);
+        let replaced = boundary.map(|_| log.head().seq);
         status(&log, 3);
         assert_eq!(log.spending_through(), replaced);
         log.restart(at(1, 2)).expect("a new history");
         assert_eq!(log.spending_through(), None);
+        log.term_rose(3);
+        log.generation(None, 1);
+        assert_eq!(log.spending_through(), (policy == Some(true)).then_some(3));
     }
 }
 

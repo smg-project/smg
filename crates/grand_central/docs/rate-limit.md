@@ -297,7 +297,7 @@ Its answers may hold 400,000 tokens.
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
-  A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
+  Retries, recognized tickets, pair decodes and shadows charge nothing.
   A canary's request is charged once, under its binding's admission.
 
 - **An ask made again inside one attempt.**
@@ -674,8 +674,12 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 
 - A held band's request waits for its controller: a gateway keeps the request's first ask on its own ticket, and sends no second frame while that ask is out.
 
-- So the controller charges such a request twice only for a lost answer: its session ends between the decision and its answer, and the request asks again.
+- A lost answer can cost a second charge if the session ends after the decision and the gateway asks again.
   A client that leaves keeps its charge.
+
+- A standby copies spending without the queue tickets.
+  When a gateway resubmits a queued request after promotion, the new leader can charge it again.
+  If the first charge exhausted the budget, the new leader can refuse that same request.
 
 - A pick that is given up is asked no second time: the gateway's own engine decides that request.
   That is a pick behind its lease's dispatch deadline, or one with no target to send to.
