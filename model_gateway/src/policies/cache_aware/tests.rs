@@ -7406,6 +7406,18 @@ fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_h
         Some(0),
         "completions between sampled_at and publish followed by replacements must not double-count"
     );
+
+    // Positive baseline suppresses replacement double-counting while still
+    // stacking net growth above the baseline onto reported concurrency.
+    let positive_baseline = FreshRankLoad {
+        running_reqs: 20,
+        waiting_reqs: 0,
+        queued_tokens: 0,
+        local_at_sample: Some(10),
+        all_fresh: true,
+    };
+    assert_eq!(positive_baseline.effective_load(10, 0.0), 20);
+    assert_eq!(positive_baseline.effective_load(15, 0.0), 25);
 }
 
 #[test]

@@ -1293,20 +1293,13 @@ mod tests {
             Some(Some(10))
         );
 
-        // Completions (10 -> 0): idle heartbeat and dropping the idle sibling both preserve
-        // baseline 10 so 10 replacements add 0 growth (no double-count) and 15 add +5 growth.
+        // Completions (10 -> 0): idle heartbeat and dropping the idle sibling both preserve baseline 10.
         adjust_load(&worker, -10);
         assert_eq!(
             pub_bl(Some(ms(220)), &[(0, 20, Some(t2)), (2, 0, Some(ms(220)))]),
             Some(Some(10))
         );
-        let baseline = pub_bl(Some(t2), &[(0, 20, Some(t2))]).flatten().unwrap();
-        assert_eq!(baseline, 10);
-        adjust_load(&worker, 10);
-        assert_eq!(worker.load().saturating_sub(baseline), 0);
-        adjust_load(&worker, 5);
-        assert_eq!(worker.load().saturating_sub(baseline), 5);
-        adjust_load(&worker, -15);
+        assert_eq!(pub_bl(Some(t2), &[(0, 20, Some(t2))]), Some(Some(10)));
 
         // Retracting a busy rank refreshes baseline upward (5 -> 8).
         adjust_load(&worker, 5);
