@@ -34,7 +34,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     time::Duration,
 };
 
@@ -77,7 +80,11 @@ struct Waits {
     /// wait for each turn would leave 2,880 of them after a day, each
     /// dialling the same engine, and a wait begun anew at each turn would
     /// never reach an interval of 60 seconds.
-    waiting: Mutex<HashMap<WorkerId, Weak<dyn Worker>>>,
+    ///
+    /// Beside the worker stands the number of its wait ([`Counted`]).
+    waiting: Mutex<HashMap<WorkerId, (u64, Weak<dyn Worker>)>>,
+    /// How many waits were counted so far: the number of the next.
+    begun: AtomicU64,
 }
 
 impl Waits {
@@ -85,6 +92,7 @@ impl Waits {
         Self {
             changed: watch::Sender::new(()),
             waiting: Mutex::new(HashMap::new()),
+            begun: AtomicU64::new(0),
         }
     }
 
@@ -94,61 +102,90 @@ impl Waits {
     }
 
     /// Counts a wait for `worker`, which stands under `id`, unless one
-    /// dials it already. Whether a wait is to start.
+    /// dials it already. The count of the wait that is to start, which the
+    /// wait keeps for as long as it runs.
     ///
     /// The caller holds the worker's lock, and takes the worker out as it
     /// lets go. A wait that looks at its worker meanwhile finds it ready
-    /// and refused still, and goes on ([`Self::ends`]).
-    fn begins(&self, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
+    /// and refused still, and goes on ([`Counted::is_over`]).
+    fn begins(self: &Arc<Self>, id: &WorkerId, worker: &Arc<dyn Worker>) -> Option<Counted> {
         let own = Arc::downgrade(worker);
         let mut waiting = self.waiting.lock();
         if waiting
             .get(id)
-            .is_some_and(|counted| Weak::ptr_eq(counted, &own))
+            .is_some_and(|(_, counted)| Weak::ptr_eq(counted, &own))
         {
-            return false;
+            return None;
         }
         // A wait counted here for another worker ends at its next look:
         // that worker stands under the id no more.
-        waiting.insert(id.clone(), own);
-        true
-    }
-
-    /// Whether the wait for `worker` under `id` is over. One that is over
-    /// is counted no more.
-    ///
-    /// The worker is looked at where the waits are counted. Whoever takes
-    /// it out after this look finds no wait, and starts one. Whoever took
-    /// it out before is seen here, and the wait goes on. Looked at outside,
-    /// a wait could end as its worker is taken out, by a caller that still
-    /// counted it: the worker would be left with no wait.
-    fn ends(&self, registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
-        let mut waiting = self.waiting.lock();
-        if still_waits(registry, id, worker) {
-            return false;
-        }
-        forget(&mut waiting, id, &Arc::downgrade(worker));
-        true
-    }
-
-    /// Counts no more the wait for a worker that is gone.
-    fn forget(&self, id: &WorkerId, worker: &Weak<dyn Worker>) {
-        forget(&mut self.waiting.lock(), id, worker);
+        let number = self.begun.fetch_add(1, Ordering::Relaxed);
+        waiting.insert(id.clone(), (number, own));
+        Some(Counted {
+            waits: Arc::downgrade(self),
+            id: id.clone(),
+            number,
+        })
     }
 }
 
-/// Takes the wait for `worker` out of `waiting`. Another worker's wait,
-/// counted under the same id since, is left.
-fn forget(
-    waiting: &mut HashMap<WorkerId, Weak<dyn Worker>>,
-    id: &WorkerId,
-    worker: &Weak<dyn Worker>,
-) {
-    if waiting
-        .get(id)
-        .is_some_and(|counted| Weak::ptr_eq(counted, worker))
-    {
-        waiting.remove(id);
+/// One wait, as [`Waits`] counts it. The count goes when this value does,
+/// however the wait ends: over, in a panic under its dial, or dropped with
+/// its runtime before it ran. A count that outlived its wait would keep
+/// every later wait away from the worker, which would stay out of service
+/// for as long as the gateway runs.
+///
+/// The count is known by its number, and not by its worker. The next wait
+/// for the same worker has a number of its own, which the end of this one
+/// leaves.
+#[derive(Debug)]
+struct Counted {
+    waits: Weak<Waits>,
+    /// The id the wait's worker stands under.
+    id: WorkerId,
+    number: u64,
+}
+
+impl Counted {
+    /// Whether the wait for `worker` is over. One that is over is counted
+    /// no more.
+    ///
+    /// While the rules live, the worker is looked at where the waits are
+    /// counted. Whoever takes it out after this look finds no wait, and
+    /// starts one. Whoever took it out before is seen here, and the wait
+    /// goes on. Looked at outside, a wait could end as its worker is taken
+    /// out, by a caller that still counted it: the worker would be left
+    /// with no wait. With the rules gone nothing takes a worker out, and
+    /// nothing is counted.
+    fn is_over(&self, registry: &WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+        let Some(waits) = self.waits.upgrade() else {
+            return !still_waits(registry, &self.id, worker);
+        };
+        let mut waiting = waits.waiting.lock();
+        if still_waits(registry, &self.id, worker) {
+            return false;
+        }
+        self.forget(&mut waiting);
+        true
+    }
+
+    /// Takes this wait out of `waiting`. Another wait, counted under the
+    /// same id since, is left.
+    fn forget(&self, waiting: &mut HashMap<WorkerId, (u64, Weak<dyn Worker>)>) {
+        if waiting
+            .get(&self.id)
+            .is_some_and(|(number, _)| *number == self.number)
+        {
+            waiting.remove(&self.id);
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if let Some(waits) = self.waits.upgrade() {
+            self.forget(&mut waits.waiting.lock());
+        }
     }
 }
 
@@ -395,13 +432,13 @@ fn demote_if_refused(
         // Counted under the lock that takes the worker out, which a
         // replacement takes too: a count that landed after another worker
         // was laid here would take that worker's place in it.
-        let begins = dialled_here && waits.begins(id, worker);
-        (Some((refusal, begins)), Some(WorkerStatus::NotReady))
+        let counted = dialled_here.then(|| waits.begins(id, worker)).flatten();
+        (Some((refusal, counted)), Some(WorkerStatus::NotReady))
     });
-    let Some((refusal, begins)) = taken_out.flatten() else {
+    let Some((refusal, counted)) = taken_out.flatten() else {
         return;
     };
-    if dialled_here && !begins {
+    if dialled_here && counted.is_none() {
         debug!(
             worker = worker.redacted_url(),
             refusal,
@@ -419,7 +456,8 @@ fn demote_if_refused(
     if !health.disable_health_check {
         return;
     }
-    let Ok(runtime) = runtime else {
+    // A wait is counted wherever a runtime is here to run it.
+    let (Ok(runtime), Some(counted)) = (runtime, counted) else {
         warn!(
             worker = worker.redacted_url(),
             "the worker's health checks are off and no runtime is here to dial it by: \
@@ -430,9 +468,8 @@ fn demote_if_refused(
     let every = Duration::from_secs(health.check_interval_secs.max(1));
     runtime.spawn(readmit(
         Arc::downgrade(registry),
-        id.clone(),
         Arc::downgrade(worker),
-        Arc::downgrade(waits),
+        counted,
         waits.changed.subscribe(),
         every,
     ));
@@ -479,15 +516,14 @@ fn under_its_lock<T>(
 /// worker is known by itself and not by its revision, which the mesh
 /// raises in place for a worker that goes on as it is.
 ///
-/// It is the worker's one wait, counted in `waits` until it is over
-/// ([`Waits::ends`]). `changed` holds the changes of the rules this wait
-/// has not seen yet, those that landed while it dialled included
-/// ([`Waits::changed`]).
+/// It is the worker's one wait, and `counted` is its count, which goes
+/// with this task however it ends ([`Counted`]). `changed` holds the
+/// changes of the rules this wait has not seen yet, those that landed
+/// while it dialled included ([`Waits::changed`]).
 async fn readmit(
     registry: Weak<WorkerRegistry>,
-    id: WorkerId,
     demoted: Weak<dyn Worker>,
-    waits: Weak<Waits>,
+    counted: Counted,
     mut changed: watch::Receiver<()>,
     every: Duration,
 ) {
@@ -500,12 +536,9 @@ async fn readmit(
             () = sleep(every) => {}
         }
         let (Some(registry), Some(worker)) = (registry.upgrade(), demoted.upgrade()) else {
-            if let Some(waits) = waits.upgrade() {
-                waits.forget(&id, &demoted);
-            }
             return;
         };
-        if is_over(&waits, &registry, &id, &worker) {
+        if counted.is_over(&registry, &worker) {
             return;
         }
         // The health check of a refused worker dials, whatever its
@@ -513,7 +546,7 @@ async fn readmit(
         // engine answers is not asked: the worker's health checks are off,
         // and it was in service unasked until the rules refused it.
         let _ = worker.check_health_async().await;
-        if put_back(&registry, &id, &worker) == Dialled::PutBack {
+        if put_back(&registry, &counted.id, &worker) == Dialled::PutBack {
             info!(
                 worker = worker.redacted_url(),
                 "the worker's certificate passes the rules of grpcs:// workers again: \
@@ -522,24 +555,9 @@ async fn readmit(
         }
         // Asked again, whatever the dial left: a worker put back and taken
         // out before this look is this wait's still.
-        if is_over(&waits, &registry, &id, &worker) {
+        if counted.is_over(&registry, &worker) {
             return;
         }
-    }
-}
-
-/// Whether the wait of [`readmit`] for `worker` is over. While the rules
-/// live it is asked where the waits are counted ([`Waits::ends`]). With
-/// the rules gone nothing takes a worker out, and nothing is counted.
-fn is_over(
-    waits: &Weak<Waits>,
-    registry: &WorkerRegistry,
-    id: &WorkerId,
-    worker: &Arc<dyn Worker>,
-) -> bool {
-    match waits.upgrade() {
-        Some(waits) => waits.ends(registry, id, worker),
-        None => !still_waits(registry, id, worker),
     }
 }
 

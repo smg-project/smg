@@ -112,6 +112,8 @@ struct Script {
     /// Whether a dial waits for [`Engine::let_go`] before it answers.
     held: AtomicBool,
     let_go: Notify,
+    /// Whether the next dial panics.
+    panics: AtomicBool,
 }
 
 impl Engine {
@@ -156,6 +158,11 @@ impl Engine {
         self.0.held.store(false, Ordering::Release);
         self.0.let_go.notify_one();
     }
+
+    /// The next dial panics, and the dials after it answer again.
+    fn panic_at_the_next_dial(&self) {
+        self.0.panics.store(true, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -181,6 +188,10 @@ impl EngineConnection for Engine {
     /// its method list for the gateway holds no health check.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
         self.0.dials.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !self.0.panics.swap(false, Ordering::AcqRel),
+            "the dial panics, as the case asked"
+        );
         // A handshake is judged by the rules in use when it runs: a held
         // dial answers by the rules of its start.
         let passes = self.0.passes.load(Ordering::Acquire);
@@ -629,7 +640,7 @@ async fn the_event_of_a_replaced_worker_leaves_the_one_that_stands() {
     demote_if_refused(&registry, &waits, &id, &adopting);
     assert_eq!(adopting.status(), WorkerStatus::NotReady);
     assert!(
-        !waits.begins(&id, &adopting),
+        waits.begins(&id, &adopting).is_none(),
         "no wait was counted for the worker that was taken out"
     );
 }
@@ -655,50 +666,121 @@ fn a_revision_raised_before_the_lock_keeps_no_refused_worker_in() {
     );
 }
 
-/// The count of the waits: a worker has one until that one is over, and
-/// the wait of a worker that stands no more leaves the count of the worker
-/// laid in its place.
+/// A wait that ends in a panic under its dial is counted no more: its count
+/// goes with it. The worker stays out, as the wait left it. The next turn
+/// that states it ready takes it out again and starts a wait, which puts it
+/// back at the handshake that passes. A count left behind would keep every
+/// later wait away, and the worker out for as long as the gateway runs.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_ends_in_a_panic_leaves_the_next_one_to_start() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    engine.panic_at_the_next_dial();
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    assert_eq!(engine.dials(), 1, "the wait dialled, and ended there");
+    tokio::time::sleep(3 * every(&worker)).await;
+    assert_eq!(engine.dials(), 1, "a wait that panicked dials on");
+
+    // The mesh states the worker ready at its next pass, and the look that
+    // follows takes it out again.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    engine.admit();
+    waits.rules_changed();
+    assert!(
+        is_put_back(&worker, every(&worker) / 2).await,
+        "the count of a wait that ended in a panic kept the next wait away"
+    );
+    assert_eq!(engine.dials(), 2);
+}
+
+/// A wait dropped with its runtime, before it ran to its end, is counted no
+/// more either.
+#[test]
+fn a_wait_dropped_with_its_runtime_is_counted_no_more() {
+    let engine = Engine::refused();
+    let (registry, _id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+
+    runtime.block_on(async { demote_refused(&registry, &waits) });
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    assert_eq!(
+        waits.waiting.lock().len(),
+        1,
+        "the wait is counted while its runtime lives"
+    );
+    drop(runtime);
+    assert!(
+        waits.waiting.lock().is_empty(),
+        "the count of a wait outlived the wait"
+    );
+}
+
+/// The count of the waits: a worker has one until that one is over. Each
+/// count is known by its number: the end of a wait leaves the count of the
+/// next wait for its worker, and the wait of a worker that stands no more
+/// leaves the count of the worker laid in its place.
 #[test]
 fn a_worker_has_one_wait_until_that_wait_is_over() {
     let engine = Engine::refused();
     let (registry, id, worker) = registry_over(&engine);
     registry.transition_status(&id, WorkerStatus::NotReady);
-    let waits = Waits::new();
+    let waits = Arc::new(Waits::new());
 
-    assert!(waits.begins(&id, &worker));
+    let first = waits.begins(&id, &worker).expect("the worker's first wait");
     assert!(
-        !waits.begins(&id, &worker),
+        waits.begins(&id, &worker).is_none(),
         "a second wait for a worker that has one"
     );
 
     // Out of service, or stated ready while refused still: the wait goes
     // on, and is counted.
-    assert!(!waits.ends(&registry, &id, &worker));
+    assert!(!first.is_over(&registry, &worker));
     registry.transition_status(&id, WorkerStatus::Ready);
-    assert!(!waits.ends(&registry, &id, &worker));
-    assert!(!waits.begins(&id, &worker));
+    assert!(!first.is_over(&registry, &worker));
+    assert!(waits.begins(&id, &worker).is_none());
 
     // Ready with a certificate that passes: the wait is over, and the next
     // refusal starts one.
     engine.stand(None);
-    assert!(waits.ends(&registry, &id, &worker));
+    assert!(first.is_over(&registry, &worker));
+    let second = waits
+        .begins(&id, &worker)
+        .expect("a worker whose wait was over is counted still");
+
+    // The first wait goes, and leaves the count of the second.
+    drop(first);
     assert!(
-        waits.begins(&id, &worker),
-        "a worker whose wait was over is counted still"
+        waits.begins(&id, &worker).is_none(),
+        "the end of a wait took the count of the next wait for its worker"
     );
 
     // Another worker laid in its place has a wait of its own.
     let other = unchecked_worker(&engine);
     assert!(registry.replace(&id, Arc::clone(&other)));
-    assert!(waits.begins(&id, &other));
+    let of_the_other = waits
+        .begins(&id, &other)
+        .expect("a wait for the worker that stands");
     assert!(
-        waits.ends(&registry, &id, &worker),
+        second.is_over(&registry, &worker),
         "the wait of a worker that stands no more goes on"
     );
+    drop(second);
     assert!(
-        !waits.begins(&id, &other),
+        waits.begins(&id, &other).is_none(),
         "the end of another worker's wait took this one's count"
     );
+    drop(of_the_other);
+    assert!(waits.waiting.lock().is_empty());
 }
 
 /// A read of the files refuses the worker again while it is dialled: the
