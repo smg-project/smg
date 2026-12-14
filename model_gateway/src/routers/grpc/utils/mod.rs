@@ -1,6 +1,6 @@
 //! Shared utilities for gRPC routers.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
 use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
@@ -145,6 +145,55 @@ impl PendingLogprobs {
             self.0.clear();
         }
         ready
+    }
+}
+
+/// A choice's tokens and completion count at the end of each chunk that may
+/// still hold the end of a string stop the worker never saw, so usage counts
+/// through the stop's own chunk, not the chunks read to rule out an opener.
+#[derive(Default)]
+pub(crate) struct ChunkEnds {
+    latest: (usize, u32),
+    unresolved: VecDeque<(usize, u32)>,
+    settled: Option<u32>,
+}
+
+impl ChunkEnds {
+    /// After each chunk, with the choice's completion count through it.
+    pub(crate) fn read(
+        &mut self,
+        chunk: &ProtoGenerateStreamChunk,
+        count: u32,
+        decoder: &StopSequenceDecoder,
+    ) -> Option<u32> {
+        let end = self.latest.0 + chunk.token_ids().len();
+        let previous = std::mem::replace(&mut self.latest, (end, count));
+        let resolved = decoder.tokens_resolved();
+        if previous.0 >= resolved && decoder.rests_string_stops() {
+            self.unresolved.push_back(previous);
+        }
+        // Both the chunk ends and the resolved count only rise.
+        while self
+            .unresolved
+            .front()
+            .is_some_and(|&(end, _)| end < resolved)
+        {
+            self.unresolved.pop_front();
+        }
+        self.settle(decoder)
+    }
+
+    /// The count through the chunk that completed the decoder's string stop,
+    /// once one matched where the worker had no string stops.
+    pub(crate) fn settle(&mut self, decoder: &StopSequenceDecoder) -> Option<u32> {
+        let string_stop = decoder.matched_stop().is_some() && decoder.rests_string_stops();
+        if self.settled.is_none() && decoder.is_stopped() && string_stop {
+            let resolved = decoder.tokens_resolved();
+            self.settled = (self.unresolved.iter().chain([&self.latest]))
+                .find(|&&(end, _)| end >= resolved)
+                .map(|&(_, count)| count);
+        }
+        self.settled
     }
 }
 

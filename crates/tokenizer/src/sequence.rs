@@ -292,20 +292,23 @@ impl Sequence {
         self.tokenizer.token_to_id(text)
     }
 
-    pub(crate) fn id_to_token(&self, id: TokenIdType) -> Option<String> {
-        self.tokenizer.id_to_token(id)
-    }
-
     /// Decode one token in isolation under this stream's special-token policy.
     pub(crate) fn decode_token(&self, id: TokenIdType) -> Result<String> {
         self.tokenizer.decode(&[id], self.skip_special_tokens)
     }
 
-    pub(crate) fn preserves_strings(&self, strings: &[String]) -> Result<bool> {
+    pub(crate) fn preserves_strings(
+        &self,
+        strings: &[String],
+        stops_on: impl Fn(TokenIdType) -> bool,
+    ) -> Result<bool> {
         if self.skip_special_tokens {
             for text in strings {
                 let encoded = self.tokenizer.encode(text, false)?;
                 let ids = encoded.token_ids();
+                if matches!(ids, [id] if stops_on(*id)) {
+                    continue;
+                }
                 if self.tokenizer.decode(ids, true)? != self.tokenizer.decode(ids, false)? {
                     return Ok(false);
                 }

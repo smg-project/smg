@@ -80,21 +80,23 @@ async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
     let tokenizer: Arc<dyn Tokenizer> =
         Arc::new(MockTokenizer::new().with_tokens(&[("<think>", 10), ("</think>", 11)]));
     let reading = Reading(Arc::new(qwen3(CallSyntax::Json)), false);
-    for (stream, skip, value, keep) in [
-        (false, false, "Hello", true),
-        (true, false, "Hello", false),
-        (true, true, "Hello", false),
-        (true, true, "<bos>", true),
-        (true, true, "Hello <bos>", true),
-        (true, false, "Hello <bos>", false),
+    for (stream, skip, values, keep) in [
+        (false, false, &["Hello"][..], true),
+        (true, false, &["Hello"], false),
+        (true, true, &["Hello"], false),
+        (true, true, &["<bos>"], true),
+        (true, true, &["Hello <bos>"], true),
+        (true, false, &["Hello <bos>"], false),
+        (true, true, &["Hello", "<eos>"], false),
     ] {
-        let stop = StringOrArray::String(value.into());
+        let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        let stop = StringOrArray::Array(values.clone());
         let decoder = utils::create_stop_decoder(&tokenizer, Some(&stop), None, skip, false, false);
         ctx.state.response.stop_rest =
             StopRest::prepare(Some(&reading), None, || false, stream, "", false, &decoder);
         let mut request = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
             sampling_params: Some(vllm_proto::SamplingParams {
-                stop: vec![value.to_string()],
+                stop: values.clone(),
                 stop_token_ids: vec![7],
                 ..Default::default()
             }),
@@ -106,11 +108,10 @@ async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
         };
         let params = wire.sampling_params.expect("sampling parameters");
         assert_eq!(params.stop_token_ids, [7]);
-        let expected = keep.then_some(value);
+        let expected = if keep { values.as_slice() } else { &[] };
         assert_eq!(
-            params.stop,
-            expected.as_slice(),
-            "stream={stream} skip={skip} {value}"
+            params.stop, expected,
+            "stream={stream} skip={skip} {values:?}"
         );
         let reported = &ctx.state.response.router_stop_obligations;
         assert!(reported.is_empty(), "stream={stream} reported {reported:?}");

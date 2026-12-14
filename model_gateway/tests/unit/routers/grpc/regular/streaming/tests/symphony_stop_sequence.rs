@@ -1014,6 +1014,57 @@ async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
 }
 
 #[tokio::test]
+async fn usage_counts_through_the_chunk_that_completed_the_local_stop() {
+    for (stop, chunks, counted, completes) in [
+        (STOP, &["answer ST", "OP extra", "more"][..], 2, true),
+        ("<", &["answer <", "t", "x", "more"], 1, true),
+        ("<", &["answer <", "xyz"], 1, true),
+        ("th", &["answer <t", "h", "ix"], 2, true),
+        ("<", &["answer <", "t"], 1, true),
+        ("<", &["answer <", "t"], 1, false),
+    ] {
+        let head = marked_ids("plan</think>");
+        let tokens = head.len()
+            + chunks[..counted]
+                .iter()
+                .map(|text| text.len())
+                .sum::<usize>();
+        let mut frames = vec![chunk_of_ids(0, head)];
+        frames.extend(chunks.iter().map(|text| chunk(0, text)));
+        if completes {
+            frames.push(complete(0, "length"));
+        }
+
+        let mut spec = streaming_spec(OPENED, stop, 0, 1);
+        let options = spec.stream_options.get_or_insert_default();
+        options.include_usage = Some(true);
+        options.continuous_usage_stats = Some(true);
+        let events = marked_events(spec, frames.clone(), "0").await;
+        let usage = &events.last().expect("usage chunk")["usage"];
+        assert_eq!(
+            usage["completion_tokens"], tokens,
+            "chat {chunks:?} {completes}"
+        );
+        let finish = events
+            .iter()
+            .find(|event| event["choices"][0]["finish_reason"].is_string())
+            .expect("finish chunk");
+        let finish_usage = &finish["usage"]["completion_tokens"];
+        assert_eq!(finish_usage, tokens, "{chunks:?} {completes}");
+
+        let events = marked_message(stop, true, frames, "0").await;
+        let delta = events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .expect("message_delta");
+        assert_eq!(
+            delta["usage"]["output_tokens"], tokens,
+            "message {chunks:?} {completes}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_last_local_string_stop_finishes_chat_before_a_worker_error() {
     let spec = streaming_spec(OPENED, STOP, 0, 2);
     let frames = vec![
@@ -1258,6 +1309,69 @@ fn a_stop_can_cross_a_literal_marker_in_a_call_even_at_eof() {
     }
 }
 
+#[test]
+fn a_token_held_until_after_the_close_keeps_its_place_for_min_tokens() {
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let prefix = r#"plan</think><tool_call>{"name":"lookup","arguments":{"city":"<think"#;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new().with_tokens(&[
+        ("<think>", OPEN),
+        ("</think>", CLOSE),
+        (&format!("{prefix}>x�"), 5002),
+    ]));
+    let stop = StringOrArray::String(">x".into());
+    let spec = streaming_spec(OPENED, ">x", 0, 1);
+    let rest = spec.stop_rest.as_ref().expect("local stops");
+    for (min_tokens, matched) in [(0, Some(">x")), (1, None)] {
+        let mut decoder =
+            utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
+        rest.apply(&mut decoder, Some(declared_tools()), min_tokens);
+        let mut text = String::new();
+        for id in [5002, 1] {
+            decoder.process_token_into(id, &mut text).expect("token");
+        }
+        decoder.finish_into(&mut text).expect("end");
+        assert_eq!(decoder.matched_stop(), matched, "min_tokens {min_tokens}");
+        assert_eq!(
+            decoder.tokens_resolved(),
+            if matched.is_some() { 1 } else { 2 }
+        );
+    }
+}
+
+/// A streamed Qwen3 message after `OPENED` with the one stop sequence.
+async fn marked_message(
+    stop: &str,
+    span: bool,
+    frames: Vec<proto::GenerateResponse>,
+    status: &'static str,
+) -> Vec<Value> {
+    let (stream, server) = scripted_stream(frames, status).await;
+    let (tx, rx) = sse_channel();
+    let mut spec = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
+    spec.stop_rest = span.then(|| span_for(&spec.symphony, stop));
+    let sequences = Some(StringOrArray::String(stop.to_string()));
+    let result = processor()
+        .process_messages_streaming_chunks(
+            stream,
+            dispatch(),
+            Arc::new(Marked::default()),
+            (sequences, None, false, false, false),
+            spec,
+            &tx,
+            None,
+        )
+        .await;
+    drop(tx);
+    let events = collect_events(rx).await;
+    server.abort();
+    assert!(
+        result.is_ok(),
+        "{stop:?}: the stream ends whole: {result:?}"
+    );
+    events
+}
+
 #[tokio::test]
 async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its_span_is_set() {
     for (span, stop, output, thought, answer) in [
@@ -1282,29 +1396,7 @@ async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its
             frames.push(complete(0, "stop"));
             "0"
         };
-        let (stream, server) = scripted_stream(frames, status).await;
-        let (tx, rx) = sse_channel();
-        let mut spec = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
-        spec.stop_rest = span.then(|| span_for(&spec.symphony, stop));
-        let sequences = Some(StringOrArray::String(stop.to_string()));
-        let result = processor()
-            .process_messages_streaming_chunks(
-                stream,
-                dispatch(),
-                Arc::new(Marked::default()),
-                (sequences, None, false, false, false),
-                spec,
-                &tx,
-                None,
-            )
-            .await;
-        drop(tx);
-        let events = collect_events(rx).await;
-        server.abort();
-        assert!(
-            result.is_ok(),
-            "{span:?}: the stream ends whole: {result:?}"
-        );
+        let events = marked_message(stop, span, frames, status).await;
         let blocks = message_blocks(&events);
         let text_of = |kind: &str| -> String {
             blocks
