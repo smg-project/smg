@@ -750,7 +750,7 @@ impl Picker for SampledBest {
         band: TieBand,
         out: &mut Targets,
     ) {
-        push_ranked::<false>(Draw::new(facts.seed), candidates, kept, scores, band, out);
+        Best.pick(facts, candidates, kept, scores, band, out);
     }
 
     /// The pick over the rows drawn and joined, which stand in the draw's
@@ -895,7 +895,7 @@ fn draw_tempered(
     scores: &[f32],
     band: TieBand,
     temperature: f32,
-    mut pick: impl FnMut(usize),
+    pick: impl FnMut(usize),
 ) {
     let (mut low, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
     for &score in scores {
@@ -911,21 +911,33 @@ fn draw_tempered(
         0.0
     };
     let slots = MAX_TARGETS.min(scores.len());
-    let mut keys = [f64::NEG_INFINITY; MAX_TARGETS];
-    let mut rows = [usize::MAX; MAX_TARGETS];
-    for (row, &score) in scores.iter().enumerate() {
+    // Every term is zero, and a key rises strictly with its value's high bits.
+    if scale == 0.0 {
+        let keys = scores.iter().map(|_| (draw.next_u64() >> 12) as f64);
+        return take_highest(keys, slots, pick);
+    }
+    let keys = scores.iter().map(|&score| {
         let term = (f64::from(score) - top) * scale;
         let term = if term.is_nan() { 0.0 } else { term };
-        let key = tempered_key(term, draw.next_u64());
-        // Every key is a finite number, so the first rows fill the slots.
-        if key > keys[slots - 1] {
+        tempered_key(term, draw.next_u64())
+    });
+    take_highest(keys, slots, pick);
+}
+
+/// The rows of the `slots` highest `keys`, all finite, handed to `pick`
+/// from the highest down: of equal keys the first.
+fn take_highest(keys: impl Iterator<Item = f64>, slots: usize, mut pick: impl FnMut(usize)) {
+    let mut highest = [f64::NEG_INFINITY; MAX_TARGETS];
+    let mut rows = [usize::MAX; MAX_TARGETS];
+    for (row, key) in keys.enumerate() {
+        if key > highest[slots - 1] {
             let mut at = slots - 1;
-            while at > 0 && key > keys[at - 1] {
-                keys[at] = keys[at - 1];
+            while at > 0 && key > highest[at - 1] {
+                highest[at] = highest[at - 1];
                 rows[at] = rows[at - 1];
                 at -= 1;
             }
-            keys[at] = key;
+            highest[at] = key;
             rows[at] = row;
         }
     }
@@ -1085,7 +1097,7 @@ impl Picker for CountFirst {
         // The narrowing leaves one count, and among equal counts the pick is
         // the best picker's.
         if kept.windows(2).all(|pair| count(pair[0]) == count(pair[1])) {
-            return push_ranked::<false>(draw, candidates, kept, scores, band, out);
+            return Best.pick(facts, candidates, kept, scores, band, out);
         }
         // Rows that were never narrowed: the same rule a slot, among the
         // fewest in flight of the rows left. Every row here came with a
