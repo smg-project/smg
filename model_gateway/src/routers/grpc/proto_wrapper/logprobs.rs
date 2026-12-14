@@ -10,6 +10,30 @@ use smg_grpc_client::{
     trtllm_proto as trtllm, vllm_proto as vllm,
 };
 
+use super::ProtoStream;
+
+impl ProtoStream {
+    pub(crate) fn has_unverified_vllm_ranks(&self) -> bool {
+        match self {
+            Self::Vllm(stream) => !stream.has_ranked_output_logprobs(),
+            Self::Reported(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Tracked(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::DecodeSide(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Ahead(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Watched(stream) => stream
+                .inner
+                .as_ref()
+                .is_some_and(Self::has_unverified_vllm_ranks),
+            Self::Sglang(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_)
+            | Self::Zmq(_)
+            | Self::Fanout(_) => false,
+        }
+    }
+}
+
 /// An output's logprobs as the engine message holds them, read in place: the
 /// sampled token's id and logprob per position and the position's ranked
 /// candidates, on every wire's layout. Nothing is copied before the

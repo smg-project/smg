@@ -30,10 +30,13 @@ use std::{
 };
 
 use tokio::time::Sleep;
-use tonic::Streaming;
+use tonic::{Response, Streaming};
 use tracing::{debug, warn};
 
 use crate::request_deadline::RequestDeadline;
+
+/// Version 1 puts only ranked candidates in vLLM output rows, even short ones.
+pub const RANKED_LOGPROBS_HEADER: &str = "smg-vllm-ranked-logprobs";
 
 /// The longest a deferred abort waits for the stream's first item before
 /// aborting anyway; bounds the detached drain task when the backend never
@@ -99,6 +102,7 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
     deferred_abort_bound: Duration,
     /// Whether `poll_next` has yielded at least one item (data or error).
     saw_item: bool,
+    ranked_output_logprobs: bool,
     /// How long a drop waits for the worker to end the stream after the
     /// abort before releasing it with a reset (see `Drop`).
     release_drain_bound: Duration,
@@ -110,22 +114,33 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
 
 impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
     /// Wrap a streaming response so it auto-aborts on drop.
-    pub fn new(stream: Streaming<T>, request_id: String, client: C) -> Self {
+    pub fn new(response: impl Into<Response<Streaming<T>>>, request_id: String, client: C) -> Self {
         debug!("Created AbortOnDropStream for request {}", request_id);
+        let response = response.into();
+        let ranked_output_logprobs = response
+            .metadata()
+            .get(RANKED_LOGPROBS_HEADER)
+            .is_some_and(|version| version == "1");
         Self {
             state: Box::new(StreamState {
-                inner: Some(stream),
+                inner: Some(response.into_inner()),
                 request_id,
                 client,
                 aborted: AtomicBool::new(false),
                 defer_abort_until_first_item: false,
                 deferred_abort_bound: DEFERRED_ABORT_MAX_WAIT,
                 saw_item: false,
+                ranked_output_logprobs,
                 release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
                 deadline: None,
                 _marker: PhantomData,
             }),
         }
+    }
+
+    /// Whether the servicer explicitly marks its candidate rows as rank-only.
+    pub fn has_ranked_output_logprobs(&self) -> bool {
+        self.state.ranked_output_logprobs
     }
 
     /// Bound the stream by the request's `deadline`: a poll at or past it
