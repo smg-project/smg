@@ -88,14 +88,10 @@ pub trait Journal: Send + Sync {
         left: Option<&WorkerRow>,
     ) -> bool;
 
-    /// A status write: the epoch it makes, the row's id, the status the
-    /// row leaves and the one it takes. No row is told. `models` are the
-    /// models the row serves at the write, the one fact of its row a
-    /// reader of a status reads: a watch that asked for some. They are the
-    /// writer's where it handed them, as a holder of worker objects does
-    /// on a leader and on a standby, and the kept row's otherwise: a store
-    /// that kept no row of the member writes no status that comes with
-    /// none.
+    /// A change to the overload veto alone leaves `from` and `to` equal.
+    /// A filtered watch needs the models the worker serves at the write.
+    /// The writer supplies them or the store takes them from the row it
+    /// kept. With neither, the store cannot journal the status.
     /// `at` and `term` are as [`Journal::member`] has them, and the answer
     /// is whether the write goes on. No journal says no to a status that
     /// names no term. To a status handed here the crate's log says no in
@@ -116,6 +112,7 @@ pub trait Journal: Send + Sync {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool;
 
@@ -155,6 +152,12 @@ pub trait Journal: Send + Sync {
     /// journal's term: from a take that starts the term until the store
     /// follows another history. A take that starts no term changes nothing.
     fn followed(&self) -> Option<u64>;
+
+    /// The highest term a rise started here ([`Journal::term_rose`]); `None` where it is not
+    /// tracked.
+    fn led(&self) -> Option<u64> {
+        None
+    }
 
     /// The store has let go of every lock of a journaled write: the one
     /// call that arrives under no lock of the store. It follows

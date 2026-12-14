@@ -13,17 +13,17 @@ use tokio::time::{sleep, Duration};
 
 use super::*;
 use crate::engine::{
-    framework::admission::booked::tests::records,
+    framework::admission::booked::{tests::records, DECODES, FIRST},
     in_process::task::tests::{monitor, settle, spawned},
 };
 
 /// The load limits of a pair's cases: a load limit a side that counts the
 /// side's sends, four of them a prefill and `decodes` a decode.
 fn load_limits(decodes: u32) -> Value {
-    json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": decodes },
-    ])
+    json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": decodes, "metrics": [{ "name": "sent.requests" }] }],
+    })
 }
 
 /// A pair's document under `enforce` whose decode is decided behind its
@@ -195,7 +195,7 @@ fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
     let mut document = later();
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -274,4 +274,31 @@ fn a_rule_that_panics_in_a_decode_calls_walk_leaves_the_part_booked() {
     drop(pair);
     assert_eq!(held(engine).1, 0, "the prefill's end takes the part");
     assert_eq!(kept_records(engine), 0);
+}
+
+/// A prefill's end that takes its chosen decode's part off a decode wakes a waiting pair there.
+#[test]
+fn a_prefills_end_that_takes_its_chosen_decodes_part_wakes_the_pair_that_waits() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits(1), 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&document);
+    let sides = Sides::two();
+    let request = sides.request(true);
+    // Each decode holds one pair's part: both stand at their limit of one.
+    let mut first = engine.place(&request).expect("room on both pools");
+    first.sent(Side::Prefill);
+    let second = engine.place(&request).expect("room on both pools");
+    assert_eq!(stood(engine).0[1], [1.0, 1.0], "a chosen decode a worker");
+    let waits = engine.place(&request).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("no decode has room: {waits:?}");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned(), "it waits for a decode");
+
+    drop(first);
+    assert_eq!(stood(engine).0[1].iter().sum::<f64>(), 1.0, "the part left");
+    assert!(turned(), "the prefill's end is the call that wakes it");
+    drop(second);
 }

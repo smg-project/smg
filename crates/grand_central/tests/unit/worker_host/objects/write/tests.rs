@@ -77,6 +77,7 @@ impl Journal for Told {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        _: bool,
         models: Arc<[String]>,
     ) -> bool {
         self.0.lock().push(Word::Status((id, from, to, models)));
@@ -94,6 +95,11 @@ impl Journal for Told {
     }
 
     fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -258,7 +264,15 @@ impl Replica {
                 Word::Member(member) => (member.0, member.1.clone()),
                 Word::Status(status) => {
                     let &(id, from, to, _) = status;
-                    (MembershipChange::StatusChanged { id, from, to }, None)
+                    (
+                        MembershipChange::StatusChanged {
+                            id,
+                            from,
+                            to,
+                            overloaded: false,
+                        },
+                        None,
+                    )
                 }
             });
             events.collect()
@@ -795,7 +809,9 @@ fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
     catalog
         .scorer("heard", move || Box::new(Heard(Arc::clone(&heard))))
         .expect("a free name");
-    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["heard"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p"}}]}"#;
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"score":["heard"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy document");
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation");
     store.apply(spec).expect("above the unbound start");

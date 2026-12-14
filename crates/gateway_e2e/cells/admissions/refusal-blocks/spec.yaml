@@ -1,0 +1,33 @@
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 2
+        mode: enforce
+        refusal:
+          status: 403
+          headers: { x-busy: budget }
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 60, max: 60 }
+      queues:
+        - priority: -1
+          size: 1
+          timeout_ms: 1000
+      refusal:
+        status: 503
+        headers: { x-busy: queue }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

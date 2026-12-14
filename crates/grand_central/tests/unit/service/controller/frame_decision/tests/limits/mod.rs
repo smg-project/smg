@@ -35,8 +35,8 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
                 "decodes": { "filter": ["healthy"], "pick": "random" }
             }),
             json!([
-                { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                  "profiles": { "prefill": "prefills", "decode": "decodes" },
+                { "plan": "pd-pair",
+                  "profile": { "prefill": "prefills", "decode": "decodes" },
                   "admission": "batch" },
                 { "profile": "prefills" }
             ]),
@@ -357,8 +357,9 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
 /// The catalog a controller serves takes an admission's rate limits, alone and
 /// beside a load limit under either mode. It takes the admission's `enforce`,
 /// limits and all: a controller holds requests, for the gateways that say
-/// they do. It refuses a limit in `enforce` whose amount times `share` is
-/// under 1 as a gateway's does, by the limit's path: the document is one
+/// they do. It refuses a limit in `enforce` whose amount times a `share`
+/// written as a number is under 1 as a gateway's does, by the limit's
+/// path: the document is one
 /// for the fleet, and each gateway would refuse it.
 #[test]
 fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
@@ -373,11 +374,11 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     // halves run.
     let lined = |mode: &str| {
         json!({
-            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+            "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "mode": mode,
                 "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
             "rate_limits": limits
         })
@@ -441,7 +442,7 @@ fn charged(store: &MemoryStore) -> [u64; 2] {
 }
 
 /// A single request's frame that names its worker is charged by the size
-/// it states on each road its number takes: under a binding that names no
+/// it states on each road its number takes: under a view that names no
 /// target source, at the place the number reaches, and where no worker can
 /// be counted. The limit counts ten tokens a minute: a frame of eleven is
 /// counted over, and one charged no size would pass. On each road the
@@ -462,7 +463,7 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     assert_eq!(charged(&store), [0, 1], "under no target source");
     assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens));
 
-    // The stock hash ring document's binding names a target source.
+    // The stock hash ring's view names a target source.
     let ring = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let store = store_serving(&counting(&ring));
     let objects = holder(&store);
@@ -491,7 +492,7 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
 }
 
 /// A pair's frame that names its worker is charged by the size it states
-/// on each road its number takes: under a binding that names no target
+/// on each road its number takes: under a view that names no target
 /// source, where both sides read the number, and where the decode's side
 /// alone reads it. On each road the pair's decision leaves the amount
 /// that the limit lacked with its thread.
@@ -537,7 +538,7 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
             "decodes": { "filter": ["healthy"], "pick": "random" }
         },
         "admissions": { "batch": { "rate_limits": limits } },
-        "bindings": [{ "plan": "epd", "profiles": sides, "admission": "batch" }]
+        "bindings": [{ "plan": "epd", "profile": sides, "admission": "batch" }]
     });
     serde_json::from_value(written).expect("a well-formed document")
 }

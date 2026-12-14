@@ -5,6 +5,7 @@
 //! stated one list of places: its deciding profile's.
 
 use super::{lent_ring_shadows::Walked, overriding::went, *};
+use crate::document::spec::{ProfileNames, TenantSpec};
 
 /// The header a case's canary names its requests by.
 const BY_HEADER: &str = "x-canary";
@@ -37,8 +38,8 @@ fn by_header() -> serde_json::Value {
 /// The document of the preset `own` with the profile of the preset `ring`
 /// as [`NEXT`], its binding's canary ([`canary_of`]). Where the binding's
 /// own preset reads no ring, the document is the ring preset's with the
-/// own preset's profile in the binding's place: the binding keeps the
-/// ring preset's routing key.
+/// own preset's profile in the binding's place. The view keeps the ring
+/// preset's routing key.
 fn ring_canary(own: &str, ring: &str, by: serde_json::Value) -> PolicySpec {
     let mut document = PolicySpec::preset(ring).expect("a built-in preset");
     let next = document.profiles.clone().into_values().next();
@@ -280,7 +281,9 @@ fn two_forms(by: serde_json::Value) -> PolicySpec {
 #[test]
 fn a_canary_of_the_prefix_form_reads_heads_behind_a_profile_that_reads_the_key() {
     let document = two_forms(by_header());
-    let own = document.bindings[0].profile.clone().expect("its profile");
+    let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
     let engine = lender_of(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -326,7 +329,9 @@ fn two_forms_turned(by: serde_json::Value) -> PolicySpec {
 #[test]
 fn a_canary_that_reads_the_key_states_its_place_behind_a_profile_of_the_prefix_form() {
     let document = two_forms_turned(by_header());
-    let own = document.bindings[0].profile.clone().expect("its profile");
+    let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
     let engine = lender_of(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -361,7 +366,9 @@ fn a_canary_that_reads_the_key_states_its_place_behind_a_profile_of_the_prefix_f
 #[test]
 fn the_side_that_decides_a_request_is_the_side_its_places_are_stated_by() {
     let document = two_forms(serde_json::json!({ "percent": 50 }));
-    let own = document.bindings[0].profile.clone().expect("its profile");
+    let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
     let engine = lender_of(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -418,8 +425,13 @@ fn the_side_that_decides_a_request_is_the_side_its_places_are_stated_by() {
 /// alone.
 #[test]
 fn a_canary_by_tenants_states_its_tenants_requests_the_canary_profiles_places() {
-    let document = two_forms(serde_json::json!({ "tenants": ["acme"] }));
-    let own = document.bindings[0].profile.clone().expect("its profile");
+    let mut document = two_forms(serde_json::json!({ "tenants": ["acme"] }));
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
+    let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
     let catalog = lender().stating_tenants();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));

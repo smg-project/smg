@@ -1,0 +1,23 @@
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  headers: []
+  boundaries: [512, 2048]
+  max_block_hashes: 256
+index:
+  "*": { kind: hash, ttl_s: 90, max_size: 67108864, sweep_s: 120 }
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8.0, secs: 0, thin_ratio: 0.0 }
+      - prefix-affinity:
+          weight: 4.0
+          threshold: 0.0
+          spill: { uncached_credit: true }
+      - kv-pressure
+      - least-load
+    pick: { best: { sample: 16 } }
+bindings:
+  - match: { model: "*" }
+    profile: cache_aware

@@ -3,16 +3,15 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, what a
-//! request over a limit in `enforce` is answered (the limit's 429, whose
-//! message says the amount that had no room), and where a limit leaves a
-//! plain request to one pick.
+//! check the charge for a pair that waits for a prefill slot, the status
+//! and headers of a refusal, the amount its message names and when a
+//! plain request needs only one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec},
+    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, SpecError},
     engine::ADMISSION_LIMIT,
 };
 
@@ -22,7 +21,7 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{PolicyConfig, RouterConfig},
     middleware::test_support::json_of,
     routers::common::{
         prefill_admission::{acquire_prefill, PrefillAdmission},
@@ -177,7 +176,10 @@ pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
 /// `document` under `limits` ([`limited_spec`]), checked as the engine
 /// takes one.
 fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
-    AppliedSpec::validate(&limited_spec(document, limits)).expect("a valid document")
+    let config = RouterConfig::default();
+    config
+        .hosted_policy(&limited_spec(document, limits), &config.stage_table(None))
+        .expect("the gateway accepts the limits")
 }
 
 /// A gateway of one pair whose engine runs the stock pair document under
@@ -200,7 +202,7 @@ fn selection<'a>(
 ) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
        + Send
        + 'a {
-    let mut ran = false;
+    let mut ran = Runs::default();
     move |capacity| {
         let inputs = PlacementInputs::default().at_run(&mut ran);
         let stated = Stated::nothing;
@@ -224,8 +226,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let first = acquire_prefill(
         Some(&admission),
@@ -374,6 +376,84 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     assert!(fits.is_ok(), "a body of the whole budget passes");
 }
 
+#[test]
+fn a_refusal_block_cannot_set_headers_owned_by_the_gateway() {
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    for header in [
+        "x-smg-error-code",
+        "x-request-id",
+        "request-id",
+        "x-smg-preempted",
+        "x-smg-parser",
+        "x-smg-routed-worker-id",
+        "x-smg-cache-trace",
+        "x-smg-priority",
+        "traceparent",
+        "tracestate",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+    ] {
+        for field in ["rate_limits[1]", "scheduler"] {
+            let mut spec = serde_json::to_value(hold::holding_spec(1000, false)).expect("a spec");
+            let admission = &mut spec["admissions"]["batch"];
+            admission["rate_limits"] = serde_json::json!([
+                { "requests_per_minute": 60, "mode": "enforce" },
+                { "tokens_per_minute": 600, "mode": "enforce" }
+            ]);
+            let place = if field == "scheduler" {
+                &mut admission["scheduler"]
+            } else {
+                &mut admission["rate_limits"][1]
+            };
+            place["refusal"]["headers"][header] = "other".into();
+            let mut document: PolicySpec = serde_json::from_value(spec).expect("a policy spec");
+            let error = config.hosted_policy(&document, &stages).err();
+            let Some(SpecError::BadField { path, value, .. }) = error else {
+                panic!("expected a reserved header, got {error:?}");
+            };
+            assert_eq!(path, format!("admissions.batch.{field}.refusal.headers"));
+            assert_eq!(value, header);
+            document.bindings[0].admission = None;
+            assert!(config.hosted_policy(&document, &stages).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limit_uses_its_refusal_block_and_names_the_amount() {
+    let headers = serde_json::json!({ "x-busy": "tokens", "x-site": "east" });
+    let forbidden = serde_json::json!({ "status": 403, "headers": headers });
+    let headers_only = serde_json::json!({ "headers": headers });
+    for (refusal, status, kind) in [
+        (forbidden, StatusCode::FORBIDDEN, "permission_error"),
+        (
+            headers_only,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        ),
+    ] {
+        let mut limits = enforced("tokens_per_minute", 4);
+        limits[0]["refusal"] = refusal;
+        let gateway = single_under(limits);
+        let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+            panic!("five tokens exceed the whole budget");
+        };
+        let reply = answer(*verdict);
+        let code = "policy_rate_limit_exceeded";
+        assert_eq!(hold::read(&reply), (status, code, None));
+        assert_eq!(reply.headers()["x-busy"], "tokens");
+        assert_eq!(reply.headers()["x-site"], "east");
+        let body = json_of(reply).await;
+        assert_eq!(body["error"]["type"], kind);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(
+            body["error"]["message"],
+            "A rate limit of the policy spec in force refused this request: no room in its tokens"
+        );
+    }
+}
+
 /// A limit's 429 says the amount that the request's refusal names: the
 /// first that had no room, by the word a limit's series labels it by. The
 /// status, the code and the end of the retries stand as they were. The
@@ -511,9 +591,9 @@ const OWN_ID: &str = "conversation-1";
 /// A gateway of two regular workers whose engine runs the stock single
 /// document beside another model's place: under `limits`, the limits of
 /// its one admission, or under no admission. The stock profile takes
-/// turns, and its binding reads a request's own id as its routing key.
+/// turns, and the view reads a request's own id as its routing key.
 /// Ahead of it stands another model's binding under the stock profile
-/// `beside`, which names no admission and reads no routing key.
+/// `beside`, which names no admission.
 fn turns_beside(
     beside: &str,
     limits: Option<serde_json::Value>,
@@ -526,7 +606,7 @@ fn turns_beside(
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     if let Some(limits) = limits {
         document = limited_spec(document, limits);
     }
@@ -536,7 +616,6 @@ fn turns_beside(
     ahead.matcher.model = "another-model".into();
     ahead.profile = Some(beside.into());
     ahead.admission = None;
-    ahead.routing_key = None;
     document.bindings.insert(0, ahead);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&policies, spec);
@@ -579,8 +658,7 @@ fn asked_beside(
 ///
 /// One pick reads no fact of a request, so its placement names no routing
 /// value: the route's guard counts each request under the route's own key,
-/// not under the id the binding's routing key reads. A whole decision
-/// names that id.
+/// not under the id the view reads. A whole decision names that id.
 ///
 /// The two requests behind the four are over the budget, and each is
 /// refused with a hint. The limit counts each request it passed once, and
@@ -641,10 +719,9 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 ///
 /// The four bodies of one token that the limit passes take the rotation's
 /// turns, and each placement keeps the engine's side of its request. A
-/// whole decision names the id the binding's routing key reads, so the
-/// route's guard counts each request under that id and not under the
-/// route's own key. Under no admission the same bodies go by one pick,
-/// which names no routing value.
+/// whole decision names the id the view reads, so the route's guard counts
+/// each request under that id and not under the route's own key. Under no
+/// admission the same bodies go by one pick, which names no routing value.
 ///
 /// A fifth body is over what is left, and is refused with a hint. The
 /// limit counts each request it passed once, and the refusal once.
@@ -703,8 +780,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let admitted = || {
         acquire_prefill(

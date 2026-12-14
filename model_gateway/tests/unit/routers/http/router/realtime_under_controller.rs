@@ -87,7 +87,7 @@ const TURNS: &str = PUSHED[1];
 
 /// [`TURNS`] under a sessions rule that issues ids: a request that brings
 /// no key under `x-talk` is issued one, and pinned by it.
-const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 /// Serves a controller for the time of `cases`, leading, over the policy
 /// spec `spec`. It takes a gateway's name as told.
@@ -589,7 +589,7 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
         let other = TenantRequestMeta::new(TenantKey::new("auth:other"));
         let binds = || {
             let callers = app.policy_registry.callers();
-            let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+            let stated = callers.states(placement::Stated::nothing(), Some(&acme));
             stated.tenant != 0
         };
         until("the spec that binds the tenant", binds).await;

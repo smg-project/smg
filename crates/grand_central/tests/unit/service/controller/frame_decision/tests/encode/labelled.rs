@@ -1,5 +1,5 @@
 //! The cases of an encode request's frame whose binding holds its workers
-//! to labels (`match.labels`): the served decision holds each of the
+//! to labels (`labels`): the served decision holds each of the
 //! request's three lists to the workers whose registrations carry them.
 
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
@@ -72,11 +72,11 @@ fn long_requests_held_to_gold() -> AppliedSpec {
           "prefills":{"filter":["healthy"],"pick":"random"},
           "decodes":{"filter":["healthy"],"pick":"random"}},
         "bindings":[
-          {"match":{"prompt_tokens":{"min":1024},"labels":["tier=gold"]},
+          {"match":{"prompt_tokens":{"min":1024}},"labels":["tier=gold"],
            "plan":"epd",
-           "profiles":{"encode":"encoders","prefill":"prefills","decode":"decodes"}},
+           "profile":{"encode":"encoders","prefill":"prefills","decode":"decodes"}},
           {"plan":"epd",
-           "profiles":{"encode":"encoders","prefill":"prefills","decode":"decodes"}}]}"#;
+           "profile":{"encode":"encoders","prefill":"prefills","decode":"decodes"}}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     staged(
         &document,
@@ -137,7 +137,7 @@ fn named_decodes_held_to_gold() -> AppliedSpec {
     let mut document = presets.expect("presets of this build");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     staged(
         &document,
         &Controller::served_catalog(StageRegistry::builtin()),

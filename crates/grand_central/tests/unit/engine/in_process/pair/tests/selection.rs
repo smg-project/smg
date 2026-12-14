@@ -240,8 +240,6 @@ fn a_pair_is_decided_over_the_hosts_two_lists_as_they_stand_at_the_call() {
 #[test]
 fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
     for host in [Host::of(3, 4), Host::unfiltered(3, 4)] {
-        // Both sides held: every pick is of the places, and the turns
-        // reach each of them.
         let mut seen = ([false; 3], [false; 4]);
         for seed in 0..64 {
             let both = [Some(&[1][..]), Some(&[0, 3][..])];
@@ -266,13 +264,11 @@ fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
                 host.picked(&host.decide_among(&OPEN, seed, None, Constraints::default(), decodes));
             assert_eq!(picked.1, 2, "seed {seed}");
         }
-        // No decode kept: no pair is picked, whatever is ready.
         let none = [None, Some(&[][..])];
         assert!(host
             .decide_among(&OPEN, 1, None, Constraints::default(), none)
             .pick()
             .is_none());
-        // The decode asked again behind a sent prefill.
         let (sent, _) = host.picked(&host.decide(&OPEN, 3, None));
         let held = prefill_alone(worker_id(host.prefills[sent].as_ref()));
         for seed in 0..16 {
@@ -454,7 +450,6 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
         ..pixels
     };
     let declined = (ShedReason::PolicyDeclined, single::PLACES);
-    // Every worker takes images, then none does.
     for sees in [true, false] {
         let host = stating(1, 1, |_, _| FixedFacts {
             vision: sees,
@@ -569,7 +564,6 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
     let model = lent("decode-1 prefill-2 decode-0 prefill-0 prefill-1 decode-2");
     assert_eq!(placed(&model, 0), (2, 1));
     assert_eq!(placed(&model, 3), (0, 2));
-    // A worker that is not ready is passed over on its side.
     host.prefills[2].set_status(WorkerStatus::NotReady);
     host.decodes[1].set_status(WorkerStatus::NotReady);
     assert_eq!(placed(&model, 0), (0, 0));
@@ -599,7 +593,6 @@ fn each_side_of_a_pair_under_the_prefix_form_places_on_the_lent_ring() {
     let placed = |position: u64| {
         let classes = every(3, 3);
         let positions = [position];
-        // The host's own request over its two lists, every pair open.
         let Asks(mut request, lists, _) = host.asks(&classes, false);
         request.facts = RequestFacts {
             ring: Some(&ring),
@@ -636,7 +629,6 @@ fn each_side_of_a_pair_of_two_ring_words_places_from_its_own_places() {
         let placed = |position: u64, decode_ring_positions: Option<&[u64]>| {
             let classes = every(3, 3);
             let positions = [position];
-            // The host's own request over its two lists, every pair open.
             let Asks(mut request, lists, _) = host.asks(&classes, false);
             request.facts = RequestFacts {
                 ring: Some(&ring),
@@ -647,8 +639,6 @@ fn each_side_of_a_pair_of_two_ring_words_places_from_its_own_places() {
             let now = Instant::now();
             host.picked(&lists.decide(&host.engine, None, now, &mut request, None))
         };
-        // The prefill from the first place and the decode from the
-        // fourth, then the reverse.
         assert_eq!(placed(0, Some(&[3])), (2, 2), "{prefill}, {decode}");
         assert_eq!(placed(3, Some(&[0])), (0, 1), "{prefill}, {decode}");
         assert_eq!(placed(0, None), (2, 1), "{prefill}, {decode}");
@@ -773,7 +763,6 @@ fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
         // Every call stands behind the snapshot's sample: no report ends a
         // send.
         let now = Instant::now() + Duration::from_millis(10);
-        // A pair whose prefill was sent, and the decode its call takes.
         let called = |seed: u64| {
             let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
             let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
@@ -825,7 +814,6 @@ async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
     let (host, classes) = of_presets("least_load", "least_load");
     let mut channel = None;
     let feed = TestFeed::attached_to(|loads| channel = loads);
-    // The load monitor's side: the reports published again.
     let publish = |prefill, decode| {
         let published = reports(prefill, decode);
         feed.publish(&published.into_iter().collect());
@@ -1508,10 +1496,8 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
 fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else() {
     use crate::engine::{demands::References, records::DecisionClock};
 
-    // A kind of pool: what its workers state.
     #[derive(Clone, Copy)]
     enum Kind {
-        // No worker states anything.
         Bare,
         // The first worker alone states a runtime, media by reference and
         // a way to decide, and the others a window of one token.
@@ -1520,7 +1506,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         // one way, the others another.
         Seeing,
     }
-    // What a side states: its places, its mask and its holds.
     type Stated<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32]);
     // A frame by hand: a pool, a part, the places a side states, and the
     // places, the unmet demand and the list it comes back with.
@@ -1653,7 +1638,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         })
     };
     let kinds = [Kind::Bare, Kind::Stating, Kind::Seeing];
-    // Every part of the places under `end`, each in the list's order.
     let parts_under = |end: u32| -> Vec<Vec<u32>> {
         (0u32..1 << end)
             .map(|bits| (0..end).filter(|at| (bits >> at) & 1 == 1).collect())
@@ -1846,9 +1830,7 @@ fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    document.bindings[0]
-        .sessions
-        .clone_from(&stock.bindings[0].sessions);
+    document.set_rule(0, stock.rule(0).cloned());
     let host = host_of(document, 4, 4);
     let drawn = |seeds: std::ops::Range<u64>| {
         let prefill = |seed| host.picked(&host.decide(&OPEN, seed, None)).0;

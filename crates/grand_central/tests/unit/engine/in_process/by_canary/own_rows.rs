@@ -376,17 +376,16 @@ fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     own.bindings[0].shadow = Some(ShadowSpec::Profile("turns".into()));
     assert_eq!(refused(&own), beside);
 
-    // A second binding of the prefill phase, whose shadow is a copy of the
-    // canary's profile: named rows of its own behind a profile that reads
-    // none, with the record kept for it alone.
+    // The second binding's shadow names a copy of the canary profile.
+    // The two bindings match some of the same models.
     let mut other = holding("least_load", 5);
     let copy = other.profiles["zz-next"].clone();
     other.profiles.insert("zz-shadow".into(), copy);
     let mut shadowed = other.bindings[0].clone();
     shadowed.canary = None;
-    shadowed.matcher.phase = vec![Phase::Prefill];
+    shadowed.matcher.model = "m*".into();
     shadowed.shadow = Some(ShadowSpec::Profile("zz-shadow".into()));
-    other.bindings[0].matcher.phase = vec![Phase::Single];
+    other.bindings[0].matcher.model = "*x".into();
     other.bindings.push(shadowed);
     assert_eq!(refused(&other), beside);
     // The two bindings share no model: each model keeps a record of its

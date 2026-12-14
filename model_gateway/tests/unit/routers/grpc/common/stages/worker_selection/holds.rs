@@ -260,12 +260,16 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
         "admissions":{"batch":{
-            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
-                "capacity_per_worker":1}],
+            "load_limits":{
+                "prefill":[{
+                    "limit":1,
+                    "metrics":[{"name":"sent.requests"}]
+                }]
+            },
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
-                "queues":[{"priority":{"max":0},"size":4,"timeout_ms":60000}]}}},
+                "queues":[{"priority":0,"size":4,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
-            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "profile":{"encode":"p","prefill":"p","decode":"p"},
             "shadow":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let config = RouterConfig::default();

@@ -1,12 +1,5 @@
-//! The cases of an encode request's frame whose request names its worker
-//! by a number (`DecideRequest.named_worker`): its ask
-//! [`decide_encode`](crate::service::controller::frame_decision::decide_encode)
-//! as a deciding thread asks it, under encode plans whose pair is made of
-//! the stock presets, and in one case under a pair's plan alone.
-//!
-//! A case names the case of the one call that holds the same rule in a
-//! host's own process, where one does: those of
-//! `engine/in_process/place/tests/encode/named.rs`.
+//! Encode frames with `DecideRequest.named_worker` under encode and pair plans.
+//! See `engine/in_process/place/tests/encode/named.rs` for the in-process cases.
 
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
@@ -39,15 +32,11 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The preset whose profile is the plain hash ring: the one a side reads
-/// the number under.
+/// The preset whose plain hash ring reads a worker number on its side.
 const RING: &str = "consistent_hashing";
 
-/// The shed of a request whose named worker cannot take it.
 const MISSED: Shed = Some((ShedReason::NoEndpoints, "target-worker"));
 
-/// A store under `document` as generation 1, with this build's own
-/// stages. It holds no member yet.
 fn store_of(mut document: PolicySpec) -> Arc<MemoryStore> {
     document.generation = 1;
     let store = Arc::new(MemoryStore::new());
@@ -56,22 +45,17 @@ fn store_of(mut document: PolicySpec) -> Arc<MemoryStore> {
     store
 }
 
-/// The encode plan's document whose pair is the presets `prefill` and
-/// `decode`, with the encoders under the preset `encode`. A side that is
-/// the hash ring brings the binding its target source.
+/// A prefill or decode hash-ring preset supplies the view's target source.
 fn encode_plan_of(encode: &str, prefill: &str, decode: &str) -> PolicySpec {
     let document = PolicySpec::epd_presets(encode, prefill, decode);
     document.expect("presets of this build")
 }
 
-/// A store under the encode plan whose pair is the presets `prefill` and
-/// `decode` and whose encoders go by a seeded draw ([`store_of`]).
+/// The encoder preset uses a seeded draw.
 fn store_under(prefill: &str, decode: &str) -> Arc<MemoryStore> {
     store_of(encode_plan_of("random", prefill, decode))
 }
 
-/// Says that the worker object of the member `name` is over its
-/// thresholds.
 pub(super) fn overload(objects: &Objects<Members>, name: &str) {
     let object = objects
         .registry()
@@ -79,11 +63,8 @@ pub(super) fn overload(objects: &Objects<Members>, name: &str) {
     object.expect("its object").set_overloaded(true);
 }
 
-/// The ready members `names` of [`ENCODED`] in `role`, every gateway's to
-/// dial. An entry says a member's name, the runtime it states, whether it
-/// takes images and whether it states its end of the push. They come by
-/// id in the order of `names`, and then in the order of the list `objects`
-/// lends for the role: the order a number counts in.
+/// Ready members dialable by every gateway. Returns IDs in input order and in
+/// the order of the role's `lent` list, which worker numbering follows.
 fn side<const N: usize>(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -115,14 +96,12 @@ fn side<const N: usize>(
     (members.map(|(_, id)| id), order)
 }
 
-/// A member that states no runtime, takes no images and states its end of
-/// the push, for [`side`].
+/// A member with push support, no stated runtime and no vision.
 const fn plain(name: &'static str) -> (&'static str, u32, bool, bool) {
     (name, 0, false, true)
 }
 
-/// The pair each number reaches over two sides that pair whole: the
-/// number, then the prefill and the decode at that place of each side.
+/// Expected pairs when both sides read the number and every prefill can pair with every decode.
 fn numbered<'a>(
     ahead: &'a [WorkerId],
     behind: &'a [WorkerId],
@@ -130,28 +109,21 @@ fn numbered<'a>(
     (0..).zip(ahead.iter().copied().zip(behind.iter().copied()))
 }
 
-/// `order` but the worker `out`: a side's workers that a demand keeps, in
-/// the order a number counts in.
 fn but(order: &[WorkerId], out: WorkerId) -> Vec<WorkerId> {
     order.iter().copied().filter(|&id| id != out).collect()
 }
 
-/// `frame` with its request's worker named by `number`.
 fn naming(mut frame: proto::DecideRequest, number: u32) -> proto::DecideRequest {
     frame.named_worker = Some(number);
     frame
 }
 
-/// `frame` with its decode held to the workers that take images, by its
-/// items' own word.
 fn to_images(mut frame: proto::DecideRequest) -> proto::DecideRequest {
     let items = frame.encode.as_mut().expect("an encode request's frame");
     items.decode_images = true;
     frame
 }
 
-/// `frame` with items that are references, beside one image, or with
-/// `video` beside one video and no image.
 fn beside_pixels(mut frame: proto::DecideRequest, video: bool) -> proto::DecideRequest {
     let items = frame.encode.as_mut().expect("an encode request's frame");
     items.references = true;
@@ -164,7 +136,6 @@ fn beside_pixels(mut frame: proto::DecideRequest, video: bool) -> proto::DecideR
     frame
 }
 
-/// `frame` with items that are references, beside one audio and no pixel.
 fn beside_audio(mut frame: proto::DecideRequest) -> proto::DecideRequest {
     let items = frame.encode.as_mut().expect("an encode request's frame");
     items.references = true;
@@ -176,12 +147,8 @@ fn beside_audio(mut frame: proto::DecideRequest) -> proto::DecideRequest {
     frame
 }
 
-/// The pairs and the encoders an answer names.
 type Named = (Vec<(WorkerId, WorkerId)>, Vec<WorkerId>);
 
-/// What `frame` is answered as [`GATEWAY`]'s at `now`: the prefill and the
-/// decode of each target its pick names with each item's encoder, or its
-/// shed.
 fn answered(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -195,12 +162,8 @@ fn answered(
     }
 }
 
-/// The shed `frame` is answered as [`GATEWAY`]'s at `now`, with the side
-/// it names and whether its trace names a profile. A shed made with
-/// nothing asked of the engine names none. Neither does a decline the
-/// engine's entry makes where the spec binds the model no plan: the word
-/// tells a decision under a profile from every other shed, and no more.
-/// Its answer names no encoder.
+/// Returns the shed, its side and whether the trace names a profile.
+/// Sheds before the engine runs and engine declines for unbound models have no profile.
 fn shed_at(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -219,28 +182,7 @@ fn shed_at(
     }
 }
 
-/// An encode request's frame that names its worker is answered the prefill
-/// and the decode at that number, with each item's encoder beside them.
-/// Under an encode plan whose pair's two sides are plain hash rings, over
-/// three prefills and three decodes its gateway can be sent to, each
-/// number takes the frame to the worker at that place of each side's list,
-/// whichever pair the frame's own decision picks. The frame's one decision
-/// is held to the two places: its answer names one target. No encoder
-/// takes a number: the one encoder takes the item of each.
-///
-/// A frame with no key is held the same way, and its answer names no
-/// encoder. A frame that states no number is decided as it was: over a run
-/// of frames its picks are more than one pair. The frames state no routing
-/// key, so each pick is the ring's own draw for its frame.
-///
-/// The decision is lent the frame's items whole. Two keys stated with
-/// their one key are placed as one by the encoder, which pushes: the
-/// answer names one encoder beside the pair at the number, and says so.
-///
-/// The one call:
-/// `an_encode_request_that_names_its_worker_goes_to_that_worker_on_each_side`,
-/// and for the one key
-/// `a_named_encode_requests_items_are_lent_the_ring_their_request_states`.
+/// A push-capable encoder can place the shared item key and report one placement for both items.
 #[test]
 fn an_encode_requests_frame_that_names_its_worker_is_answered_that_worker_on_each_side() {
     let store = store_under(RING, RING);
@@ -252,6 +194,7 @@ fn an_encode_requests_frame_that_names_its_worker_is_answered_that_worker_on_eac
     let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
     let now = Instant::now();
     let mut picks = BTreeSet::new();
+    // Without a routing key, unnamed frames use the ring's draw.
     for n in 1..=8 {
         let unnamed = answered(&store, &objects, encode_frame(n, 1), now);
         let (pairs, encoders) = unnamed.expect("a frame that names no worker is picked");
@@ -281,15 +224,7 @@ fn an_encode_requests_frame_that_names_its_worker_is_answered_that_worker_on_eac
     }
 }
 
-/// An encode request's frame whose number reaches no worker on a side is
-/// shed with no endpoint under `target-worker`, for that side, and the
-/// engine is asked for no other pair. Over three prefills and two decodes:
-/// a number past the prefills, the widest number, which a host states for
-/// a text that is no number, and a number that reaches the third prefill
-/// and no third partner of it. With a key and with none.
-///
-/// The one call:
-/// `an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side`.
+/// A miss on either named side sheds before the engine runs.
 #[test]
 fn an_encode_requests_number_that_reaches_no_worker_sheds_it_under_target_worker() {
     let store = store_under(RING, RING);
@@ -302,6 +237,7 @@ fn an_encode_requests_number_that_reaches_no_worker_sheds_it_under_target_worker
     for keys in [1, 0] {
         let at = |number: u32| naming(encode_frame(9, keys), number);
         let past = (MISSED, Some(PairSide::Prefill), false);
+        // The client sends `u32::MAX` for target text it cannot parse as a number.
         for number in [3, 4, 1 << 20, u32::MAX] {
             let shed = shed_at(&store, &objects, at(number), now);
             assert_eq!(shed, past, "{keys} keys, {number}: past the prefills");
@@ -316,29 +252,12 @@ fn an_encode_requests_number_that_reaches_no_worker_sheds_it_under_target_worker
     }
 }
 
-/// The decodes an answer names, a target each, with its items' encoders.
 fn decodes_of(named: Result<Named, Shed>) -> Result<(Vec<WorkerId>, Vec<WorkerId>), Shed> {
     named.map(|(pairs, encoders)| (pairs.iter().map(|pair| pair.1).collect(), encoders))
 }
 
-/// Where the decode's side alone is the plain hash ring, an encode
-/// request's frame that carries a key and names its worker is answered
-/// the decode at its number, behind the prefill its decision picks, with
-/// its item's encoder: the decision is lent the decodes its gateway can
-/// be sent to and counts the number itself. A number past the decodes is
-/// shed under `target-worker`, for the decode's side. The same frame with
-/// no number is picked. A frame with no key is one the encode pass is not
-/// laid for: it is its pair's alone, and is decided as a pair's frame
-/// that names that worker. A frame with no key that holds its decode to
-/// images is one the pass is laid for: no decode of this fleet takes
-/// images, and it is shed under `decode-vision`, on no side, whatever its
-/// number. One whose references stand beside an image or a video holds
-/// its decode to nobody here, and is answered the decode at its number.
-/// References beside an audio alone lay no pass: that frame is its
-/// pair's.
-///
-/// The one call:
-/// `an_encode_request_named_on_its_decode_side_alone_goes_to_the_decode_it_names`.
+/// The decision picks the prefill and counts the number among the decodes it is lent; a number
+/// past them misses on the decode side.
 #[test]
 fn an_encode_requests_frame_named_on_its_decode_side_alone_goes_to_the_decode_it_names() {
     let store = store_under("round_robin", RING);
@@ -372,38 +291,26 @@ fn an_encode_requests_frame_named_on_its_decode_side_alone_goes_to_the_decode_it
             assert_eq!((past.0, past.1), missed, "{keys} keys, {number}: past");
         }
     }
-    // No key, and the pass laid all the same.
+    // An explicit decode image requirement still invokes the encode pass with no key.
     let laid = to_images(naming(encode_frame(5, 0), 0));
     let shed = shed_at(&store, &objects, laid, now);
     let unseen = Some((ShedReason::NoEndpoints, "decode-vision"));
     assert_eq!((shed.0, shed.1), (unseen, None), "no decode takes images");
+    // References beside pixels also invoke the pass and prefer vision when available.
     for video in [false, true] {
         let laid = beside_pixels(naming(encode_frame(5, 0), 1), video);
         let answer = decodes_of(answered(&store, &objects, laid, now));
         let held = Ok((vec![behind[1]], Vec::new()));
         assert_eq!(answer, held, "no key, references, a video: {video}");
     }
-    // References beside no pixel lay no pass.
+    // Audio alone with references follows the pair path.
     let heard = beside_audio(naming(encode_frame(5, 0), 1));
     let answer = decodes_of(answered(&store, &objects, heard, now));
     let held = Ok((vec![behind[1]], Vec::new()));
     assert_eq!(answer, held, "an audio: a pair's frame");
 }
 
-/// The number of a frame named on its decode side alone counts the
-/// decodes its encode pass admits, as in a host's own process: a frame
-/// that holds its decode to the workers that take images passes over a
-/// decode that takes none, by its own word and by the preference of
-/// references beside an image, and one that holds its decode to nothing
-/// counts every decode. The first of three decodes takes no images. Each
-/// row reads what the one call answers for it:
-/// `a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits`.
-///
-/// Where the pass admits none of the lent decodes the frame is shed under
-/// `target-worker`, for the decode's side, whatever its number. The two
-/// decodes that take images are over their thresholds there, so the
-/// decision is lent the first alone. The one call:
-/// `a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side`.
+/// The encode pass's `places` shed for lent decodes becomes a decode-side `target-worker` miss.
 #[test]
 fn a_frames_named_decode_is_counted_among_the_decodes_its_encode_pass_admits() {
     let store = store_under("round_robin", RING);
@@ -415,9 +322,7 @@ fn a_frames_named_decode_is_counted_among_the_decodes_its_encode_pass_admits() {
         ("d2", 0, true, true),
     ];
     let ([blind, _, _], order) = side(&store, &objects, Role::Decode, decodes);
-    // The decodes that take images, in the order a number counts in.
     let seen = but(&order, blind);
-    // The one encoder takes images and processes references.
     let sees = Stated {
         vision: true,
         ..PUSHING
@@ -465,15 +370,7 @@ fn a_frames_named_decode_is_counted_among_the_decodes_its_encode_pass_admits() {
     }
 }
 
-/// The encode pass's refusal of the prefills' places is no miss of the
-/// decode a frame names: it stands as it is, under the places' name and
-/// on no side, as for a frame that names no worker. The asking gateway
-/// may take the second of two prefills alone, which states no end of the
-/// push, so no encoder serves it: that prefill opens the pair, and the
-/// pass admits no prefill among the gateway's places.
-///
-/// The one call:
-/// `a_refusal_of_the_prefills_places_stands_for_a_request_named_on_its_decode_alone`.
+/// The gateway's sole reachable prefill opens the pair even though no encoder serves it.
 #[test]
 fn a_refusal_of_the_prefills_places_stands_for_a_frame_named_on_its_decode_alone() {
     let store = store_under("round_robin", RING);
@@ -516,14 +413,7 @@ fn a_refusal_of_the_prefills_places_stands_for_a_frame_named_on_its_decode_alone
     }
 }
 
-/// Where no prefill opens the pair the number of a frame named on its
-/// decode side alone is not read: the frame is decided as one that names
-/// no worker, with its item's encoder, by the entry for three lists. Both
-/// prefills are over their thresholds under a profile that weighs no
-/// load, and a number past the decodes is answered a pair all the same.
-///
-/// The one call:
-/// `where_no_prefill_opens_the_pair_an_encode_requests_decode_number_is_not_read`.
+/// The round-robin profile ignores load here and can still pick when no prefill opens the pair.
 #[test]
 fn where_no_prefill_opens_the_pair_a_frames_decode_number_is_not_read() {
     let store = store_under("round_robin", RING);
@@ -546,18 +436,6 @@ fn where_no_prefill_opens_the_pair_a_frames_decode_number_is_not_read() {
     }
 }
 
-/// Where the prefill's side alone is the plain hash ring, an encode
-/// request's frame that names its worker is held to the prefill at its
-/// number, and its decode is the decision's own pick. Over three prefills
-/// each number takes each of eight frames to the prefill at that place,
-/// whichever prefill the frame's own decision picks, with its item's
-/// encoder beside the pair: every target the answer names stands on that
-/// prefill. The number holds no decode: over the frames the answers name
-/// both decodes. A number past the prefills is the target's miss, on the
-/// prefill's side.
-///
-/// The one call:
-/// `a_pair_held_on_its_prefill_alone_stays_on_it_behind_an_encoder`.
 #[test]
 fn an_encode_requests_frame_named_on_its_prefill_side_alone_is_held_to_that_prefill() {
     let store = store_under(RING, "round_robin");
@@ -589,22 +467,8 @@ fn an_encode_requests_frame_named_on_its_prefill_side_alone_is_held_to_that_pref
     assert_eq!(past, missed, "past the prefills");
 }
 
-/// The number names no encoder, so what the frame's one decision answers
-/// for its encoders stands as it does for a frame that names no worker.
-/// Over a model with no encoder, a frame with a key is shed under the
-/// encode side's own name, with a number that reaches a pair as with
-/// none: a shed of the decision that ran, which names no side. The count
-/// runs ahead of that decision: a number past the prefills is the
-/// target's miss, and the engine is asked nothing. A frame with no key
-/// takes no encoder, and its number reaches its pair.
-///
-/// Encoders that are all over their thresholds, under a binding that
-/// sheds such a list, shed the frame as saturated, with a number that
-/// reaches a pair as with none: the shed is the encoders' own whatever
-/// its reason.
-///
-/// The one call: `a_shed_made_for_the_encoders_of_a_named_pair_stands`,
-/// and `an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side`.
+/// The number names no encoder, so the encoders' shed stands as for a frame that names none; a
+/// number past the prefills misses ahead of the decision.
 #[test]
 fn what_a_named_encode_requests_frame_is_answered_for_its_encoders_stands() {
     let store = store_under(RING, RING);
@@ -627,8 +491,6 @@ fn what_a_named_encode_requests_frame_is_answered_for_its_encoders_stands() {
     let first = (MISSED, Some(PairSide::Prefill), false);
     assert_eq!(past, first, "a miss is said ahead of the decision");
 
-    // Encoders all over their thresholds, under a binding that sheds such
-    // a list.
     let mut document = encode_plan_of("power_of_two", RING, RING);
     for binding in &mut document.bindings {
         binding.overload = Some(OverloadSpec {
@@ -654,15 +516,7 @@ fn what_a_named_encode_requests_frame_is_answered_for_its_encoders_stands() {
     assert_eq!(past, first, "saturated encoders: a miss is said first");
 }
 
-/// A named frame the encode pass is not laid for is decided as its
-/// pair's alone, by a pair's decision, and its answer carries no item of
-/// its thread's earlier frame. Behind a pick with two keys, a frame with
-/// no key that names its worker is answered the pair at its number and no
-/// encoder: a pair's decision writes nothing where the thread keeps its
-/// last encode decision's items, so that room is emptied for the frame.
-/// So behind a pick whose two keys were placed as one: the answer names no
-/// encoder and does not say its items were placed as one. And so behind a
-/// pick with one key, whose room holds one encoder.
+/// A pair decision leaves item placement untouched, so the shared buffer must be cleared first.
 #[test]
 fn a_named_frame_with_no_key_carries_no_item_of_its_threads_earlier_frame() {
     let store = store_under(RING, RING);
@@ -692,8 +546,6 @@ fn a_named_frame_with_no_key_carries_no_item_of_its_threads_earlier_frame() {
     assert_eq!(pairs_of(&answer), [(ahead[1], behind[1])]);
     let named = placed.map(|placed| (placed.encoders.len(), placed.one));
     assert_eq!(named, Some((0, false)), "nothing of the pick placed as one");
-    // Behind a pick with one key the room holds one encoder: it is emptied
-    // the same way.
     let (_, placed) = asked(naming(encode_frame(10, 1), 0));
     assert_eq!(encoders_of(placed.as_ref()), [e], "one key, one encoder");
     let (answer, placed) = asked(naming(encode_frame(11, 0), 1));
@@ -702,19 +554,7 @@ fn a_named_frame_with_no_key_carries_no_item_of_its_threads_earlier_frame() {
     assert_eq!(named, Some((0, false)), "nothing of the pick with one key");
 }
 
-/// A named frame the encode pass is not laid for is its pair's alone
-/// under a plan with no encode side too: its entry is the pair's, and
-/// what the engine's entry for three lists declines does not apply to it.
-/// Under the stock pair of two hash rings, which binds no encode plan, a
-/// frame that states an empty list of items and a number is answered the
-/// pair at that number and no encoder. The same frame with no number goes
-/// to the entry for three lists, which declines it by its binding. A
-/// frame with a key is one the pass is laid for: with a number that
-/// reaches a pair it is declined so too, by the decision that ran, and a
-/// number past the prefills is the target's miss, said first.
-///
-/// The one call:
-/// `a_request_that_names_no_worker_is_placed_as_before_under_a_target_source`.
+/// The pair-only binding declines the encode path, which an unnamed frame takes even with no keys.
 #[test]
 fn a_named_frame_the_pass_is_not_laid_for_is_its_pairs_under_a_plan_with_no_encode_side() {
     let document = PolicySpec::pair_presets(RING, RING);
@@ -725,8 +565,6 @@ fn a_named_frame_the_pass_is_not_laid_for_is_its_pairs_under_a_plan_with_no_enco
     side(&store, &objects, Role::Encode, [plain("e0")]);
     let now = Instant::now();
     let declined = (Some((ShedReason::PolicyDeclined, "binding")), None);
-    // The second frame with `keys` keys, naming its worker where the case
-    // names one.
     let at = |keys: u64, number: Option<u32>| {
         let frame = encode_frame(2, keys);
         match number {
@@ -752,17 +590,7 @@ fn a_named_frame_the_pass_is_not_laid_for_is_its_pairs_under_a_plan_with_no_enco
     }
 }
 
-/// The encoders a gateway may take hold beside a named pair. The one
-/// encoder that takes images is dialed by another gateway alone, and the
-/// encoder the asking gateway dials takes none. Its frame with a key that
-/// demands vision is held off every encoder that takes it: it is shed
-/// under the places' name, on no side, with a number that reaches a pair
-/// as with none. The encode pass says by the decision's own word that
-/// the shed is for its encoders, so it is no miss of the pair the frame
-/// names. The other gateway's frame is answered the pair at its number
-/// and that encoder.
-///
-/// The one call: `places_stated_for_the_encoders_stand_beside_a_named_pair`.
+/// For a keyed vision request, a `places` shed can come from the gateway's encoder reach.
 #[test]
 fn the_encoders_a_gateway_may_take_hold_beside_a_named_pair() {
     let store = store_under(RING, RING);
@@ -806,16 +634,7 @@ fn the_encoders_a_gateway_may_take_hold_beside_a_named_pair() {
     }
 }
 
-/// The count asks no encoder, so a number can reach a prefill no encoder
-/// serves beside one that an encoder does: the second of three prefills
-/// states no end of the push. The frame's one decision is held to that
-/// place, the encode pass refuses it, and the frame is shed under
-/// `target-worker`, on no side: a shed of the decision that ran. The
-/// request moves to no other pair. The numbers that reach a prefill the
-/// encoder serves are answered there, with the item's encoder.
-///
-/// The one call:
-/// `a_number_that_reaches_a_prefill_no_encoder_serves_is_shed_under_the_targets_name`.
+/// Numbering can pin a prefill before the encode pass finds it has no compatible encoder.
 #[test]
 fn a_number_that_reaches_a_prefill_no_encoder_serves_sheds_its_frame_under_target_worker() {
     let store = store_under(RING, RING);
@@ -838,15 +657,7 @@ fn a_number_that_reaches_a_prefill_no_encoder_serves_sheds_its_frame_under_targe
     }
 }
 
-/// Where no prefill is counted there is nobody to name: an encode
-/// request's frame leaves its hold and is decided as one that names no
-/// worker, whatever its number. Over prefills that are all over their
-/// thresholds the frame is answered the pair and the encoder the same
-/// frame is answered with no number. While those prefills are counted,
-/// one frame goes to the pair at each of its numbers.
-///
-/// The one call:
-/// `where_no_prefill_is_counted_an_encode_request_leaves_its_hold`.
+/// Where no prefill is counted, the frame is decided as if it named no worker.
 #[test]
 fn where_no_prefill_is_counted_an_encode_requests_frame_leaves_its_hold() {
     let store = store_under(RING, RING);
@@ -875,18 +686,11 @@ fn where_no_prefill_is_counted_an_encode_requests_frame_leaves_its_hold() {
     }
 }
 
-/// Under a binding that names no target source an encode request's frame
-/// is read for no number: its host read the number under another
-/// document. The encode plan here pairs two hash rings, and its binding's
-/// block of sources is left the target source out. Over three prefills and
-/// three decodes, each of eight frames is answered with a number as it is
-/// with none, by its own decision's pick: over the frames the picks are
-/// more than one pair. The numbers are those that reach a pair where a
-/// side reads them, one past the workers, and the widest.
+/// A frame can carry a number from a spec other than the one deciding it.
 #[test]
-fn an_encode_requests_number_is_not_read_under_a_binding_that_names_no_target_source() {
+fn an_encode_requests_number_is_not_read_under_a_view_that_names_no_target_source() {
     let mut document = encode_plan_of("random", RING, RING);
-    let block = document.bindings[0].routing_key.as_mut();
+    let block = document.view.routing_key.as_mut();
     let block = block.expect("the ring's block of sources");
     block.sources.retain(|source| !source.target);
     let store = store_of(document);
@@ -912,22 +716,7 @@ fn an_encode_requests_number_is_not_read_under_a_binding_that_names_no_target_so
     assert!(picks.len() > 1, "the unnamed frames' picks: {picks:?}");
 }
 
-/// The numbers count among the workers that meet what the frame's decision
-/// holds each side of its pair to. A frame with a key leaves the media's
-/// part of its hard demand to its encoders: a worker of its pair that
-/// takes no images takes a number all the same, and one off the frame's
-/// runtime takes none. A frame with no key takes no encoder and holds its
-/// pair to the whole demand: a worker that takes no images takes no number
-/// there. That is so for a frame the encode pass is not laid for, which
-/// is its pair's alone, and for one that holds its decode to images with
-/// no key.
-///
-/// The first prefill and the first decode take no images, the third of
-/// each state another runtime than the frame stays on, and the encoder
-/// takes images on that runtime.
-///
-/// The one call:
-/// `the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand`.
+/// A keyed frame leaves the media part of its hard demands to its encoders.
 #[test]
 fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_of_a_demand() {
     let store = store_under(RING, RING);
@@ -961,7 +750,6 @@ fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_o
         ..media
     };
 
-    // A key: its encoder meets the media's part, and the pair the rest.
     for (number, pair) in numbered(&ahead, &behind) {
         let held = Ok((vec![pair], vec![e]));
         assert_eq!(at(number, media, 1), held, "images, {number}");
@@ -973,7 +761,7 @@ fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_o
     }
     assert_eq!(at(2, wire, 1), Err(MISSED), "two a side on the runtime");
 
-    // No key: the pair meets the whole demand.
+    // With no key, the pair meets the whole demand.
     let (seeing_ahead, seeing_behind) = (but(&ahead, blind_ahead), but(&behind, blind_behind));
     for (number, pair) in numbered(&seeing_ahead, &seeing_behind) {
         let held = Ok((vec![pair], Vec::new()));
@@ -984,8 +772,7 @@ fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_o
     assert_eq!(at(0, wire, 0), one, "the one that meets both");
     assert_eq!(at(1, wire, 0), Err(MISSED), "one a side meets both");
 
-    // No key, and a decode held to images: an encode request's own
-    // decision, whose pair meets the whole demand too.
+    // A keyless frame requiring decode vision still takes the encode path with the whole demand.
     let held = |number: u32| {
         let frame = to_images(naming(encode_frame(1, 0), number));
         answered(&store, &objects, demanding(frame, media), now)
@@ -997,16 +784,7 @@ fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_o
     assert_eq!(held(2), Err(MISSED), "two a side take images");
 }
 
-/// A named frame keeps its word of a later decode. Its prefill side's
-/// lease is filed on the prefill at its number, and its decode side is
-/// filed chosen, with the decode at its number: no decode's lease is
-/// issued with the prefill's. A frame with no key whose later decode must
-/// take images is declined under `decode-later`, with a number that
-/// reaches a pair as with none.
-///
-/// A host's own process books the decode a request names with its
-/// prefill: the one call
-/// `an_encode_request_held_to_the_decode_it_names_books_it_with_its_prefill`.
+/// The controller files a later named decode as chosen. In-process placement books it with prefill.
 #[test]
 fn a_named_frame_that_states_its_later_decode_has_the_decode_at_its_number_chosen() {
     let store = store_under(RING, RING);
@@ -1016,7 +794,6 @@ fn a_named_frame_that_states_its_later_decode_has_the_decode_at_its_number_chose
     let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
     MemoryStore::set_term(&store, 1);
     let now = Instant::now();
-    // A frame of its own for each number: a lease is filed for each.
     for (n, (number, (p, d))) in (4..).zip(numbered(&ahead, &behind)) {
         let mut frame = naming(encode_frame(n, 1), number);
         frame.decode_later = true;
@@ -1029,10 +806,7 @@ fn a_named_frame_that_states_its_later_decode_has_the_decode_at_its_number_chose
         let chosen = sides.decode.map(|side| (side.state, side.target));
         assert_eq!(chosen, Some((LeaseState::Chosen, d)), "{number}");
     }
-    // A frame with no key whose references stand beside an image is one
-    // the encode pass is laid for, with a later decode as with none: the
-    // engine's entry declines it, as it declines a frame that names no
-    // worker.
+    // References beside an image invoke the pass, which declines a later decode held to images.
     let seen = |frame: proto::DecideRequest| {
         let mut frame = beside_pixels(frame, false);
         frame.decode_later = true;
@@ -1048,13 +822,7 @@ fn a_named_frame_that_states_its_later_decode_has_the_decode_at_its_number_chose
     assert_eq!(seen(encode_frame(10, 0)), declined, "no number");
 }
 
-/// What the asking gateway can take of a frame's lists is answered ahead
-/// of its number, as for a frame that names none. The one encoder is
-/// dialed on the HTTP wire alone, and the frame states the other wire.
-/// With a key the encoders' list is emptied: the frame is shed under the
-/// wires, on no side, with a number that reaches a pair and with one past
-/// the prefills. The same frame with no key reads no encoder: its number
-/// is counted, and reaches its pair or misses it.
+/// Encoder wire reach is checked before target counting only for a frame with a key.
 #[test]
 fn a_gateways_reach_is_answered_ahead_of_a_named_frames_number() {
     let store = store_under(RING, RING);
@@ -1071,7 +839,6 @@ fn a_gateways_reach_is_answered_ahead_of_a_named_frames_number() {
     let d = member("d0", Role::Decode, both);
     member("e0", Role::Encode, PUSHING);
     let now = Instant::now();
-    // The first frame on the gRPC wire alone, with `keys` keys.
     let at = |keys: u64, number: u32| {
         let frame = frame_of(ENCODED, 1, keys, WireModes::GRPC, None);
         naming(frame, number)
@@ -1088,9 +855,6 @@ fn a_gateways_reach_is_answered_ahead_of_a_named_frames_number() {
     assert_eq!(past, missed, "no key: past the prefills");
 }
 
-/// The document of [`encode_plan_of`] under `random` encoders whose binding
-/// names a twin of the `random` preset's profile as the shadow of each side
-/// of its pair.
 fn shadowed_under(prefill: &str, decode: &str) -> PolicySpec {
     let mut document = encode_plan_of("random", prefill, decode);
     let next = PolicySpec::preset("random").expect("a preset of this build");
@@ -1102,14 +866,7 @@ fn shadowed_under(prefill: &str, decode: &str) -> PolicySpec {
     document
 }
 
-/// An encode request's frame that names its worker lends its decision the
-/// room for what its sides' shadows say, whichever way it goes to its
-/// answer, and its filing counts the two, as a pair's frame's does. Under
-/// a plan no side of which reads the number the frame is decided as one
-/// that names no worker. Under two hash rings a frame with a key is held
-/// to the pair its number reaches by the entry for three lists, and a
-/// frame with no key by its pair's entry. Over one worker a side each
-/// shadow agrees with its live side.
+/// Filing counts both side shadows when the number is ignored and on the encode and pair paths.
 #[test]
 fn a_served_encode_request_that_names_its_worker_has_its_side_shadows_counted_too() {
     for (live, keys) in [

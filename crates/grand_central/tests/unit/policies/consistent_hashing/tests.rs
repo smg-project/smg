@@ -29,10 +29,10 @@ fn ring_of(n: u64) -> Ring {
     ring
 }
 
-/// The owner of a key: the first member clockwise from its position.
+/// The first entry clockwise from the key must name the owner. Only an empty walk returns `None`.
 fn owner_of(ring: &Ring, key: u64) -> Option<WorkerId> {
     ring.walk(key, |member| {
-        WalkStep::Take(ring.members()[member as usize])
+        WalkStep::Take(ring.member_id(member).expect("a walk names a member"))
     })
 }
 
@@ -91,7 +91,7 @@ fn a_snapshot_keeps_its_ids_only_and_the_indices_stay_dense() {
     assert!(ring.is_retired(WorkerId(1_004), now));
     let snapshot = [WorkerId(1_001), WorkerId(1_004), WorkerId(42)];
     ring.retain_only(&snapshot, now);
-    let mut members = ring.members().to_vec();
+    let mut members = ring.members.clone();
     members.sort();
     assert_eq!(
         members,
@@ -118,10 +118,10 @@ fn a_snapshot_keeps_its_ids_only_and_the_indices_stay_dense() {
         2,
         "the view brings both"
     );
-    let mut members = ring.members().to_vec();
+    let mut members = ring.members.clone();
     members.sort();
     assert_eq!(members, [WorkerId(42), WorkerId(1_001), WorkerId(1_004)]);
-    for (i, &member) in ring.members().iter().enumerate() {
+    for (i, &member) in ring.members.iter().enumerate() {
         assert_eq!(ring.member_index(member), Some(i as u32));
     }
     assert!(ring.entries.iter().all(|&(_, m)| (m as usize) < ring.len()));
@@ -134,7 +134,7 @@ fn a_snapshot_keeps_its_ids_only_and_the_indices_stay_dense() {
 fn stands_in_order(ring: &Ring, standing: &[u64]) {
     let mut ids: Vec<WorkerId> = standing.iter().map(|&id| WorkerId(id)).collect();
     ids.sort();
-    assert_eq!(ring.members(), ids);
+    assert_eq!(ring.members, ids);
     for (at, &id) in ids.iter().enumerate() {
         assert_eq!(ring.member_index(id), Some(at as u32), "{id:?}");
     }
@@ -158,13 +158,10 @@ fn the_members_stand_in_the_order_of_their_ids_through_joins_and_removals() {
     };
     assert_eq!(ring.add_many(joiners(&[1_004, 1_002, 1_006, 1_002])), 3);
     stands_in_order(&ring, &[1_002, 1_004, 1_006]);
-    // One joiner between two members, then one ahead of them all and
-    // one behind.
     assert!(ring.add(WorkerId(1_003), 1_003));
     stands_in_order(&ring, &[1_002, 1_003, 1_004, 1_006]);
     assert_eq!(ring.add_many(joiners(&[1_007, 1_001])), 2);
     stands_in_order(&ring, &[1_001, 1_002, 1_003, 1_004, 1_006, 1_007]);
-    // A leaver from the middle, the front and the end, then two at once.
     for (gone, left) in [
         (1_004, &[1_001, 1_002, 1_003, 1_006, 1_007][..]),
         (1_001, &[1_002, 1_003, 1_006, 1_007][..]),
@@ -195,7 +192,6 @@ fn a_mark_follows_its_member_when_a_joiner_takes_a_place_ahead_of_it() {
             .map(|&id| (WorkerId(id), key_of(WorkerId(id))))
             .collect()
     };
-    // The second pool's rows join ahead of and between the first's.
     let pools = [rows(&[1_002, 1_004]), rows(&[1_001, 1_003])];
     for (number, pool) in pools.iter().enumerate() {
         ring.show(1, number as u32, true, pool.iter().copied(), now);
@@ -215,6 +211,22 @@ fn an_empty_ring_owns_nothing() {
     let ring = Ring::new();
     assert!(ring.is_empty());
     assert_eq!(owner_of(&ring, 7), None);
+}
+
+#[test]
+fn the_first_entry_must_name_the_owner() {
+    let mut ring = ring_of(2);
+    let key = 7;
+    for (first, next, expected) in [
+        (1, 0, Ok(Some(WorkerId(1_001)))),
+        (0, 2, Ok(Some(WorkerId(1_000)))),
+        (2, 0, Err(())),
+        (u32::MAX, 2, Err(())),
+    ] {
+        ring.entries = vec![(key_position(key), first), (u64::MAX, next)];
+        let found = std::panic::catch_unwind(|| owner_of(&ring, key)).map_err(|_| ());
+        assert_eq!(found, expected, "first {first}, next {next}");
+    }
 }
 
 fn candidate(position: u32, in_flight: u32) -> Candidate {
@@ -482,7 +494,6 @@ fn the_fence_lapses_after_its_window_and_a_reused_id_joins_from_the_view() {
         "the reused id joins"
     );
     assert!(ring.contains(id));
-    // A second retirement fences it afresh, from its own instant.
     assert!(ring.remove(id, later));
     assert!(ring.is_retired(id, later + RETIRED_WORKER_TTL / 2));
     assert!(!ring.is_retired(id, later + RETIRED_WORKER_TTL));
@@ -496,7 +507,6 @@ fn an_id_retired_twice_stays_fenced_until_its_last_retirement_lapses() {
     let t0 = Instant::now();
     let id = WorkerId(1_002);
     assert!(ring.remove(id, t0));
-    // The removal of an id the ring no longer holds retires it again.
     let again = t0 + RETIRED_WORKER_TTL / 2;
     assert!(!ring.remove(id, again));
     let first_lapsed = t0 + RETIRED_WORKER_TTL;
@@ -600,6 +610,26 @@ fn a_retirement_told_behind_a_later_one_lapses_at_its_own_instant() {
     assert!(fence.is_empty());
 }
 
+#[test]
+fn the_members_are_the_ids_in_id_order_and_no_other_list() {
+    let ring = ring_of(3);
+    assert!(ring.members_are(ids(3).into_iter()));
+    assert!(!ring.members_are(ids(2).into_iter()), "a list short of one");
+    assert!(!ring.members_are(ids(4).into_iter()), "a list longer");
+    assert!(!ring.members_are(ids(3).into_iter().rev()), "out of order");
+    assert!(Ring::new().members_are(iter::empty()));
+}
+
+#[test]
+fn a_member_index_names_the_id_it_was_given_for() {
+    let ring = ring_of(4);
+    for id in ids(4) {
+        let index = ring.member_index(id).expect("a member");
+        assert_eq!(ring.member_id(index), Some(id));
+    }
+    assert_eq!(ring.member_id(4), None, "past the members");
+}
+
 /// A snapshot that drops several members leaves the ring a removal
 /// apiece leaves: every key's owner, each leaver fenced, the indices
 /// dense.
@@ -615,11 +645,11 @@ fn a_snapshot_prunes_several_members_as_a_removal_apiece_would() {
     }
     let mut at_once = ring_of(12);
     at_once.retain_only(&kept, now);
-    assert_eq!(at_once.members(), kept, "the members keep their order");
+    assert_eq!(at_once.members, kept, "the members keep their order");
     for key in 0..2_000 {
         assert_eq!(owner(&at_once, key), owner(&apiece, key), "key {key}");
     }
-    for (i, &member) in at_once.members().iter().enumerate() {
+    for (i, &member) in at_once.members.iter().enumerate() {
         assert_eq!(at_once.member_index(member), Some(i as u32));
     }
     assert_eq!(at_once.index.len(), kept.len());
@@ -632,14 +662,12 @@ fn a_snapshot_prunes_several_members_as_a_removal_apiece_would() {
         assert_eq!(at_once.contains(id), stays(&id), "{id:?}");
         assert_eq!(at_once.is_retired(id, now), !stays(&id), "{id:?}");
     }
-    // Each leaver's fence lapses as a removal's does.
     let pool = all.iter().map(|&id| (id, key_of(id)));
     assert_eq!(at_once.learn(pool.clone(), now + RETIRED_WORKER_TTL / 2), 0);
     assert_eq!(at_once.learn(pool, now + RETIRED_WORKER_TTL), 8);
-    // One leaver goes as a removal takes it.
     let mut one = ring_of(3);
     one.retain_only(&[WorkerId(1_000), WorkerId(1_002)], now);
-    assert_eq!(one.members(), [WorkerId(1_000), WorkerId(1_002)]);
+    assert_eq!(one.members, [WorkerId(1_000), WorkerId(1_002)]);
     assert!(one.is_retired(WorkerId(1_001), now));
 }
 
@@ -673,7 +701,7 @@ fn learning_many_at_once_builds_the_ring_one_add_at_a_time_would() {
     let now = Instant::now();
     let joined = at_once.learn(ids(12).into_iter().map(|id| (id, key_of(id))), now);
     assert_eq!(joined, 12);
-    assert_eq!(at_once.members(), one_by_one.members());
+    assert_eq!(at_once.members, one_by_one.members);
     for key in 1..=200u64 {
         assert_eq!(owner(&at_once, key), owner(&one_by_one, key), "key {key}");
     }
@@ -1025,7 +1053,6 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_key() {
     let applied = AppliedSpec::validate(&document).expect("the preset validates");
     let gates = Gates::default();
     let hashes: Vec<u64> = (1..=300).collect();
-    // Blocks of the view's size, under it and over it, in both kinds.
     for (hash_kind, block_size) in [
         (HashKind::Token, 0),
         (HashKind::Token, 8),

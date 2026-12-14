@@ -46,8 +46,12 @@ pushed, the read-only commands (`check`, `status`, `publish-plan`, `notes`) read
 - A bump (`cut`, `bump`) is `make bump-version` for the gateway's files, then
   `scripts/check_release_versions.py --fix <previous tag>` for the crates and packages changed
   since that tag (their version follows the conventional commits since it) and the mirrors,
-  then `cargo update --workspace` for `Cargo.lock`. The previous tag is the branch's own newest
-  tag when it has one (the last candidate, for the next one), else the highest final below the
+  then `cargo update --workspace` for `Cargo.lock` and for each tracked `Cargo.lock` outside the
+  root that records a workspace crate by path (a benchmark harness built with `--locked`), as the
+  branch's own checker finds them (a line cut before that rule refreshes `Cargo.lock` alone), then
+  `--check`, which fails while such a lock records another version than the crate's manifest.
+  The previous tag is the branch's own newest tag when it has one (the last candidate, for the
+  next one), else the highest final below the
   version (the previous release's, on its own branch: no release tag is reachable from `main`
   under this process, and the checker diffs `tag..HEAD`, so none has to be), else the newest
   tag reachable from the branch (a release made before this process). Two live release lines
@@ -65,9 +69,10 @@ pushed, the read-only commands (`check`, `status`, `publish-plan`, `notes`) read
   published without a release tag is not seen by the tags: `make release-check` reads crates.io
   and PyPI for every crate and package at the branch head and fails on a version they hold
   already with changes after it (the commits since the registry's own publish time of that
-  version, or since its bump when the registry gives none; crates.io is read through the sparse
-  index cargo reads, one component at a time), and `make release-publish-plan` marks such versions
-  (`REGISTRY=0` skips the reads).
+  version, or since its bump when the registry gives none; a commit that only moves versions in
+  a lock file under the component, a bump's refresh, is none of them; crates.io is read through
+  the sparse index cargo reads, one component at a time), and `make release-publish-plan` marks
+  such versions (`REGISTRY=0` skips the reads).
 - `main` moves the moment a release branch is cut: `make release-cut VERSION=1.14.0-rc.1` opens
   the pull request that moves the gateway and its mirrors to `1.15.0-dev` and every crate and
   package to at least the version the cut gave the branch (the same numbers, so the next cut's
@@ -134,8 +139,8 @@ inspect the release runs before starting another publication.
 A candidate or a final is tagged when, on the branch head:
 
 1. CI is green on the head commit itself: a successful run of the `PR Test (SMG)` matrix for
-   that commit (it runs on every push to `release/**` and every pull request against it, as for
-   `main`; a documentation-only merge runs none, so `make release-check` names the dispatch,
+   that commit (it runs on every push to `release/**` and every pull request against it, while
+   `main` runs on a 6-hour schedule and every pull request; a documentation-only merge runs none, so `make release-check` names the dispatch,
    `gh workflow run pr-test-rust.yml --ref release/<x.y>`). A bump commit changes nothing but
    version strings (`scripts/ci_version_only.py` is the judge), so the workflow lets it inherit
    the GPU lanes, the card tier, from the commit it was made on when that commit's push or

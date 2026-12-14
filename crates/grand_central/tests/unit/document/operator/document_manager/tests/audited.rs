@@ -71,7 +71,7 @@ fn an_audit_runs_the_standing_document_with_the_audited_profile_as_a_shadow() {
     let [binding] = composed.bindings.as_slice() else {
         panic!("one binding: {:?}", composed.bindings)
     };
-    assert_eq!(binding.profile.as_deref(), Some("default"));
+    assert_eq!(binding.profile, Some("default".into()));
     assert_eq!(
         binding.shadow,
         Some(ShadowSpec::Profile("audit/default".to_owned()))
@@ -104,7 +104,10 @@ fn an_audit_runs_the_standing_document_with_the_audited_profile_as_a_shadow() {
     {
         let on_file = |generation| {
             let read = started.retained(generation).expect("on file");
-            read().expect("its file").audit
+            let Ok(Stored::Read(document)) = read() else {
+                panic!("generation {generation} is read")
+            };
+            document.audit
         };
         assert_eq!([on_file(1), on_file(2), on_file(3)], [false, true, false]);
     }

@@ -105,7 +105,7 @@ jobs:
           cp scripts/bench_gate.py .github/bench-gates/stream-state-machines.toml "$RUNNER_TEMP/bench-gate/"
           python3 scripts/bench_gate.py build --gates .github/bench-gates/stream-state-machines.toml \
             --out "$RUNNER_TEMP/bench-gate/pr" -- \
-            cargo bench -p smg --bench stream_state_machines --no-run
+            cargo bench -p smg --features test-util --bench stream_state_machines --no-run
 
       # A base without the bench source (the first pull request that adds it, a
       # release branch it was not backported to) has nothing to gate against:
@@ -122,7 +122,7 @@ jobs:
           if [ -f model_gateway/benches/stream_state_machines.rs ]; then
             python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/stream-state-machines.toml" \
               --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-              cargo bench -p smg --bench stream_state_machines --no-run
+              cargo bench -p smg --features test-util --bench stream_state_machines --no-run
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "The base has no stream_state_machines bench; nothing to gate against."
@@ -153,7 +153,7 @@ jobs:
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail
-          cargo bench -p smg --bench stream_state_machines 2>&1 | tee benchmark_output.txt
+          cargo bench -p smg --features test-util --bench stream_state_machines 2>&1 | tee benchmark_output.txt
 
       - name: Upload benchmark results
         if: always()

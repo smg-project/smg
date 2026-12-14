@@ -578,6 +578,7 @@ async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at
 
     time::sleep(Duration::from_secs(100)).await;
     assert_eq!(replica.connector.connects(), 0, "a standby dialed");
+    replica.heard.of_one_take();
     replica.heard.applied(at(97));
     replica.heard.forget();
     replica.lead().expect("a term");

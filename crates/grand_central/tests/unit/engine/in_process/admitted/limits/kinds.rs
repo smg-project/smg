@@ -40,6 +40,7 @@ fn lacking(engine: &'static InProcess, request: &PlaceRequest<'_>) -> Option<Lim
     let kept = Cell::new(None);
     let request = PlaceRequest {
         refusal_amount_kept: Some(&kept),
+        made: Default::default(),
         ..*request
     };
     let unplaced = engine.place(&request).map(drop).expect_err("no placement");
@@ -119,15 +120,66 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     // The limit states no amount of requests, and none of all its tokens.
     assert!(!page.contains(r#"amount="requests""#), "{page}");
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
-    // The limit's three, the family of the two sheds it answered, and the
-    // spec's two behind them.
+    // The limit's three, the family of the two sheds it answered, then
+    // the hosts' two and the spec's two.
     let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 2"#;
     assert_eq!(
         page.lines().filter(|line| *line == shed).count(),
         1,
         "{page}"
     );
-    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    assert_eq!(page.matches("# TYPE ").count(), 8, "{page}");
+}
+
+#[test]
+fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_prompt() {
+    let limits = json!([{
+        "by": "admission",
+        "uncached_tokens_per_minute": 1000,
+        "cached_tokens_per_minute": 1000,
+        "input_tokens_per_minute": 100,
+        "mode": "enforce"
+    }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let admission = engine.standing_spec().engine().admitted().expect("batch");
+    admission.limits_of(0)[0].freeze_refill();
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut first = engine.place(&sized(&members, 60)).expect("room");
+    // Forty input tokens are left: sixty lack twenty, a fifth of a minute.
+    let over = sized(&members, 60);
+    assert_eq!(lacking(engine, &over), Some(LimitAmount::InputTokens));
+    let refusal = engine
+        .place(&over)
+        .map(drop)
+        .expect_err("no room")
+        .refusal();
+    let retry_after = std::num::NonZeroU16::new(12);
+    assert_eq!(refusal, Some(Refusal::Limit { retry_after }));
+    // The prompt was forty tokens, thirty of them cached, and the answer
+    // five hundred: the input gets twenty back, and takes no answer.
+    first.sent(Side::Single);
+    first.ended(Side::Single, good(40, 30, 500));
+    drop(first);
+    drop(
+        engine
+            .place(&sized(&members, 60))
+            .expect("room at exactly the amount"),
+    );
+    assert_eq!(
+        lacking(engine, &sized(&members, 1)),
+        Some(LimitAmount::InputTokens)
+    );
+
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let row = r#"smg_policy_admission_rate_limit_requests_total{admission="batch",rate_limit="0",result="refused",amount="input_tokens"} 3"#;
+    assert_eq!(
+        page.lines().filter(|line| *line == row).count(),
+        1,
+        "{page}"
+    );
+    assert!(!page.contains(r#"amount="tokens""#), "{page}");
 }
 
 /// A limit that states no kind shows no row of the tokens by kind, though
@@ -148,6 +200,6 @@ fn a_limit_with_no_kind_tells_no_tokens_by_kind() {
         !page.contains("smg_policy_admission_rate_limit_tokens_total"),
         "{page}"
     );
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
+    // The limit's two, then the hosts' two and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
 }

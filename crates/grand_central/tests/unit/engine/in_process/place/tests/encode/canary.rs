@@ -50,7 +50,7 @@ fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
         document.profiles.insert(NEXT_ENCODE.to_owned(), twin);
         // The side stands; the requests it decides are written with the
         // canary's other sides ([`canaried_under`]).
-        let side = serde_json::json!({ "profiles": { "encode": NEXT_ENCODE }, "percent": 1 });
+        let side = serde_json::json!({ "profile": { "encode": NEXT_ENCODE }, "percent": 1 });
         document.bindings[0].canary = serde_json::from_value(side).ok();
         assert!(document.bindings[0].canary.is_some(), "the canary reads");
     }
@@ -327,7 +327,7 @@ fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     twin.filter.push("opens".into());
     document.profiles.insert(next.to_owned(), twin);
     let canary = serde_json::json!({
-        "profiles": { own: next },
+        "profile": { own: next },
         "header": { "name": "x-canary" },
     });
     document.bindings[0].canary = serde_json::from_value(canary).ok();

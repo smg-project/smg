@@ -95,7 +95,6 @@ fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     profile.filters = filters;
     profile.scorers = scorers;
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = None;

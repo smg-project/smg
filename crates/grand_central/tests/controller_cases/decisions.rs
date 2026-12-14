@@ -710,6 +710,8 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     const MODEL: &str = "m";
     // A model the last binding does not name: its requests are decided by
     // a binding that takes them by their tenant or their band, or by none.
+    // The document caps every tenant at 200, so a frame keeps the band it
+    // states: one that writes no cap holds each at the table's default.
     const ANOTHER: &str = "another";
     const PATIENCE: Duration = Duration::from_secs(12);
 
@@ -722,7 +724,22 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nprofiles:\n  a-named: {{pick: random}}\n  b-raised: {{pick: random}}\n  c-shared: {{pick: random}}\nbindings:\n  - match: {{tenant: acme}}\n    profile: a-named\n  - match: {{priority: {{min: 100}}}}\n    profile: b-raised\n  - match: {{model: {MODEL}}}\n    profile: c-shared\n"
+        "apiVersion: {API_VERSION}
+profiles:
+  a-named: {{pick: random}}
+  b-raised: {{pick: random}}
+  c-shared: {{pick: random}}
+tenants:
+  acme: {{}}
+  \"*\": {{max_priority: 200}}
+bindings:
+  - match: {{tenant: acme}}
+    profile: a-named
+  - match: {{priority: {{min: 100}}}}
+    profile: b-raised
+  - match: {{model: {MODEL}}}
+    profile: c-shared
+"
     )
     .expect("the document is written");
     controller
