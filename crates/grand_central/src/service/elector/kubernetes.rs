@@ -2,28 +2,26 @@
 //! one `Lease` object of `coordination.k8s.io/v1` holds the record, and the
 //! compare-and-swap is the object's resource version.
 //!
-//! The record maps onto the `Lease` spec field for field: the holder is
-//! `holderIdentity`, the two wall timestamps are `acquireTime` and
-//! `renewTime` (a `MicroTime`, exact to the microsecond), the duration is
-//! `leaseDurationSeconds`, so the object reads to `kubectl` and to any other
-//! leader election as a lease. The term has no spec field: it lives in the
-//! [`TERM_ANNOTATION`], and `leaseTransitions` carries the count of holder
-//! changes the term is one ahead of, a restart under the same identity
-//! counted as one. The spec stores whole seconds, so an election duration
-//! with a fraction of a second is refused at the first write, and the wait
-//! a release hands on is rounded up to them.
+//! The `Lease` spec stores the holder in `holderIdentity`, the two wall
+//! timestamps in `acquireTime` and `renewTime` (a `MicroTime`, exact to the
+//! microsecond), and the duration in `leaseDurationSeconds`. A release
+//! clears `holderIdentity` and records the acquisition in an annotation.
+//! The term lives in [`TERM_ANNOTATION`]. After the first acquisition,
+//! each new `acquireTime` on a held record increments `leaseTransitions`,
+//! even for the same holder. Renewals and releases keep the count.
+//! The spec stores whole seconds. The first write rejects a fractional
+//! election duration and a release rounds its remaining wait up.
 //!
 //! A write replaces the object under the resource version of the object
 //! read last; the server refuses a replace over a version that moved. An
-//! object whose metadata alone moved (a label edit between the read and the
-//! write) is read again and the write retried a bounded number of times, so
-//! a holder loses nothing to an edit that left the record as it was.
+//! acquisition must use that version because a reset can restore the same
+//! record. A holder can retry a renewal or release after a metadata edit.
 //!
 //! The trait is synchronous and the election thread is a plain thread: each
 //! round trip blocks that thread on the runtime handle the backend was
 //! given. A shard thread never waits on it.
 
-use std::{collections::BTreeMap, fmt, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
 use k8s_openapi::{
     api::coordination::v1::{Lease, LeaseSpec},
@@ -37,6 +35,7 @@ use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 
 /// The annotation on the `Lease` object that carries the fencing term.
 pub const TERM_ANNOTATION: &str = "smg.policy/term";
+const RELEASE_ANNOTATION: &str = "smg.policy/released-by";
 
 /// How many times a write follows an object whose metadata moved under an
 /// unchanged record before it gives up.
@@ -114,19 +113,29 @@ impl KubernetesLease {
         Ok(record)
     }
 
+    fn annotate(&self, metadata: &mut ObjectMeta, record: &LeaseRecord) -> Result<(), ElectError> {
+        let annotations = metadata.annotations.get_or_insert_with(BTreeMap::new);
+        annotations.insert(TERM_ANNOTATION.to_string(), record.term.to_string());
+        if let Some((holder, term)) = &record.released_by {
+            let value = serde_json::to_string(&(record.acquired_at_micros, holder, term))
+                .map_err(|err| self.malformed(err.to_string()))?;
+            annotations.insert(RELEASE_ANNOTATION.to_string(), value);
+        } else {
+            annotations.remove(RELEASE_ANNOTATION);
+        }
+        Ok(())
+    }
+
     fn create(&mut self, record: &LeaseRecord) -> Result<ConditionalWriteOutcome, ElectError> {
-        let object = Lease {
+        let mut object = Lease {
             metadata: ObjectMeta {
                 name: Some(self.name.clone()),
                 namespace: Some(self.namespace.clone()),
-                annotations: Some(BTreeMap::from([(
-                    TERM_ANNOTATION.to_string(),
-                    record.term.to_string(),
-                )])),
                 ..ObjectMeta::default()
             },
             spec: Some(spec_of(record, LeaseSpec::default())?),
         };
+        self.annotate(&mut object.metadata, record)?;
         match self
             .handle
             .block_on(self.api.create(&PostParams::default(), &object))
@@ -145,11 +154,7 @@ impl KubernetesLease {
     /// the object moved (its version, or the object itself) since `seen`.
     fn replace(&self, seen: &Lease, record: &LeaseRecord) -> Result<Option<Lease>, ElectError> {
         let mut object = seen.clone();
-        object
-            .metadata
-            .annotations
-            .get_or_insert_with(BTreeMap::new)
-            .insert(TERM_ANNOTATION.to_string(), record.term.to_string());
+        self.annotate(&mut object.metadata, record)?;
         object.spec = Some(spec_of(record, seen.spec.clone().unwrap_or_default())?);
         match self.handle.block_on(
             self.api
@@ -163,16 +168,25 @@ impl KubernetesLease {
 
     fn record_of(&self, object: &Lease) -> Result<LeaseRecord, ElectError> {
         let spec = object.spec.as_ref();
-        let term = match object
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(TERM_ANNOTATION))
-        {
+        let annotation = |key: &str| object.metadata.annotations.as_ref()?.get(key);
+        let term = match annotation(TERM_ANNOTATION) {
             None => 0,
             Some(text) => text.parse().map_err(|err| {
                 self.malformed(format!("the {TERM_ANNOTATION} annotation {text:?}: {err}"))
             })?,
+        };
+        let acquired_at_micros = micros_of(spec.and_then(|spec| spec.acquire_time.as_ref()))
+            .map_err(|detail| self.malformed(detail))?;
+        let released_by = match annotation(RELEASE_ANNOTATION) {
+            None => None,
+            Some(text) => {
+                // Older writers preserve unknown annotations across acquisitions.
+                let (stamp, holder, term): (u64, String, u64) = serde_json::from_str(text)
+                    .map_err(|err| {
+                        self.malformed(format!("the {RELEASE_ANNOTATION} annotation: {err}"))
+                    })?;
+                (stamp == acquired_at_micros).then_some((holder, term))
+            }
         };
         let seconds = spec
             .and_then(|spec| spec.lease_duration_seconds)
@@ -185,11 +199,11 @@ impl KubernetesLease {
                 .and_then(|spec| spec.holder_identity.clone())
                 .unwrap_or_default(),
             term,
-            acquired_at_micros: micros_of(spec.and_then(|spec| spec.acquire_time.as_ref()))
-                .map_err(|detail| self.malformed(detail))?,
+            acquired_at_micros,
             renewed_at_micros: micros_of(spec.and_then(|spec| spec.renew_time.as_ref()))
                 .map_err(|detail| self.malformed(detail))?,
             duration_ms,
+            released_by,
         })
     }
 
@@ -224,6 +238,12 @@ impl LeaseBackend for KubernetesLease {
                 Some(_) => Ok(ConditionalWriteOutcome::Moved),
             };
         };
+        // A term raise can follow a release before the elector reads its rounded wait.
+        let mut expected = Cow::Borrowed(expected);
+        if expected.is_released() && !expected.duration_ms.is_multiple_of(1_000) {
+            expected.to_mut().duration_ms =
+                release_seconds(expected.duration_ms).saturating_mul(1_000);
+        }
         for _ in 0..MOVES_UNDER_AN_UNCHANGED_RECORD {
             let Some(seen) = self.seen.clone() else {
                 return Ok(ConditionalWriteOutcome::Moved);
@@ -236,9 +256,9 @@ impl LeaseBackend for KubernetesLease {
                     self.seen = Some(stored);
                     return Ok(ConditionalWriteOutcome::Done);
                 }
-                // The object moved: by its record, which the next round
-                // answers `Moved` for, or by its metadata alone, which the
-                // next round writes over.
+                None if !record.is_released() && record.term != expected.term => {
+                    return Ok(ConditionalWriteOutcome::Moved);
+                }
                 None => {
                     self.fetch()?;
                 }
@@ -257,14 +277,16 @@ impl LeaseBackend for KubernetesLease {
     }
 }
 
+fn release_seconds(duration_ms: u64) -> u64 {
+    duration_ms.div_ceil(1_000)
+}
+
 /// The spec for `record`, over `base` for the fields the record has no say
 /// in (a preferred holder, a strategy).
 fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectError> {
-    // A holder's duration is a setting, refused with a fraction of a second.
-    // A released record's is a wait handed on: it rounds up to the spec's
-    // whole seconds, the safe side of a wait.
+    // A release rounds up to cover the wait still owed. A holder's duration is a setting.
     let whole = if record.is_released() {
-        record.duration_ms.div_ceil(1_000)
+        release_seconds(record.duration_ms)
     } else if record.duration_ms.is_multiple_of(1_000) {
         record.duration_ms / 1_000
     } else {
@@ -274,12 +296,16 @@ fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectErro
     };
     let seconds = i32::try_from(whole)
         .map_err(|_| ElectError::Settings("the duration must fit the Lease's seconds"))?;
+    let acquire_time = micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?;
+    let transition =
+        !record.is_released() && base.acquire_time.is_some() && base.acquire_time != acquire_time;
+    let transitions = base.lease_transitions.unwrap_or_default();
     Ok(LeaseSpec {
         holder_identity: (!record.holder.is_empty()).then(|| record.holder.clone()),
         lease_duration_seconds: (seconds != 0).then_some(seconds),
-        acquire_time: micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?,
+        acquire_time,
         renew_time: micro_time(record.renewed_at_micros).map_err(ElectError::Settings)?,
-        lease_transitions: Some(i32::try_from(record.term.saturating_sub(1)).unwrap_or(i32::MAX)),
+        lease_transitions: Some(transitions.saturating_add(i32::from(transition))),
         ..base
     })
 }

@@ -29,9 +29,9 @@
 //! A word to leave (`ElectionNotifier::hand_over` for a planned hand-over,
 //! `ElectionNotifier::saw` for a term a caller says it saw) is taken by the
 //! same thread between two steps: the fence closed, the lease released, no take
-//! for one lease duration (a replica alone over a lease in its own process
-//! takes it again at its next step, behind the word). The thread goes on
-//! stepping. A decider says the planned hand-over itself where its term's lease
+//! for one lease duration. Before another take it clears its old request leases.
+//! A lone controller keeps its leases and waits for active restores and the term's second to end.
+//! A decider asks for a hand-over when its term's lease
 //! ids pass their mark: the next take brings a term whose ids start again. The
 //! hand-over names that term, and the thread drops one whose term this replica
 //! no longer holds the lease under: that lease is left already.
@@ -53,11 +53,12 @@
 //! to every candidate.
 //!
 //! A standby that reads the name at the end of its stream says so, with
-//! the term of the leader whose stream it stood on
+//! the take and term the leader states it left; a leader of an older build
+//! states none, and the standby says the holder and term it dialed
 //! (`ElectionNotifier::named`). The leader ends a stream with the name
 //! only behind this thread's answer. The elector of every replica that
-//! reads the name is handed that term, named or not, and binds the word
-//! to the one take it saw held under it. It waits out no duration that
+//! reads the name is handed that take, named or not, and binds the word
+//! to it where it is the take it saw held last. It waits out no duration that
 //! take's own release states, inside one renew deadline of its last
 //! sight of the take held (`Elector::named_under`).
 //!
@@ -84,10 +85,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Weak},
     thread,
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{
+    oneshot::{self, error::TryRecvError},
+    watch,
+};
 use tracing::{debug, info, warn};
 
 #[cfg(feature = "kubernetes")]
@@ -95,8 +99,8 @@ use crate::service::elector::KubernetesLease;
 use crate::{
     service::{
         elector::{
-            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend,
-            TickOutcome,
+            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, Pace, Take,
+            TickOutcome, TERMS_FROM, TERM_CEILING,
         },
         replication::{Log, NotLeading},
     },
@@ -171,6 +175,9 @@ pub struct ElectionConfig {
     /// takes the gateway listener's own address when it binds one; a shared
     /// lease behind a wildcard listener needs it set.
     pub advertise: Option<String>,
+    /// The highest term saved before a restore or a switch to one controller.
+    /// The binary reads `SMG_GRAND_CENTRAL_LAST_SHARED_TERM`. A lone controller's clock must pass it.
+    pub last_shared_term: Option<u64>,
 }
 
 /// The holder identity: `controller-id@host:port`, dialable
@@ -212,6 +219,47 @@ pub enum LeaseError {
     /// The elector refused its settings or its identity.
     #[error(transparent)]
     Elector(#[from] ElectError),
+    /// The wall clock reads before the date terms count from.
+    #[error("the wall clock reads before {TERMS_FROM_DATE}, the date controller terms count from")]
+    ClockBeforeTerms,
+    /// The wall clock gives a start term no lease id can hold.
+    #[error(
+        "the wall clock gives start term {0}, past the last term a lease id holds ({last}): this build cannot start",
+        last = TERM_CEILING - 1
+    )]
+    ClockPastLastTerm(u64),
+    /// The saved term leaves no successor that fits in a lease id.
+    #[error(
+        "the last shared term must be at most {last} to leave a 31-bit successor",
+        last = TERM_CEILING - 2
+    )]
+    InvalidSharedTerm,
+    /// A lone controller would start at or below the last shared term.
+    #[error("the clock term {term} must pass the last shared term {last} before starting alone")]
+    ClockBehindLease { term: u64, last: u64 },
+}
+
+/// The date a controller's start term counts its seconds from, as [`TERMS_FROM`] is.
+const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
+
+fn start_term(at: SystemTime, election: &ElectionConfig) -> Result<u64, LeaseError> {
+    let term = at
+        .duration_since(UNIX_EPOCH + TERMS_FROM)
+        .map_err(|_| LeaseError::ClockBeforeTerms)?
+        .as_secs();
+    if term >= TERM_CEILING {
+        return Err(LeaseError::ClockPastLastTerm(term));
+    }
+    if let Some(last) = election.last_shared_term {
+        term_said(Some(last)).map_err(|_| LeaseError::InvalidSharedTerm)?;
+        if election.lease.is_shared() {
+            return Ok(term.max(last + 1));
+        }
+        if term <= last {
+            return Err(LeaseError::ClockBehindLease { term, last });
+        }
+    }
+    Ok(term)
 }
 
 /// The elector of `election` under `identity`. The lease's place is opened
@@ -221,10 +269,18 @@ pub(crate) async fn elector(
     election: &ElectionConfig,
     identity: String,
 ) -> Result<Elector, LeaseError> {
-    let backend: Box<dyn LeaseBackend> = match &election.lease {
+    let mut elector = opened(election, identity).await?;
+    let start = start_term(SystemTime::now(), election)?;
+    elector.starts_at(start, SystemTime::now)?;
+    Ok(elector)
+}
+
+/// [`elector`] before its start term.
+async fn opened(election: &ElectionConfig, identity: String) -> Result<Elector, LeaseError> {
+    match &election.lease {
         // The elector makes this place's store itself and hands it to
         // nobody: no other holder can be, and its take leads at once.
-        LeasePlace::Process => return Ok(Elector::alone(identity, election.settings)?),
+        LeasePlace::Process => Ok(Elector::alone(identity, election.settings)?),
         LeasePlace::File(path) => {
             let directory = match path.parent() {
                 Some(directory) if !directory.as_os_str().is_empty() => directory,
@@ -240,22 +296,30 @@ pub(crate) async fn elector(
             if !metadata.is_dir() {
                 return Err(LeaseError::NotADirectory(directory.to_owned()));
             }
-            Box::new(FileLease::new(path))
+            Ok(Elector::on_file(
+                FileLease::new(path),
+                identity,
+                election.settings,
+            )?)
         }
         #[cfg(feature = "kubernetes")]
         LeasePlace::Kubernetes { namespace, name } => {
             let inferred = kube::Config::infer()
                 .await
                 .map_err(|error| LeaseError::Client(error.to_string()))?;
-            Box::new(kubernetes_lease(
+            let backend = kubernetes_lease(
                 inferred,
                 namespace.as_deref(),
                 name,
                 election.settings.renew_deadline,
+            )?;
+            Ok(Elector::new(
+                Box::new(backend),
+                identity,
+                election.settings,
             )?)
         }
-    };
-    Ok(Elector::new(backend, identity, election.settings)?)
+    }
 }
 
 /// The `Lease` object `name` as a lease's backend, on the client
@@ -266,7 +330,7 @@ fn kubernetes_lease(
     inferred: kube::Config,
     namespace: Option<&str>,
     name: &str,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> Result<KubernetesLease, LeaseError> {
     let namespace = namespace.map_or_else(|| inferred.default_namespace.clone(), str::to_owned);
     let client = kube::Client::try_from(lease_config(inferred, deadline))
@@ -288,7 +352,7 @@ fn kubernetes_lease(
 /// later (429, 503, 504) would hold one call past that bound, so it is off:
 /// the thread's next step is the retry.
 #[cfg(feature = "kubernetes")]
-fn lease_config(mut inferred: kube::Config, deadline: std::time::Duration) -> kube::Config {
+fn lease_config(mut inferred: kube::Config, deadline: Duration) -> kube::Config {
     inferred.connect_timeout = Some(deadline);
     inferred.read_timeout = Some(deadline);
     inferred.write_timeout = Some(deadline);
@@ -393,12 +457,6 @@ impl Leadership {
     /// the fence ([`Fence::leader_term`]).
     pub(crate) fn leading(&self, now: Instant) -> Option<u64> {
         self.fence.leader_term(now)
-    }
-
-    /// The term of the last lease this replica held, `0` before any
-    /// ([`Fence::term`]).
-    pub(crate) fn held_term(&self) -> u64 {
-        self.fence.term()
     }
 
     /// The highest term this replica knows: the larger of the term the
@@ -523,9 +581,10 @@ enum Word {
     /// tells behind its leave ([`ElectionNotifier::hand_over_told`]).
     HandOver(u64, Option<oneshot::Sender<()>>),
     /// A leader that left named its successor: this replica (`true`) or
-    /// another, and the term of the leader whose stream told the name
+    /// another, and the term and take the leader states it left, or for a
+    /// leader of an older build the holder and term dialed
     /// ([`ElectionNotifier::named`]).
-    Named(bool, u64),
+    Named(bool, u64, Take),
 }
 
 /// The running election: its words and its end.
@@ -533,6 +592,7 @@ pub(crate) struct Running {
     /// The one strong holder of the words: a door holds them weakly, so
     /// the thread hears its channel close when this handle is dropped.
     words: Arc<mpsc::Sender<Word>>,
+    floor_clock: Option<Pace>,
     /// Taken once the thread's end was seen.
     end: Option<oneshot::Receiver<()>>,
 }
@@ -552,6 +612,7 @@ impl Running {
     pub(crate) fn door(&self) -> ElectionNotifier {
         ElectionNotifier {
             words: Arc::downgrade(&self.words),
+            floor_clock: self.floor_clock.clone(),
         }
     }
 
@@ -567,16 +628,6 @@ impl Running {
     }
 }
 
-/// A word to leave on `words`: the term `above` a caller says it saw, which
-/// must leave one to take ([`term_said`]): one that does not is the term
-/// error, and no word is said.
-fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
-    term_said(Some(above))?;
-    // A thread that is gone holds no lease.
-    let _ = words.send(Word::StepDown(Some(above)));
-    Ok(())
-}
-
 /// Tells the election a term from outside its run loop: one a caller saw,
 /// or the planned hand-over. It holds the election's channel weakly, apart
 /// from the run loop's handle. The handle alone keeps the channel open,
@@ -586,27 +637,39 @@ fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
 /// The thread counts a term said among the terms this replica saw. Where it
 /// leads under a lower term, or no term is said, it closes the fence,
 /// releases the lease under the highest term it saw and takes nothing for
-/// one lease duration: but a replica alone over its lease takes it again at
-/// its next step. A replica that leads at or above the term said keeps on as
-/// it is.
+/// one lease duration. A lone replica skips that hold but still waits for restores and its clock.
+/// A replica that leads at or above the term said keeps on as it is.
 /// So does one that holds no lease: where it saw the lease released under a
 /// lower term, it writes that release again under the highest term it saw.
 #[derive(Clone)]
 pub(crate) struct ElectionNotifier {
     words: Weak<mpsc::Sender<Word>>,
+    floor_clock: Option<Pace>,
 }
 
 impl ElectionNotifier {
-    /// A term `above` that a caller says it saw, a gateway's floor or a
-    /// standby's. A word may not spend the last term: a term whose next is
-    /// not below the ceiling ([`crate::service::elector::TERM_CEILING`]) is the term
-    /// error, and no word is said. Behind a handle that is gone nobody
-    /// leads: the term is judged the same and said to no one.
-    pub(crate) fn saw(&self, above: u64) -> Result<(), ElectError> {
-        match self.words.upgrade() {
-            Some(words) => leave(&words, above),
-            None => term_said(Some(above)),
+    /// Where a lost record could let a later take repeat a term ahead of the
+    /// clock (a lone controller, or a Kubernetes Lease with no second record
+    /// of its term), keep the leader until the clock reaches the floor's successor.
+    pub(crate) fn saw(&self, above: u64) -> Result<FloorDelivery, ElectError> {
+        term_said(Some(above))?;
+        let retry_second = above + 1;
+        if self
+            .floor_clock
+            .as_ref()
+            .is_some_and(|clock| clock.until(retry_second).is_some())
+        {
+            return Ok(FloorDelivery::Ahead { retry_second });
         }
+        let sent = self
+            .words
+            .upgrade()
+            .is_some_and(|words| words.send(Word::StepDown(Some(above))).is_ok());
+        Ok(if sent {
+            FloorDelivery::Sent
+        } else {
+            FloorDelivery::Stopped
+        })
     }
 
     /// The planned hand-over of the lease held under the term `under`: its
@@ -641,33 +704,40 @@ impl ElectionNotifier {
     /// holds the lease keeps its steps, and one word counts between two
     /// steps.
     ///
-    /// `under` is the term of the leader whose stream stood: the lease's
-    /// term as this replica read that leader under it. The replica's
-    /// elector is handed it ahead of that step, named or not. It waits
-    /// out no duration that the release of the take it saw held under
-    /// that term states ([`Elector::named_under`]). The word is the
+    /// `under` and `take` are the term and take the leader states it
+    /// left. The replica's elector is handed them ahead of that step,
+    /// named or not. Where that take is the one it saw held last, it waits
+    /// out no duration that take's release states
+    /// ([`Elector::named_under`]). The word is the
     /// leader's own, told on every stream alike behind the election's
     /// answer to its leave: it asks nothing of who is named.
-    pub(crate) fn named(&self, own: bool, under: u64) {
+    pub(crate) fn named(&self, own: bool, under: u64, take: Take) {
         if let Some(words) = self.words.upgrade() {
-            let _ = words.send(Word::Named(own, under));
+            let _ = words.send(Word::Named(own, under, take));
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum FloorDelivery {
+    Sent,
+    Ahead { retry_second: u64 },
+    Stopped,
 }
 
 /// Starts the election thread over `elector`: the term goes to `store` at
 /// every take, each step's sight of the lease to `standing`.
 pub(crate) fn start(
-    elector: Elector,
+    mut elector: Elector,
     store: Arc<MemoryStore>,
     standing: watch::Sender<ElectionObservation>,
 ) -> io::Result<Running> {
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
+    let floor_clock = elector.begin_serving().map_err(io::Error::other)?;
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
-            let mut elector = elector;
             let result = catch_unwind(AssertUnwindSafe(|| {
                 run_loop(&mut elector, &store, &standing, &heard)
             }));
@@ -691,18 +761,68 @@ pub(crate) fn start(
         })?;
     Ok(Running {
         words: Arc::new(words),
+        floor_clock,
         end: Some(ended),
     })
 }
 
+#[derive(Default)]
+struct LeaseCleanup {
+    cleared_through: u64,
+    pending: Option<oneshot::Receiver<bool>>,
+}
+
+impl LeaseCleanup {
+    /// Only acquisition waits for the release callbacks. The election keeps reading the holder.
+    fn ready(&mut self, elector: &Elector, store: &Arc<MemoryStore>) -> bool {
+        if elector.is_holder() || store.led() <= self.cleared_through {
+            return true;
+        }
+        if elector.is_alone() {
+            return store.restores_idle();
+        }
+        if let Some(pending) = &mut self.pending {
+            match pending.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Ok(true) => {
+                    self.cleared_through = store.led();
+                    self.pending = None;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(TryRecvError::Closed) => {
+                    warn!("request lease cleanup stopped before it finished");
+                }
+            }
+        }
+        let store = Arc::clone(store);
+        let (done, result) = oneshot::channel();
+        let started = thread::Builder::new()
+            .name("release-request-leases".to_owned())
+            .spawn(move || {
+                let cleared = store.finish_term(|| done.is_closed());
+                let _ = done.send(cleared);
+            });
+        match started {
+            Ok(_) => self.pending = Some(result),
+            Err(error) => {
+                self.pending = None;
+                warn!(%error, "could not start request lease cleanup");
+            }
+        }
+        false
+    }
+}
+
 fn run_loop(
     elector: &mut Elector,
-    store: &MemoryStore,
+    store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
 ) -> ElectionObservation {
     let period = elector.settings().renew_period;
     let deadline = elector.settings().renew_deadline;
+    let mut cleanup = LeaseCleanup::default();
     let mut seen = ElectionObservation::default();
     let mut following = String::new();
     let mut streak = Streak::default();
@@ -714,13 +834,11 @@ fn run_loop(
     let mut stamped: Option<Instant> = None;
     let mut late = false;
     loop {
-        // One instant a step: it stamps the fence, and the next step begins
-        // one renew period after it. The loop adds no time of its own to the
-        // fence's margin: a renewal lands before the fence closes while its
-        // own time, after the period or after a step that took longer than
-        // the period, fits in the deadline.
+        let ready = cleanup.ready(elector, store);
+        // Date the next renewal from this stamp so time spent on the step
+        // does not eat into the fence's margin unless it exceeds the period.
         let began = Instant::now();
-        let ticked = elector.tick_taking(began, |term| taken(store, term));
+        let ticked = elector.tick_with_readiness(began, ready, |term| taken(store, term));
         // The standing's term is the highest this replica saw or was told,
         // read before anybody is named: the loop's one reader of a term. The
         // elector counts the term of every record a step read, whatever the
@@ -733,7 +851,7 @@ fn run_loop(
         match ticked {
             Ok(tick) => {
                 failing = false;
-                seen.looked = true;
+                seen.looked |= elector.clock_wait().is_none();
                 match &tick {
                     TickOutcome::Acquired { .. } => {
                         stamped = Some(began);
@@ -865,7 +983,15 @@ fn run_loop(
         // A stop or the channel's end ends the loop there, with no further
         // take and with the words behind it unread. A take that step makes
         // stands above a term counted there.
-        let mut next = if again { began } else { began + period };
+        let mut next = if again {
+            began
+        } else if !ready && elector.is_alone() {
+            began + Duration::from_millis(1)
+        } else if let Some((_, left)) = elector.clock_wait() {
+            began + period.min(left)
+        } else {
+            began + period
+        };
         // Whether a successor's name was counted since the step above.
         let mut named = false;
         let stop = loop {
@@ -903,8 +1029,8 @@ fn run_loop(
                 // sooner. It takes what the record's rules give it, and it
                 // waits out no duration that the release of the take its
                 // word is bound to states.
-                Ok(Word::Named(true, under)) => {
-                    elector.named_under(under);
+                Ok(Word::Named(true, under, take)) => {
+                    elector.named_successor_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         under,
@@ -916,8 +1042,8 @@ fn run_loop(
                 // period from here: no step is made and nothing is written.
                 // Its elector is handed the word too: that step waits out
                 // no duration that the leave's release states.
-                Ok(Word::Named(false, under)) => {
-                    elector.named_under(under);
+                Ok(Word::Named(false, under, take)) => {
+                    elector.named_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         "the leader that left named another replica its successor; this replica's next step waits one renew period"
@@ -981,6 +1107,9 @@ enum Streak {
     Gone,
     /// The lease stands free and this replica waits its turn.
     Waiting,
+    Clock(u64),
+    /// A release this replica waits out longer for its sync.
+    Unsynced,
 }
 
 /// A take's term to the store, ahead of the fence's stamp
@@ -989,7 +1118,7 @@ enum Streak {
 /// ([`MemoryStore::lead_taken`]): no row is written under the term ahead of
 /// its rise, so a row the read finds is an earlier leader's. Says whether
 /// the log started the term: one it followed already starts none.
-fn taken(store: &MemoryStore, term: u64) -> bool {
+pub(super) fn taken(store: &MemoryStore, term: u64) -> bool {
     store.lead_taken();
     store.set_term(term);
     store.followed().is_none()
@@ -1007,10 +1136,26 @@ fn report(
     streak: &mut Streak,
     leading: &mut bool,
 ) -> Option<u64> {
-    let now = match tick {
-        TickOutcome::Gone { .. } => Streak::Gone,
-        TickOutcome::Waiting { .. } => Streak::Waiting,
-        _ => Streak::None,
+    let clock_wait = elector.clock_wait();
+    let retaking = matches!(tick, TickOutcome::Waiting { term } if *term != 0);
+    let now = match clock_wait {
+        Some((term, _)) if *streak == Streak::Clock(term) => *streak,
+        Some((next_term, wait)) if retaking || wait > Duration::from_secs(1) => {
+            warn!(
+                identity = elector.identity(),
+                next_term,
+                ?wait,
+                "waiting for the clock before leading"
+            );
+            Streak::Clock(next_term)
+        }
+        Some(_) => Streak::None,
+        None => match tick {
+            TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
+            TickOutcome::Gone { .. } => Streak::Gone,
+            TickOutcome::Waiting { .. } => Streak::Waiting,
+            _ => Streak::None,
+        },
     };
     let was = std::mem::replace(streak, now);
     let mut followed = None;
@@ -1050,7 +1195,15 @@ fn report(
         TickOutcome::Gone { term } => {
             // One line a streak; a holder followed after it is named anew.
             following.clear();
-            if was != Streak::Gone {
+            if *streak == Streak::Unsynced {
+                if was != Streak::Unsynced {
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        "the lease is released and this replica is not synced with its leader; it takes the lease two renew periods later than a synced standby would, unless one takes it first"
+                    );
+                }
+            } else if was != Streak::Gone {
                 warn!(
                     identity = elector.identity(),
                     term,
@@ -1059,13 +1212,11 @@ fn report(
             }
         }
         TickOutcome::Waiting { term } => {
-            // One line a streak, at info: a turn waited out is no anomaly.
             following.clear();
-            if was != Streak::Waiting {
+            if now == Streak::Waiting && now != was {
                 info!(
                     identity = elector.identity(),
-                    term,
-                    "the lease stands free and this replica waits its turn; it takes the lease when its hold ends unless another replica takes it first"
+                    term, "the lease stands free and this replica waits its turn"
                 );
             }
         }
@@ -1092,7 +1243,12 @@ fn report(
                     // no row is written ahead of the replica's first open
                     // lead ([`MemoryStore::lead_opened`]).
                     store.lead_opened(at);
-                    info!(identity = elector.identity(), term, "leading");
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        took_unsynced = elector.took_unsynced(),
+                        "leading"
+                    );
                 } else if matches!(tick, TickOutcome::Acquired { .. }) && elector.waits_to_lead() {
                     info!(
                         identity = elector.identity(),
@@ -1164,16 +1320,26 @@ fn holds_under(elector: &Elector, under: u64) -> bool {
 /// at every step, in place of a renewal. `Some(false)` when it left none: a
 /// replica that saw the lease released under a term below the highest its
 /// run saw writes that release again under that highest, and a write that
-/// failed is logged and not tried again. `None` when the elector refused
-/// the word, a term that leaves none to take: nothing was counted.
+/// failed is logged and not tried again. `None` when the word said a term
+/// that leaves none to take: nothing was counted.
 fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
+    // Judged by the word alone: a release can also fail on a stored term.
+    if let Err(error) = term_said(above) {
+        warn!(
+            identity = elector.identity(),
+            above,
+            %error,
+            "a word to leave said a term that leaves none to take; the word is refused"
+        );
+        return None;
+    }
     match elector.step_down(above, Instant::now()) {
         Ok(true) => {
             if elector.is_alone() {
                 info!(
                     identity = elector.identity(),
                     above,
-                    "stepped down; the lease is released and this replica, alone over its lease, takes it again at its next step"
+                    "stepped down; the lease is released and this replica, alone over its lease, tries again at its next step"
                 );
             } else {
                 info!(
@@ -1185,16 +1351,6 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
             Some(true)
         }
         Ok(false) => Some(false),
-        // The elector's own door: nothing was counted and nothing released.
-        Err(error @ ElectError::Term(_)) => {
-            warn!(
-                identity = elector.identity(),
-                above,
-                %error,
-                "a word to leave said a term that leaves none to take; the word is refused"
-            );
-            None
-        }
         Err(error) if elector.is_holder() => {
             warn!(
                 identity = elector.identity(),

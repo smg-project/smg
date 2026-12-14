@@ -114,6 +114,65 @@ impl FanoutChild for CompleteThenFailing {
     }
 }
 
+#[tokio::test]
+async fn a_worker_credential_refusal_in_trailers_is_safe_in_collected_and_streamed_answers() {
+    use axum::body::to_bytes;
+    use http::{HeaderMap, HeaderValue};
+
+    use crate::routers::{
+        common::sse::sse_channel,
+        grpc::{
+            context::DispatchMetadata,
+            utils::stream_failure::{send_stream_failure, StreamFailure, StreamSource},
+        },
+    };
+
+    let dispatch = DispatchMetadata {
+        request_id: "request".into(),
+        model: "model".into(),
+        created: 1,
+        weight_version: None,
+    };
+    let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
+    let check = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).expect("text");
+        assert!(!text.contains("echoed-key"), "{text}");
+        assert!(
+            text.contains("the worker refused the gateway's credentials"),
+            "{text}"
+        );
+    };
+    for code in ["7", "16"] {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static(code));
+        trailers.insert(
+            "grpc-message",
+            HeaderValue::from_static("Bearer%20echoed-key"),
+        );
+        let status = tonic::Status::from_header_map(&trailers).expect("the worker's status");
+        assert!(status.message().contains("echoed-key"));
+        for side in [None, Some(PdSide::Decode), Some(PdSide::Prefill)] {
+            let mut stream = ChunkThenFailing(Some(status.clone()), false);
+            let response = collect_stream_responses(&mut stream, "Worker", side, None)
+                .await
+                .err()
+                .expect("failed after the chunk");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(is_retryable_response(&response));
+            check(&to_bytes(response.into_body(), 4096).await.expect("body"));
+        }
+        for failure in [
+            StreamFailure::upstream(status.clone(), 1),
+            StreamFailure::prefill(status),
+        ] {
+            let (tx, mut rx) = sse_channel();
+            send_stream_failure(&tx, &failure, &source).await;
+            drop(tx);
+            check(&rx.recv().await.expect("error event").expect("frame"));
+        }
+    }
+}
+
 /// A prefill side on the loopback host whose partners are handed `port`.
 fn prefill_on(port: u16) -> Arc<dyn Worker> {
     Arc::new(

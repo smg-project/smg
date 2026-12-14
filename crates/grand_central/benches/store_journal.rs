@@ -78,6 +78,7 @@ fn row_of(
         id: identity(&facts.key, facts.incarnation),
         facts,
         status,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,
@@ -87,7 +88,12 @@ fn row_of(
 /// The status of the row `id` moved from `from` to `to`, as the store's
 /// write `epoch`.
 fn moved(store: &MemoryStore, epoch: u64, id: WorkerId, from: WorkerStatus, to: WorkerStatus) {
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     store.follow(Position::default(), epoch, change, None);
 }
 

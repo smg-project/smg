@@ -132,6 +132,8 @@ use self::{
     rule_places::{hold_ahead, hold_to_rule, taken_ahead},
     single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single},
 };
+#[cfg(feature = "follower")]
+use super::ByHost;
 use super::{
     call::{Call, Named, ASKED_AGAIN},
     document::SingleFirst,
@@ -225,7 +227,9 @@ impl<'a> Made<'_, 'a> {
             tenant: request
                 .tenant
                 .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
-            priority: request.priority,
+            // The band the request asks, by the document's table: its cut
+            // to the tenant's cap follows where the request is decided.
+            priority: request.stated_band(spec),
             streaming: request.streaming,
             max_output_tokens: request.max_output_tokens,
             // A key that leaves in the clear is the one the placement names,
@@ -599,7 +603,10 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// the place ahead of this decision ([`place_ahead`]), or it is a pair's,
 /// whose place no one pick decides. A request held ahead to the workers
 /// its route's rule takes is not plain: the decision asks `made` of the
-/// hold, and picks among those workers ([`Made::held`]).
+/// hold, and picks among those workers ([`Made::held`]). A retry is not
+/// plain either: on the call's first ask the decision asks `made` what
+/// the retry states, and picks among the workers its rule takes, off the
+/// workers it tried ([`Made::retried`]).
 ///
 /// The engine's catch is built into each ask of the call
 /// ([`InProcess::caught`]), and the decision's pass stands behind it in
@@ -881,6 +888,12 @@ fn asks_on(engine: Loaded<'static, '_>, model: &str, pick: AlonePick, call: &Cal
 /// the first row of the list's order that its filters keep, and a place
 /// one pick decides has no filter but a worker's own test of its health.
 /// No hold is kept for such a request, and no decision is made again.
+///
+/// A retry's pick comes here where its rule took the worker at the pick
+/// and refuses it at the call's ask. Its profile may list the filter of
+/// the workers tried, which this walk does not read: such a pick stands
+/// with each worker the retry tried ahead of it
+/// ([`super::PoolMembers::pick_retry`]), so the walk reads none of them.
 ///
 /// The rule is asked ahead of a worker's read, of a worker ready or not,
 /// as the hold asks it ([`hold_to_rule`]). Where it takes no worker that
@@ -1296,7 +1309,11 @@ impl InProcess {
     /// of the list in its order, and the first worker it takes that is
     /// eligible is the request's place, the worker that second decision
     /// would name. Where it takes none that is eligible, the call goes
-    /// on as above, among the workers the rule took.
+    /// on as above, among the workers the rule took. A retry whose place
+    /// one pick decides is picked among the workers the rule takes, off
+    /// the workers it tried: the rule is asked at the pick, of a few
+    /// workers at the most, and of the pick once more. A retry whose
+    /// pick keeps nobody is decided as above.
     /// A request whose rule takes no worker of a list is shed
     /// with no endpoint, under `admits`. A pair whose first decision shed
     /// it with no endpoint keeps that shed there but in the last case
@@ -1411,7 +1428,8 @@ impl InProcess {
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
     ///
-    /// Where a picker that may decide a side of its pair takes turns, a
+    /// Where a profile that may decide a side of its pair holds it (its
+    /// picker takes turns, or a scorer orders the side by its rows), a
     /// pair or an encode request that states a rule and names no worker
     /// is held ahead of its first decision ([`PlaceRequest::admits`]).
     /// Where the rule refuses a worker of a list and takes another,
@@ -1582,11 +1600,13 @@ impl InProcess {
     /// the call began. A document put in force during the call decides
     /// the next call ([`InProcess::apply`]).
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call decides the request in the lower of that band and the one
-    /// it states ([`PlaceRequest::priority`]): the band is cut once, ahead
-    /// of every read of it, and a first attempt whose band was cut is
-    /// counted ([`Self::render_series`]).
+    /// Under a document that states a priority or reads one the call
+    /// makes the request's band. The request asks one by its priority
+    /// header through the document's table, else by its own number
+    /// ([`PlaceRequest::priority`]), else by its tenant's words, and is
+    /// decided in the lower of that band and its tenant's cap. The band
+    /// is made once, ahead of every read of it, and a first attempt
+    /// whose band was cut is counted ([`Self::render_series`]).
     ///
     /// A call that answers a shed counts it, by its reason and by the name
     /// it is answered under ([`Self::render_series`]): once a call, whatever
@@ -1605,6 +1625,8 @@ impl InProcess {
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         let placed = self.placed(request);
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // The call's answer is final here. A shed's two words are copied
         // out of the answer where it stands, and its count is owed until
         // the answer is handed on. No address of the answer is taken and
@@ -1625,6 +1647,20 @@ impl InProcess {
         placed
     }
 
+    /// A local placement owes a count only if its request reaches a send.
+    #[cfg(feature = "follower")]
+    #[inline(always)]
+    fn marked<'a>(
+        &'static self,
+        why: Option<ByHost>,
+        mut answer: Result<Placement<'a>, Unplaced>,
+    ) -> Result<Placement<'a>, Unplaced> {
+        if let (Some(why), Ok(placement)) = (why, &mut answer) {
+            placement.owes_count(self.placed_by_host.for_send(why));
+        }
+        answer
+    }
+
     /// What [`Self::place`] answers, with nothing counted: the request's
     /// decision under the document in force where the call began. It has
     /// the one caller, which tests the answer as one value.
@@ -1633,7 +1669,7 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        placed_under(self.under(&document), request)
+        placed_under(self.under(&document).for_request(request), request)
     }
 
     /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's
@@ -1762,16 +1798,17 @@ impl InProcess {
 /// or the one that document holds for the profile a request names
 /// ([`InProcess::place_overriding`]).
 ///
-/// Under a document that states a tenant's highest band (`tenants`) the
-/// call goes on out of line, with a copy of the request cut to it
-/// ([`placed_cut`]). A request under any other document pays this one
-/// test, and so does such a copy.
+/// Under a document that states a priority or reads one the call goes on
+/// out of line, where the band that the document makes of the request is
+/// written into it ([`placed_cut`]). A request under any other document
+/// pays this one test, and so does one whose band is made.
 #[inline(always)]
 fn placed_under<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
-    if own.cuts_bands() && !request.band_cut {
+    if own.cuts_bands() && request.made.get().is_none() {
+        std::hint::cold_path();
         return placed_cut(own, request);
     }
     match request.lists {
@@ -1817,18 +1854,21 @@ fn placed_under<'a>(
     }
 }
 
-/// [`placed_under`] under a document that states a tenant's highest band
-/// (`tenants`): the call goes on with a copy of `request` whose band is
-/// cut to it (`Loaded::cut_copy`). Out of line and cold, with a body of
-/// its own, so a request under a document that states no such band runs
-/// none of it: no word of the copy stands in the body that places it.
-#[cold]
+/// [`placed_under`] under a document that states a priority or reads one:
+/// the band of `request` is made by the document's table, cut to its
+/// tenant's cap and written into the request for the length of the call
+/// (`Loaded::band_made_in_line`). Out of line, with a body of its own,
+/// so a request under any other document runs none of it: no word of
+/// the making stands in the body that places it. The branch into it is
+/// the unlikely one there, and the body is built as one that runs: every
+/// request of such a document comes through it.
 #[inline(never)]
 fn placed_cut<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
-    placed_under(own, &own.cut_copy(request, true))
+    let _made = own.band_made_in_line(request, true);
+    placed_under(own, request)
 }
 
 #[cfg(test)]

@@ -14,14 +14,14 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
 use gateway_perf::stamp;
 use grand_central_perf::{
     cells::{finished, run_cells, Settings, CELLS_FILE},
     programs::{build_base, build_head, Side},
-    report,
+    report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
-    table::Table,
+    table::{CellSet, Table},
 };
 
 /// The folder the harness keeps its builds and its runs under, in a checkout.
@@ -39,6 +39,10 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the command line is parsed once, and a run's switches are its largest variant"
+)]
 enum Cmd {
     /// The head's bench programs, built from the checkout into a folder with its cell table
     Build(BuildCmd),
@@ -46,7 +50,7 @@ enum Cmd {
     Base(BaseCmd),
     /// Every cell at every pool size, base against head: instructions, allocation calls, memory
     Run(RunCmd),
-    /// Print the Numbers tables, the gate's verdicts and the speed bar of a finished run's folder
+    /// Print the Numbers tables, the gate's verdicts, the speed bar and the summary of a finished run's folder
     Report(ReportCmd),
     /// Print the cell table: its programs, and each cell, its part and its line
     Cells(CellsCmd),
@@ -91,21 +95,33 @@ struct RunCmd {
     /// The run's folder [target/grand-central-perf/<stamp>]
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Comma-separated cells [every cell of the head's table]
+    /// Comma-separated cells [every pull-request cell of the head's table]
     #[arg(long, value_delimiter = ',')]
     cells: Vec<String>,
+    /// The cells of one set of the head's table, in the place of `--cells` [pull-request]
+    #[arg(long, value_enum, conflicts_with = "cells")]
+    set: Option<CellSet>,
     /// Comma-separated pool sizes [the head's table's]
     #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
     sizes: Vec<u32>,
     /// Interleaved repeats per side [the gate file's `repeats`]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     repeats: Option<u64>,
-    /// perf stat's count of instructions [auto: where perf can count them]
+    /// How instructions are counted [auto: by perf stat, where it can count them]
     #[arg(long, value_enum, default_value_t = Counters::Auto)]
     counters: Counters,
     /// Two run lengths, the shorter first, in the place of the table's (a cell's own stand)
     #[arg(long, value_delimiter = ',')]
     counts: Vec<u64>,
+    /// Two run lengths for the runs that count instructions alone (a cell's own stand)
+    #[arg(long, value_delimiter = ',')]
+    counted_counts: Vec<u64>,
+    /// Count instructions in this many repeats a side, the first ones [every repeat]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    counted_repeats: Option<u64>,
+    /// Run this many counted runs at a time beside the plain runs (their counts follow no load; the times do) [each in its turn]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=64))]
+    counted_jobs: Option<u64>,
     /// The cpu list every run is pinned to
     #[arg(long)]
     cores: Option<String>,
@@ -115,6 +131,9 @@ struct RunCmd {
     /// A bars file in the place of the harness's own (bars.toml)
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// Comma-separated metrics whose gates fail the run; the verdicts of the others are reported [every gated metric]
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -128,6 +147,9 @@ struct ReportCmd {
     /// The bars file the run was given, where it was given one
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// The `--fail-on` list the run was given, where it was given one
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -135,6 +157,11 @@ struct CellsCmd {
     /// A side's folder, to print its table [the harness's own]
     #[arg(long)]
     dir: Option<PathBuf>,
+}
+
+/// The metrics a run may fail on: those a table is made for.
+fn metric_keys() -> PossibleValuesParser {
+    PossibleValuesParser::new(METRICS.map(|metric| metric.key))
 }
 
 fn absolutize(path: &Path) -> PathBuf {
@@ -151,13 +178,19 @@ fn folder(given: Option<&PathBuf>, repo: &Path, name: &str) -> PathBuf {
     given.map_or_else(|| repo.join(HOME).join(name), |path| absolutize(path))
 }
 
+/// Two run lengths of a switch, the shorter first, where it names them.
+fn lengths(given: &[u64], switch: &str) -> Result<Option<[u64; 2]>> {
+    match given[..] {
+        [] => Ok(None),
+        [short, long] if 0 < short && short < long => Ok(Some([short, long])),
+        _ => bail!("{switch}: two run lengths, the shorter first"),
+    }
+}
+
 fn run_settings(cmd: &RunCmd) -> Result<Settings> {
     let repo = absolutize(&cmd.repo);
-    let counts = match cmd.counts[..] {
-        [] => None,
-        [short, long] if 0 < short && short < long => Some([short, long]),
-        _ => bail!("--counts: two run lengths, the shorter first"),
-    };
+    let counts = lengths(&cmd.counts, "--counts")?;
+    let counted_counts = lengths(&cmd.counted_counts, "--counted-counts")?;
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
     // A run that names no repeats takes its gate file's.
@@ -165,26 +198,45 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
+    let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
+    let cells = head.table.asked(cmd.set, &cmd.cells)?;
     Ok(Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
-        head: Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?,
-        cells: cmd.cells.clone(),
+        head,
+        cells,
         sizes: cmd.sizes.clone(),
         repeats,
         counters,
         counters_note,
         counts,
+        counted_counts,
+        counted_repeats: cmd
+            .counted_repeats
+            .map(|repeats| usize::try_from(repeats).unwrap_or(usize::MAX)),
+        counted_jobs: cmd
+            .counted_jobs
+            .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
+        failing: FailingMetrics::new(cmd.fail_on.clone()),
     })
 }
 
 /// `report`: a finished run's pages again, by its two files. The records say the cells'
 /// order and the run's warnings, so the exit code is the run's own under the same
-/// gates and bars.
+/// gates, bars and failing metrics.
 fn run_report(cmd: &ReportCmd) -> Result<i32> {
-    let (pages, warned) = finished(&cmd.out, cmd.gates.as_deref(), cmd.bars.as_deref())?;
-    println!("{}\n{}\n{}", pages.numbers, pages.gate, pages.bars);
+    let failing = FailingMetrics::new(cmd.fail_on.clone());
+    let (pages, warned) = finished(
+        &cmd.out,
+        cmd.gates.as_deref(),
+        cmd.bars.as_deref(),
+        &failing,
+    )?;
+    println!(
+        "{}\n{}\n{}\n{}\n{}",
+        pages.numbers, pages.gate, pages.bars, pages.summary, pages.failures
+    );
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
         return Ok(2);
@@ -196,7 +248,7 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
 fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
     let table = match &cmd.dir {
         Some(dir) => Side::open("pr", dir)?.table,
-        None => Table::builtin()?,
+        None => Table::current()?,
     };
     println!("sizes {:?}, run lengths {:?}", table.sizes, table.counts);
     for (name, program) in &table.programs {
@@ -210,8 +262,13 @@ fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
         let own = cell
             .counts
             .map_or_else(String::new, |counts| format!(" [run lengths {counts:?}]"));
+        let nightly = if cell.set == CellSet::Nightly {
+            " [nightly]"
+        } else {
+            ""
+        };
         println!(
-            "{}{beside}{own}: {}\n    {} {}",
+            "{}{beside}{own}{nightly}: {}\n    {} {}",
             cell.name, cell.part, cell.program, cell.args
         );
     }

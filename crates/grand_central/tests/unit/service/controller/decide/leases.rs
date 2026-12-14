@@ -164,7 +164,7 @@ async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() 
     assert_eq!(heard.lock()[3..], [abandoned(1), abandoned(2)]);
     assert!(store.get(gateway, LeaseId(id(3))).is_some());
     // Both answers are counted as dropped for a stream that is gone.
-    assert_eq!(bed.counts().dropped_gone.load(Ordering::Relaxed), 2);
+    assert_eq!(bed.count(DecideCounter::StreamGone), 2);
 }
 
 /// A request asked again behind its stream's end finds the lease of
@@ -199,8 +199,8 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     let told = [abandoned(1), abandoned(2), (id(4), None)];
     assert_eq!(heard.lock()[3..], told);
     // The repeat found no lease that waits: `none` is counted, not `ended`.
-    let again = bed.counts().again.each_ref();
-    assert_eq!(again.map(|count| count.load(Ordering::Relaxed)), [1, 0]);
+    let again = [0, 1].map(|lease| bed.count(DecideCounter::AskedAgain(lease)));
+    assert_eq!(again, [1, 0]);
     let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 2);
 }
@@ -272,7 +272,7 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     let late = (id(2), Some(ReleaseReason::LateDecision));
     assert_eq!(heard.lock()[3..], [late]);
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), 1);
-    assert_eq!(bed.counts().outlasted.load(Ordering::Relaxed), 0);
+    assert_eq!(bed.count(DecideCounter::BudgetOutlasted), 0);
 }
 
 /// A decision sent with under a millisecond of its lease's dispatch span

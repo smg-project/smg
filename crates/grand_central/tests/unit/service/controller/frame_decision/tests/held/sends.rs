@@ -15,6 +15,14 @@ use crate::service::controller::hello_pages::{
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
+fn two_sends_per_worker() -> Bed {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits =
+        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    bed_of(holding_with(document, limits, StageRegistry::builtin()))
+}
+
 /// The lease of request `id`, filed and then dispatched by its gateway's
 /// frame: a request in flight.
 fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
@@ -95,7 +103,7 @@ fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
 /// its request, and the send another request holds on its worker stays.
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let release = |lease: &Lease| {
@@ -126,7 +134,7 @@ fn a_release_ends_a_send_only_behind_its_dispatch() {
 /// ends none, and the send another request holds on its worker stays.
 #[test]
 fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
@@ -163,7 +171,7 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
 /// stays.
 #[test]
 fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
-    let bed = holding();
+    let bed = two_sends_per_worker();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
@@ -247,29 +255,25 @@ fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
     (own, theirs)
 }
 
-/// A process that starts again under its gateway's name holds no request,
-/// so no ticket of that gateway stands ahead of another's. Its `Hello`
-/// says that it holds nothing: the controller drops the gateway's two
-/// tickets, and then releases its two sends. The room they leave goes to
-/// the other gateway's held request, which is answered a worker at the
-/// upkeep behind that `Hello`. With the two tickets left on file the room
-/// would go to them: the other request would wait a lease's dispatch
-/// deadline and one upkeep more, behind two turns that nobody takes up.
 #[test]
 fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
     let bed = holding();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let (_, theirs) = behind_two_held(&bed, &hand);
+    let turns = put_out::session_of(store, OTHER);
 
     release_held(store, &hand, || false);
     assert_eq!(store.live(GATEWAY), 0, "no lease of the gateway stands");
-    assert_eq!(swept(store), (vec![1.0], 0), "one turn: the other's");
-    let turned = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert_eq!(swept(store), (vec![0.0], 0), "a turn adds no load");
     assert!(
-        turned.pick().is_some(),
-        "it waits behind the tickets of a process that is gone: {turned:?}"
+        put_out::turned(store, GATEWAY).is_empty(),
+        "both of the gateway's tickets left"
     );
+    assert_eq!(turns.take(), [theirs], "the other gateway gets its turn");
+    let placed = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "one part on the pick");
 }
 
 /// A session that a newer one replaced lets nothing go, whatever its

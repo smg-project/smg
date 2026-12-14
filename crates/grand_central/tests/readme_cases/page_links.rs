@@ -142,3 +142,62 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         "a link's target"
     );
 }
+
+#[test]
+fn each_dry_run_links_to_how_its_host_applies_a_change() {
+    let page = include_str!("../../docs/try-a-change-safely.md");
+    let location = page
+        .lines()
+        .find(|line| line.starts_with("| A dry run |"))
+        .and_then(|row| row.split('|').nth(4))
+        .expect("the dry run has a 'Where it runs' cell");
+    let cases = [
+        (
+            "--check-policy-spec",
+            "## In the gateway alone",
+            "exits without starting the gateway",
+            [
+                "watches its `--policy-spec` file",
+                "and applies accepted edits without a restart",
+                "about a second",
+                "30 seconds",
+                "keeps the running spec",
+                "run-in-the-gateway.md#edit-the-file-while-the-gateway-runs",
+            ],
+        ),
+        (
+            "DRY_RUN",
+            "## Check and apply a spec at the controller",
+            "changes nothing",
+            [
+                "`--lease-file`",
+                "`--lease-name`",
+                "requires `--spec-file`",
+                "refuses `--spec-store`",
+                "leader returns `read_only`",
+                "`ENFORCE` and `RollbackPolicySpec`",
+            ],
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (check, heading, effect, live) in cases {
+        let anchor = anchors(heading).pop().expect("one heading");
+        let link = format!("[`{check}`](#{anchor})");
+        if !location.contains(&link) {
+            missing.push(link);
+        }
+        let (_, rest) = page.split_once(heading).expect("the linked heading");
+        let section = rest.split("\n## ").next().expect("the linked section");
+        let blocks = prose(section);
+        let dry_run = [check, effect];
+        for rule in [dry_run.as_slice(), live.as_slice()] {
+            if !blocks
+                .iter()
+                .any(|block| rule.iter().all(|part| block.text.contains(*part)))
+            {
+                missing.push(format!("{rule:?} together under {heading}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing from the page: {missing:?}");
+}

@@ -85,7 +85,7 @@ impl Chooses for FirstFit {
     }
 
     /// The next ticket of the reach whose part would fit: a look at its
-    /// part ([`Room::candidate`]), which writes no sum. So the earliest
+    /// part ([`Room::candidate`]), which writes no count. So the earliest
     /// ticket that fits goes first, and then the next one, while room
     /// lasts.
     ///
@@ -95,7 +95,7 @@ impl Chooses for FirstFit {
     /// compare of its issue time with one time of the pass.
     ///
     /// Behind its first look the pass reads the room's measure, as a turn
-    /// of `best-fit` does: the tightest load limit that sizes a request
+    /// of `best-fit` does: a worker's own room on its tightest load limit
     /// ([`Room::measure`]). A measure at its ceiling holds no part of the
     /// band, so the pass ends there. A part that asks more than the
     /// measure's room fits nowhere, so its ticket gets no look
@@ -103,8 +103,7 @@ impl Chooses for FirstFit {
     /// that goes: the measure only tells the parts that cannot fit. The
     /// pass's first ticket takes the look itself.
     ///
-    /// A look that meets a full load limit marks it crossed, and the
-    /// measure marks nothing. A turn of the pass that fills the room
+    /// Neither the look nor the measure marks anything. A turn of the pass that fills the room
     /// leaves no look behind it, so the first full measure behind a turn
     /// still gets one look: the pass ends there where the look refuses.
     #[inline(always)]

@@ -9,7 +9,12 @@ use super::*;
 /// many decodes, and the rest of `rows` its encoders, in that order. `rows`
 /// states of each worker the three numbers [`held_host`] reads, and each
 /// of the host's three lists states the host's own number of its workers.
-fn held_pair(engine: InProcess, peer: &Peer, sides: usize, rows: &[(u32, u32, u32)]) -> PairHost {
+pub(super) fn held_pair(
+    engine: InProcess,
+    peer: &Peer,
+    sides: usize,
+    rows: &[(u32, u32, u32)],
+) -> PairHost {
     let host = Host::stating(engine, rows.len(), peer, |at, facts| {
         (facts.wire_number, facts.demand_facts.runtime) = (rows[at].0, rows[at].1);
     });
@@ -44,7 +49,7 @@ fn held(to: u32) -> Demands {
 
 /// A pair's request over `lists` held to the runtime `to`, a number of its
 /// host's own, under the id of one byte `id`.
-fn pair_held<'a>(id: &'a str, lists: PairLists<'a>, to: u32) -> PlaceRequest<'a> {
+pub(super) fn pair_held<'a>(id: &'a str, lists: PairLists<'a>, to: u32) -> PlaceRequest<'a> {
     PlaceRequest {
         demands: held(to),
         ..PairHost::request(id, lists)

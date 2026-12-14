@@ -373,7 +373,6 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     };
     assert!(asked(&facts(), [8, 8], false));
     assert!(!asked(&facts(), [8, 8], true), "its records never rest");
-    // A list under the floor of a pair's pick of two, on either side.
     assert!(!asked(&facts(), [7, 8], false));
     assert!(!asked(&facts(), [8, 7], false));
     // The floor is a pair's in any document: under the document of three
@@ -388,7 +387,6 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         let yes = drawn_in(three.engine(), &facts(), &unsaid, rows, false, &plain);
         assert_eq!(yes, drawn, "three sides over {rows:?}");
     }
-    // A request with a session key.
     assert!(!asked(&keyed(), [8, 8], false));
     // A pair of the two pickers whose draw is its pass's is asked from the
     // same floor of a pair, on either side, and in a decision whose
@@ -665,7 +663,6 @@ fn a_pick_of_two_pair_beside_another_profile_is_decided_by_its_draws_from_eight_
     use super::binding_rest::beside;
 
     let side = "power_of_two";
-    // Loads that differ: the less loaded of two rows leads.
     let loaded = |host: Host| {
         for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
             for _ in 0..at % 3 {
@@ -912,14 +909,10 @@ fn a_pair_with_a_refused_place_spreads_its_picks_level_over_the_places_admitted(
         let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
         let start = Instant::now();
         stamped_at(&host, start, 0);
-        // A first decision leaves each list's answer: the two stand.
         assert!(host.decide(&OPEN, 0, None).pick().is_some());
         let (mut prefills, mut decodes) = ([0_u32; 8], [0_u32; 8]);
         let (mut drawn, mut whole) = (0, 0);
         for seed in 0..SEEDS {
-            // A refused draw sends its list's pairs to the whole pass for
-            // one window. Each seed is stamped a window on: its draws are
-            // asked.
             stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
             let asked = Counted {
                 refused: Some(REFUSED),
@@ -974,7 +967,6 @@ fn a_pair_with_four_places_of_eight_refused_spreads_its_picks_level_over_the_oth
             let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
             let start = Instant::now();
             stamped_at(&host, start, 0);
-            // A first decision leaves each list's answer: the two stand.
             assert!(host.decide(&OPEN, 0, None).pick().is_some());
             let refusing = Refusing {
                 prefills: if side == 0 { ODD } else { &[] },
@@ -1030,9 +1022,7 @@ fn a_pair_decided_whole_behind_a_refused_draw_keeps_the_request_s_seed_in_its_tr
         let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
         let (start, mut windows) = (Instant::now(), 1..);
         stamped_at(&host, start, 0);
-        // A first decision leaves each list's answer: the two stand.
         assert!(host.decide(&OPEN, 0, None).pick().is_some());
-        // Each decision is stamped a window on: its draws are asked.
         let mut a_window_on = || {
             let window: u64 = windows.next().expect("a window");
             stamped_at(&host, start, window * WINDOW_MICROS);
@@ -1108,11 +1098,7 @@ fn a_count_first_side_of_a_pair_is_decided_by_its_draw_as_the_whole_pass_decides
         [PLAIN, COUNT_FIRST],
     ] {
         for (prefills, decodes) in [(8_usize, 8_usize), (16, 9), (64, 64)] {
-            // Every count equal: the two rows a side draws tie, and the
-            // request's seed orders them.
             let level = both_ways(&drawing_by(picks, prefills, decodes), prefills, decodes);
-            // Counts that differ: the row with fewer requests in flight
-            // leads, and two rows of one count still tie.
             let host = drawing_by(picks, prefills, decodes);
             for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
                 for _ in 0..at % 3 {
@@ -1155,11 +1141,7 @@ fn drawing_by_requests(prefills: usize, decodes: usize) -> Host {
 #[test]
 fn a_pair_that_picks_of_two_by_requests_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
     for (prefills, decodes) in [(8_usize, 8_usize), (16, 16), (64, 64)] {
-        // Every count equal: the two rows a side draws tie, and the
-        // request's seed orders them.
         let level = both_ways(&drawing_by_requests(prefills, decodes), prefills, decodes);
-        // Counts that differ: the row with fewer requests in flight
-        // leads, and two rows of one count still tie.
         let host = drawing_by_requests(prefills, decodes);
         for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
             for _ in 0..at % 3 {
@@ -1203,11 +1185,7 @@ fn drawing_by_sessions(prefills: usize, decodes: usize) -> Host {
 #[test]
 fn a_pair_that_picks_of_two_by_sessions_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
     for (prefills, decodes) in [(8_usize, 8_usize), (16, 16), (64, 64)] {
-        // Every count equal: the two rows a side draws tie, and the
-        // request's seed orders them.
         let level = both_ways(&drawing_by_sessions(prefills, decodes), prefills, decodes);
-        // Counts that differ: the row that holds fewer keys leads, and
-        // two rows of one count still tie.
         let host = drawing_by_sessions(prefills, decodes);
         for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
             for key in 0..at % 3 {
@@ -1271,23 +1249,19 @@ fn a_request_or_a_list_the_draw_is_not_asked_of_is_decided_whole() {
         assert!(places >= 7, "{places} capacity bits read by the whole pass");
         places
     };
-    // A retry: the host names a worker it just failed to reach.
     let counted = Counted::default();
     let failed = [worker_id(host.decodes[0].as_ref())];
     let decision = host.decide_excluding(&counted, 5, None, &failed);
     assert!(whole(decision, &counted) <= 8);
-    // The host holds the request to places of its decode list.
     let counted = Counted::default();
     let every_prefill = [0, 1, 2, 3, 4, 5, 6, 7];
     let places = [Some(&every_prefill[..]), Some(&[1, 2, 3][..])];
     let decision = host.decide_among(&counted, 5, None, Constraints::default(), places);
     assert!(whole(decision, &counted) <= 8);
-    // A prefill list under the floor of a pair's pick of two.
     let small = drawing(7, 8);
     let counted = Counted::default();
     let decision = small.decide(&counted, 5, None);
     assert_eq!(whole(decision, &counted), 7);
-    // A document whose sides do not pick of two.
     let turns = Host::under(
         (presets("round_robin", "round_robin"), Arc::default()),
         8,
@@ -1560,7 +1534,6 @@ fn a_refused_draw_leaves_its_list_s_pairs_to_the_whole_pass_for_one_window() {
         let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
         let start = Instant::now();
         stamped_at(&host, start, 0);
-        // A first decision leaves each list's answer: the two stand.
         assert!(host.decide(&OPEN, 0, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 0);
         assert!(by_its_draws(written), "{preset}: {written} by its draws");
@@ -1670,7 +1643,6 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         let (written, _) = written_by(&host, &OPEN, 2);
         let whole = over_its_rows(preset);
         assert_eq!(written, whole, "{preset}: inside the list's window");
-        // Another prefill list, of other workers, over the same decodes.
         let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
         let another = PublishedList::new(Arc::clone(&others.prefills));
         let refused = std::mem::replace(&mut host.lists[0], another);
@@ -1678,7 +1650,6 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         assert!(host.decide(&OPEN, 3, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 4);
         assert!(by_its_draws(written), "{preset}: another list, {written}");
-        // The refused list's workers, published as a new list.
         host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
         stamped_at(&host, start, 3_000);
         assert!(host.decide(&OPEN, 5, None).pick().is_some());

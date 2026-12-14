@@ -243,3 +243,40 @@ def test_every_event_and_outcome(tmp_path):
             assert warned == warns, label
             assert uploaded == uploads, label
             assert reported == reports, label
+
+
+# The statuses of the two harness commands, the one the run step reports, and whether the cells
+# ran: a documents run that could not be made ends the step with its error last in the log.
+BOTH = {
+    (0, 0): (0, True),
+    (1, 0): (1, True),
+    (0, 1): (1, True),
+    (2, 0): (2, False),
+    (101, 0): (101, False),
+    (1, 2): (2, True),
+    (0, 101): (101, True),
+}
+
+
+def test_the_run_step_runs_the_documents_and_the_cells_and_reports_the_worse(tmp_path):
+    for (documents, cells), (status, cells_ran) in BOTH.items():
+        case = tmp_path / f"documents-{documents}-cells-{cells}"
+        case.mkdir()
+        (case / "scripts").symlink_to(REPO / "scripts")
+        harness = case / "target" / "debug" / "gateway-e2e"
+        harness.parent.mkdir(parents=True)
+        harness.write_text(
+            "#!/bin/sh\n"
+            'echo "$@" >> "$0.calls"\n'
+            f'case "$1" in documents) exit {documents} ;; run) exit {cells} ;; esac\n'
+            "exit 64\n"
+        )
+        harness.chmod(harness.stat().st_mode | stat.S_IEXEC)
+        output = case / "output"
+        step_run(case, RUN, {"CELL_FAILURE_IS_ADVISORY": "false"}, output, case / "summary")
+        label = (documents, cells)
+        assert output.read_text() == f"harness={status}\n", label
+        out = case / "gateway-e2e-run"
+        calls = harness.with_name("gateway-e2e.calls").read_text()
+        ran = f"documents --out {out}/documents\n" + (f"run --out {out}\n" if cells_ran else "")
+        assert calls == ran, label
