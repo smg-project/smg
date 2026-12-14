@@ -36,7 +36,8 @@
 //!   rebuild from the current registry snapshot. Monitoring state is
 //!   derived data; full rebuild is the recovery mechanism. A worker
 //!   that pushed its loads and left in the lost window is evicted
-//!   there, as its event would have.
+//!   there, as its event would have. A starting record stays as it
+//!   was, and a `Ready` worker that held none starts idle there.
 //!
 //! ## Polling
 //!
@@ -1810,12 +1811,18 @@ impl<G: Generation> WorkerMonitor<G> {
         self.stop_all_groups();
     }
 
+    /// [`Self::reset_groups`] that leaves no starting record.
+    pub(crate) fn stop_all_groups(&self) {
+        self.reset_groups(&[]);
+    }
+
     /// Stop every per-group polling loop, evict every pusher that is no longer
     /// the registry's `Ready` worker at its URL
     /// ([`Self::evict_lost_pushers`]), clear the shared load snapshot and the
     /// probe memo, and say the reset to the sink ([`LoadSink::reset`]): the
     /// monitor's own drops its DP-rank cache and fails every overload veto
-    /// open.
+    /// open. Each of `ready` holds a starting record after it
+    /// ([`LoadState::clear`]).
     ///
     /// Called from the rebuild from the registry, which is the bootstrap
     /// reconcile path and the `RecvError::Lagged` rebuild, and from
@@ -1824,7 +1831,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// Always clears, even when no groups were running, so a lag-recovery
     /// rebuild cannot inherit stale per-rank loads from a previous
     /// incarnation. Idempotent.
-    pub(crate) fn stop_all_groups(&self) {
+    fn reset_groups(&self, ready: &[Arc<dyn Worker>]) {
         let drained: Vec<(WorkerGroupKey, GroupState)> = {
             let mut handles = self.group_handles.lock();
             handles.drain().collect()
@@ -1854,7 +1861,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // per live URL: workers removed during the lag window would
         // otherwise leak entries, and the cost is one re-probe per
         // worker on a path that only runs on lag recovery.
-        self.load_state.clear();
+        self.load_state.clear(ready);
         self.native_loads_memo.clear();
         // What the sink keeps is void with the feed, and the sink is told:
         // the monitor's own drops its cache of rank loads and fails every
@@ -1869,11 +1876,16 @@ impl<G: Generation> WorkerMonitor<G> {
     /// clears the cached snapshot, then walks the registry to start
     /// fresh loops for each non-empty group.
     fn reconcile_from_registry(self: &Arc<Self>) {
+        let workers = self.worker_registry.get_all();
+        let ready: Vec<_> = workers
+            .iter()
+            .filter(|worker| self.starts_idle(worker))
+            .cloned()
+            .collect();
         // Stop everything first so the rebuild starts from a clean slate.
-        self.stop_all_groups();
+        self.reset_groups(&ready);
 
         // Walk every worker once and bucket them by group.
-        let workers = self.worker_registry.get_all();
         let mut group_keys: HashMap<WorkerGroupKey, ()> = HashMap::new();
         for worker in workers {
             for key in group_keys_for_worker(&worker) {
@@ -2182,7 +2194,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if worker.status() != WorkerStatus::Ready {
             return;
         }
-        if self.loads_wanted(std::slice::from_ref(worker)) {
+        if self.starts_idle(worker) {
             self.load_state.start_idle(worker);
         }
         let handles = self.group_handles.lock();
@@ -2196,6 +2208,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 state.joins.wake.notify_one();
             }
         }
+    }
+
+    /// Whether a join or a rebuild starts `worker` idle: it is `Ready` and
+    /// its loads are wanted.
+    fn starts_idle(&self, worker: &Arc<dyn Worker>) -> bool {
+        worker.status() == WorkerStatus::Ready && self.loads_wanted(std::slice::from_ref(worker))
     }
 
     /// Take `worker` out of what the loops of its groups have yet to ask:

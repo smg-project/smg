@@ -6,8 +6,10 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # In a band no count of the cell reads: it can wait for the worker's idle record.
   - send:
       as: ahead
+      headers: { x-smg-priority: bulk }
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:

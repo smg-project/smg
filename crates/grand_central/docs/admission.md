@@ -659,8 +659,11 @@ To bound the work in flight, a load limit reads a `load.` metric beside its `sen
 A failed poll leaves the last sample and its original time intact.
 A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
 A limit on sends alone needs neither.
-A worker that joins starts with an idle report sampled at the join, which its first real report replaces.
-So a `load.` limit counts it at once, and a worker whose idle report goes stale before a real one comes is overloaded under it.
+
+**A worker starts idle.**
+A `Ready` worker starts with an idle record, sampled at its join or at the monitor's start, which its first real report replaces.
+So a `load.` limit counts it at once, and a worker whose idle record goes stale before a real report comes is overloaded under it.
+The record states no send the engine has seen, so each send stays counted until a real report states it.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.

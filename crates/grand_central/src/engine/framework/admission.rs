@@ -215,7 +215,7 @@ use crate::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
             DecisionClock,
         },
-        view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
+        view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
     load::{
         load_report::{report_samples, ReportSample},
@@ -569,6 +569,8 @@ impl LoadLimitRule {
             (&self.left, false, true),
             (&self.untold, true, own),
         ];
+        // A starting record, which no engine stated, ends no send.
+        let stated = report.filter(|(row, _)| row.source != SignalSource::None);
         for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
@@ -581,8 +583,8 @@ impl LoadLimitRule {
             let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
-                load: report.map(|(row, _)| *row),
-                load_sampled_at_micros: report
+                load: stated.map(|(row, _)| *row),
+                load_sampled_at_micros: stated
                     .map_or(0, |(_, sampled_at_micros)| *sampled_at_micros),
                 ..Candidate::default()
             };
@@ -1451,18 +1453,25 @@ impl Held {
             .into_iter()
             .flatten()
             .filter_map(|loads| loads.sample_for(&self.worker))
-            .max_by_key(|&(_, _, publication)| publication);
-        let Some((report, sampled_at, publication)) = newest else {
+            .max_by_key(|sample| sample.publication);
+        let Some(sample) = newest else {
             return false;
         };
-        if publication <= self.publication {
+        if sample.publication <= self.publication {
             return false;
         }
-        self.publication = publication;
-        if !report_samples(report, sampled_at, &mut self.samples) {
+        self.publication = sample.publication;
+        let (report, sampled_at) = (sample.load, sample.sampled_at);
+        // A start comes before every report, so no report repeats it.
+        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
+        if sample.starting {
+            // No engine stated it, so it ends no send (`LoadLimitRule::part`).
+            row.source = SignalSource::None;
+        }
+        self.report = Some((row, at));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
