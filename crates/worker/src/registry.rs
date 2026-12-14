@@ -239,6 +239,8 @@ pub struct WorkerRegistry<G> {
     /// The models the published fleet shows ([`Self::model_count`]), set
     /// with that fleet.
     fleet_models: AtomicUsize,
+    /// Set while a batch holds back a membership change from the fleet.
+    fleet_held_back: AtomicBool,
 
     /// The worker map and its published list advance in one writer order.
     /// Readers take the last complete generation without the writer lock.
@@ -386,6 +388,7 @@ impl<G: Generation> WorkerRegistry<G> {
             )),
             indexed_models: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
+            fleet_held_back: AtomicBool::new(false),
             global_routing_update: parking_lot::Mutex::default(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
@@ -1037,12 +1040,20 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Counts the models the published fleet ([`Self::global_generation`])
-    /// shows: each worker's cards and its named primary model. Untagged
-    /// workers share the `unknown` model, which counts once. The count rises before that fleet
-    /// is published and falls after, so a reader of the fleet that reads the
-    /// count next is never told fewer models than the fleet shows.
+    /// shows: each worker's cards and its primary model, `unknown` once for
+    /// untagged workers. The count rises before that fleet is published and
+    /// falls after, so a reader of the fleet that reads the count next is
+    /// never told fewer models than the fleet shows. While a batch holds the
+    /// fleet back, the index may route a model that fleet does not show, and
+    /// the index's models are added: a bound, never below either.
     pub fn model_count(&self) -> usize {
-        self.fleet_models.load(Ordering::Relaxed)
+        let held_back = self.fleet_held_back.load(Ordering::SeqCst);
+        let fleet = self.fleet_models.load(Ordering::Relaxed);
+        if held_back {
+            fleet + self.indexed_model_count()
+        } else {
+            fleet
+        }
     }
 
     /// Counts the keys of the model index that hold a worker, as
@@ -1107,7 +1118,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `/v1/stats` and monitoring dashboards.
     pub fn stats(&self) -> WorkerRegistryStats {
         let total_workers = self.workers.len();
-        let total_models = self.model_count();
+        let total_models = self.indexed_model_count();
 
         let mut healthy_count = 0;
         let mut total_load = 0;
@@ -2824,6 +2835,8 @@ impl<G: Generation> WorkerRegistry<G> {
         update.changed = true;
         if replaced || !update.batching_here() {
             self.publish_global(update);
+        } else {
+            self.fleet_held_back.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2840,6 +2853,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         self.fleet_models.store(models, Ordering::Relaxed);
+        self.fleet_held_back.store(false, Ordering::SeqCst);
         update.changed = false;
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -3647,28 +3661,16 @@ pub fn worker_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
     model_ids
 }
 
-/// The distinct models of `members`. A worker shows the models of its cards,
-/// or its primary model where it has none, and a named primary model, under
-/// which a request that names no model is placed even after a refresh of
-/// its cards left it out.
+/// The distinct models `members` show, as `snapshot::any_model_shown` reads them.
 fn models_shown_by(members: &[Arc<dyn Worker>]) -> usize {
     let mut models = FxHashSet::<String>::default();
-    let mut show = |model_id: &str| {
-        if !models.contains(model_id) {
-            models.insert(model_id.to_owned());
-        }
-    };
     for worker in members {
-        let mut has_card = false;
-        worker.any_model(&mut |card| {
-            has_card = true;
-            show(&card.id);
+        snapshot::any_model_shown(worker.as_ref(), &mut |model_id| {
+            if !models.contains(model_id) {
+                models.insert(model_id.to_owned());
+            }
             false
         });
-        let primary = worker.model_id();
-        if !has_card || primary != UNKNOWN_MODEL_ID {
-            show(primary);
-        }
     }
     models.len()
 }

@@ -202,7 +202,8 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// The fleet's count is the published fleet's models, the index's its keys.
+/// The fleet's count is the published fleet's models, plus the index's while
+/// a batch holds that fleet back; the index's count is its keys.
 #[test]
 fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
@@ -212,13 +213,13 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
     // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
     // case states (fleet, index) inside the batch and after it.
-    let cases: [(&str, Write, [(usize, usize); 2]); 5] = [
+    let cases: [(&str, Write, [(usize, usize); 2]); 6] = [
         (
             "a model's last worker leaving",
             |registry, ids| {
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(2, 1), (1, 1)],
+            [(3, 1), (1, 1)],
         ),
         (
             "a model emptied and served again",
@@ -227,7 +228,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let again = ready_worker("http://d:8000", "n");
                 registry.register(again).expect("registered");
             },
-            [(2, 2), (2, 2)],
+            [(4, 2), (2, 2)],
         ),
         (
             "another writer emptying a model the batch left",
@@ -246,7 +247,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
                 });
             },
-            [(2, 1), (1, 1)],
+            [(3, 1), (1, 1)],
         ),
         (
             "a new model's first worker entering",
@@ -254,7 +255,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let new = ready_worker("http://d:8000", "o");
                 registry.register(new).expect("registered");
             },
-            [(2, 3), (3, 3)],
+            [(5, 3), (3, 3)],
         ),
         (
             "a worker whose refreshed cards left out its model leaving",
@@ -263,7 +264,18 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 registry.refresh_models(&c, vec![ModelCard::new("m")]);
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(2, 1), (1, 1)],
+            [(3, 1), (1, 1)],
+        ),
+        (
+            "an untagged worker whose refreshed cards name a model",
+            |registry, _| {
+                let untagged = ready_worker("http://d:8000", UNKNOWN_MODEL_ID);
+                registry
+                    .register(Arc::clone(&untagged))
+                    .expect("registered");
+                registry.refresh_models(&untagged, vec![ModelCard::new("m")]);
+            },
+            [(3, 3), (3, 3)],
         ),
     ];
     let mut wrong = Vec::new();

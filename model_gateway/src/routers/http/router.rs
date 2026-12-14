@@ -3768,16 +3768,15 @@ impl Router {
     /// whether it streams or buffers. The classic road asks the model-less
     /// id's policy and reads no worker for a name.
     ///
-    /// `None` where the fleet serves several models, counted as the body's
-    /// path counts them ([`Self::request_body_path`]): untagged workers
-    /// beside a model make two. A fleet of untagged workers names the
+    /// `None` where the fleet it reads shows several models: untagged
+    /// workers beside a model make two. A fleet of untagged workers names the
     /// model-less id itself, and one with no HTTP worker names nobody: the
     /// request is placed under that id, as before.
     fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
-        if self.worker_registry.model_count() > 1 {
+        let fleet = self.worker_registry.global_generation();
+        if fleet.routing().several_models() {
             return None;
         }
-        let fleet = self.worker_registry.global_generation();
         fleet.pool(RoutingPool::HttpRegular).first().cloned()
     }
 

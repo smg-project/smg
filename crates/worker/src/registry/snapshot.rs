@@ -12,6 +12,13 @@ use crate::{
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
+/// Whether `worker` shows a model `pick` takes: one of its cards, or its
+/// primary model, under which a request that names no model is placed even
+/// where its cards leave that model out.
+pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
+    worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
+}
+
 /// Transport and role determine one pool. External providers also belong to `External`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingPool {
@@ -125,6 +132,7 @@ pub struct RoutingSnapshot {
     pools: [Workers; RoutingPool::COUNT],
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
+    several_models: bool,
 }
 
 impl Generation for RoutingSnapshot {
@@ -167,11 +175,18 @@ impl Generation for RoutingSnapshot {
                 pool.into_iter().cloned().collect()
             }
         });
+        let mut first = None;
+        let several_models = members.iter().any(|worker| {
+            any_model_shown(worker.as_ref(), &mut |model_id| {
+                *first.get_or_insert_with(|| model_id.to_owned()) != model_id
+            })
+        });
         Self {
             members,
             pools,
             sglang_grpc,
             scoped,
+            several_models,
         }
     }
 
@@ -195,6 +210,13 @@ impl RoutingSnapshot {
 
     pub fn inference_pool(&self, key: &InferencePoolKey) -> Option<&InferencePoolCounts> {
         self.scoped.get(key)
+    }
+
+    /// Whether the members show more than one model, untagged ones
+    /// `unknown`. A reader that places by the fleet's sole model asks the
+    /// fleet it places over, not a count kept beside it.
+    pub fn several_models(&self) -> bool {
+        self.several_models
     }
 }
 
@@ -373,5 +395,45 @@ mod tests {
         assert!(registry.replace(&first, vllm));
         assert!(!registry.generation("base").has_sglang_grpc());
         assert_eq!(counts(UNKNOWN_MODEL_ID), [0; 4]);
+    }
+
+    #[test]
+    fn a_fleet_shows_several_models_where_its_primaries_or_cards_differ() {
+        use crate::test_support::ready_worker;
+
+        let untagged_serving_m = || {
+            let worker = ready_worker("http://u:8000", UNKNOWN_MODEL_ID);
+            worker.set_models(vec![ModelCard::new("m")]);
+            worker
+        };
+        let cases = [
+            ("one model", vec![ready_worker("http://a:8000", "m")], false),
+            (
+                "untagged workers alone",
+                vec![ready_worker("http://u:8000", UNKNOWN_MODEL_ID)],
+                false,
+            ),
+            (
+                "two models",
+                vec![
+                    ready_worker("http://a:8000", "m"),
+                    ready_worker("http://b:8000", "n"),
+                ],
+                true,
+            ),
+            (
+                "an untagged worker whose cards name the other's model",
+                vec![ready_worker("http://a:8000", "m"), untagged_serving_m()],
+                true,
+            ),
+        ];
+        let wrong: Vec<_> = cases
+            .into_iter()
+            .filter(|(_, members, several)| {
+                RoutingSnapshot::of(members.clone().into()).several_models() != *several
+            })
+            .map(|(case, ..)| case)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }
