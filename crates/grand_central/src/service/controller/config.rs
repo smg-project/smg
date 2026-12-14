@@ -428,9 +428,14 @@ impl ElectionConfig {
     /// to the dial; a loopback address is taken as written, right where a
     /// client shares the host.
     pub(crate) fn validate(&self, gateway: SocketAddr) -> Result<(), ConfigError> {
+        use crate::service::elector::term_said;
+
         if let Err(ElectError::Settings(why)) = self.settings.validate() {
             return Err(ConfigError::ElectionSettings(why));
         }
+        term_said(self.last_shared_term).map_err(|_| {
+            ConfigError::ElectionSettings("the last shared term must leave a 31-bit successor")
+        })?;
         match &self.advertise {
             // The port is a stand-in: the form alone is judged before the
             // bind names the real one.
