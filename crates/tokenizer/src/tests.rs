@@ -5392,11 +5392,15 @@ fn a_long_invalid_run_behind_a_rewriting_stage_streams_as_it_goes() {
     assert!(end.chars().count() <= 16, "{end:?}");
 }
 
-/// Two byte spellings on one id (`<0x41>` and `<0xC3>` on 300): a sequence
-/// seeded with `x` and that id, then given `y`, sends the whole decode less
-/// the seed's.
+/// Two byte spellings on one id (`<0x41>` and `<0xC3>` on 300; the table
+/// keeps `C3`, the decode spells the id by whichever the `tokenizers` crate
+/// resolves, which varies between processes): a sequence seeded with `x`
+/// and that id, then given `y`, sends `y` where the decode reads `A` (the
+/// seed's completed run leaves the window), and `\u{FFFD}y` where it reads
+/// `C3` (a seed whose decode ends in U+FFFD keeps its run, which is sent
+/// again, as without this change).
 #[test]
-fn two_byte_spellings_on_one_id_send_no_seed_text() {
+fn two_byte_spellings_on_one_id_send_what_the_seed_set_up_reads() {
     let native = word_level_file(
         serde_json::json!({"[UNK]": 0, "x": 1, "y": 2, "<0x41>": 300, "<0xC3>": 300}),
         serde_json::json!([]),
@@ -5404,12 +5408,12 @@ fn two_byte_spellings_on_one_id_send_no_seed_text() {
     );
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
-    let whole = native.decode(&[1, 300, 2], false).unwrap();
-    let seed = native.decode(&[1, 300], false).unwrap();
-    assert_eq!(
-        seeded_text(&tokenizer, &[1, 300], &[2], false),
-        whole[seed.len()..]
-    );
+    let expected = if native.id_to_token(300).as_deref() == Some("<0x41>") {
+        "y"
+    } else {
+        "\u{FFFD}y"
+    };
+    assert_eq!(seeded_text(&tokenizer, &[1, 300], &[2], false), expected);
 }
 
 /// A bare `ByteFallback` file under `Lowercase` with an added `<0XC3>` or
