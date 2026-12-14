@@ -337,8 +337,7 @@ class TestIGWMixedWorkerClassification:
     Verifies that the classify step correctly identifies:
     - Local HTTP sglang workers (via /health probe)
     - Local gRPC sglang workers (via gRPC health probe)
-    - External OpenAI workers (via URL-based detection)
-    - External xAI workers (via URL-based detection)
+    - OpenAI and xAI workers (explicit external runtime)
 
     Workers are added immediately after gateway start without waiting
     for backends to be fully ready, exercising the race-condition-free
@@ -406,8 +405,6 @@ class TestIGWMixedWorkerClassification:
             gateway.start(
                 igw_mode=True,
                 extra_args=["--worker-startup-timeout-secs", str(startup_wait)],
-                # Discovery prefers nonempty admin keys over the keys we just checked.
-                env={"OPENAI_ADMIN_KEY": "", "XAI_ADMIN_KEY": ""},
             )
 
             try:
@@ -426,11 +423,26 @@ class TestIGWMixedWorkerClassification:
 
                 external_ids = {}
                 for provider, url, key in providers:
-                    success, wid = gateway.add_worker(url, wait_ready=False, spec={"api_key": key})
-                    if not success or not wid:
-                        pytest.fail(f"Failed to add {provider} worker: {wid}", pytrace=False)
-                    external_ids[provider] = wid
-                    logger.info("Queued %s worker: %s", provider, wid)
+                    resp = httpx.post(
+                        f"{gateway.base_url}/workers",
+                        json={
+                            "url": url,
+                            "api_key": key,
+                            "runtime": "external",
+                            "disable_health_check": True,
+                        },
+                        timeout=10,
+                    )
+                    if resp.status_code not in (200, 202):
+                        pytest.fail(
+                            f"Failed to add {provider} worker (HTTP {resp.status_code})",
+                            pytrace=False,
+                        )
+                    worker_id = resp.json().get("worker_id")
+                    if not worker_id:
+                        pytest.fail(f"No worker ID returned for {provider}", pytrace=False)
+                    external_ids[provider] = worker_id
+                    logger.info("Queued %s worker: %s", provider, worker_id)
 
                 # Wait for ALL 6 workers to register and become healthy.
                 # Local backends need time to load models (especially gRPC/DeepSeek).

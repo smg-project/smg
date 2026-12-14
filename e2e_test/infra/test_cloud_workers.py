@@ -119,11 +119,9 @@ def test_mixed_workers_stop_at_the_first_provider_or_registration_failure(
 
     monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
     monkeypatch.setenv("XAI_API_KEY", "xai-key")
-    monkeypatch.setenv("OPENAI_ADMIN_KEY", "stale-openai")
-    monkeypatch.setenv("XAI_ADMIN_KEY", "stale-xai")
     ids = {"https://api.openai.com": "w1", "https://api.x.ai": "w2"}
     checks = []
-    registrations = []
+    registrations: list[dict[str, str | bool]] = []
 
     def respond(self, request):
         if request.url.path == "/v1/models":
@@ -133,6 +131,7 @@ def test_mixed_workers_stop_at_the_first_provider_or_registration_failure(
             status = openai_status if request.url.host == "api.openai.com" else xai_status
             return httpx.Response(status)
         if request.method == "POST":
+            assert str(request.url) == f"{gateway.base_url}/workers"
             spec = json.loads(request.content)
             url = spec["url"]
             if url in ids:
@@ -158,8 +157,8 @@ def test_mixed_workers_stop_at_the_first_provider_or_registration_failure(
         ]
         return [SimpleNamespace(model_id=model, base_url="http://local")]
 
-    def start_gateway(*, env, **kwargs):
-        assert env["OPENAI_ADMIN_KEY"] == env["XAI_ADMIN_KEY"] == ""
+    def start_gateway(*, env=None, **kwargs):
+        assert env is None
 
     def unexpected_sleep(seconds):
         pytest.fail("waited after the registration failed")
@@ -179,6 +178,16 @@ def test_mixed_workers_stop_at_the_first_provider_or_registration_failure(
     assert len(checks) == (2 if openai_status == 200 else 1)
     if openai_status == xai_status == 200:
         assert registrations == [
-            {"url": "https://api.openai.com", "api_key": "openai-key"},
-            {"url": "https://api.x.ai", "api_key": "xai-key"},
+            {
+                "url": "https://api.openai.com",
+                "api_key": "openai-key",
+                "runtime": "external",
+                "disable_health_check": True,
+            },
+            {
+                "url": "https://api.x.ai",
+                "api_key": "xai-key",
+                "runtime": "external",
+                "disable_health_check": True,
+            },
         ]
