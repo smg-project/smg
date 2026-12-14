@@ -457,10 +457,12 @@ its existing issues.
   Only "opened" and "closed" reach Slack; body updates while a problem persists do not.
 - Acknowledge a known problem (for example a deliberate cordon) by assigning the issue to
   yourself and leaving it open. It closes on its own two runs after the condition clears.
-- `GPU XID error` issues are never auto-closed. Close them after looking at the GPU.
+- `GPU XID error` issues are never auto-closed, and keep every node they listed. Close them
+  after looking at each GPU.
 - Every run writes a fleet table (per-node ready, GPUs, NPD, disk, runner pods, 24 h XID and
   OOM counts) and queue-wait percentiles to the run's job summary. If only the table's queries
-  fail, the run fails but the node checks count and no `Monitor cannot reach Prometheus` issue opens.
+  fail, the run fails and the summary says the table is unavailable, but the node checks count
+  and no `Monitor cannot reach Prometheus` issue opens.
 - Dry run from a laptop:
   `kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 19090:9090 &`
   then `GITHUB_TOKEN=$(gh auth token) python3 scripts/ci_node_health.py --dry-run --repo smg-project/smg --prom-url http://127.0.0.1:19090`.
@@ -587,7 +589,9 @@ with the set's floor at zero.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state finding closes only after it has been absent for two consecutive runs. Checks that
-  were not evaluated (Prometheus down) are never closed.
+  were not evaluated (Prometheus down) are never closed, nor is an alert on a node outside the
+  8-GPU inventory, such as one that lost a GPU. A node that left the cluster keeps its issue until
+  a human closes it.
 - Event findings (XID) never auto-close and get at most one comment per 24 h. After a human
   closes an XID issue, the same nodes are not re-reported for the hour the lookback still sees
   the event; an XID on another node opens a new issue immediately.

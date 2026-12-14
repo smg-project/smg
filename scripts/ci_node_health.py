@@ -324,9 +324,10 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
 def h100_nodes(prom: Prom) -> set[str]:
     """Nodes that expose 8 GPUs, which is the H100 shape in this cluster.
 
-    No node is an error: every sample would be dropped, so each check would look clear.
+    Samples that name no node are skipped. No node at all is an error: every sample would
+    be dropped, so each check would look clear.
     """
-    nodes = {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)}
+    nodes = {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)} - {""}
     if not nodes:
         raise PromError("no H100 nodes found; is kube-state-metrics up?")
     return nodes
@@ -720,8 +721,9 @@ def plan_ops(
 
     ``evaluated`` contains a check key for a complete check or (key, scope)
     pairs for partial coverage. Current findings take precedence over coverage.
-    Unchecked scopes stay open. Checked, clear scopes drop out when a finding
-    fires or after CLOSE_AFTER. Only current findings advance last_seen.
+    Unchecked scopes stay open. A state issue drops checked, clear scopes when a
+    finding fires or after CLOSE_AFTER; an event issue keeps every scope until a
+    human closes it. Only current findings advance last_seen.
     ``recently_closed`` maps a check key to the scopes of its closed issues
     and when each was closed. An event finding for
     a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
@@ -781,9 +783,10 @@ def plan_ops(
             )
             ops.append(Op("close", state.number, key, "", body))
             continue
+        carried = state.nodes.keys() - {f.scope for f in findings} if check.event else unchecked
         issue_findings = findings + [
-            Finding(check, scope, "Previously failed. Unchecked in this run.")
-            for scope in unchecked
+            Finding(check, scope, "Previously failed. Not confirmed clear in this run.")
+            for scope in carried
         ]
         state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(issue_findings)}
         comment = check.event and (
@@ -949,6 +952,7 @@ def render_summary(
     findings: list[Finding],
     now: datetime,
     runner_evaluated: CheckCoverage,
+    fleet_error: str = "",
 ) -> str:
     """Markdown for the job summary: fleet table, queue numbers, active findings."""
     lines = [
@@ -979,6 +983,8 @@ def render_summary(
         f"{stats.active_runs} queued or in-progress runs scanned for starvation."
     )
     lines.append("")
+    if fleet_error:
+        lines.extend([f"Fleet table unavailable, node checks ran: {fleet_error}", ""])
     unchecked = sorted(
         pool for pool in RUNNER_POOLS if not _was_checked(runner_evaluated, "runner_failed", pool)
     )
@@ -1044,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluated |= runner_evaluated
     runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
     prom_ok = True
+    fleet_error = ""
     try:
         nodes = h100_nodes(prom)
         findings.extend(prom_findings(prom, nodes))
@@ -1052,11 +1059,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::{exc}")
         findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
     else:
-        evaluated |= prom_checks
+        # A check covers the nodes the inventory names; an alert on any other node stays open.
+        evaluated |= {(pc.check.key, node) for pc in PROM_CHECKS for node in nodes}
         try:
             rows = fleet_rows(prom, nodes)
         except PromError as exc:
             prom_ok = False
+            fleet_error = str(exc)[:200]
             print(f"::error::fleet table skipped, node checks ran: {exc}")
 
     try:
@@ -1078,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::{exc}")
         return 2
 
-    _write_summary(render_summary(rows, stats, findings, now, runner_evaluated))
+    _write_summary(render_summary(rows, stats, findings, now, runner_evaluated, fleet_error))
     return 0 if prom_ok and runner_ok else 1
 
 

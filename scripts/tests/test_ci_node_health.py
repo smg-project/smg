@@ -92,6 +92,14 @@ def test_h100_nodes_raises_when_none_report_eight_gpus(mod):
         mod.h100_nodes(FakeProm({}))
 
 
+def test_h100_nodes_ignores_a_sample_that_names_no_node(mod):
+    unlabeled = _sample({}, 8)
+    prom = FakeProm({mod.H100_NODES_QUERY: [unlabeled, *_discovered(sorted(H100))]})
+    assert mod.h100_nodes(prom) == H100
+    with pytest.raises(mod.PromError, match="no H100 nodes"):
+        mod.h100_nodes(FakeProm({mod.H100_NODES_QUERY: [unlabeled]}))
+
+
 def test_prom_findings_filters_to_h100_nodes(mod):
     q = _promql(mod, "node_cordoned")
     prom = FakeProm(
@@ -520,14 +528,15 @@ def test_plan_ops_leaves_unevaluated_checks_open(mod):
 
 
 @pytest.mark.parametrize(
-    "key,operations",
+    "key,operations,listed",
     [
-        ("runner_failed", ["update"]),
-        ("node_cordoned", ["update"]),
-        ("gpu_xid", ["update", "comment"]),
+        ("runner_failed", ["update"], ["active", "unchecked"]),
+        ("node_cordoned", ["update"], ["active", "unchecked"]),
+        # A human closes an event issue, so no run clears a scope from it.
+        ("gpu_xid", ["update", "comment"], ["active", "recovered", "unchecked"]),
     ],
 )
-def test_plan_ops_reconciles_current_findings_with_partial_coverage(mod, key, operations):
+def test_plan_ops_reconciles_current_findings_with_partial_coverage(mod, key, operations, listed):
     first = NOW - timedelta(days=2)
     nodes = dict.fromkeys(["active", "recovered", "unchecked"], first)
     state = mod.IssueState(7, key, first, first, first, nodes)
@@ -536,12 +545,12 @@ def test_plan_ops_reconciles_current_findings_with_partial_coverage(mod, key, op
 
     assert [op.kind for op in ops] == operations
     updated = mod.parse_issue({"number": 7, "body": ops[0].body})
-    assert updated.nodes == {"active": first, "unchecked": first}
-    assert ops[0].title.partition(": ")[2] == "active, unchecked"
+    assert updated.nodes == {scope: first for scope in listed}
+    assert ops[0].title.partition(": ")[2] == ", ".join(listed)
     assert ops[0].body.count("| active |") == 1
     assert "| active | current finding" in ops[0].body
     assert "| unchecked | Previously failed." in ops[0].body
-    assert "| recovered |" not in ops[0].body
+    assert ("| recovered | Previously failed." in ops[0].body) == ("recovered" in listed)
     for op in ops[1:]:
         assert op.body.splitlines()[1:] == ["- active: current finding"]
 
@@ -735,11 +744,39 @@ def test_render_summary_mentions_findings_and_queue(mod):
     assert "node_cordoned" in text and "10.0.98.28" in text
 
 
+def _run_main(mod, monkeypatch, prom, issues):
+    """Run main() against fakes; return its exit code, issue operations and job summary."""
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    gh = FakeGitHub(
+        {
+            "actions/runs": {"workflow_runs": []},
+            **NO_ACTIVE_RUNS,
+            **NO_ISSUES,
+            "issues?state=open": issues,
+        }
+    )
+    ops, summary = [], []
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    monkeypatch.setattr(mod, "datetime", FixedDatetime)
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.setattr(mod, "_write_summary", summary.append)
+    code = mod.main(["--dry-run", "--repo", "x/y"])
+    return code, ops, "".join(summary)
+
+
 @pytest.mark.parametrize(
     "failed_query,blind_detail,expected",
     [
         ("discovery", "down", []),
         ("empty discovery", "no H100 nodes", []),
+        ("unlabeled discovery", "no H100 nodes", []),
         ("check", "down", []),
         ("summary", None, [("update", "node_cordoned"), ("close", "disk_full")]),
     ],
@@ -760,12 +797,9 @@ def test_main_keeps_completed_prometheus_coverage(
                 raise mod.PromError("down")
             return super().query(promql)
 
-    class FixedDatetime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW
-
-    discovered = [] if failed_query == "empty discovery" else _discovered(sorted(H100))
+    discovered = {"empty discovery": [], "unlabeled discovery": [_sample({}, 8)]}.get(
+        failed_query, _discovered(sorted(H100))
+    )
     prom = FailingProm(
         {
             mod.H100_NODES_QUERY: discovered,
@@ -777,30 +811,18 @@ def test_main_keeps_completed_prometheus_coverage(
         _issue(mod, 7, "node_cordoned", first, first, nodes=[failing, recovered]),
         _issue(mod, 8, "disk_full", first, first, nodes=[recovered]),
     ]
-    gh = FakeGitHub(
-        {
-            "actions/runs": {"workflow_runs": []},
-            **NO_ACTIVE_RUNS,
-            **NO_ISSUES,
-            "issues?state=open": issues,
-        }
-    )
-    ops = []
-    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
-    monkeypatch.setattr(mod, "datetime", FixedDatetime)
-    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
-    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
-    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
-    monkeypatch.setattr(mod, "_write_summary", lambda text: None)
+    code, ops, summary = _run_main(mod, monkeypatch, prom, issues)
 
-    assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
+    assert code == 1
     blind = [op for op in ops if op.key == "monitor_blind"]
     if blind_detail is None:
         assert blind == []
         assert "::error::fleet table skipped, node checks ran: down" in capsys.readouterr().out
+        assert "Fleet table unavailable, node checks ran: down" in summary
     else:
         assert [op.kind for op in blind] == ["create"]
         assert f"| prometheus | {blind_detail}" in blind[0].body
+        assert "Fleet table unavailable" not in summary
     node_ops = [op for op in ops if op.key != "monitor_blind"]
     assert [(op.kind, op.key) for op in node_ops] == expected
     if node_ops:
@@ -809,6 +831,25 @@ def test_main_keeps_completed_prometheus_coverage(
         assert issue.body.count(f"| {failing} |") == 1
         assert f"| {failing} | unschedulable for over 2h" in issue.body
         assert f"| {recovered} |" not in issue.body
+
+
+@pytest.mark.parametrize(
+    "discovered,operations",
+    [
+        (sorted(H100), ["close"]),
+        # A node that lost a GPU drops out of the 8-GPU inventory: it is unchecked, not clear.
+        (["10.0.121.183"], []),
+    ],
+)
+def test_main_resolves_an_alert_only_for_a_node_the_inventory_names(
+    mod, monkeypatch, discovered, operations
+):
+    first = NOW - timedelta(hours=4)
+    issue = _issue(mod, 7, "npd_condition", first, first, nodes=["10.0.98.28"])
+    prom = FakeProm({mod.H100_NODES_QUERY: _discovered(discovered)})
+    code, ops, _ = _run_main(mod, monkeypatch, prom, [issue])
+    assert code == 0
+    assert [op.kind for op in ops] == operations
 
 
 def test_npd_unknown_does_not_open_issues(mod):
