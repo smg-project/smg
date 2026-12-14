@@ -1,4 +1,4 @@
-name: Benchmark - Grand Central perf (advisory)
+name: Benchmark - Grand Central perf
 
 # What one Grand Central decision costs, base against head: every cell of
 # crates/grand_central_perf/cells.toml at every pool size, run by the
@@ -21,15 +21,27 @@ name: Benchmark - Grand Central perf (advisory)
 # programs. The speed bar is not read here: its times want a quiet machine, and
 # the counted runs share this one.
 #
-# ADVISORY: the job reports the summary in its step summary, as a pull-request
-# comment updated in place when the token may write one, and as an artifact; it
-# never fails on a verdict, only when the run itself fails. The thresholds are
-# crates/grand_central_perf/gates.toml's, from identical-build spreads. The job
-# can be made required once three things hold: the identical-build spread of
-# valgrind's count on this runner, read from a few weeks of uploaded
-# results.json files, stays under half its 1 % gate; no run in that time failed
-# for a reason of its own (a mirror, a timeout); and its wall time keeps inside
-# its bound.
+# The job reports the summary in its step summary, as a pull-request comment
+# updated in place when the token may write one, and as an artifact. The
+# thresholds are crates/grand_central_perf/gates.toml's.
+#
+# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell at the
+# head's table's pool sizes, or of a cell gone from the head (`--fail-on
+# allocation_calls_per_decision`). The job's last lines and the comment name each
+# such id with its base, its head and the gate. One build's calls differed by at
+# most 0.20 % over every repeat of the 166 runs of 2026-12-11 to 2026-12-13.
+#
+# WHAT DOES NOT FAIL: instructions, the anonymous resident set and the time. They
+# are reported, and the summary marks the instructions and the memory over their
+# gates. Instructions can gate once valgrind's count of one build stays under half
+# its 1 % gate between runs. It does not yet: in those runs' results.json files,
+# one base commit measured in two runs or more differed by at most 0.28 % on ten
+# cells, and by up to 22 % on `eviction`, `ticket`, `scheduler-pass`,
+# `rate-limit-refused` and the `turn-` cells.
+#
+# A run that did not measure fails, and its last lines say that it is no verdict.
+# A mirror or a timeout fails the measuring job. A failed build fails its own job
+# and skips the measuring job, which GitHub then counts as passed.
 
 on:
   pull_request:
@@ -120,8 +132,12 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.side }}.tar
           retention-days: 1
 
+      - name: Say that a failed build is no verdict
+        if: failure()
+        run: echo "::error::the ${{ matrix.side }}'s bench programs were not built and uploaded, so nothing was measured; this is no verdict on the pull request's cost"
+
   measure:
-    name: Grand Central perf (advisory)
+    name: Grand Central perf
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -164,7 +180,7 @@ jobs:
           nproc; free -m
 
       # Every cell at every pool size, three interleaved plain repeats a side. The
-      # exit code is recorded, never the job's: advisory.
+      # verdict, the run's 1, fails the job in the last step, after the comment.
       - name: Measure base against head
         id: measure
         timeout-minutes: 40
@@ -174,18 +190,18 @@ jobs:
           "$RUNNER_TEMP/sides/head/grand-central-perf" run \
             --base "$RUNNER_TEMP/sides/base" --head "$RUNNER_TEMP/sides/head" --out "$OUT" \
             --counters valgrind --counted-repeats 1 --counted-jobs 3 \
+            --fail-on allocation_calls_per_decision \
             --bars "$RUNNER_TEMP/no-bars.toml" 2>&1 | tee grand-central-perf.log
           rc=${PIPESTATUS[0]}
           echo "gate_rc=$rc" >> "$GITHUB_OUTPUT"
-          echo "advisory: the gate's exit code was $rc (0 = within every gate, 1 = a gated id regressed, 2 = the run failed)"
           {
-            echo "Base: ${{ steps.base.outputs.desc }}; head: ${{ github.sha }}; gate exit code $rc."
+            echo "Base: ${{ steps.base.outputs.desc }}; head: ${{ github.sha }}; exit code $rc."
             echo
-            cat "$OUT/summary.md" "$OUT/numbers.md" "$OUT/gate.md" 2>/dev/null
+            cat "$OUT/failures.md" "$OUT/summary.md" "$OUT/numbers.md" "$OUT/gate.md" 2>/dev/null
           } >> "$GITHUB_STEP_SUMMARY"
-          # A failed run, not a verdict: the harness's own 2 (a cell that carries a warning, a
-          # program that failed), a crash with no summary written, a signal's 137/143.
-          if [ "$rc" -ne 0 ] && { [ "$rc" -ne 1 ] || [ ! -s "$OUT/summary.md" ]; }; then
+          # A failed run: the harness's own 2 (a cell that carries a warning, a program that
+          # failed), a crash with no pages written, a signal's 137/143.
+          if [ "$rc" -ne 0 ] && { [ "$rc" -ne 1 ] || [ ! -s "$OUT/failures.md" ]; }; then
             echo "::error::the Grand Central perf run failed (exit $rc): read grand-central-perf.log in the job's artifact"
             exit 2
           fi
@@ -208,12 +224,12 @@ jobs:
             const log = fs.existsSync('grand-central-perf.log')
               ? `Read grand-central-perf.log in the [Run](${run})'s artifact.`
               : `Read the failed step's log in the [Run](${run}).`;
-            const title = `${marker}\n## Grand Central perf (advisory)\n\n`;
+            const title = `${marker}\n## Grand Central perf\n\n`;
             let body;
             if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
-              body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit. ${log}\n`;
+              body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
-              const head = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind, the rest medians of 3 interleaved repeats a side; the gate's exit code was ${rc} (advisory, never fails the job). [Run](${run})\n\n${read('summary.md')}`;
+              const head = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind, the rest medians of 3 interleaved repeats a side. [Run](${run})\n\n${read('failures.md')}\n${read('summary.md')}`;
               // A comment holds 65,536 characters: the full tables go in where they fit, and
               // the verdict of every id stays in the run's summary and its artifact.
               const numbers = `\n<details><summary>every metric, cell by cell</summary>\n\n${read('numbers.md')}\n</details>\n`;
@@ -239,4 +255,25 @@ jobs:
             grand-central-perf/summary.md
             grand-central-perf/numbers.md
             grand-central-perf/gate.md
+            grand-central-perf/failures.md
           retention-days: 30
+
+      # The job's last lines: the ids over a gate that fails the run, or that nothing was
+      # measured to a verdict.
+      - name: Judge the head
+        if: ${{ !cancelled() }}
+        run: |
+          if [ "${{ steps.measure.outcome }}" != success ]; then
+            echo "::error::the run did not measure (a step above failed): this is no verdict on the pull request's cost"
+            exit 2
+          fi
+          cat "$OUT/failures.md"
+          case "${{ steps.measure.outputs.gate_rc }}" in
+            0) ;;
+            1)
+              echo "::error::a value the job fails on is over its gate or gone from the head: the lines above name each id, its base, its head and its gate"
+              exit 1 ;;
+            *)
+              echo "::error::the run's exit code was not recorded: this is no verdict on the pull request's cost"
+              exit 2 ;;
+          esac

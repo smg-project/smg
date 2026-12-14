@@ -25,6 +25,7 @@ fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
         acquired_at_micros: 1,
         renewed_at_micros,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     }
 }
 

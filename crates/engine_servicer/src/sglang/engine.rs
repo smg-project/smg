@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use openai_protocol::worker::RuntimeType;
 
-use super::State;
+use super::{attention_dp_width, State};
 use crate::{
     engine_link::{self, ConnectInputs, PeerWords},
     kv_events::{self, EndpointLocality},
+    load_report::rank_windows,
 };
 
 /// This wire's connect ([`engine_link::connect_engine`] with its words): the
@@ -32,6 +33,12 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
         },
         inputs,
         |client| {
+            let args = serde_json::from_str(&state.model.server_args_json).unwrap_or_default();
+            let _ = state.rank_windows.set(rank_windows(
+                client.engines(),
+                state.model.max_running_requests,
+                attention_dp_width(&args),
+            ));
             client.set_structured_outputs_support(super::structured_outputs_support(&state.model));
             if super::truncates_long_prompts(&state.model) {
                 client.note_engine_truncates_long_prompts();
