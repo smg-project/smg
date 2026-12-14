@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tonic::Status;
+use tonic::{Code, Status};
 
 use super::{
     super::{no_longer_leads, Replication, BEAT},
@@ -65,7 +65,24 @@ impl Replication {
         force: bool,
         time: impl Fn() -> Instant,
     ) -> Result<Arc<Samples>, Status> {
-        // Waiting for the lock or scanning can outlast the lease.
+        let scan = || self.scan(term, now, force, &time);
+        match scan() {
+            Err(race) if race.code() == Code::Unavailable => {
+                self.leads_at(term, time())?;
+                scan()
+            }
+            result => result,
+        }
+    }
+
+    fn scan(
+        &self,
+        term: u64,
+        now: Instant,
+        force: bool,
+        time: impl Fn() -> Instant,
+    ) -> Result<Arc<Samples>, Status> {
+        // Waiting for the lock or scanning again after a race can outlast the lease.
         let mut published = self.samples.lock();
         let world = self.store.snapshot();
         let spec = world.spec();
@@ -101,12 +118,11 @@ impl Replication {
                 samples.push(last.clone());
                 continue;
             }
-            let digest = spec
-                .digest()
-                .ok_or_else(|| Status::unavailable("a limit without a policy digest"))?;
             let header = RateLimitCopy {
                 generation,
-                digest: digest.to_string(),
+                digest: limit.fixed_budget_digest(spec.digest()).ok_or_else(|| {
+                    Status::failed_precondition("rate-limit copies require a fixed policy budget")
+                })?,
                 admission: admission.to_owned(),
                 limit_index: place as u32,
                 by: grouping(limit),
@@ -127,7 +143,7 @@ impl Replication {
             let documents = self
                 .documents
                 .as_ref()
-                .ok_or_else(|| Status::unavailable("rate limits need the policy document"))?;
+                .ok_or_else(|| Status::failed_precondition("rate limits need a policy source"))?;
             let mut first = None;
             documents.observing(|current, digest, _| {
                 if (current, digest) == (generation, spec.digest()) {

@@ -1040,11 +1040,10 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// The upkeep's pass at `now`: drops every counter that has filled
-    /// again under `budget`, one shard's lock at a time, and gives the
-    /// places back. A shard that falls to a quarter of its slots gives the
-    /// rest of them back too, so a limit's table follows the tenants it
-    /// counts down as well as up.
+    /// Drop refilled counters one shard at a time. Return places under its
+    /// lock so a concurrent install cannot replace `held` before the debit.
+    /// A shard down to a quarter of its slots releases spare capacity so
+    /// the table shrinks as tenants leave.
     fn sweep(&self, budget: &Budget, now: u64) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();

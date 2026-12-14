@@ -13,6 +13,8 @@ use std::{
 };
 
 use parking_lot::Mutex;
+#[cfg(feature = "controller")]
+use parking_lot::RwLock;
 
 use crate::{
     engine::view::WorkerId,
@@ -106,6 +108,9 @@ struct Kept {
     /// restart's. The ring let go every number from it up to the floor's ([`Log::passed`]).
     #[cfg(feature = "controller")]
     since: u64,
+    /// The last copy or a later policy that can replace its spending.
+    #[cfg(feature = "controller")]
+    spending: Option<u64>,
 }
 
 impl Kept {
@@ -115,6 +120,8 @@ impl Kept {
             floor: Position::default(),
             #[cfg(feature = "controller")]
             since: 0,
+            #[cfg(feature = "controller")]
+            spending: None,
         }
     }
 
@@ -150,6 +157,12 @@ impl Kept {
 
     /// Appends, letting the oldest go at `capacity`.
     fn push(&mut self, capacity: usize, entry: Entry) {
+        #[cfg(feature = "controller")]
+        if matches!(entry.event, Event::RateLimits { .. })
+            || (self.spending.is_some() && matches!(entry.event, Event::Generation { .. }))
+        {
+            self.spending = Some(entry.at.seq);
+        }
         if self.events.len() >= capacity {
             // The event the ring lets go is the place before its oldest.
             if let Some(gone) = self.events.pop_front() {
@@ -165,6 +178,7 @@ impl Kept {
         #[cfg(feature = "controller")]
         {
             self.since = at.seq;
+            self.spending = None;
         }
     }
 }
@@ -300,6 +314,8 @@ pub struct Log {
     told_at: AtomicU64,
     /// The highest term the store's own take started here ([`Journal::led`]).
     led: AtomicU64,
+    #[cfg(feature = "controller")]
+    promotion: RwLock<()>,
 }
 
 // The layout the log's doc states: the lock is the first field, and on a
@@ -307,13 +323,15 @@ pub struct Log {
 const _: () = {
     assert!(mem::offset_of!(Log, ring) == 0);
     #[cfg(target_pointer_width = "64")]
-    assert!(
-        size_of::<Log>()
-            == size_of::<Mutex<Ring>>()
-                + 4 * size_of::<AtomicU64>()
-                + size_of::<usize>()
-                + size_of::<Option<Box<dyn Fn() + Send + Sync>>>()
-    );
+    {
+        let fields = size_of::<Mutex<Ring>>()
+            + 4 * size_of::<AtomicU64>()
+            + size_of::<usize>()
+            + size_of::<Option<Box<dyn Fn() + Send + Sync>>>();
+        #[cfg(feature = "controller")]
+        let fields = fields + size_of::<RwLock<()>>();
+        assert!(size_of::<Log>() == fields);
+    }
 };
 
 impl fmt::Debug for Log {
@@ -354,6 +372,8 @@ impl Log {
             moves: AtomicU64::new(0),
             told_at: AtomicU64::new(0),
             led: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            promotion: RwLock::new(()),
         }
     }
 
@@ -402,6 +422,11 @@ impl Log {
     /// a cut of the rows stands: the rows are as that write left them.
     pub fn head(&self) -> Position {
         self.ring.lock().head
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn spending_through(&self) -> Option<u64> {
+        self.ring.lock().watched.spending
     }
 
     /// The earliest place a reader continues from: every event after it is
@@ -754,6 +779,14 @@ impl Log {
         Some(first)
     }
 
+    /// Keep a new take out of cleanup without holding the journal over callbacks.
+    /// A take holds every lease file, so cleanup may only try those locks.
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_before_take(&self, led: u64, finish: impl FnOnce() -> bool) -> bool {
+        let _guard = self.promotion.read();
+        self.led.load(Ordering::Relaxed) == led && finish()
+    }
+
     /// A take between restoring the rows and installing the counters wins.
     #[cfg(feature = "controller")]
     pub(crate) fn restore_limits(&self, at: Position, install: impl FnOnce() -> bool) -> bool {
@@ -994,6 +1027,8 @@ impl Journal for Log {
     }
 
     fn term_rose(&self, term: u64) {
+        #[cfg(feature = "controller")]
+        let _guard = self.promotion.write();
         let mut ring = self.ring.lock();
         if term <= self.term.load(Ordering::Relaxed) {
             return;

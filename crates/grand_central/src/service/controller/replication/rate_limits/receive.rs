@@ -2,19 +2,19 @@ use std::time::Instant;
 
 use prost::Message as _;
 
-use super::{super::MESSAGE_BYTES, grouping, limits, PAGE_ROWS};
+use super::{
+    super::{stream_now, MESSAGE_BYTES},
+    grouping, limits, PAGE_ROWS,
+};
 use crate::{
     document::spec::{AppliedSpec, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS},
-    engine::{
-        framework::limits::{spending::Replacement, Limit, TENANTS},
-        DecisionClock,
-    },
+    engine::framework::limits::{spending::Replacement, Limit, TENANTS},
     service::{
         controller::workers::worker_wire::Refused,
         proto::{rate_limit_copy::By, RateLimitCopy, ReplicationSnapshot},
-        replication::AdoptionGuard,
+        replication::{AdoptionGuard, Log},
     },
-    store::Position,
+    store::{MemoryStore, Position, StoreSnapshot},
 };
 
 const LIVE: Refused = Refused {
@@ -34,27 +34,38 @@ fn matches(
     copy.admission == name
         && copy.limit_index as usize == index
         && copy.generation == spec.generation()
-        && spec
-            .digest()
-            .is_some_and(|digest| copy.digest == digest.to_string())
         && copy.by == grouping(limit)
         && copy.amount_mask == limit.amount_mask()
+        && limit
+            .fixed_budget_digest(spec.digest())
+            .is_some_and(|digest| copy.digest == digest)
 }
 
-fn prepare(copy: &RateLimitCopy, limit: &Limit, now: u64) -> Option<Replacement> {
+fn prepare(
+    copy: &RateLimitCopy,
+    limit: &Limit,
+    world: &StoreSnapshot,
+    received: Instant,
+) -> Option<Replacement> {
     Replacement::prepare(
         limit,
         &copy.tenant_fingerprints,
         &copy.spent,
         copy.refund_mask,
         copy.age_micros,
-        now,
+        world.micros(received),
     )
+}
+
+// The sender paid through send time. Refill resumes at receipt, including time spent staging.
+fn install(ready: Replacement, limit: &Limit, world: &StoreSnapshot) -> bool {
+    ready.install(limit, world.micros(stream_now()))
 }
 
 /// A missing baseline has no sequence yet. Zero means the limit is current.
 #[derive(Default)]
 pub(crate) struct Progress {
+    drained_term: u64,
     term: u64,
     generation: u64,
     // A single sample can change several limits and span several frames.
@@ -63,8 +74,20 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub(crate) fn may_owe_refunds(&self, led: u64, spec: &AppliedSpec) -> bool {
-        led != 0 && self.term <= led && spec.engine().admitted().is_some_and(|on| on.trues_up())
+    /// Finish old refunds and decisions, including those still about to file a lease.
+    pub(crate) fn can_install(&mut self, store: &MemoryStore, log: &Log) -> bool {
+        let led = store.led();
+        if led <= self.drained_term {
+            return true;
+        }
+        if store.term() <= led
+            || store.longest_on_file(0, None).1
+            || !log.finish_before_take(led, || store.finish_term(|| false))
+        {
+            return false;
+        }
+        self.drained_term = led;
+        true
     }
 
     pub(crate) fn complete(&self, term: u64, applied: u64, spec: &AppliedSpec) -> bool {
@@ -75,15 +98,11 @@ impl Progress {
         }
     }
 
-    /// A cut at `at` from a leader that runs no policy: every limit of
-    /// `spec` stands current under the cut's term, as no copy is owed.
-    pub(crate) fn nothing_counted(&mut self, at: Position, spec: &AppliedSpec) -> bool {
-        *self = Self {
-            term: at.term,
-            generation: spec.generation(),
-            through: at.seq,
-            waiting: vec![Some(0); limits(spec).count()],
-        };
+    pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec) -> bool {
+        self.term = at.term;
+        self.generation = spec.generation();
+        self.through = at.seq;
+        self.waiting = vec![Some(0); limits(spec).count()];
         true
     }
 
@@ -92,10 +111,11 @@ impl Progress {
         copy: &RateLimitCopy,
         at: Position,
         head: u64,
-        spec: &AppliedSpec,
-        now: u64,
+        world: &StoreSnapshot,
+        received: Instant,
         adopting: &AdoptionGuard<'_>,
     ) -> Result<bool, Refused> {
+        let spec = world.spec();
         let same = (self.term, self.generation) == (at.term, copy.generation);
         if copy.source_seq != at.seq
             || at.seq > head
@@ -111,7 +131,7 @@ impl Progress {
             .ok_or(LIVE)?;
         let next = copy.replacement_seq;
         let replacement = if next == 0 {
-            Some(prepare(copy, limit, now).ok_or(LIVE)?)
+            Some(prepare(copy, limit, world, received).ok_or(LIVE)?)
         } else {
             if next <= at.seq
                 || next > head
@@ -136,7 +156,7 @@ impl Progress {
             return Err(LIVE);
         }
         if !adopting.rate_limits(copy.generation, index, || {
-            replacement.is_none_or(|ready| ready.install(limit, now))
+            replacement.is_none_or(|ready| install(ready, limit, world))
         }) {
             return Ok(false);
         }
@@ -241,7 +261,7 @@ impl Incoming {
     pub(crate) fn prepare(
         self,
         spec: &AppliedSpec,
-        clock: &DecisionClock,
+        world: &StoreSnapshot,
         copies: bool,
     ) -> Result<Option<Prepared>, Refused> {
         let expected = if copies { limits(spec).count() } else { 0 };
@@ -256,7 +276,7 @@ impl Incoming {
             if !copy.last_page || !matches(&copy, spec, row) {
                 return Err(PAGE);
             }
-            replacements.push(prepare(&copy, row.2, clock.micros(received)).ok_or(PAGE)?);
+            replacements.push(prepare(&copy, row.2, world, received).ok_or(PAGE)?);
         }
         Ok(Some(Prepared {
             generation: spec.generation(),
@@ -273,29 +293,22 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub(crate) fn install(
         self,
-        spec: &AppliedSpec,
+        world: &StoreSnapshot,
         cut: Position,
         progress: &mut Progress,
-        now: u64,
     ) -> bool {
+        let spec = world.spec();
         if self.generation != spec.generation() {
             return false;
         }
-        let count = self.replacements.len();
         if !self
             .replacements
             .into_iter()
             .zip(limits(spec))
-            .all(|(ready, (_, _, limit))| ready.install(limit, now))
+            .all(|(ready, (_, _, limit))| install(ready, limit, world))
         {
             return false;
         }
-        *progress = Progress {
-            term: cut.term,
-            generation: self.generation,
-            through: cut.seq,
-            waiting: vec![Some(0); count],
-        };
-        true
+        progress.restored(cut, spec)
     }
 }

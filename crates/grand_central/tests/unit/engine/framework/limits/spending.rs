@@ -2,6 +2,26 @@ use super::{
     super::spending::{sample, Replacement},
     *,
 };
+use crate::document::spec::Digest;
+
+#[test]
+fn copies_bind_the_budget_for_the_whole_time_between_sampling_and_installation() {
+    let document = Some(Digest::of(b"one policy"));
+    let make = |share, seconds| {
+        Limit::new(RateLimitBy::Admission, Some(120), None, share).bursting(seconds)
+    };
+    let full = make(1.0, 60).fixed_budget_digest(document);
+    assert!(full.is_some());
+    for (share, seconds, same) in [(1.0, 60, true), (0.5, 60, false), (1.0, 30, false)] {
+        assert_eq!(
+            make(share, seconds).fixed_budget_digest(document) == full,
+            same
+        );
+    }
+    let moving = make(1.0, 60).following();
+    moving.turn(1, SECOND);
+    assert!(moving.fixed_budget_digest(document).is_none());
+}
 
 #[test]
 fn a_copy_pays_the_age_once_and_keeps_only_the_receivers_totals() {
@@ -41,6 +61,30 @@ fn a_charge_during_the_scan_dates_the_whole_sample_at_its_refill() {
         sample(&limit, 2 * SECOND),
         "every counter is projected to the charge's refill"
     );
+}
+
+#[test]
+fn a_sample_distinguishes_refill_rounding_from_spending() {
+    for steps in [1, 2, 100, 1_000, 10_000] {
+        let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
+        assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
+        let (_, first, ..) = sample(&limit, 0).expect("one tenant");
+        for tick in 1..=steps {
+            let now = tick * SECOND / steps;
+            assert_eq!(limit.charge(7, 0, now, |_| ()), Answer::WouldRefuse);
+        }
+        let (_, later, ..) = sample(&limit, SECOND).expect("the same tenant");
+        assert!(limit.refilled_to(&first, SECOND, &later), "{steps} refills");
+        assert!(!limit.refilled_to(&first, SECOND, &[0.0]));
+        assert!(!limit.refilled_to(&first, SECOND, &[later[0] + 1.0]));
+    }
+
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(60), 1.0);
+    let debt = 4_000_000_000.0;
+    for change in [-1.0, 0.0, 1.0] {
+        let later = debt - 60.0 + change;
+        assert_eq!(limit.refilled_to(&[debt], MINUTE, &[later]), change == 0.0);
+    }
 }
 
 #[test]
@@ -123,6 +167,39 @@ fn an_upkeep_pass_under_the_document_before_pays_an_installed_copy_nothing() {
         sample(&tokens, 3 * SECOND),
         Some((vec![7], vec![58.0], 0, 3 * SECOND))
     );
+}
+
+#[test]
+fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    assert_eq!(limit.charge(1, 0, 0, |_| ()), Answer::Passed);
+    let Slot::Plain(Counters::Tenants(tenants)) = &limit.state().counters else {
+        panic!("the tenant table");
+    };
+    let keys = [2, (1 << 32) + 1];
+    let ready = Replacement::prepare(&limit, &keys, &[1.0, 1.0], 0, 0, MINUTE)
+        .expect("two tenants in different shards");
+    thread::scope(|scope| {
+        let first = &tenants.shards[0].0;
+        let second = tenants.shards[1].0.lock();
+        scope.spawn(|| limit.sweep(MINUTE));
+        while !first.lock().counters.is_empty() {
+            thread::yield_now();
+        }
+        assert_eq!(
+            tenants.held.load(Relaxed),
+            0,
+            "the first shard gave its place back"
+        );
+        scope.spawn(|| assert!(ready.install(&limit, MINUTE)));
+        while !first.is_locked() {
+            thread::yield_now();
+        }
+        drop(second);
+    });
+    let (sampled, ..) = sample(&limit, MINUTE).expect("the installed table");
+    assert_eq!(sampled, keys);
+    assert_eq!(tenants.held.load(Relaxed), sampled.len());
 }
 
 #[test]

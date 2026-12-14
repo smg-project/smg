@@ -5,6 +5,139 @@ use std::cell::Cell;
 use super::*;
 
 #[test]
+fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot() {
+    use crate::service::controller::policy::generations::Format;
+
+    let ahead = Leader::leading();
+    let updated = rate_limits::source(&ahead).documents.expect("the door");
+    updated
+        .apply(rate_limits::PLAIN.into(), Format::Yaml)
+        .expect("a later generation");
+    for snapshot in [true, false] {
+        let leader = Leader::leading();
+        let source = rate_limits::source(&leader);
+        let place = if snapshot {
+            past_the_head(&leader)
+        } else {
+            START
+        };
+        let mut feed = rate_limits::follows_from(&source, &leader, place, true);
+        assert_eq!(batch(feed.look(leader.at)).resync_required, snapshot);
+        if snapshot {
+            assert_eq!(
+                batch(feed.look(leader.at)).snapshot.expect("the cut").part,
+                0
+            );
+        }
+        assert!(rate_limits::passes(&leader.store, 7, 10, leader.at));
+        let head = leader.log.head();
+        // The door has advanced past the policy the sampler read.
+        feed.source.documents = Some(Arc::clone(&updated));
+        let now = leader.at + BEAT;
+        let step = feed.look(now);
+        if snapshot {
+            assert_eq!(batch(step).snapshot.expect("the first page").part, 1);
+        } else {
+            assert!(matches!(step, Step::Idle), "{step:?}");
+        }
+        assert_eq!(leader.log.head(), head);
+        feed.source.documents.clone_from(&source.documents);
+        if snapshot {
+            let last = batch(feed.look(now)).snapshot.expect("the second page");
+            assert!(last.last);
+            assert_eq!(last.part, 2);
+        }
+        let next = batch(feed.look(now));
+        assert_eq!(next.first_seq, head.seq + 1);
+        assert!(matches!(next.events[0].event, Some(Sent::RateLimits(_))));
+    }
+}
+
+fn split_sample(source: &Replication, leader: &Leader, place: Position) -> Feed {
+    let mut feed = rate_limits::follows_from(source, leader, place, true);
+    feed.backlog = 1;
+    let first = batch(feed.look(leader.at));
+    assert!(matches!(
+        first.events.first().and_then(|event| event.event.as_ref()),
+        Some(Sent::RateLimits(copy)) if copy.limit_index == 0
+    ));
+    feed
+}
+
+#[test]
+fn a_stalled_replay_releases_its_old_sample_without_a_poll_and_resyncs() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let mut feed = split_sample(&source, &leader, leader.log.head());
+    let old = Arc::downgrade(source.samples.lock().as_ref().expect("the split sample"));
+    assert!(rate_limits::passes(&leader.store, 7, 10, leader.at));
+    source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("a new sample");
+    source.cuts.sweep(leader.at + STALLED - BEAT);
+    assert!(old.upgrade().is_some(), "the second copy is still due");
+    source.cuts.sweep(leader.at + STALLED);
+    assert!(old.upgrade().is_none(), "no stream poll or drop");
+    assert!(batch(feed.look(leader.at)).resync_required);
+    assert!(batch(feed.look(leader.at)).snapshot.is_some());
+}
+
+#[test]
+fn a_late_poll_cannot_revive_a_split_sample_before_the_sweep() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let mut feed = split_sample(&source, &leader, leader.log.head());
+    feed.ack(feed.place.seq);
+    let now = leader.at + STALLED;
+    assert!(batch(feed.replay(now, now + BEAT, || now)).resync_required);
+    assert!(feed.copying.is_none());
+}
+
+#[test]
+fn snapshots_and_split_replays_share_one_bound_until_their_last_frame_or_drop() {
+    for snapshots in [0, 1, RESTORES] {
+        let leader = Leader::leading();
+        let source = rate_limits::source(&leader);
+        let place = leader.log.head();
+        let mut cuts: Vec<_> = (0..snapshots)
+            .map(|_| {
+                source
+                    .restore(leader.term, || leader.at, true)
+                    .expect("the term is served")
+                    .expect("room for a cut")
+            })
+            .collect();
+        let mut streams: Vec<_> = (snapshots..RESTORES)
+            .map(|_| split_sample(&source, &leader, place))
+            .collect();
+        let mut next = rate_limits::follows_from(&source, &leader, START, true);
+        next.backlog = 1;
+        for event in ["term", "generation"] {
+            let before = batch(next.look(leader.at));
+            assert_eq!(cases(&before), [event]);
+            assert!(next.copying.is_none());
+            next.ack(before.first_seq);
+        }
+        assert!(
+            batch(next.look(leader.at)).resync_required,
+            "{snapshots} snapshots"
+        );
+        assert!(matches!(next.look(leader.at), Step::Idle));
+        if snapshots == 0 {
+            let stream = streams.first_mut().expect("all split replays");
+            stream.ack(stream.place.seq);
+            let last = batch(stream.look(leader.at));
+            assert_eq!(stream.place.seq, last.head_seq);
+        } else if snapshots == RESTORES {
+            cuts.pop();
+        } else {
+            streams.pop();
+        }
+        assert!(batch(next.look(leader.at)).snapshot.is_some());
+    }
+}
+
+#[test]
 fn a_store_above_one_message_is_sent_in_parts_of_a_page_each() {
     let leader = Leader::leading();
     // 400 workers whose rows hold three labels at a value's bound: more
@@ -304,32 +437,35 @@ fn a_part_taken_renews_its_hold() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_restores_clock_lets_a_stalled_cut_go_with_no_look() {
+async fn the_clock_releases_a_stalled_replay_then_a_renewed_snapshot_without_another_poll() {
     let leader = Leader::leading();
-    leader.writes(3);
-    let source = leader.replication();
-    let now = tokio::time::Instant::now().into_std();
-    let (mut parts, _) = source
-        .restore(leader.term, || now, false)
+    let source = rate_limits::source(&leader);
+    let _replay = split_sample(&source, &leader, leader.log.head());
+    let (mut parts, cut) = source
+        .restore(leader.term, || leader.at, true)
         .expect("the term is served")
         .expect("room");
+    let snapshot = Arc::downgrade(&cut);
+    drop(cut);
+    let mut freed = source.cuts.freed.subscribe();
     let (stop, stopped) = watch::channel(false);
-    let mut task = JoinSet::new();
-    let clock = source.clone();
-    task.spawn(async move { clock.run(stopped).await });
-    // A beat short of the bound the hold stands: its stream took a part.
-    tokio::time::sleep(STALLED - BEAT).await;
-    let taken = tokio::time::Instant::now().into_std();
-    assert!(parts.next(taken).is_some());
-    // The bound from that part on, and a beat for the clock's pass.
-    tokio::time::sleep(STALLED + BEAT).await;
-    let late = tokio::time::Instant::now().into_std();
-    assert!(parts.next(late).is_none(), "the cut was let go");
-    stop.send_replace(true);
-    task.join_next()
-        .await
-        .expect("one task")
-        .expect("the clock ends at the stop");
+    let check = async {
+        tokio::time::advance(STALLED - BEAT).await;
+        let (_, last) = parts.next(stream_now()).expect("the first snapshot part");
+        assert!(last.is_none(), "the snapshot still owes its counters");
+        assert_eq!(source.held(), 2);
+        for remaining in [1, 0] {
+            tokio::time::timeout(STALLED + BEAT, freed.changed())
+                .await
+                .expect("the clock released a slot")
+                .expect("the leader still holds the sender");
+            assert_eq!(source.held(), remaining);
+            assert_eq!(snapshot.upgrade().is_some(), remaining == 1);
+        }
+        stop.send_replace(true);
+    };
+    tokio::join!(biased; source.run(stopped), check);
+    assert!(parts.next(stream_now()).is_none());
 }
 
 #[test]

@@ -25,11 +25,11 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{sleep_until, timeout},
 };
+use tokio_stream::{once, wrappers::WatchStream, Stream, StreamExt as _};
 use tonic::{
-    codegen::tokio_stream::wrappers::ReceiverStream,
     transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
     Code, Request, Status,
 };
@@ -44,7 +44,7 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    BEAT, RATE_LIMIT_COPIES,
+    stream_now, BEAT, RATE_LIMIT_COPIES,
 };
 use crate::{
     engine::view::fingerprint,
@@ -57,7 +57,7 @@ use crate::{
         replication::{Log, LogPositionLost},
         with_sources,
     },
-    store::{MemoryStore, Position, StoreCheckpoint, StoreSnapshot, WorkerRow},
+    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -191,10 +191,9 @@ impl Follower {
         }
     }
 
-    /// The store restored from the leader's snapshot, its parts staged
-    /// whole ([`Staged`]): the standby stands at the cut's place after it.
-    /// `false` if the log refuses the cut, an old lease still holds a charge or
-    /// a take beats the installation. No later copy lands on a leader.
+    /// Restore the whole [`Staged`] snapshot at the leader's position `cut.at`.
+    /// `false` if the log refuses the cut, old decisions or refunds can still
+    /// change the counts, or a take beats installation. No copy lands on a leader.
     ///
     /// The restore runs in the turn of the holder of the worker objects
     /// ([`Objects::restore_from`]): the cut's rows have their objects when
@@ -230,7 +229,7 @@ impl Follower {
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
             let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
-            incoming.prepare(spec, world.front().clock(), owed)?
+            incoming.prepare(spec, &world, owed)?
         };
         if prepared.is_some()
             && told.is_some_and(|event| following.is_none() || event.document.is_none())
@@ -251,38 +250,19 @@ impl Follower {
         let world = self.store.snapshot();
         let Some(prepared) = prepared else {
             if told.is_none() {
-                // A leader that states no policy and sends no copy runs no limit:
-                // this replica's own limits wait for no copy under the cut's term.
+                // With neither a policy nor copies, the leader owes nothing for local limits.
                 return Ok(self
                     .log
-                    .restore_limits(at, || progress.nothing_counted(at, world.spec())));
+                    .restore_limits(at, || progress.restored(at, world.spec())));
             }
             return Ok(true);
         };
-        let Some(now) = self.installation_time(progress, &world) else {
+        if !progress.can_install(&self.store, &self.log) {
             return Ok(false);
-        };
+        }
         Ok(self
             .log
-            .restore_limits(at, || prepared.install(world.spec(), at, progress, now)))
-    }
-
-    /// Date both kinds of copy under the installed policy, before locking the journal.
-    /// A former leader must close its term and finish old charges first. Otherwise a
-    /// queued completion can refund tokens against the new leader's spending.
-    fn installation_time(&self, progress: &Progress, world: &StoreSnapshot) -> Option<u64> {
-        let led = self.store.led();
-        if progress.may_owe_refunds(led, world.spec()) {
-            if self.store.term() <= led {
-                return None;
-            }
-            // With room for zero, any live lease or incomplete read sets `left_out`.
-            let (_, left_out) = self.store.longest_on_file(0, None);
-            if left_out {
-                return None;
-            }
-        }
-        Some(world.front().clock().micros(Instant::now()))
+            .restore_limits(at, || prepared.install(&world, at, progress)))
     }
 
     fn awaiting_spending(&self, term: u64) -> bool {
@@ -374,13 +354,11 @@ impl Follower {
                 Some(Sent::RateLimits(copy)) if self.generations.is_some() => {
                     let world = self.store.snapshot();
                     let progress = spending.as_mut().ok_or(Halt::Unread(UNAPPLIED))?;
-                    let micros = self
-                        .installation_time(progress, &world)
-                        .ok_or(Halt::Lost(at))?;
-                    if !progress
-                        .apply(copy, at, batch.head_seq, world.spec(), micros, &adopting)
-                        .map_err(Halt::Unread)?
-                    {
+                    let landed = progress.can_install(&self.store, &self.log)
+                        && progress
+                            .apply(copy, at, batch.head_seq, &world, now, &adopting)
+                            .map_err(Halt::Unread)?;
+                    if !landed {
                         return Err(Halt::Lost(at));
                     }
                 }
@@ -1312,12 +1290,21 @@ impl Standby {
     }
 }
 
-/// How many frames of its own a stream holds unsent: the hello, then the
-/// acknowledgements, each of which covers the ones before it.
-const FRAMES: usize = 8;
-
-fn frame(frame: Frame) -> proto::ReplicaFrame {
-    proto::ReplicaFrame { frame: Some(frame) }
+/// Acknowledgements are cumulative. Keep the highest unsent position even if
+/// the leader sends only heartbeats while the socket is full.
+fn replica_frames(
+    hello: proto::ReplicaHello,
+) -> (impl Fn(u64), impl Stream<Item = proto::ReplicaFrame>) {
+    let (latest, changes) = watch::channel(0_u64);
+    let acknowledge = move |seq| {
+        latest.send_modify(|held| *held = (*held).max(seq));
+    };
+    let acks =
+        WatchStream::from_changes(changes).map(|seq| Frame::Ack(proto::ReplicationAck { seq }));
+    let frames = once(Frame::Hello(hello))
+        .chain(acks)
+        .map(|frame| proto::ReplicaFrame { frame: Some(frame) });
+    (acknowledge, frames)
 }
 
 impl Ended {
@@ -1383,18 +1370,14 @@ impl Ended {
 }
 
 impl Standby {
-    /// One stream's life against `leader`: the dial, the hello at the log's
-    /// head, then the leader's batches until the stream ends. A batch of
-    /// events that lands draws an acknowledgement of the place reached,
-    /// sent where the frames' channel has room; a heartbeat, the word and
-    /// a part of a snapshot draw none. Where the leader's log does not
-    /// continue this one the leader says so (`resync_required`) and sends
-    /// its snapshot on the same stream, in parts: they are staged, the
-    /// store is restored at the last one, whole, and the stream goes on
-    /// from the snapshot's place. The parts follow the word, a part a
-    /// batch, and the log follows the snapshot: a part or an event that
-    /// rides the word's own batch is refused by its path. A stream that
-    /// ends inside a snapshot leaves the store as it was.
+    /// After the dial and hello at the log's head, acknowledge the latest
+    /// applied batch of events or complete restore. A heartbeat, a resync
+    /// request and a partial snapshot earn no acknowledgement.
+    /// If the leader's log cannot continue this one, `resync_required`
+    /// starts a snapshot on the same stream. The parts follow one per
+    /// batch. A part or an event beside the word is refused by its path.
+    /// Only the last part restores the store. The log continues from
+    /// that place. An interrupted snapshot leaves the store unchanged.
     ///
     /// An event that does not land, refused by the standby's log or its
     /// tables, ends the stream, and the next one asks to be restored
@@ -1452,10 +1435,8 @@ impl Standby {
             settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
         };
-        let (frames, sent) = mpsc::channel(FRAMES);
-        // The hello is in the channel before the call opens.
-        let _ = frames.try_send(frame(Frame::Hello(hello)));
-        let opened = client.replicate(self.request(ReceiverStream::new(sent)));
+        let (acknowledge, frames) = replica_frames(hello);
+        let opened = client.replicate(self.request(frames));
         let mut batches = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 self.follower.expect_copies(
@@ -1490,7 +1471,7 @@ impl Standby {
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
-            let now = Instant::now();
+            let now = stream_now();
             let term = match sync.accept(&mut batch, landed) {
                 Ok(term) => term,
                 Err(ended) => return ended,
@@ -1540,11 +1521,7 @@ impl Standby {
                 asks = false;
                 self.asks.store(false, Ordering::Relaxed);
                 self.fresh.store(true, Ordering::Relaxed);
-                // A restore is acknowledged as a batch of events is: the
-                // leader reads there that this standby holds the
-                // snapshot's place.
-                let seq = at.seq;
-                let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
+                acknowledge(at.seq);
             } else {
                 if asks {
                     return sync.unread(MISSING_SNAPSHOT, landed);
@@ -1573,12 +1550,10 @@ impl Standby {
                         "following the leader's log"
                     );
                 }
-                if !batch.events.is_empty() {
+                if let Some(last) = batch.events.len().checked_sub(1) {
                     self.fresh.store(false, Ordering::Relaxed);
-                    // An acknowledgement names the place reached: one the
-                    // channel has no room for is covered by the next.
-                    let seq = self.follower.place().seq;
-                    let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
+                    // A local take can advance the log past the batch we actually applied.
+                    acknowledge(batch.first_seq + last as u64);
                 }
             }
             applied.store(true, Ordering::Relaxed);

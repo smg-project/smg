@@ -4,21 +4,24 @@ use super::*;
 use crate::{
     engine::framework::{
         admission::booked::Key,
-        limits::{judge, Charged, TENANTS},
+        limits::{judge, spending, Charged, TENANTS},
     },
     service::controller::{
         decision_slots::tests::preset,
         gateways::tests::lease,
         lifecycle,
         policy::generations::Format,
-        replication::standby::{Follower, Halt, Lag},
+        replication::{
+            rate_limits::Incoming,
+            standby::{Follower, Halt, Lag},
+        },
         Controller,
     },
     store::{GatewayId, Hand, LookOutcome},
     tracking::lease::{Outcome, Said as LeaseEvent, TransportClass},
 };
 
-const POLICY: &str = r#"apiVersion: smg.policy/v1
+pub(super) const POLICY: &str = r#"apiVersion: smg.policy/v1
 profiles:
   turns:
     filter: [healthy]
@@ -32,20 +35,29 @@ bindings:
   - { match: { model: "*" }, profile: turns, admission: batch }
 "#;
 
-fn policies(store: &Arc<MemoryStore>) -> Arc<Generations> {
+pub(super) fn policies(store: &Arc<MemoryStore>) -> Arc<Generations> {
     let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
     Arc::new(Generations::new(Arc::clone(store), Arc::new(catalog)))
 }
 
 pub(super) fn source(leader: &Leader) -> Replication {
+    source_with(leader, POLICY)
+}
+
+pub(super) fn source_with(leader: &Leader, policy: &str) -> Replication {
     let documents = policies(&leader.store);
     documents
-        .apply(POLICY.into(), Format::Yaml)
+        .apply(policy.into(), Format::Yaml)
         .expect("the rate limits");
     leader.replication().telling(documents)
 }
 
-fn follows_from(source: &Replication, leader: &Leader, place: Position, copies: bool) -> Feed {
+pub(super) fn follows_from(
+    source: &Replication,
+    leader: &Leader,
+    place: Position,
+    copies: bool,
+) -> Feed {
     let hello = proto::ReplicaHello {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: place.seq,
@@ -94,6 +106,38 @@ fn copies(batch: &proto::ReplicationBatch) -> Vec<&proto::RateLimitCopy> {
         .collect()
 }
 
+pub(super) fn receive_baseline(
+    source: &Replication,
+    leader: &Leader,
+    follower: &Follower,
+    snapshot: bool,
+    received: Instant,
+) -> Result<bool, Halt> {
+    let place = if snapshot {
+        past_the_head(leader)
+    } else {
+        follower.place()
+    };
+    let mut feed = follows_from(source, leader, place, true);
+    let first = batch(feed.look(leader.at));
+    if !snapshot {
+        assert_eq!(copies(&first).len(), 2);
+        return follower.apply(&first, received).map(|()| true);
+    }
+    assert!(first.resync_required);
+    let mut staged = follower.staging();
+    let (cut, told, spending) = (0..3)
+        .find_map(|_| {
+            staged
+                .take(&batch(feed.look(leader.at)), received)
+                .expect("a part")
+        })
+        .expect("the whole snapshot");
+    follower
+        .restore(cut, told.as_ref(), spending)
+        .map_err(Halt::Unread)
+}
+
 #[test]
 fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
     let leader = Leader::leading();
@@ -138,7 +182,14 @@ fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
 
 #[test]
 fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
-    for (snapshot, queued) in [(false, true), (false, false), (true, true), (true, false)] {
+    for (snapshot, queued, empty_cut) in [
+        (false, true, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let mut leader = Leader::leading();
         let original = source(&leader);
         let store = &leader.store;
@@ -158,6 +209,7 @@ fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
         };
         next.term = term;
         next.store.set_term(term);
+        let before_copies = next.store.checkpoint();
         assert!(passes(&next.store, 17, 10, next.at));
         let mut feed = follows_from(&source, &next, follower.place(), true);
         let mut baseline = batch(feed.look(next.at));
@@ -191,14 +243,30 @@ fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
         if queued {
             complete();
         }
+        if empty_cut {
+            let at = before_copies.at;
+            assert_eq!(
+                follower.restore(before_copies, None, Incoming::default()),
+                Ok(true)
+            );
+            assert!(
+                store.longest_on_file(0, None).1,
+                "the old charge is still on file"
+            );
+            baseline
+                .events
+                .retain(|row| matches!(row.event, Some(Sent::RateLimits(_))));
+            baseline.first_seq = at.seq + 1;
+        }
         let restore = || {
             let mut staged = follower.staging();
             let (cut, told, spending) = parts
                 .iter()
                 .find_map(|part| staged.take(part, leader.at).expect("a valid part"))
                 .expect("the whole snapshot");
+            let document = told.as_ref().filter(|_| !empty_cut);
             follower
-                .restore(cut, told.as_ref(), spending)
+                .restore(cut, document, spending)
                 .expect("the same policy")
         };
         if snapshot {
@@ -237,7 +305,36 @@ fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
         assert!(!passes(store, 17, 0, leader.at), "the successor's tenant");
         assert!(
             !passes(store, 8, 1, leader.at),
-            "snapshot {snapshot}, queued {queued}"
+            "snapshot {snapshot}, queued {queued}, empty cut {empty_cut}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_refills_from_receipt_even_when_an_earlier_event_delays_installation() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    assert!(!passes(&leader.store, 8, 1, leader.at));
+    for snapshot in [false, true] {
+        let (store, follower) = standby();
+        let received = stream_now();
+        tokio::time::advance(7 * BEAT).await;
+        assert_eq!(
+            receive_baseline(&source, &leader, &follower, snapshot, received),
+            Ok(true)
+        );
+        let world = store.snapshot();
+        let on = world.spec().engine().admitted().expect("the admission");
+        let (_, spent, ..) = spending::sample(&on.limits_of(0)[1], 0).expect("installed spending");
+        assert!(
+            (8.0..9.0).contains(&spent[0]),
+            "{spent:?}, snapshot {snapshot}"
+        );
+        assert!(!passes(&store, 8, 2, stream_now()));
+        assert!(
+            passes(&store, 8, 1, stream_now()),
+            "one token refills in six seconds, snapshot {snapshot}"
         );
     }
 }
@@ -357,6 +454,13 @@ fn two_streams_share_one_changed_limit_after_many_decisions() {
         .expect("one change");
     assert_eq!(entries.len(), 1);
     assert!(worker_wire::member(&entries[0]).is_none());
+
+    for refusal in 1..=100 {
+        let at = now + (BEAT / 100) * refusal;
+        assert!(!passes(&leader.store, 1, 0, at));
+    }
+    assert!(batch(one.look(now + BEAT)).events.is_empty());
+    assert_eq!(leader.log.head().seq, before.seq + 1);
 }
 
 #[test]
@@ -972,8 +1076,71 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
     assert_eq!(store.snapshot().spec().generation(), 1);
 }
 
-const PLAIN: &str =
+pub(super) const PLAIN: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\nbindings:\n  - profile: p\n";
+
+#[tokio::test(start_paused = true)]
+async fn copies_of_the_same_document_require_the_same_effective_budget() {
+    use crate::document::spec::{AppliedSpec, PolicySpec};
+
+    let yaml = POLICY
+        .replace("    rate_limits:", "    share: 0.5\n    rate_limits:")
+        .replace(
+            "requests_per_minute: 1",
+            "shared: true, requests_per_minute: 120",
+        );
+    let mut document: PolicySpec = serde_yaml::from_str(&yaml).expect("a shared budget");
+    document.generation = 1;
+    let apply = |store: &MemoryStore, half| {
+        let spec = if half {
+            AppliedSpec::validate(&document)
+        } else {
+            let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+            AppliedSpec::validate_in(&document, &catalog, &[])
+        };
+        store
+            .apply(spec.expect("a valid policy"))
+            .expect("the first policy");
+    };
+    for (leader_half, standby_half) in [(true, false), (false, true), (true, true), (false, false)]
+    {
+        let leader = Leader::leading();
+        apply(&leader.store, leader_half);
+        let documents = policies(&leader.store);
+        assert!(documents.standing_sent().is_none());
+        let source = leader.replication().telling(documents);
+        let budget = if leader_half { 60 } else { 120 };
+        for _ in 0..budget {
+            assert!(passes(&leader.store, 7, 0, leader.at));
+        }
+        assert!(!passes(&leader.store, 7, 0, leader.at));
+        for snapshot in [true, false] {
+            let (store, follower) = standby();
+            apply(&store, standby_half);
+            let result = receive_baseline(&source, &leader, &follower, snapshot, stream_now());
+            if leader_half == standby_half {
+                assert_eq!(result, Ok(true));
+                assert_eq!(follower.place(), leader.log.head());
+                assert!(election::taken(&store, leader.term + 1));
+                assert!(!passes(&store, 7, 0, stream_now()));
+            } else {
+                let Err(Halt::Unread(refused)) = result else {
+                    panic!("a different budget, snapshot {snapshot}, leader half {leader_half}");
+                };
+                if snapshot {
+                    assert_eq!(refused.path, "batch.snapshot.rate_limits");
+                    assert_eq!(follower.place(), START);
+                } else {
+                    assert_eq!(refused.path, "batch.events.rate_limits");
+                }
+                assert!(
+                    passes(&store, 7, 0, stream_now()),
+                    "the local counters were untouched"
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn copies_sent_without_a_document_restore_only_a_standby_that_runs_their_policy() {
@@ -1616,8 +1783,34 @@ fn a_redial_owes_each_limits_copy_wherever_its_pointer_leads() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_named_hand_off_accepts_a_redial_before_an_unrelated_worker_write() {
+    for policy in [None, Some(PLAIN)] {
+        let leader = Leader::leading();
+        let documents = policies(&leader.store);
+        if let Some(policy) = policy {
+            documents
+                .apply(policy.into(), Format::Yaml)
+                .expect("no limits");
+        }
+        let source = leader.replication().telling(documents);
+        let place = leader.log.head();
+        let (result, feed) = tokio::join!(
+            biased;
+            source.synced_standby(leader.term, STANDBY, BEAT),
+            async {
+                leader.writes(0);
+                follows_from(&source, &leader, place, true)
+            }
+        );
+        assert_eq!(result, Ok(()), "the hello covered the wait's head");
+        assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
+        assert!(feed.head() > place.seq);
+    }
+}
+
 #[test]
-fn a_redial_after_the_last_limit_left_is_owed_through_the_head() {
+fn a_redial_after_the_last_limit_left_owes_the_policy_that_removed_it() {
     let leader = Leader::leading();
     let source = source(&leader);
     let documents = Arc::clone(source.documents.as_ref().expect("the door"));
@@ -1637,6 +1830,7 @@ bindings:
         .apply(unlimited.into(), Format::Yaml)
         .expect("a policy with no limit");
     let head = leader.log.head();
+    leader.writes(0);
     let mut resumed = follows_from(&source, &leader, place, true);
     assert_eq!(
         source.standing.said(leader.term, STANDBY, place.seq),
@@ -1644,11 +1838,15 @@ bindings:
         "the place runs the limited policy without its spending"
     );
     resumed.place = head;
+    resumed.ack(head.seq - 1);
+    assert_eq!(resumed.said.load(Ordering::Relaxed), 0);
     resumed.ack(head.seq);
     assert_eq!(
         source.standing.said(leader.term, STANDBY, head.seq),
         Some(true)
     );
+    let at_removal = follows_from(&source, &leader, head, true);
+    assert_eq!(at_removal.said.load(Ordering::Relaxed), head.seq);
 }
 
 #[test]

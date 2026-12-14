@@ -13,9 +13,9 @@
 //! write of the store waits for the copy of one batch under the log's lock
 //! and for nothing else. A snapshot is one cut of the replica's rows, taken
 //! from its worker objects in their holder's turn and held by the stream
-//! while it sends ([`Parts`]): no lock is held across a send. A leader holds
-//! [`RESTORES`] restores at once, and lets go of the cut of one whose
-//! stream took no part for [`STALLED`] ([`Hold`]).
+//! while it sends ([`Parts`]). Snapshots and split samples share [`RESTORES`]
+//! slots. A stream that takes no frame for [`STALLED`] loses its slot even
+//! if the transport stops polling it.
 //!
 //! A stream ends where the fence closes. Behind a leave to a successor a
 //! `StepDown` named, that end waits for the election's answer and names
@@ -464,7 +464,7 @@ impl Replication {
         mut between: impl FnMut(),
     ) -> Result<Option<(Parts, Arc<StoreCheckpoint>)>, Status> {
         let now = clock();
-        let Some(room) = self.cuts.reserve(now) else {
+        let Some(room) = self.cuts.reserve(now, Held::Room) else {
             // Refused as its cut would be, where the term is not served.
             return self.serves(term).map(|()| None);
         };
@@ -473,9 +473,8 @@ impl Replication {
         // again, so a cut never goes out under limits other than its own.
         // The set the parts copy follows the policy in force: a cut that
         // found it behind a policy apply waits for no other stream's look.
-        // A sample that finds the lead lost ends the restore; one that fails
-        // otherwise leaves the last set, and the cut waits where it no
-        // longer counts the policy. The number is read before the
+        // A transient sampling failure leaves the last set. The cut waits
+        // if that set no longer counts the policy. The number is read before the
         // document, as an apply holds the door's lock across the store's
         // entry and the swap: a number seen here means the document read
         // below waits for that swap. A cut that is refused gives the room
@@ -493,9 +492,10 @@ impl Replication {
         let (cut, number, document, samples) = one_policy(
             || self.store.snapshot().spec().generation(),
             || {
-                let lost = self.sample(term, now, false, &clock).err();
-                if let Some(lost) = lost.filter(|failed| failed.code() == Code::Aborted) {
-                    return Err(lost);
+                if let Err(status) = self.sample(term, now, false, &clock) {
+                    if status.code() != Code::Unavailable {
+                        return Err(status);
+                    }
                 }
                 let published = self.samples.lock();
                 let cut = self.cut(term)?;
@@ -515,9 +515,7 @@ impl Replication {
         Ok(Some((room.fill(Arc::clone(&cut), now, pages), cut)))
     }
 
-    /// The restores' clock: a pass a beat until `stop`, on no stream's
-    /// path. A hold whose stream took no part for [`STALLED`] is let go
-    /// here though the transport no longer polls that stream.
+    /// Release stalled snapshots and split samples independently of stream polls.
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = interval(BEAT);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -697,56 +695,40 @@ impl Leave {
 /// place together hold the rows' writers once. Nothing is kept past the
 /// last stream that holds it.
 ///
-/// The restores under way are counted here ([`Hold`]): a leader holds
-/// [`RESTORES`] of them at once, and lets go of one whose stream took no
-/// part for [`STALLED`].
+/// The same bound covers replay that keeps a sample between batches.
 #[derive(Debug, Default)]
 struct Kept {
     /// The cut at the log's head, while a stream still sends it.
     head: Mutex<Weak<StoreCheckpoint>>,
-    /// The restores under way: each stream's hold of its cut.
     holds: Mutex<Vec<Arc<Hold>>>,
     /// Told where a restore's room is freed: a stream that waits for it wakes.
     freed: watch::Sender<()>,
 }
 
-/// How many restores a leader holds at once: each holds a cut of the whole
-/// store while its stream sends it. A restore past them waits, the word
-/// said, for one to end.
+/// A snapshot may hold the whole store and either transfer may hold all counters.
 const RESTORES: usize = 4;
 
-/// How long a restore stands with no part taken before the leader lets its
-/// cut go. A part is at most [`MESSAGE_BYTES`]: a stream that takes none in
-/// this long moves under a megabit a second, or has stopped.
+/// A stream taking no frame of at most [`MESSAGE_BYTES`] in this time
+/// moves under a megabit a second or has stopped.
 const STALLED: Duration = Duration::from_secs(60);
 
-/// One stream's hold of the cut it is restored from, and when the stream
-/// last took a part of it. The stream lets the cut go at its last part and
-/// at its end. The leader lets it go where the stream took no part for
-/// [`STALLED`], whether the transport still polls that stream or not: its
-/// next look, if one comes, ends it.
+/// The leader can release a stream's data while the stream still holds its slot handle.
 #[derive(Debug)]
 struct Hold {
     held: Mutex<Held>,
     freed: watch::Sender<()>,
 }
 
-/// What a hold holds: room among the restores while its cut is made, then
-/// the cut and the instant its stream last took a part, then nothing.
 #[derive(Debug, Default)]
 enum Held {
     #[default]
     Room,
     Cut(Arc<StoreCheckpoint>, Instant, Pages),
+    Replay(Arc<Samples>, Instant),
     Gone,
 }
 
 impl Hold {
-    /// The cut made for the room taken, held from `now`.
-    fn fill(&self, cut: Arc<StoreCheckpoint>, now: Instant, pages: Pages) {
-        *self.held.lock() = Held::Cut(cut, now, pages);
-    }
-
     /// The cut for one more part, taken at `now`; `None` once it was let
     /// go.
     fn take(
@@ -754,40 +736,34 @@ impl Hold {
         now: Instant,
         part: &mut proto::ReplicationSnapshot,
     ) -> Option<(Arc<StoreCheckpoint>, bool)> {
-        match &mut *self.held.lock() {
+        match &mut *self.active(now)? {
             Held::Cut(cut, taken, pages) => {
                 *taken = now;
                 Some((Arc::clone(cut), pages.take(part, now)))
             }
-            Held::Room | Held::Gone => None,
+            Held::Room | Held::Replay(..) | Held::Gone => None,
         }
     }
 
-    /// Lets the cut go, and its room with it.
     fn end(&self) {
         self.let_go(self.held.lock());
     }
 
-    /// Gives the room back where no cut was made for it. A hold that got
-    /// its cut is its stream's by then, and stands.
-    fn leave(&self) {
-        let held = self.held.lock();
-        if matches!(*held, Held::Room) {
-            self.let_go(held);
-        }
+    fn keeps(&self, now: Instant) -> bool {
+        self.active(now).is_some()
     }
 
-    /// Lets the cut go where its stream took no part for [`STALLED`] at
-    /// `now`, and says whether the leader still keeps the hold.
-    fn keeps(&self, now: Instant) -> bool {
+    fn active(&self, now: Instant) -> Option<MutexGuard<'_, Held>> {
         let held = self.held.lock();
         match &*held {
-            Held::Cut(_, taken, _) if now.saturating_duration_since(*taken) >= STALLED => {
+            Held::Cut(_, taken, _) | Held::Replay(_, taken)
+                if now.saturating_duration_since(*taken) >= STALLED =>
+            {
                 self.let_go(held);
-                false
+                None
             }
-            Held::Gone => false,
-            Held::Room | Held::Cut(..) => true,
+            Held::Gone => None,
+            Held::Room | Held::Cut(..) | Held::Replay(..) => Some(held),
         }
     }
 
@@ -808,18 +784,15 @@ impl Kept {
         self.holds.lock().retain(|hold| hold.keeps(now));
     }
 
-    /// Room for one more restore at `now`, counted and taken in one hold
-    /// of the lock. The holds that ended leave first, and the ones whose
-    /// streams took no part for [`STALLED`]. `None` where [`RESTORES`]
-    /// stand still.
-    fn reserve(&self, now: Instant) -> Option<Reservation> {
+    /// Count and reserve under one lock, after releasing stalled transfers.
+    fn reserve(&self, now: Instant, held: Held) -> Option<Reservation> {
         let mut holds = self.holds.lock();
         holds.retain(|hold| hold.keeps(now));
         if holds.len() >= RESTORES {
             return None;
         }
         let hold = Arc::new(Hold {
-            held: Mutex::default(),
+            held: Mutex::new(held),
             freed: self.freed.clone(),
         });
         holds.push(Arc::clone(&hold));
@@ -843,23 +816,31 @@ impl Kept {
     }
 }
 
-/// Room among a leader's restores, from its count ([`Kept::reserve`]) until
-/// the restore's cut fills it. Dropped unfilled, it gives the room back: a
-/// cut that is refused holds no place among the restores.
+/// Dropping the stream or failing to fill a reservation returns its room.
 #[derive(Debug)]
 struct Reservation(Arc<Hold>);
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.0.leave();
+        self.0.end();
     }
 }
 
 impl Reservation {
-    /// The parts of `cut` from `now`, in the room reserved: none sent yet.
     fn fill(self, cut: Arc<StoreCheckpoint>, now: Instant, pages: Pages) -> Parts {
-        self.0.fill(cut, now, pages);
-        Parts::held(Arc::clone(&self.0))
+        *self.0.held.lock() = Held::Cut(cut, now, pages);
+        Parts::held(self)
+    }
+
+    fn samples(&self, now: Instant, can_send: bool) -> Option<Arc<Samples>> {
+        let mut held = self.0.active(now)?;
+        let Held::Replay(set, taken) = &mut *held else {
+            return None;
+        };
+        if can_send {
+            *taken = now;
+        }
+        Some(Arc::clone(set))
     }
 }
 
@@ -870,21 +851,15 @@ impl Reservation {
 /// holds the cut while it sends ([`Hold`]), and no lock.
 #[derive(Debug)]
 struct Parts {
-    hold: Arc<Hold>,
+    hold: Reservation,
     /// The rows sent.
     rows: usize,
     /// The next part's number.
     part: u32,
 }
 
-impl Drop for Parts {
-    fn drop(&mut self) {
-        self.hold.end();
-    }
-}
-
 impl Parts {
-    const fn held(hold: Arc<Hold>) -> Self {
+    const fn held(hold: Reservation) -> Self {
         Self {
             hold,
             rows: 0,
@@ -902,7 +877,7 @@ impl Parts {
             part: self.part,
             ..proto::ReplicationSnapshot::default()
         };
-        let (cut, more) = self.hold.take(now, &mut part)?;
+        let (cut, more) = self.hold.0.take(now, &mut part)?;
         part.membership_epoch = cut.epoch;
         if !more && part.rate_limits.is_none() && self.rows < cut.rows.len() {
             part.workers = watch_workers::fill(&cut.rows[self.rows..], |row| proto::WorkerRow {
@@ -921,7 +896,7 @@ impl Parts {
             ..proto::ReplicationBatch::default()
         };
         if last {
-            self.hold.end();
+            self.hold.0.end();
         }
         Some((batch, last.then_some(cut.at)))
     }
@@ -1013,6 +988,7 @@ enum Why {
     /// The events after the standby's place were written under no term: no
     /// standby adopts them.
     NoTerm,
+    Sample,
 }
 
 impl fmt::Display for Why {
@@ -1028,6 +1004,7 @@ impl fmt::Display for Why {
                 "the standby held {events} events unacknowledged for a second"
             ),
             Self::NoTerm => f.write_str("the next events were written under no term"),
+            Self::Sample => f.write_str("the leader could not keep the rest of a split sample"),
         }
     }
 }
@@ -1083,7 +1060,7 @@ struct Feed {
     entries: Vec<Entry>,
     rate_limit_copies: bool,
     /// Only while a frame has left copies to send from this sample.
-    copying: Option<Arc<Samples>>,
+    copying: Option<Reservation>,
     /// The log the feed reads and the fence it reads before every frame,
     /// with what a snapshot of the standby is cut from.
     source: Replication,
@@ -1187,19 +1164,18 @@ impl Feed {
         }
     }
 
-    /// A feed that takes copies of a set whose copies stand at `copies`,
-    /// one a limit. A standby behind a limit's copy holds none of its
-    /// spending to vouch for: each such copy is owed from 1, and a pointer
-    /// from it moves the debt on. A set of no copies says nothing of the
-    /// policy the place runs, whose copies may be missing: it is owed from
-    /// 1 through the head. The mark rises to the place only where nothing
-    /// is owed; no acknowledgement comes before the first look.
+    /// A redial owes each missing copy from 1, or the policy replacing earlier
+    /// spending when no limits remain. Worker writes never extend that debt.
     fn takes_copies(&mut self, copies: impl Iterator<Item = u64>) {
         self.rate_limit_copies = true;
         let place = self.place.seq;
         let mut copies = copies.peekable();
-        let head = copies.peek().is_none().then(|| self.head());
-        for copy in copies.chain(head).filter(|&copy| copy > place) {
+        let boundary = if copies.peek().is_none() {
+            self.source.log.spending_through()
+        } else {
+            None
+        };
+        for copy in copies.chain(boundary).filter(|&copy| copy > place) {
             self.owe(1, copy);
         }
         self.ack(place);
@@ -1460,6 +1436,14 @@ impl Feed {
         let (wake, now) = if self.rate_limit_copies {
             match self.source.sample(self.term, now, false, clock) {
                 Ok(samples) => (samples.wake(heartbeat), clock()),
+                Err(status) if status.code() == Code::Unavailable => {
+                    // An announced snapshot already has its counters. Replay can retry next beat.
+                    let now = clock();
+                    if matches!(self.restore, Restore::No) {
+                        return self.idle_until(now + BEAT);
+                    }
+                    (heartbeat, now)
+                }
                 Err(status) => return Step::Close(status),
             }
         } else {
@@ -1474,10 +1458,26 @@ impl Feed {
     }
 
     fn replay(&mut self, now: Instant, wake: Instant, clock: impl Fn() -> Instant) -> Step {
-        // The room the backlog leaves: the look reads no further. A backlog
-        // left full waits one beat for an acknowledgement.
-        let held = self.place.seq.saturating_sub(self.acked);
-        let room = self.backlog.saturating_sub(held);
+        let documents = self.source.documents.as_deref();
+        let place = self.place.seq;
+        let room = self
+            .backlog
+            .saturating_sub(place.saturating_sub(self.acked));
+        // Finish the same policy's split sample before a newer one. An expired
+        // hold needs a snapshot even if the last batch still awaits its ack.
+        let copying = if let Some(held) = &self.copying {
+            let Some(set) = held.samples(now, room != 0) else {
+                return self.resync(Why::Sample, now);
+            };
+            if documents.is_some_and(|door| !set.current(door.generation())) {
+                self.copying = None;
+                None
+            } else {
+                Some(set)
+            }
+        } else {
+            None
+        };
         if room == 0 {
             let since = *self.full.get_or_insert(now);
             if now.saturating_duration_since(since) < BEAT {
@@ -1486,15 +1486,6 @@ impl Feed {
             return self.resync(Why::Backlog(self.backlog), now);
         }
         self.full = None;
-        // A set the last batch stopped inside, under the policy in force,
-        // is read on to its last copy before a later one: each copy a frame
-        // left out leads the next, whatever later samples journal behind it.
-        let documents = self.source.documents.as_deref();
-        let place = self.place.seq;
-        let copying = self
-            .copying
-            .take()
-            .filter(|set| documents.is_none_or(|door| set.current(door.generation())));
         let through = copying
             .as_ref()
             .map_or(u64::MAX, |set| set.last_seq() - place);
@@ -1560,7 +1551,20 @@ impl Feed {
                 return self.idle_until(now + RECHECK);
             }
         }
-        self.copying = samples.filter(|set| last.seq < set.last_seq());
+        if let Some(set) = samples.filter(|set| last.seq < set.last_seq()) {
+            if self.copying.is_none()
+                && events
+                    .iter()
+                    .any(|row| matches!(row.event, Some(Sent::RateLimits(_))))
+            {
+                let Some(room) = self.source.cuts.reserve(now, Held::Replay(set, now)) else {
+                    return self.resync(Why::Sample, now);
+                };
+                self.copying = Some(room);
+            }
+        } else {
+            self.copying = None;
+        }
         for (event, seq) in events.iter().zip(first.seq..) {
             if let Some(Sent::RateLimits(copy)) = &event.event {
                 if copy.replacement_seq != 0 {

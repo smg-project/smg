@@ -238,6 +238,29 @@ fn one_count_of_positions_runs_through_the_log_and_a_term_starts_with_its_own() 
     );
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_former_leader_can_finish_only_its_own_old_term() {
+    let log = Log::new(16);
+    log.term_rose(3);
+    log.restart(at(5, 4)).expect("the successor");
+    for (led, allowed) in [(2, false), (3, true), (4, false)] {
+        let mut called = false;
+        let finished = log.finish_before_take(led, || {
+            called = true;
+            assert!(
+                log.ring.try_lock().is_some(),
+                "no journal lock during cleanup"
+            );
+            assert!(log.promotion.try_write().is_none(), "no intervening take");
+            true
+        });
+        assert_eq!((called, finished), (allowed, allowed));
+    }
+    log.term_rose(5);
+    assert!(!log.finish_before_take(3, || panic!("the new term has its own leases")));
+}
+
 #[test]
 fn a_term_never_falls_and_only_a_rise_takes_a_position() {
     let log = Log::new(16);
@@ -546,6 +569,30 @@ fn a_read_that_stops_short_of_the_logs_end_sets_no_stamp() {
     assert_eq!(reader.reads(&log, 8), Ok(vec![TERM, MEMBER + 6]));
     // The log's end: the stamp is set.
     assert_eq!(reader.reads_beside_the_lock(&log), Some(Ok(vec![])));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn only_copies_and_policy_changes_after_spending_set_a_reconnect_boundary() {
+    for limited in [false, true] {
+        let log = Log::new(1);
+        log.term_rose(1);
+        log.generation(None, 1);
+        assert_eq!(log.spending_through(), None);
+        if limited {
+            assert_eq!(log.publish_limits(1, 1, &[0, 1], || true), Some(3));
+        }
+        let copied = limited.then_some(log.head().seq);
+        status(&log, 1);
+        status(&log, 2);
+        assert_eq!(log.spending_through(), copied, "the copies left the ring");
+        log.generation(None, 2);
+        let replaced = limited.then_some(log.head().seq);
+        status(&log, 3);
+        assert_eq!(log.spending_through(), replaced);
+        log.restart(at(1, 2)).expect("a new history");
+        assert_eq!(log.spending_through(), None);
+    }
 }
 
 /// A search from the head answers, for every place of rings of every

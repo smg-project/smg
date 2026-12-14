@@ -25,6 +25,103 @@ fn named_by_older(ended: &Status, successor: &str) -> Status {
     names_successor(ended, successor.to_owned(), None)
 }
 
+#[test]
+fn a_blocked_stream_delivers_the_last_ack_even_if_the_leader_goes_idle() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let hello = proto::ReplicaHello::default();
+    let (acknowledge, mut frames) = replica_frames(hello.clone());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut poll = || {
+        Pin::new(&mut frames)
+            .poll_next(&mut cx)
+            .map(|next| next.and_then(|sent| sent.frame))
+    };
+    assert_eq!(poll(), Poll::Ready(Some(Frame::Hello(hello))));
+    let ack = |seq| Some(Frame::Ack(proto::ReplicationAck { seq }));
+    let mut last = 0;
+    for count in [1, 8, 9, 100] {
+        assert!(poll().is_pending());
+        for _ in 0..count {
+            last += 1;
+            acknowledge(last);
+        }
+        let mut sent = None;
+        while let Poll::Ready(Some(frame)) = poll() {
+            sent = Some(frame);
+        }
+        assert_eq!(sent, ack(last), "{count} acknowledgements");
+    }
+    acknowledge(last + 1);
+    acknowledge(last);
+    assert_eq!(poll(), Poll::Ready(ack(last + 1)));
+    assert!(poll().is_pending());
+}
+
+#[tokio::test]
+async fn a_cut_whose_rows_landed_without_its_spending_is_never_acknowledged() {
+    use crate::{
+        service::controller::{
+            gateways::tests::lease,
+            replication::tests::{standby_policies, successor_snapshot},
+        },
+        store::{GatewayId, LookOutcome},
+    };
+
+    let mut bed = Bed::new().await;
+    bed.confirm_copies();
+    let (_elector, standing, mut standby) = standing_by(&bed, FIVE);
+    let (store, log) = replica();
+    store.set_term(1);
+    standby.follower = Follower::new(Arc::clone(&store), log, holder(&store))
+        .through(standby_policies(&store, None));
+    let mut record = lease(GatewayId(1), 1, standby.lag.lag().origin);
+    record.term = 1;
+    store.issue_decided(record, |_| ()).expect("the old lease");
+    let mut busy = store.at_work();
+    assert_eq!(busy.look(), LookOutcome::Quiet);
+
+    let parts = successor_snapshot();
+    let at = Position {
+        seq: parts[0].first_seq - 1,
+        term: parts[0].term,
+    };
+    standing.send_replace(bed.holds("leader-1", at.term));
+    let leader = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let first = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened.says(stream::resync()).await;
+        for part in parts {
+            opened.says(part).await;
+        }
+        assert_eq!(opened.frame().await, None, "no acknowledgement");
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), first);
+    assert_eq!(ended.next, Next::Join);
+    assert_eq!(standby.follower.place(), at);
+    assert_eq!(held_by(&standby.follower).2.len(), 1);
+    assert!(store.longest_on_file(0, None).1);
+
+    let redial = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("the next hello");
+        };
+        assert_eq!(
+            (hello.last_applied_seq, hello.last_applied_term),
+            (at.seq, 0)
+        );
+        opened.refuses(Status::aborted("the term ended")).await;
+    };
+    tokio::join!(standby.stream(&leader, &applied), redial);
+    busy.apply();
+}
+
 /// Another holder serves the address the lease named under term 4, and
 /// leads term 5: the standby follows under the term the frames state, and
 /// the successor named at the end goes with the take that holder left.

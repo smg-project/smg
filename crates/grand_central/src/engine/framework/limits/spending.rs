@@ -3,8 +3,23 @@
 use std::mem;
 
 use super::{Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS};
+use crate::document::spec::Digest;
 
 impl Limit {
+    pub(crate) fn fixed_budget_digest(&self, document: Option<Digest>) -> Option<String> {
+        if self.follows() {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(document?.to_string().as_bytes());
+        for amount in &self.budget.0 {
+            for value in [&amount.whole, &amount.bucket, &amount.a_micro] {
+                hash.update(&value.get().to_be_bytes());
+            }
+        }
+        Some(format!("blake3:{}", hash.finalize()))
+    }
+
     pub(crate) fn amount_mask(&self) -> u32 {
         self.budget
             .states()
@@ -59,18 +74,19 @@ impl Limit {
             .iter()
             .filter(|amount| amount.stated.is_finite());
         let refill = rates.map(|amount| elapsed as f64 * amount.a_micro.get());
+        // Refusals can round once per microsecond. A whole request or token must still count.
+        let rounding = (elapsed as f64 + 4.0) * f64::EPSILON;
         old.len() == new.len()
             && old
                 .iter()
                 .zip(refill.cycle())
                 .zip(new)
                 .all(|((&was, paid), &now)| {
-                    // One refill and two successive ones round at different steps.
                     let expected = (was - paid).max(0.0);
                     expected == now
                         || (expected > 0.0
                             && now > 0.0
-                            && (expected - now).abs() <= was * (4.0 * f64::EPSILON))
+                            && (expected - now).abs() <= (was * rounding).min(0.5))
                 })
     }
 }

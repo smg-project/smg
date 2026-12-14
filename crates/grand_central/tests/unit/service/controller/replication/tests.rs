@@ -94,7 +94,7 @@ impl Kept {
 impl Parts {
     /// The parts of `cut` from `now`, counted by no leader: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
-        Self::held(Arc::new(Hold::of(cut, now)))
+        Self::held(Reservation(Arc::new(Hold::of(cut, now))))
     }
 }
 
@@ -113,6 +113,108 @@ pub(in crate::service::controller) fn parts(
         }
     }
     sent
+}
+
+pub(super) fn successor_snapshot() -> Vec<proto::ReplicationBatch> {
+    let mut leader = Leader::leading();
+    assert!(leader.elector.release().expect("the old term"));
+    let Ok(TickOutcome::Acquired { term }) = leader.elector.tick(leader.at) else {
+        panic!("the successor's term");
+    };
+    leader.store.set_term(term);
+    leader.writes(0);
+    let source = rate_limits::source(&leader);
+    let (mut parts, _) = source
+        .restore(term, || leader.at, true)
+        .expect("the successor leads")
+        .expect("room for its cut");
+    std::iter::from_fn(|| parts.next(leader.at).map(|(batch, _)| batch)).collect()
+}
+
+pub(super) fn standby_policies(
+    store: &Arc<MemoryStore>,
+    policy: Option<&proto::GenerationEvent>,
+) -> Arc<Generations> {
+    let door = rate_limits::policies(store);
+    if let Some(policy) = policy {
+        door.following(policy)
+            .expect("the leader's policy")
+            .land(None)
+            .expect("installed");
+    }
+    door
+}
+
+#[test]
+fn a_decision_before_its_lease_must_finish_before_the_first_copy_lands() {
+    use std::{sync::mpsc, thread};
+
+    use self::rate_limits::{passes, receive_baseline, source_with, POLICY};
+    use super::standby::{Follower, Halt};
+    use crate::engine::DecisionSlot;
+
+    let requests = "requests_per_minute";
+    let tokens = "tokens_per_minute";
+    for policy in [
+        POLICY.replace(tokens, requests),
+        POLICY.replace(requests, tokens),
+    ] {
+        for snapshot in [false, true] {
+            let mut old = Leader::over(journaled_at(&LeasePlace::File("shared".into()), 0, 2));
+            old.store.set_term(old.term);
+            let door = source_with(&old, &policy).documents.expect("the policy");
+            let store = &old.store;
+            let follower =
+                Follower::new(Arc::clone(store), Arc::clone(&old.log), old.objects()).through(door);
+            follower.expect_copies(true);
+            let mut next = Leader::leading();
+            let source = source_with(&next, &policy);
+            assert_eq!(next.log.head(), follower.place());
+            assert!(next.elector.release().expect("the first term"));
+            let Ok(TickOutcome::Acquired { term }) = next.elector.tick(next.at) else {
+                panic!("the next term");
+            };
+            next.term = term;
+            next.store.set_term(term);
+            assert!(passes(&next.store, 17, 1, next.at));
+            let receive = || receive_baseline(&source, &next, &follower, snapshot, next.at);
+
+            let blocked = thread::scope(|scope| {
+                let (started, ready) = mpsc::channel();
+                let (resume, paused) = mpsc::channel();
+                let at = old.at;
+                scope.spawn(move || {
+                    let _slot = DecisionSlot::new(1).enter();
+                    let _deciding = store.at_work();
+                    started.send(()).expect("past the first fence check");
+                    if paused.recv().is_ok() {
+                        assert!(passes(store, 7, 1, at));
+                    }
+                });
+                ready.recv().expect("a decision in progress");
+                assert!(old.elector.release().expect("the old term"));
+                assert!(!store.longest_on_file(0, None).1);
+                let result = receive();
+                resume.send(()).expect("finish the decision");
+                result
+            });
+            if snapshot {
+                assert_eq!(blocked, Ok(false));
+            } else {
+                let Err(Halt::Lost(at)) = blocked else {
+                    panic!("replay must stop before installing either copy, got {blocked:?}");
+                };
+                assert_eq!(at.seq, next.log.head().seq - 1);
+            }
+            assert_eq!(receive(), Ok(true));
+            assert!(election::taken(store, term + 1));
+            assert!(!passes(store, 17, 1, next.at), "the successor's spending");
+            assert!(
+                passes(store, 7, 1, next.at),
+                "the stale charge was replaced"
+            );
+        }
+    }
 }
 
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";

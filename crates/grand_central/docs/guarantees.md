@@ -345,14 +345,20 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Only changed limits need another log entry.
   A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
 
-- With copies enabled, sync requires all limits for the matching policy generation and digest.
+- With copies enabled, sync requires all limits for the matching policy generation.
+  Each copy's digest covers the document, effective amounts, burst sizes and refill rates.
+  A standby rejects a copy if it cannot establish the same fixed budget.
+
+- Refill includes the time from sampling to send and from receipt through installation.
   A split update suspends sync until the standby reaches the reported head.
-  Spending includes debt and refills over time.
+  Debt carries over.
   Charges and refunds after the last applied sample can be lost.
 
 - History gaps require a snapshot.
 
-- The leader can release a stalled restore after 60 seconds.
+- Snapshots and split samples share four slots on the leader.
+  After 60 seconds without a frame, the leader can release the slot even if the stream stops polling.
+  A standby that loses the rest of a sample needs a snapshot.
 
 - At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
   These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
