@@ -1641,18 +1641,20 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
 fn a_copy_is_journaled_under_its_leading_term_and_never_installed_after_a_take() {
     let leader = Log::new(8);
     leader.term_rose(3);
-    assert_eq!(leader.publish_limits(3, 7, &[1, 4]), Some(2));
+    assert_eq!(leader.publish_limits(3, 7, &[1, 4], || true), Some(2));
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    assert_eq!(leader.publish_limits(3, 7, &[2], || false), None);
     assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
     let standby = Log::new(8);
     applies(&standby, &all(&leader));
     assert_eq!(all(&standby), all(&leader));
-    assert_eq!(standby.publish_limits(3, 7, &[2]), None);
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
     let cut = standby.head();
     let late = standby.adopt(at(4, 3)).expect("the next copy");
     standby.term_rose(4);
     assert!(!late.rate_limits(7, 1, || panic!("the take won")));
     assert!(!standby.restore_limits(cut, || panic!("the cut is old")));
-    assert_eq!(standby.publish_limits(3, 7, &[2]), None);
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
     assert_eq!(standby.head(), at(4, 4));
 }
 

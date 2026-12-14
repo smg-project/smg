@@ -1,5 +1,7 @@
 //! A standby's restore: when it begins, the parts it is sent in, its cut, its room and its hold.
 
+use std::cell::Cell;
+
 use super::*;
 
 #[test]
@@ -119,13 +121,17 @@ fn a_repeat_restore_on_a_stream_waits_a_beat_from_the_end_of_the_last() {
     let leader = Leader::leading();
     leader.writes(3);
     let lost = past_the_head(&leader);
-    let at = leader.at;
+    let at = leader.at + Duration::from_millis(125);
+    let clock = Cell::new(leader.at);
     let mut feed = leader.feed(lost, RING);
-    // The stream's first restore: the word, and its cut at the next look.
-    assert_eq!(resync(&mut feed, at), Why::Place(lost));
+    // The first cut costs 125 ms. Both the next cut and handoff accounting date from its end.
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
     while !matches!(feed.restore, Restore::No) {
-        assert!(batch(feed.look(at)).snapshot.is_some());
+        assert!(batch(feed.look_with(|| clock.replace(at)))
+            .snapshot
+            .is_some());
     }
+    assert_eq!(feed.cuts.back(), Some(&(feed.place.seq, at)));
     // Writes outran the snapshot's send, and the log no longer holds
     // the place it left the standby at: the word again,
     feed.place = lost;
@@ -146,14 +152,14 @@ fn a_leader_holds_four_restores_and_the_next_waits_for_one_to_end() {
     let (term, at) = (leader.term, leader.at);
     let restore = |now| {
         let admitted = source
-            .restore(term, now, false)
+            .restore(term, || now, false)
             .expect("the term is served");
         admitted.map(|(parts, _)| parts)
     };
     // A cut that is refused gives its room back: five refusals leave
     // the leader's four rooms free.
     for _ in 0..5 {
-        assert!(source.restore(term + 1, at, false).is_err());
+        assert!(source.restore(term + 1, || at, false).is_err());
     }
     // Four restores under way, each at a head of its own: four by the
     // case's own count, the number the contract tells a standby.
@@ -165,7 +171,7 @@ fn a_leader_holds_four_restores_and_the_next_waits_for_one_to_end() {
     // One more waits, and the leader cuts nothing for it. A term that
     // is not served is refused there as its cut would be.
     assert!(restore(at).is_none());
-    assert!(source.restore(term + 1, at, false).is_err());
+    assert!(source.restore(term + 1, || at, false).is_err());
     // A stream that ends inside its restore gives its room up,
     drop(held.pop());
     let mut fifth = restore(at).expect("room once a restore ended");
@@ -197,7 +203,11 @@ fn a_restore_that_waits_for_room_is_told_the_word_again_each_beat() {
     // Four restores under way: the leader holds as many as it may.
     let mut held = Vec::new();
     for _ in 0..4 {
-        held.push(source.restore(term, at, false).expect("the term is served"));
+        held.push(
+            source
+                .restore(term, || at, false)
+                .expect("the term is served"),
+        );
     }
     assert!(held.iter().all(Option::is_some));
     // The fifth standby is told the word half a beat after its
@@ -238,7 +248,7 @@ fn a_room_with_no_cut_yet_is_held_through_a_sweep() {
     source.cuts.sweep(leader.at + STALLED + STALLED);
     assert_eq!(source.cuts.holds.lock().len(), RESTORES);
     let fifth = source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the term is served");
     assert!(fifth.is_none(), "a restore beside four rooms waits");
 }
@@ -300,7 +310,7 @@ async fn the_restores_clock_lets_a_stalled_cut_go_with_no_look() {
     let source = leader.replication();
     let now = tokio::time::Instant::now().into_std();
     let (mut parts, _) = source
-        .restore(leader.term, now, false)
+        .restore(leader.term, || now, false)
         .expect("the term is served")
         .expect("room");
     let (stop, stopped) = watch::channel(false);

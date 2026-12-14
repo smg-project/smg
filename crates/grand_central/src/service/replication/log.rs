@@ -726,15 +726,20 @@ impl Log {
     }
 
     /// Publish a sample in one turn so no reader sees a head inside its baseline.
+    /// `leads` reads the fence under the lock: a release leaves the log leading.
     #[cfg(feature = "controller")]
     pub(crate) fn publish_limits(
         &self,
         term: u64,
         generation: u64,
         limits: &[usize],
+        leads: impl FnOnce() -> bool,
     ) -> Option<u64> {
         let mut ring = self.ring.lock();
         self.leads_in(&ring, term).ok()?;
+        if !leads() {
+            return None;
+        }
         ring.adopting = None;
         let first = ring.head.seq + 1;
         for (&limit, seq) in limits.iter().zip(first..) {

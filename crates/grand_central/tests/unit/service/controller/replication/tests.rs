@@ -32,6 +32,12 @@ mod restores;
 mod synced_waits;
 mod wakes;
 
+impl Feed {
+    pub(super) fn look(&mut self, now: Instant) -> Step {
+        self.look_with(|| now)
+    }
+}
+
 /// The same over one file of leases with the log's places starting after
 /// `first`: zero in the cases, whose tables read a log's places from one.
 pub(in crate::service::controller) fn journaled_from(
@@ -206,10 +212,12 @@ impl Leader {
             room: None,
             entries: Vec::new(),
             rate_limit_copies: false,
+            copying: None,
             source: self.replication(),
             standby: STANDBY.to_owned(),
             restore: Restore::No,
             restored: None,
+            cuts: VecDeque::new(),
             said: Arc::default(),
             owed: Vec::new(),
             vouched: true,
@@ -443,7 +451,7 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
     let floors = Floors::default();
     let joins = |hello: &proto::ReplicaHello, now| {
         replication
-            .joins(&floors, leader.term, &standby_identity(), hello, now)
+            .joins(&floors, leader.term, &standby_identity(), hello, || now)
             .map(|feed| feed.restore)
             .map_err(|status| status.code())
     };
@@ -498,7 +506,7 @@ fn a_tls_standby_must_prove_its_controller_id_before_the_leader_reads_its_term()
             ..proto::ReplicaHello::default()
         };
         replication
-            .joins(&floors, leader.term, &peer, &hello, leader.at)
+            .joins(&floors, leader.term, &peer, &hello, || leader.at)
             .map(|_| ())
             .map_err(|status| status.code())
     };
@@ -560,7 +568,7 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
     };
     let joins = |hello: &proto::ReplicaHello| {
         replication
-            .joins(&floors, term, &standby_identity(), hello, leader.at)
+            .joins(&floors, term, &standby_identity(), hello, || leader.at)
             .map(|_| ())
             .map_err(|status| (status.code(), status.message().to_owned()))
     };
@@ -620,7 +628,7 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
         ..Default::default()
     };
     let refused = replication
-        .joins(&floors, term, &standby_identity(), &hello, leader.at)
+        .joins(&floors, term, &standby_identity(), &hello, || leader.at)
         .map(|_| ())
         .map_err(|status| (status.code(), status.message().to_owned()));
     assert_eq!(
@@ -665,7 +673,7 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         ..Default::default()
     };
     let refused = replication
-        .joins(&floors, 1, &standby_identity(), &hello, Instant::now())
+        .joins(&floors, 1, &standby_identity(), &hello, Instant::now)
         .map(|_| ())
         .map_err(|status| status.code());
     assert_eq!(refused, Err(Code::FailedPrecondition));

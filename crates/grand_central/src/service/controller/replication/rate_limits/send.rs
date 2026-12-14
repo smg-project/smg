@@ -63,7 +63,9 @@ impl Replication {
         term: u64,
         now: Instant,
         force: bool,
+        time: impl Fn() -> Instant,
     ) -> Result<Arc<Samples>, Status> {
+        // Waiting for the lock or scanning can outlast the lease.
         let mut published = self.samples.lock();
         let world = self.store.snapshot();
         let spec = world.spec();
@@ -74,7 +76,7 @@ impl Replication {
         if let Some(recent) =
             before.filter(|set| !force && now.saturating_duration_since(set.checked) < BEAT)
         {
-            return Ok(Arc::clone(recent));
+            return self.leads_at(term, time()).map(|()| Arc::clone(recent));
         }
         let front = world.front();
         let clock = front.clock();
@@ -128,10 +130,10 @@ impl Replication {
                 .ok_or_else(|| Status::unavailable("rate limits need the policy document"))?;
             let mut first = None;
             documents.observing(|current, digest, _| {
-                if (current, digest) == (generation, spec.digest())
-                    && self.fence.leader_term(now) == Some(term)
-                {
-                    first = self.log.publish_limits(term, generation, &changed);
+                if (current, digest) == (generation, spec.digest()) {
+                    first = self.log.publish_limits(term, generation, &changed, || {
+                        self.leads_at(term, time()).is_ok()
+                    });
                 }
             });
             let first = first.ok_or_else(|| {
@@ -151,8 +153,17 @@ impl Replication {
             checked: now,
             samples,
         });
+        // Stored before the lead is read again: the log may hold its copies.
         *published = Some(Arc::clone(&set));
-        Ok(set)
+        self.leads_at(term, time()).map(|()| set)
+    }
+
+    fn leads_at(&self, term: u64, at: Instant) -> Result<(), Status> {
+        if self.fence.leader_term(at) == Some(term) {
+            Ok(())
+        } else {
+            Err(no_longer_leads(term))
+        }
     }
 }
 
@@ -161,14 +172,14 @@ impl Samples {
         self.generation == generation
     }
 
-    /// The last position this set's copies were journaled at: a standby
-    /// holds its spending once it holds that position.
+    /// The positions this set's copies were journaled at, one a limit: a
+    /// standby holds a limit's spending once it holds that limit's position.
+    pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.samples.iter().map(|sample| sample.header.source_seq)
+    }
+
     pub(crate) fn last_seq(&self) -> u64 {
-        self.samples
-            .iter()
-            .map(|sample| sample.header.source_seq)
-            .max()
-            .unwrap_or(0)
+        self.positions().max().unwrap_or(0)
     }
 
     pub(crate) fn wake(&self, heartbeat: Instant) -> Instant {
@@ -212,38 +223,20 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    /// The cut's pages under the policy `number`; `None` until a set counts that policy, as an
+    /// empty set of an older one says nothing of its limits. Copies sent with no `document`
+    /// count the policy the standby runs: it checks their number and digest against its own.
     pub(crate) fn new(
-        generation: Option<GenerationEvent>,
+        document: Option<GenerationEvent>,
         samples: Option<Arc<Samples>>,
-        limited: bool,
-    ) -> Result<Option<Self>, Status> {
-        let number = generation
-            .as_ref()
-            .and_then(|event| event.status.as_ref())
-            .map(|status| status.generation);
-        // The generation is compared before an empty set is let go: an
-        // empty set of an older policy says nothing of the document's
-        // limits, so the cut waits for the next sample. With no document
-        // to send, a standby cannot run the policy the copies count: that
-        // is a snapshot only for a leader with no limit (`limited` says
-        // whether its policy has one). A document with no set yet waits
-        // for one.
-        let samples = match (number, samples) {
-            (None, _) if limited => {
-                return Err(Status::failed_precondition(
-                    "the rate limits' policy has no document to send",
-                ));
-            }
-            (None, _) => None,
-            (Some(_), None) => return Ok(None),
-            (Some(number), Some(set)) if !set.current(number) => return Ok(None),
-            (Some(_), Some(set)) => Some(set).filter(|set| !set.samples.is_empty()),
-        };
-        Ok(Some(Self {
-            generation: generation.map(Box::new),
-            samples,
+        number: u64,
+    ) -> Option<Self> {
+        let set = samples.filter(|set| set.current(number))?;
+        Some(Self {
+            generation: document.map(Box::new),
+            samples: Some(set).filter(|set| !set.samples.is_empty()),
             ..Self::default()
-        }))
+        })
     }
 
     pub(crate) fn take(&mut self, part: &mut ReplicationSnapshot, now: Instant) -> bool {

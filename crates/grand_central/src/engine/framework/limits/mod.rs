@@ -1772,8 +1772,8 @@ impl Limit {
     /// length of the engine's own pass over its limits, at the most.
     pub(crate) fn settle(&self, now: u64) {
         match self.state.get().map(|state| &state.counters) {
-            Some(Slot::Plain(counters)) => Self::settle_in(counters, &self.budget, now),
-            Some(Slot::ByKind(counters)) => Self::settle_in(counters, &self.budget, now),
+            Some(Slot::Plain(counters)) => self.settle_in(counters, now),
+            Some(Slot::ByKind(counters)) => self.settle_in(counters, now),
             None => {}
         }
     }
@@ -1819,12 +1819,11 @@ impl Limit {
         });
     }
 
-    /// Settles `counters`, the limit's own, at `now` under `budget`
-    /// ([`Self::settle`]).
-    fn settle_in<const N: usize>(counters: &Counters<N>, budget: &Budget, now: u64) {
+    /// The same budget settles both live counters and an incoming copy.
+    fn settle_in<const N: usize>(&self, counters: &Counters<N>, now: u64) {
         match counters {
-            Counters::Admission(counter) => counter.lock().0.refill(budget, now),
-            Counters::Tenants(tenants) => tenants.sweep(budget, now),
+            Counters::Admission(counter) => counter.lock().0.refill(&self.budget, now),
+            Counters::Tenants(tenants) => tenants.sweep(&self.budget, now),
         }
     }
 

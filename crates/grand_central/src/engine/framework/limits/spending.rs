@@ -128,25 +128,6 @@ fn sample_from<const N: usize>(
     Some((keys, spent, blocked, at))
 }
 
-impl<const N: usize> Counters<N> {
-    fn replace(&self, mut other: Self) -> bool {
-        match (self, &mut other) {
-            (Self::Admission(whole), Self::Admission(new)) => whole.lock().0 = new.get_mut().0,
-            (Self::Tenants(tenants), Self::Tenants(new)) => {
-                let mut locked = tenants.shards.each_ref().map(|shard| shard.0.lock());
-                for (held, next) in locked.iter_mut().zip(&mut new.shards) {
-                    let next = next.0.get_mut();
-                    mem::swap(&mut held.counters, &mut next.counters);
-                    held.inherited = next.inherited;
-                }
-                tenants.held.store(*new.held.get_mut(), Relaxed);
-            }
-            _ => return false,
-        }
-        true
-    }
-}
-
 struct Rows<'a> {
     keys: &'a [u64],
     spent: &'a [f64],
@@ -169,24 +150,17 @@ impl Rows<'_> {
                         return None;
                     }
                 }
-                // Check every key for duplicates before dropping rows paid by the sample's age.
-                let mut held = 0;
                 for (index, shard) in tenants.shards.iter_mut().enumerate() {
-                    let shard = shard.0.get_mut();
-                    shard.inherited = self.refund_mask & (1 << index) != 0;
-                    shard
-                        .counters
-                        .retain(|_, counter| counter.spent.iter().any(|value| *value > 0.0));
-                    held += shard.counters.len();
+                    shard.0.get_mut().inherited = self.refund_mask & (1 << index) != 0;
                 }
-                *tenants.held.get_mut() = held;
+                *tenants.held.get_mut() = self.keys.len();
             }
         }
         Some(prepared)
     }
 }
 
-/// Maps are built and checked before the applier takes the journal lock.
+/// Build maps and check even repaid rows for duplicate keys before locking the journal.
 pub(crate) struct Replacement(Slot);
 
 impl Replacement {
@@ -233,11 +207,37 @@ impl Replacement {
         Some(Self(slot))
     }
 
-    pub(crate) fn install(self, limit: &Limit) -> bool {
+    /// Read `now` after publishing this policy so an older sweep cannot refill the copy.
+    pub(crate) fn install(self, limit: &Limit, now: u64) -> bool {
         match (&limit.state().counters, self.0) {
-            (Slot::Plain(held), Slot::Plain(new)) => held.replace(new),
-            (Slot::ByKind(held), Slot::ByKind(new)) => held.replace(new),
+            (Slot::Plain(held), Slot::Plain(new)) => Self::install_in(limit, held, new, now),
+            (Slot::ByKind(held), Slot::ByKind(new)) => Self::install_in(limit, held, new, now),
             _ => false,
         }
+    }
+
+    fn install_in<const N: usize>(
+        limit: &Limit,
+        held: &Counters<N>,
+        mut new: Counters<N>,
+        now: u64,
+    ) -> bool {
+        limit.settle_in(&new, now);
+        match (held, &mut new) {
+            (Counters::Admission(whole), Counters::Admission(new)) => {
+                whole.lock().0 = new.get_mut().0;
+            }
+            (Counters::Tenants(tenants), Counters::Tenants(new)) => {
+                let mut locked = tenants.shards.each_ref().map(|shard| shard.0.lock());
+                for (held, next) in locked.iter_mut().zip(&mut new.shards) {
+                    let next = next.0.get_mut();
+                    mem::swap(&mut held.counters, &mut next.counters);
+                    held.inherited = next.inherited;
+                }
+                tenants.held.store(*new.held.get_mut(), Relaxed);
+            }
+            _ => return false,
+        }
+        true
     }
 }

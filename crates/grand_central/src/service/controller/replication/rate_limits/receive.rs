@@ -63,6 +63,10 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
+    pub(crate) fn may_owe_refunds(&self, led: u64, spec: &AppliedSpec) -> bool {
+        led != 0 && self.term <= led && spec.engine().admitted().is_some_and(|on| on.trues_up())
+    }
+
     pub(crate) fn complete(&self, term: u64, applied: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
             applied >= self.through && self.waiting.iter().all(|seq| *seq == Some(0))
@@ -132,7 +136,7 @@ impl Progress {
             return Err(LIVE);
         }
         if !adopting.rate_limits(copy.generation, index, || {
-            replacement.is_none_or(|ready| ready.install(limit))
+            replacement.is_none_or(|ready| ready.install(limit, now))
         }) {
             return Ok(false);
         }
@@ -272,6 +276,7 @@ impl Prepared {
         spec: &AppliedSpec,
         cut: Position,
         progress: &mut Progress,
+        now: u64,
     ) -> bool {
         if self.generation != spec.generation() {
             return false;
@@ -281,7 +286,7 @@ impl Prepared {
             .replacements
             .into_iter()
             .zip(limits(spec))
-            .all(|(ready, (_, _, limit))| ready.install(limit))
+            .all(|(ready, (_, _, limit))| ready.install(limit, now))
         {
             return false;
         }

@@ -232,7 +232,7 @@ async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
     let mut held: Vec<_> = (0..4)
         .map(|_| {
             source
-                .restore(leader.term, leader.at, false)
+                .restore(leader.term, || leader.at, false)
                 .expect("the term is served")
         })
         .collect();
@@ -259,7 +259,7 @@ async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     to_the_take(&leader).await;
     let source = leader.replication();
     let held = source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the term is served")
         .expect("a restore holds a slot");
     let mut stream = Driven::open(&leader, &source, leader.log.head(), false).await;

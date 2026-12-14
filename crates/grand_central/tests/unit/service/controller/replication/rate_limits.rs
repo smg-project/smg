@@ -2,13 +2,20 @@ use std::cell::Cell;
 
 use super::*;
 use crate::{
-    engine::framework::limits::{judge, TENANTS},
+    engine::framework::{
+        admission::booked::Key,
+        limits::{judge, Charged, TENANTS},
+    },
     service::controller::{
         decision_slots::tests::preset,
+        gateways::tests::lease,
+        lifecycle,
         policy::generations::Format,
         replication::standby::{Follower, Halt, Lag},
         Controller,
     },
+    store::{GatewayId, Hand, LookOutcome},
+    tracking::lease::{Outcome, Said as LeaseEvent, TransportClass},
 };
 
 const POLICY: &str = r#"apiVersion: smg.policy/v1
@@ -52,7 +59,7 @@ fn follows_from(source: &Replication, leader: &Leader, place: Position, copies: 
             leader.term,
             &standby_identity(),
             &hello,
-            leader.at,
+            || leader.at,
         )
         .expect("the leader accepts the hello")
 }
@@ -130,6 +137,112 @@ fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
 }
 
 #[test]
+fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
+    for (snapshot, queued) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut leader = Leader::leading();
+        let original = source(&leader);
+        let store = &leader.store;
+        assert!(lifecycle::tells(store, &leader.objects));
+        assert!(passes(store, 7, 10, leader.at));
+        assert!(leader.elector.release().expect("the old lease"));
+        let follower = Follower::new(Arc::clone(store), Arc::clone(&leader.log), leader.objects())
+            .through(original.documents.expect("the old policy"));
+        follower.expect_copies(true);
+
+        let mut next = Leader::leading();
+        let source = source(&next);
+        assert_eq!(next.log.head(), follower.place());
+        assert!(next.elector.release().expect("the first term"));
+        let Ok(TickOutcome::Acquired { term }) = next.elector.tick(next.at) else {
+            panic!("the next term");
+        };
+        next.term = term;
+        next.store.set_term(term);
+        assert!(passes(&next.store, 17, 10, next.at));
+        let mut feed = follows_from(&source, &next, follower.place(), true);
+        let mut baseline = batch(feed.look(next.at));
+        let mut feed = follows_from(&source, &next, past_the_head(&next), true);
+        assert!(batch(feed.look(next.at)).resync_required);
+        let parts = [(); 3].map(|()| batch(feed.look(next.at)));
+
+        // An old decision can file its lease after negotiation, until the store changes term.
+        let gateway = GatewayId(1);
+        let mut record = lease(gateway, 1, leader.at);
+        record.term = leader.term;
+        let world = store.snapshot();
+        record.lease.generation = world.spec().generation();
+        let on = world.spec().engine().admitted().expect("the admission");
+        let charge = Charged::first(on.limits_of(0), 0, 0b10, 7, 10);
+        assert!(charge.any());
+        let issued = store
+            .issue_decided(record, |held| on.charged(Key::Lease(held.id.0), charge))
+            .expect("a charge under the old term");
+        let mut decider = store.at_work();
+        assert_eq!(decider.look(), LookOutcome::Quiet);
+        let mut outcome = Outcome::reported(200, TransportClass::Ok);
+        outcome.tokens_in = 1;
+        let complete = || {
+            store.hand(
+                &Hand::new(gateway),
+                issued.id,
+                LeaseEvent::Completed(outcome),
+            );
+        };
+        if queued {
+            complete();
+        }
+        let restore = || {
+            let mut staged = follower.staging();
+            let (cut, told, spending) = parts
+                .iter()
+                .find_map(|part| staged.take(part, leader.at).expect("a valid part"))
+                .expect("the whole snapshot");
+            follower
+                .restore(cut, told.as_ref(), spending)
+                .expect("the same policy")
+        };
+        if snapshot {
+            assert!(!restore(), "the old file still has work");
+        } else {
+            let Err(Halt::Lost(at)) = follower.apply(&baseline, leader.at) else {
+                panic!("replay must stop before the first copy");
+            };
+            assert_eq!(at.seq, copies(&baseline)[0].source_seq);
+            baseline
+                .events
+                .retain(|row| matches!(row.event, Some(Sent::RateLimits(_))));
+            baseline.first_seq = at.seq;
+        }
+        assert_eq!(store.term(), term);
+        assert!(
+            store.finish_term(|| false),
+            "the election ends the old leases"
+        );
+        assert_eq!(
+            passes(store, 9, 8, leader.at),
+            queued,
+            "only a queued end refunds the old charge"
+        );
+        if snapshot {
+            assert!(restore());
+        } else {
+            follower
+                .apply(&baseline, leader.at)
+                .expect("the remaining copies");
+        }
+        if !queued {
+            complete();
+        }
+        decider.apply();
+        assert!(!passes(store, 17, 0, leader.at), "the successor's tenant");
+        assert!(
+            !passes(store, 8, 1, leader.at),
+            "snapshot {snapshot}, queued {queued}"
+        );
+    }
+}
+
+#[test]
 fn an_unnegotiated_copy_rejects_the_whole_batch_before_the_term_or_policy_lands() {
     let leader = Leader::leading();
     let source = source(&leader);
@@ -164,6 +277,12 @@ fn a_hello_cannot_resume_at_a_position_its_own_sample_creates() {
         "the hello acknowledged neither copy"
     );
     assert_eq!(resync(&mut feed, leader.at), Why::Place(claimed));
+    feed.ack(claimed.seq);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, claimed.seq),
+        Some(false),
+        "a place the leader never sent"
+    );
 }
 
 #[test]
@@ -247,15 +366,16 @@ fn a_join_between_sampling_and_replay_needs_no_snapshot() {
     let mut feed = follows_from(&source, &leader, START, true);
     let initial = batch(feed.look(leader.at));
     let wake = source
-        .sample(leader.term, leader.at, false)
+        .sample(leader.term, leader.at, false, || leader.at)
         .expect("the first stream's sample")
         .wake(leader.at + BEAT);
     assert!(passes(&leader.store, 7, 0, leader.at));
     let _joining = follows_from(&source, &leader, START, true);
-    let live = batch(feed.replay(leader.at, wake));
+    let live = batch(feed.replay(leader.at, wake, || leader.at + BEAT / 4));
     assert!(!live.resync_required);
     assert_eq!(live.first_seq, initial.head_seq + 1);
     assert_eq!(copies(&live)[0].tenant_fingerprints, [7]);
+    assert_eq!(copies(&live)[0].age_micros, 250_000);
 }
 
 #[test]
@@ -268,14 +388,14 @@ fn the_snapshot_and_the_next_policy_each_carry_their_own_spending() {
     let (store, follower) = standby();
     let mut staged = follower.staging();
     let (parts, cut) = source
-        .restore(leader.term, leader.at, true)
+        .restore(leader.term, || leader.at, true)
         .expect("the leader's cut")
         .expect("room for a restore");
     assert_eq!(cut.at, leader.log.head());
     let mut older = follows_from(&source, &leader, past_the_head(&leader), false);
     assert!(batch(older.look(leader.at)).resync_required);
     let (without_copies, _) = source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the same cut")
         .expect("room for the older peer");
     let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
@@ -395,6 +515,103 @@ fn a_full_tenant_table_fits_a_live_frame_and_two_separate_snapshot_pages() {
     for key in [keys[0], keys[TENANTS - 1]] {
         assert!(!passes(&store, key, 0, leader.at));
     }
+}
+
+#[test]
+fn every_copy_ages_through_the_scan_even_when_an_older_sample_is_still_in_flight() {
+    for snapshot in [false, true] {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        let at = leader.at;
+        let place = if snapshot {
+            past_the_head(&leader)
+        } else {
+            leader.log.head()
+        };
+        let mut feed = follows_from(&source, &leader, place, true);
+        if snapshot {
+            assert!(batch(feed.look(at)).resync_required);
+            assert_eq!(batch(feed.look(at)).snapshot.expect("the cut").part, 0);
+        } else {
+            feed.backlog = 1;
+            let first = batch(feed.look(at));
+            assert_eq!(copies(&first)[0].limit_index, 0);
+            feed.ack(first.first_seq);
+        }
+
+        assert!(passes(&leader.store, 7, 10, at));
+        let started = at + BEAT;
+        let sent = started + Duration::from_millis(125);
+        let clock = Cell::new(started);
+        let next = batch(feed.look_with(|| clock.replace(sent)));
+        let copy = if snapshot {
+            next.snapshot
+                .as_ref()
+                .and_then(|part| part.rate_limits.as_deref())
+                .expect("a page")
+        } else {
+            copies(&next)[0]
+        };
+        assert_eq!(copy.age_micros, 1_125_000, "snapshot {snapshot}");
+        assert_eq!(copy.replacement_seq, 0);
+        assert!(copy.source_seq < next.head_seq);
+    }
+}
+
+#[test]
+fn a_copy_a_frame_left_out_leads_the_next_frame_whatever_a_later_sample_journals() {
+    let leader = Leader::leading();
+    let amounts = concat!(
+        "tokens_per_minute: 1, output_tokens_per_minute: 1, uncached_tokens_per_minute: 1, ",
+        "cached_tokens_per_minute: 1, input_tokens_per_minute: 1"
+    );
+    let policy = POLICY
+        .replace(
+            "requests_per_minute: 1",
+            &format!("requests_per_minute: 1, {amounts}"),
+        )
+        .replace(
+            "shared: true, tokens_per_minute: 10",
+            &format!("requests_per_minute: 2, {amounts}"),
+        );
+    let documents = policies(&leader.store);
+    documents
+        .apply(policy.into_bytes(), Format::Yaml)
+        .expect("two tenant limits");
+    let source = leader.replication().telling(documents);
+    let tenant = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // Two copies of this many tenants outweigh one frame.
+    for n in 1..=60_000 {
+        assert!(passes(&leader.store, tenant(n), 0, leader.at));
+    }
+    let mut feed = follows_from(&source, &leader, START, true);
+    let first = batch(feed.look(leader.at));
+    let limits: Vec<_> = copies(&first).iter().map(|copy| copy.limit_index).collect();
+    assert_eq!(limits, [0]);
+    // The next beat's sample journals both limits again, behind the copy left out.
+    assert!(passes(&leader.store, tenant(60_001), 0, leader.at));
+    let next = batch(feed.look(leader.at + BEAT));
+    let sent = copies(&next);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].limit_index, sent[0].replacement_seq), (1, 0));
+    assert_eq!(sent[0].tenant_fingerprints.len(), 60_000);
+    assert!(
+        feed.copying.is_none(),
+        "the stream releases the completed sample"
+    );
+    feed.ack(next.first_seq);
+    let following = batch(feed.look(leader.at + BEAT));
+    let copy = copies(&following)[0];
+    assert_eq!(
+        (copy.limit_index, copy.tenant_fingerprints.len()),
+        (0, 60_001)
+    );
+    assert!(feed.copying.is_some());
+    assert!(batch(feed.resync(Why::Backlog(RING), leader.at + BEAT)).resync_required);
+    assert!(
+        feed.copying.is_none(),
+        "a restore replaces the unfinished sample"
+    );
 }
 
 #[test]
@@ -721,7 +938,7 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
     let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
     assert!(batch(feed.look(leader.at)).resync_required);
     let (parts, cut) = source
-        .restore(leader.term, leader.at, true)
+        .restore(leader.term, || leader.at, true)
         .expect("the leader's cut")
         .expect("a cut with no copy pages");
     let first = batch(feed.part(parts, leader.at));
@@ -759,20 +976,44 @@ const PLAIN: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\nbindings:\n  - profile: p\n";
 
 #[test]
-fn a_leader_with_limits_and_no_document_to_send_refuses_the_cut() {
+fn copies_sent_without_a_document_restore_only_a_standby_that_runs_their_policy() {
     let leader = Leader::leading();
-    // The store runs limits a door of its own applied; the door the
-    // replication sends from has no document.
+    // Limits applied past the door the replication sends from: no document to send.
     policies(&leader.store)
         .apply(POLICY.into(), Format::Yaml)
         .expect("the rate limits");
     let source = leader.replication().telling(policies(&leader.store));
-    let refused = source
-        .restore(leader.term, leader.at, true)
-        .expect_err("no snapshot without the counts");
-    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
-    // A standby that takes no copies is sent the store alone.
-    assert!(source.restore(leader.term, leader.at, false).is_ok());
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    assert!(batch(feed.look(leader.at)).resync_required);
+    let parts: Vec<_> = (0..3).map(|_| batch(feed.look(leader.at))).collect();
+    let first = parts[0].snapshot.as_ref().expect("part zero");
+    assert!(first.generation.is_none() && !first.last);
+    let other = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    for (policy, runs) in [(POLICY.to_owned(), true), (other, false)] {
+        let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+        let own = policies(&store);
+        own.apply(policy.into_bytes(), Format::Yaml)
+            .expect("the standby's own policy");
+        let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(own);
+        follower.expect_copies(true);
+        let mut staged = follower.staging();
+        assert!(staged.take(&parts[0], leader.at).expect("rows").is_none());
+        assert!(staged.take(&parts[1], leader.at).expect("a copy").is_none());
+        let (cut, told, spending) = staged
+            .take(&parts[2], leader.at)
+            .expect("a copy")
+            .expect("the whole snapshot");
+        assert!(told.is_none());
+        let restored = follower.restore(cut, None, spending);
+        if runs {
+            assert_eq!(restored, Ok(true));
+            assert!(!passes(&store, 7, 0, leader.at), "the leader's spending");
+        } else {
+            assert!(restored.is_err(), "copies of another policy");
+            assert_eq!(follower.place(), START);
+        }
+    }
 }
 
 #[test]
@@ -784,20 +1025,24 @@ fn an_empty_set_of_an_older_policy_waits_for_the_next_sample() {
         .expect("a policy with no limit");
     let source = leader.replication().telling(Arc::clone(&documents));
     let empty = source
-        .sample(leader.term, leader.at, true)
+        .sample(leader.term, leader.at, true, || leader.at)
         .expect("an empty set");
     documents
         .apply(POLICY.into(), Format::Yaml)
         .expect("the first limits");
-    let pages = Pages::new(documents.standing_sent(), Some(empty), true).expect("no refusal");
+    let pages = Pages::new(
+        documents.standing_sent(),
+        Some(empty),
+        documents.generation(),
+    );
     assert!(
         pages.is_none(),
         "the new document is not sent without its counts"
     );
     let set = source
-        .sample(leader.term, leader.at, false)
+        .sample(leader.term, leader.at, false, || leader.at)
         .expect("the new set");
-    let pages = Pages::new(documents.standing_sent(), Some(set), true).expect("no refusal");
+    let pages = Pages::new(documents.standing_sent(), Some(set), documents.generation());
     assert!(pages.is_some(), "the next sample counts the document");
 }
 
@@ -838,7 +1083,7 @@ fn a_stale_ack_after_a_restore_leaves_the_mark_until_the_restores_own() {
     let mut feed = leader.feed(Position { seq: 1, term: 1 }, RING);
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let at = cut.at;
@@ -863,7 +1108,7 @@ fn restored(leader: &Leader, place: Position, vouched: bool) -> (Feed, Position)
     feed.vouched = vouched;
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let at = cut.at;
@@ -875,6 +1120,31 @@ fn restored(leader: &Leader, place: Position, vouched: bool) -> (Feed, Position)
             .last
     );
     (feed, at)
+}
+
+#[test]
+fn a_hand_off_counts_the_last_sent_copy_even_during_a_later_restore() {
+    for parts in 0..=2 {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        let mut feed = follows_from(&source, &leader, START, true);
+        let sent = batch(feed.look(leader.at));
+        let head = sent.head_seq;
+        let said = |seq| source.standing.said(leader.term, STANDBY, seq);
+        assert_eq!(feed.place.seq, head);
+        assert!(passes(&leader.store, 7, 0, leader.at));
+        let now = leader.at + BEAT;
+        assert!(batch(feed.resync(Why::Backlog(RING), now)).resync_required);
+        for _ in 0..parts {
+            let part = batch(feed.look(now)).snapshot.expect("the next part");
+            assert!(!part.last);
+        }
+        feed.ack(head - 1);
+        assert_eq!(said(head - 1), Some(false), "the last copy is owed");
+        feed.ack(head);
+        assert_eq!(said(head), Some(true), "{parts} parts received");
+        assert_eq!(said(head + 1), Some(false), "no credit for the cut");
+    }
 }
 
 #[test]
@@ -896,7 +1166,7 @@ fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
     let mut feed = leader.feed(Position { seq: 2, term: 1 }, RING);
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let at = cut.at;
@@ -921,60 +1191,23 @@ fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
 }
 
 #[test]
-fn a_standby_restored_again_and_again_unacknowledged_holds_a_bounded_count_of_debts() {
-    let leader = Leader::leading();
-    let _id = leader.writes(3);
-    let place = Position { seq: 2, term: 1 };
-    let (mut feed, mut at) = restored(&leader, place, true);
-    let mut before = at;
-    // Writes go on and each restore ends unacknowledged.
-    for _ in 0..3 * DEBTS {
-        let _id = leader.writes(1);
-        before = at;
-        let (parts, cut) = feed
-            .source
-            .restore(leader.term, leader.at, false)
-            .expect("the leader's cut")
-            .expect("room for a restore");
-        at = cut.at;
-        drop(cut);
-        assert!(
-            batch(feed.part(parts, leader.at))
-                .snapshot
-                .expect("one part")
-                .last
-        );
-        assert!(feed.owed.len() <= DEBTS, "{:?}", feed.owed);
-    }
-    assert_eq!(feed.owed.len(), DEBTS);
-    // The acknowledgement before them all still meets a hand-off,
-    feed.ack(place.seq);
-    assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
-    // and so does the late one of the restore before the last.
-    feed.ack(before.seq);
-    assert_eq!(feed.said.load(Ordering::Relaxed), before.seq);
-    feed.ack(at.seq);
-    assert!(feed.owed.is_empty());
-    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
-}
-
-#[test]
 fn each_pointer_sent_before_a_restore_keeps_its_own_replacement() {
     let leader = Leader::leading();
-    let _id = leader.writes(45);
+    let _id = leader.writes(165);
     let mut feed = leader.feed(Position { seq: 2, term: 1 }, RING);
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let at = cut.at;
     drop(cut);
-    assert!(at.seq > 41);
-    // The stream sent through 41: pointers at 10 and 30, replaced at 20 and 40.
-    feed.place.seq = 41;
-    feed.owe(10, 20);
-    feed.owe(30, 40);
+    assert!(at.seq > 161);
+    // Sent through 161: eight pointers at 10, 30 and on, replaced at 20, 40 and on.
+    feed.place.seq = 161;
+    for pair in 0..8 {
+        feed.owe(10 + 20 * pair, 20 + 20 * pair);
+    }
     assert!(
         batch(feed.part(parts, leader.at))
             .snapshot
@@ -995,7 +1228,7 @@ fn a_restore_that_takes_no_copies_cuts_once_under_a_moving_policy() {
     let documents = Arc::clone(source.documents.as_ref().expect("a policy"));
     let profiles = ["turns", "rounds"];
     let mut applies = 0;
-    let restored = source.restore_between(leader.term, leader.at, false, || {
+    let restored = source.restore_between(leader.term, || leader.at, false, || {
         // A policy lands after each cut.
         let document = format!(
             "apiVersion: smg.policy/v1\nprofiles:\n  {name}:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n  - {{ match: {{ model: \"*\" }}, profile: {name} }}\n",
@@ -1019,7 +1252,7 @@ fn a_late_ack_of_the_first_restore_lands_after_a_second() {
     let _id = leader.writes(1);
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let second = cut.at;
@@ -1049,7 +1282,7 @@ fn a_pointer_settled_by_the_place_before_a_restore_lands_with_that_place() {
     feed.owe(1, 2);
     let (parts, cut) = feed
         .source
-        .restore(leader.term, leader.at, false)
+        .restore(leader.term, || leader.at, false)
         .expect("the leader's cut")
         .expect("room for a restore");
     let at = cut.at;
@@ -1083,15 +1316,20 @@ bindings:
     let before = leader.log.head();
     let mut applied = false;
     let (_parts, cut) = source
-        .restore_between(leader.term, leader.at, true, || {
-            // The last limit leaves between the first cut and its reads.
-            if !applied {
-                applied = true;
-                documents
-                    .apply(unlimited.into(), Format::Yaml)
-                    .expect("a policy with no limit");
-            }
-        })
+        .restore_between(
+            leader.term,
+            || leader.at,
+            true,
+            || {
+                // The last limit leaves between the first cut and its reads.
+                if !applied {
+                    applied = true;
+                    documents
+                        .apply(unlimited.into(), Format::Yaml)
+                        .expect("a policy with no limit");
+                }
+            },
+        )
         .expect("the leader's cut")
         .expect("room for a restore");
     assert!(applied);
@@ -1109,60 +1347,6 @@ fn a_place_the_log_never_held_lands_only_with_the_restore() {
     assert_eq!(feed.said.load(Ordering::Relaxed), 0);
     feed.ack(at.seq);
     assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
-}
-
-#[test]
-fn a_debt_past_the_bound_still_follows_its_replacement() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(Position { seq: 9, term: 1 }, RING);
-    // One batch sends nine limits as pointers: 10 + i to 100 + i.
-    for limit in 0..9 {
-        feed.owe(10 + limit, 100 + limit);
-    }
-    // Limit 0's replacement at 100 goes out as a pointer to 200, in a
-    // batch through 150 that the standby acknowledges.
-    feed.place.seq = 99;
-    feed.owe(100, 200);
-    feed.place.seq = 150;
-    feed.ack(150);
-    assert_eq!(
-        feed.said.load(Ordering::Relaxed),
-        9,
-        "limit 0 is due at 200"
-    );
-    feed.place.seq = 200;
-    feed.ack(200);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 200);
-}
-
-#[test]
-fn replay_keeps_each_debt_past_the_bound() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
-    // Nine pointers sent and replaced: 10 to 20, 30 to 40, and so on.
-    feed.place.seq = 200;
-    for pair in 0..9 {
-        feed.owe(10 + 20 * pair, 20 + 20 * pair);
-    }
-    assert_eq!(feed.owed.len(), 9);
-    // A late acknowledgement of 20 meets a hand-off waiting for 10.
-    feed.ack(20);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 20);
-    // Nine pointers at 10..=18 to 20..=28 not yet sent; 20 then goes
-    // out as a pointer to 40.
-    let mut feed = leader.feed(Position { seq: 9, term: 1 }, RING);
-    for limit in 0..9 {
-        feed.owe(10 + limit, 20 + limit);
-    }
-    feed.place.seq = 19;
-    feed.owe(20, 40);
-    feed.place.seq = 30;
-    feed.ack(28);
-    assert_eq!(
-        feed.said.load(Ordering::Relaxed),
-        9,
-        "the copy at 10 lands at 40"
-    );
 }
 
 #[test]
@@ -1233,4 +1417,385 @@ fn a_standby_that_takes_copies_stands_at_nothing_before_the_joins_sample() {
         source.standing.said(leader.term, STANDBY, place.seq),
         Some(false)
     );
+}
+
+/// One move of a stream in the table of debts below.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    /// The stream sent through this place.
+    Sent(u64),
+    /// A copy sent as a pointer at the first place to the second.
+    Pointer(u64, u64),
+    /// A restore to this cut ended this many seconds into the row.
+    Restore(u64, u64),
+    /// The standby acknowledged the first place; the mark is the second.
+    Ack(u64, u64),
+}
+
+#[test]
+fn each_acknowledgement_raises_the_mark_as_far_as_its_spending_landed() {
+    use Move::{Ack, Pointer, Restore, Sent};
+    let pairs = |count: u64| (0..count).map(|pair| Pointer(10 + 20 * pair, 20 + 20 * pair));
+    let wait = STEP_DOWN_WAIT.as_secs();
+    let rows: [(&str, Vec<Move>); 10] = [
+        (
+            "each pointer lands with its own replacement",
+            vec![
+                Sent(50),
+                Pointer(10, 20),
+                Pointer(30, 40),
+                Ack(20, 20),
+                Ack(35, 29),
+                Ack(40, 40),
+            ],
+        ),
+        (
+            "a pointer to a pointer lands with the last replacement",
+            vec![
+                Sent(40),
+                Pointer(10, 20),
+                Pointer(20, 30),
+                Ack(20, 9),
+                Ack(30, 30),
+            ],
+        ),
+        (
+            "nine pointers sent in replay keep their own",
+            [Sent(200)]
+                .into_iter()
+                .chain(pairs(9))
+                .chain([Ack(20, 20), Ack(180, 180)])
+                .collect(),
+        ),
+        (
+            "a debt among nine moves on where its replacement is a pointer",
+            (0..9)
+                .map(|limit| Pointer(10 + limit, 20 + limit))
+                .chain([Sent(19), Pointer(20, 40), Sent(30), Ack(28, 9)])
+                .chain([Sent(40), Ack(40, 40)])
+                .collect(),
+        ),
+        (
+            "eight pointers sent before a restore keep their own",
+            [Sent(161)]
+                .into_iter()
+                .chain(pairs(8))
+                .chain([Restore(200, 0), Ack(20, 20), Ack(200, 200)])
+                .collect(),
+        ),
+        (
+            "a replacement the cut carries lands with the restore",
+            vec![
+                Sent(30),
+                Pointer(10, 50),
+                Restore(60, 0),
+                Ack(30, 9),
+                Ack(60, 60),
+            ],
+        ),
+        (
+            "a late acknowledgement of each restore lands after the next",
+            vec![
+                Sent(10),
+                Restore(20, 0),
+                Restore(30, 1),
+                Restore(40, 2),
+                Ack(10, 10),
+                Ack(20, 20),
+                Ack(30, 30),
+                Ack(40, 40),
+            ],
+        ),
+        (
+            "a stale acknowledgement after a restore lands at its own place",
+            vec![
+                Sent(10),
+                Pointer(6, 8),
+                Restore(20, 0),
+                Ack(7, 5),
+                Ack(8, 8),
+            ],
+        ),
+        (
+            "the debts of a restore inside the longest hand-off wait keep their own",
+            vec![
+                Sent(10),
+                Pointer(6, 8),
+                Restore(20, 0),
+                Restore(30, wait - 1),
+                Ack(8, 8),
+            ],
+        ),
+        (
+            "past that wait they fold into one, from the earliest place among them",
+            vec![
+                Sent(10),
+                Pointer(6, 8),
+                Restore(20, 0),
+                Restore(30, wait),
+                Ack(8, 5),
+                Ack(20, 20),
+                Ack(30, 30),
+            ],
+        ),
+    ];
+    let leader = Leader::leading();
+    for (row, moves) in rows {
+        let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+        for step in moves {
+            match step {
+                Sent(place) => feed.place.seq = place,
+                Pointer(at, replacement) => feed.owe(at, replacement),
+                Restore(cut, seconds) => {
+                    let ended = leader.at + Duration::from_secs(seconds);
+                    feed.restored_to(Position { seq: cut, term: 1 }, ended);
+                }
+                Ack(seq, mark) => {
+                    feed.ack(seq);
+                    assert_eq!(feed.said.load(Ordering::Relaxed), mark, "{row}: {step:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn restores_a_second_apart_hold_one_debt_each_for_the_longest_hand_off_wait() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+    let wait = STEP_DOWN_WAIT.as_secs();
+    for second in 0..=2 * wait {
+        let cut = Position {
+            seq: 10 * (second + 1),
+            term: 1,
+        };
+        feed.restored_to(cut, leader.at + Duration::from_secs(second));
+    }
+    // A debt for each restore inside the wait, and one for those before it.
+    assert_eq!(feed.owed.len() as u64, wait + 1, "{:?}", feed.owed);
+    feed.ack(5);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        5,
+        "the place before them all"
+    );
+    let before_last = 10 * 2 * wait;
+    feed.ack(before_last);
+    assert_eq!(feed.said.load(Ordering::Relaxed), before_last);
+}
+
+#[test]
+fn a_redial_owes_each_limits_copy_wherever_its_pointer_leads() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let place = leader.log.head();
+    let mut feed = follows_from(&source, &leader, place, true);
+    let (tenant, admission) = (place.seq + 1, place.seq + 2);
+    assert_eq!(leader.log.head().seq, admission, "the join's sample");
+    // The tenant limit changes again: its copy goes out as a pointer.
+    assert!(passes(&leader.store, 8, 0, leader.at));
+    let _resampled = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("a new tenant copy");
+    let live = batch(feed.look(leader.at));
+    let pointer = copies(&live)[0];
+    assert_eq!(
+        (pointer.source_seq, pointer.replacement_seq),
+        (tenant, admission + 1)
+    );
+    feed.ack(admission);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, place.seq),
+        Some(false),
+        "the tenant limit's spending lands with its replacement"
+    );
+    feed.ack(admission + 1);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, admission + 1),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_redial_after_the_last_limit_left_is_owed_through_the_head() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+    let place = leader.log.head();
+    // The first stream samples both limits past the place and breaks before sending them.
+    drop(follows_from(&source, &leader, place, true));
+    assert_eq!(leader.log.head().seq, place.seq + 2);
+    let unlimited = r#"apiVersion: smg.policy/v1
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - { match: { model: "*" }, profile: turns }
+"#;
+    documents
+        .apply(unlimited.into(), Format::Yaml)
+        .expect("a policy with no limit");
+    let head = leader.log.head();
+    let mut resumed = follows_from(&source, &leader, place, true);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, place.seq),
+        Some(false),
+        "the place runs the limited policy without its spending"
+    );
+    resumed.place = head;
+    resumed.ack(head.seq);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, head.seq),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_debt_waits_for_its_own_copy_wherever_pointers_move_it() {
+    // A join at 100's copies, pointers sent after it, the acknowledgement, the mark.
+    type Row = (&'static [u64], &'static [(u64, u64)], u64, u64);
+    let cases: [Row; 10] = [
+        // Every copy at or behind the place: the mark rises to it.
+        (&[90, 100], &[], 100, 100),
+        // A copy past the place: nothing lands before it does.
+        (&[90, 120], &[], 110, 0),
+        (&[90, 120], &[], 120, 120),
+        (&[110, 120], &[], 120, 120),
+        // The earlier copy moved on to 130: the later one's ack does not land it.
+        (&[110, 120], &[(110, 130)], 120, 0),
+        (&[110, 120], &[(110, 130)], 130, 130),
+        (&[110, 120], &[(110, 130), (130, 140)], 130, 0),
+        (&[110, 120], &[(110, 130), (130, 140)], 140, 140),
+        // A pointer sent after the join owes from its own place.
+        (&[90], &[(105, 115)], 110, 104),
+        (&[90], &[(105, 115)], 115, 115),
+    ];
+    let leader = Leader::leading();
+    for (copies, pointers, acked, mark) in cases {
+        let mut feed = leader.feed(Position { seq: 100, term: 1 }, RING);
+        feed.takes_copies(copies.iter().copied());
+        feed.place.seq = 200;
+        for &(at, replacement) in pointers {
+            feed.owe(at, replacement);
+        }
+        feed.ack(acked);
+        assert_eq!(
+            feed.said.load(Ordering::Relaxed),
+            mark,
+            "{copies:?}, {pointers:?}, acknowledged at {acked}"
+        );
+    }
+}
+
+#[test]
+fn a_lead_lost_inside_a_sample_ends_the_stream_behind_the_named_leave() {
+    let mut leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+    let mut feed = follows_from(&source, &leader, START, true);
+    let mut answer = None;
+    source.names(leader.term, STANDBY.to_owned(), |left| answer = Some(left));
+    let answer = answer.expect("the name's word is said");
+    // A changed limit: the next look's sample publishes under the door's lock.
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let now = leader.at + BEAT;
+    let step = std::thread::scope(|scope| {
+        let mut looking = None;
+        documents.observing(|_, _, _| {
+            let feed = &mut feed;
+            let look = scope.spawn(move || feed.look(now));
+            // The look holds the set from its sample's start, past its first
+            // read of the fence, and waits for this lock to publish.
+            while !look.is_finished() && source.samples.try_lock().is_some() {
+                std::thread::yield_now();
+            }
+            assert!(leader.elector.step_down(None, now).expect("the release"));
+            looking = Some(look);
+        });
+        looking
+            .expect("the look")
+            .join()
+            .expect("the look's thread")
+    });
+    assert!(matches!(step, Step::Idle), "{step:?}");
+    answer
+        .send(())
+        .expect("the cell holds the answer's other end");
+    match feed.look(now) {
+        Step::Close(status) => assert_eq!(successor(&status).as_deref(), Some(STANDBY)),
+        other => panic!("the stream's end, not {other:?}"),
+    }
+}
+
+#[test]
+fn neither_join_nor_restore_can_publish_a_sample_that_outlasts_the_lease() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let head = leader.log.head();
+    let ends = source.fence.turns_at(leader.at).expect("the lease");
+    for restore in [false, true] {
+        let time = Cell::new(leader.at);
+        let clock = || time.replace(ends + Duration::from_micros(1));
+        let result = if restore {
+            source.restore(leader.term, clock, true).map(|_| ())
+        } else {
+            let hello = proto::ReplicaHello {
+                replica_id: STANDBY.to_owned(),
+                rate_limit_copies: true,
+                ..proto::ReplicaHello::default()
+            };
+            source
+                .joins(
+                    &Floors::default(),
+                    leader.term,
+                    &standby_identity(),
+                    &hello,
+                    clock,
+                )
+                .map(|_| ())
+        };
+        assert_eq!(result.expect_err("an expired lease").code(), Code::Aborted);
+        assert_eq!(leader.log.head(), head);
+    }
+}
+
+#[test]
+fn a_sample_that_outlasts_the_lead_journals_and_hands_back_nothing() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let _first = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("the first set");
+    let head = leader.log.head();
+    let ends = source.fence.turns_at(leader.at).expect("the lead's end");
+    assert_eq!(source.fence.leader_term(ends), Some(leader.term));
+    for charged in [false, true] {
+        if charged {
+            assert!(passes(&leader.store, 7, 0, leader.at));
+        }
+        let refused = source
+            .sample(leader.term, ends, true, || ends + Duration::from_micros(1))
+            .expect_err("no set past the lead");
+        assert_eq!(refused.code(), Code::Aborted, "charged: {charged}");
+        assert_eq!(leader.log.head(), head, "charged: {charged}");
+    }
+}
+
+#[test]
+fn a_restore_whose_sample_finds_the_lead_released_cuts_nothing() {
+    let mut leader = Leader::leading();
+    let source = source(&leader);
+    let _first = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("the first set");
+    // A release leaves the log leading: only the fence says the lead ended.
+    assert!(leader
+        .elector
+        .step_down(None, leader.at)
+        .expect("the release"));
+    let lost = source
+        .restore(leader.term, || leader.at, true)
+        .expect_err("no cut past the lead");
+    assert_eq!(lost.code(), Code::Aborted, "{lost:?}");
 }

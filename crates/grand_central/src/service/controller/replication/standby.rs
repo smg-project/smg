@@ -57,7 +57,7 @@ use crate::{
         replication::{Log, LogPositionLost},
         with_sources,
     },
-    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MemoryStore, Position, StoreCheckpoint, StoreSnapshot, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -193,8 +193,8 @@ impl Follower {
 
     /// The store restored from the leader's snapshot, its parts staged
     /// whole ([`Staged`]): the standby stands at the cut's place after it.
-    /// `false` if the log refuses the cut or a take beats the installation
-    /// of its counters. No later copy lands on a leader.
+    /// `false` if the log refuses the cut, an old lease still holds a charge or
+    /// a take beats the installation. No later copy lands on a leader.
     ///
     /// The restore runs in the turn of the holder of the worker objects
     /// ([`Objects::restore_from`]): the cut's rows have their objects when
@@ -206,7 +206,7 @@ impl Follower {
     /// a document this replica does not run leaves the store as it was, by
     /// its path. A snapshot stands at one place for all it holds, so the
     /// generation journals none. With no door the generation is not
-    /// applied.
+    /// applied. Copies under no generation count this replica's, or the restore is refused.
     pub(crate) fn restore(
         &self,
         cut: StoreCheckpoint,
@@ -223,22 +223,17 @@ impl Follower {
             path: "batch.snapshot.rate_limits",
             why: "a copy without the policy it counts",
         };
-        // A leader that states no policy counts nothing: the copies it owes
-        // follow its policy, never the one this replica keeps.
-        if told.is_none() && !incoming.is_empty() {
-            return Err(without_policy);
-        }
         let prepared = {
             let world = self.store.snapshot();
             let standing = world.spec();
             let spec = following
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
-            let owed = spending.is_some() && told.is_some();
+            let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
             incoming.prepare(spec, world.front().clock(), owed)?
         };
         if prepared.is_some()
-            && (following.is_none() || told.is_none_or(|event| event.document.is_none()))
+            && told.is_some_and(|event| following.is_none() || event.document.is_none())
         {
             return Err(without_policy);
         }
@@ -254,19 +249,40 @@ impl Follower {
             return Ok(true);
         };
         let world = self.store.snapshot();
-        if told.is_none() {
-            // The baseline of a leader with no policy is empty: the limits
-            // this replica keeps wait for no copy under the cut's term.
-            return Ok(self
-                .log
-                .restore_limits(at, || progress.nothing_counted(at, world.spec())));
-        }
         let Some(prepared) = prepared else {
+            if told.is_none() {
+                // A leader that states no policy and sends no copy runs no limit:
+                // this replica's own limits wait for no copy under the cut's term.
+                return Ok(self
+                    .log
+                    .restore_limits(at, || progress.nothing_counted(at, world.spec())));
+            }
             return Ok(true);
+        };
+        let Some(now) = self.installation_time(progress, &world) else {
+            return Ok(false);
         };
         Ok(self
             .log
-            .restore_limits(at, || prepared.install(world.spec(), at, progress)))
+            .restore_limits(at, || prepared.install(world.spec(), at, progress, now)))
+    }
+
+    /// Date both kinds of copy under the installed policy, before locking the journal.
+    /// A former leader must close its term and finish old charges first. Otherwise a
+    /// queued completion can refund tokens against the new leader's spending.
+    fn installation_time(&self, progress: &Progress, world: &StoreSnapshot) -> Option<u64> {
+        let led = self.store.led();
+        if progress.may_owe_refunds(led, world.spec()) {
+            if self.store.term() <= led {
+                return None;
+            }
+            // With room for zero, any live lease or incomplete read sets `left_out`.
+            let (_, left_out) = self.store.longest_on_file(0, None);
+            if left_out {
+                return None;
+            }
+        }
+        Some(world.front().clock().micros(Instant::now()))
     }
 
     fn awaiting_spending(&self, term: u64) -> bool {
@@ -357,10 +373,11 @@ impl Follower {
                 Some(Sent::TermStart(_)) => self.store.follow_term(at),
                 Some(Sent::RateLimits(copy)) if self.generations.is_some() => {
                     let world = self.store.snapshot();
-                    let micros = world.front().clock().micros(now);
-                    if !spending
-                        .as_mut()
-                        .ok_or(Halt::Unread(UNAPPLIED))?
+                    let progress = spending.as_mut().ok_or(Halt::Unread(UNAPPLIED))?;
+                    let micros = self
+                        .installation_time(progress, &world)
+                        .ok_or(Halt::Lost(at))?;
+                    if !progress
                         .apply(copy, at, batch.head_seq, world.spec(), micros, &adopting)
                         .map_err(Halt::Unread)?
                     {
@@ -1506,6 +1523,10 @@ impl Standby {
                 let (at, rows) = (cut.at, cut.rows.len());
                 match self.follower.restore(cut, generation.as_ref(), spending) {
                     Ok(true) => {}
+                    // The rows landed alone. A redial must not vouch for the cut's spending.
+                    Ok(false) if self.follower.place() == at => {
+                        return self.lost(leader, at, landed);
+                    }
                     Ok(false) => return Ended::unfollowed(at, landed),
                     Err(refused) => return sync.unread(refused, landed),
                 }

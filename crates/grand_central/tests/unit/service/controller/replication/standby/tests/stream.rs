@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use tonic::metadata::AsciiMetadataValue;
+
 use super::{
     lag::{standby_reading_stream, take},
     takes::take_of,
@@ -187,12 +189,13 @@ type Unscripted<T> = ReceiverStream<Result<T, Status>>;
 
 /// A leader that says what the case tells it: each stream a standby
 /// opens is handed to the case, with the name the call stated. While
-/// `mute`, it opens no stream.
+/// `mute`, it opens no stream; while `copies`, it confirms the hello's ask.
 #[derive(Clone)]
 struct Scripted {
     streams: mpsc::UnboundedSender<Opened>,
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
+    copies: Arc<AtomicBool>,
 }
 
 impl Scripted {
@@ -231,7 +234,12 @@ macro_rules! scripted {
                 let (batches, sent) = mpsc::channel(16);
                 let frames = request.into_inner();
                 let _ = self.streams.send(Opened { frames, batches });
-                Ok(Response::new(ReceiverStream::new(sent)))
+                let mut response = Response::new(ReceiverStream::new(sent));
+                if self.copies.load(Relaxed) {
+                    let confirmed = AsciiMetadataValue::from_static("1");
+                    response.metadata_mut().insert(RATE_LIMIT_COPIES, confirmed);
+                }
+                Ok(response)
             }
         }
     };
@@ -259,6 +267,7 @@ pub(super) struct Bed {
     streams: mpsc::UnboundedReceiver<Opened>,
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
+    copies: Arc<AtomicBool>,
     pub(super) addr: SocketAddr,
     _serving: JoinSet<Result<(), Transport>>,
 }
@@ -271,10 +280,12 @@ impl Bed {
         let (streams, opened) = mpsc::unbounded_channel();
         let names = Arc::new(Mutex::new(Vec::new()));
         let mute = Arc::new(AtomicBool::new(false));
+        let copies = Arc::new(AtomicBool::new(false));
         let leader = Scripted {
             streams,
             names: Arc::clone(&names),
             mute: Arc::clone(&mute),
+            copies: Arc::clone(&copies),
         };
         let mut serving = JoinSet::new();
         serving.spawn(
@@ -286,6 +297,7 @@ impl Bed {
             streams: opened,
             names,
             mute,
+            copies,
             addr,
             _serving: serving,
         }
@@ -716,8 +728,9 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
 }
 
 #[tokio::test]
-async fn a_standby_refuses_a_rate_limit_page_among_worker_rows() {
+async fn a_standby_that_takes_copies_refuses_a_copy_page_its_snapshot_cannot_hold() {
     let mut bed = Bed::new().await;
+    bed.copies.store(true, Relaxed);
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = standby.lag.lag();
     let leader = led();
@@ -728,8 +741,8 @@ async fn a_standby_refuses_a_rate_limit_page_among_worker_rows() {
     assert_eq!(whole.len(), 2);
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
-    // Each position twice: a copy beside the part's rows, and an otherwise
-    // valid part that holds the copy alone.
+    // Each part with the copy beside its rows, and alone: part zero holds no
+    // copy, a copy rides beside no row, and this standby runs no limit.
     let cases = (0..whole.len()).flat_map(|at| [(at, false), (at, true)]);
     for (at, alone) in cases {
         let mut parts = whole[..=at].to_vec();
@@ -762,7 +775,8 @@ async fn a_standby_refuses_a_rate_limit_page_among_worker_rows() {
         let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!((ended.next, ended.applied), (Next::Wait, false));
         let why = ended.why.expect("the standby refused the copy");
-        assert!(why.contains("batch.snapshot.rate_limits"), "{why}");
+        let page = "rate_limits is an invalid or incomplete copy of the snapshot's rate limits";
+        assert!(why.contains(page), "{why}");
         assert_eq!(held_by(&standby.follower), before);
         assert!(lag.unsynced_at(lag.origin));
     }
@@ -1569,7 +1583,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
         replication.serves(term).expect("the log leads the term");
         replication
-            .joins(&floors, term, &peer, &hello, at)
+            .joins(&floors, term, &peer, &hello, || at)
             .expect("the hello is admitted")
     };
     let next = |feed: &mut Feed, at| match feed.look(at) {
