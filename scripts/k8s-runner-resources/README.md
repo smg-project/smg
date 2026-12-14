@@ -460,9 +460,15 @@ its existing issues.
   and 90 minutes have passed since the last finding.
 - `GPU XID error` issues never auto-close and keep every node they listed. A quiet check
   leaves the last GPU report visible. Close the issue after looking at each GPU.
+- Prometheus queries share two minutes of request time in the ten-minute workflow.
+  Each query gets at most 30 seconds. Failed requests count toward the limit.
+  GitHub reads leave the remaining time available for the departure lookup.
 - The job summary shows queue waits and a fleet table with readiness, GPUs, NPD, disk,
-  runner pods and 24 h XID and OOM counts. If only a table query fails, the run fails
-  and the summary marks the table unavailable. No Prometheus issue opens for that failure.
+  runner pods and 24 h XID and OOM counts. The table and alerts share Ready and disk
+  readings. Ready shows `-` for a missing reading and `NO` for an explicit zero.
+- If a fleet query fails or returns a malformed sample, the run fails and the summary
+  lists errors by column in place of the table. A table failure alone opens no
+  Prometheus issue.
 - If a node check fails, the run fails and `Monitor cannot reach Prometheus` names the
   failed check. The monitor keeps findings from every successful query and leaves alerts
   for skipped checks open.
@@ -592,15 +598,29 @@ with the set's floor at zero.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state issue can close 90 minutes after the last finding if every affected scope is clear.
-  Skipped checks leave their alerts open.
-- Losing a GPU can hide a node from the 8-GPU inventory. A state check counts a missing
-  node as gone only if `kube_node_info` lists every discovered H100 node and omits that node.
-- An incomplete or unavailable `kube_node_info` result leaves those alerts open. The
-  summary names the nodes whose departure could not be verified. A query error also fails
-  the run.
-- XID issues get at most one comment per 24 h. After manual closure, the one-hour grace
-  applies only to nodes still firing at the last check. A quiet check clears that status
-  even when other nodes repeat acknowledged events.
+  An empty result cannot establish recovery. The summary names open state alerts that
+  lack measurements on discovered nodes.
+- Each check needs a complete reading for that node to confirm recovery. Disk checks
+  need both `/` and `/raid`, GPU checks need GPUs 0 through 7, and NPD needs all
+  conditions in the checks table. A single failing reading still triggers an alert.
+- Losing a GPU can hide a node from the 8-GPU inventory. Any node check reading or
+  current fleet measurement rules out departure. The 24 h XID and OOM counts can
+  outlive a node.
+- A failure outside the inventory updates only a matching open alert. A missing node
+  name prevents that check from clearing any alerts. A malformed reading raises
+  `monitor_blind` for affected checks and leaves valid findings intact.
+- To confirm a departure, `kube_node_info` must list every discovered H100 node and omit
+  the missing node. Otherwise the alert stays open. The summary distinguishes a failed
+  query, an incomplete inventory and conflicting readings. A query error also fails the run.
+- The monitor reads issue state after the last Prometheus query. Closing an XID issue
+  during collection acknowledges only the previous report.
+- Add operator notes after the hidden issue marker. Updates and automatic closures
+  preserve that text. A quiet XID update changes only the marker in the body.
+- XID issues get at most one comment per 24 h. A quiet check clears reopen suppression
+  only for nodes it checked, even when other nodes repeat acknowledged events.
+- Closing an XID issue within an hour of the last finding gives nodes still firing
+  an hour of grace. An unchecked node's grace ends one hour after its own last finding.
+  No grace period starts after closure. Closing an older report cannot restart that hour.
 - Kernel OOM kills appear in the job summary only: container-limit OOMs match too.
 - The GitHub side reads one page of recent runs (capped at 40 for wait statistics) plus one
   page each of queued and in-progress runs for starvation, with one jobs page per run: normally
