@@ -5081,7 +5081,7 @@ impl TorchAaBicubicWeights {
 }
 
 /// Refuses `data` unless it holds `width x height` interleaved RGB bytes.
-fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
+pub(crate) fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
     if data.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err(TransformError::ShapeError(format!(
             "torch bicubic RGB source has {} bytes, expected {} for {width}x{height}",
