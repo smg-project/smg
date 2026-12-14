@@ -62,6 +62,75 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
 }
 
 #[tokio::test]
+async fn a_key_patch_checks_the_same_addresses_as_the_rebuild() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::jobs::queue::testing::QueueTest;
+
+    use crate::{
+        app_context::testing::create_test_app_context,
+        workflow::steps::create_worker_update_workflow_data,
+    };
+
+    let grpc = "grpc://encoder:50051";
+    let bare = "encoder:50051";
+    for (original, dial, key, allowed) in [
+        (grpc, grpc, "new-key", true),
+        (bare, grpc, "new-key", false),
+        (grpc, bare, "new-key", false),
+        (bare, grpc, "", true),
+        (grpc, bare, "", true),
+    ] {
+        let app = create_test_app_context();
+        let (queue, mut next) = QueueTest::recording(&app);
+        app.worker_job_queue.set(queue).expect("empty queue");
+        let mut spec = WorkerSpec::new(format!("{grpc}@1"));
+        spec.dp_rank = Some(1);
+        spec.dp_size = Some(2);
+        spec.dp_base_url = Some(dial.to_owned());
+        let worker = BasicWorkerBuilder::from_spec(spec)
+            .connection_mode(ConnectionMode::Grpc)
+            .discovery_api_key(original, "")
+            .build();
+        let id = app
+            .worker_registry
+            .register(Arc::new(worker))
+            .expect("rank");
+        let patch: WorkerUpdateRequest =
+            serde_json::from_value(serde_json::json!({"api_key": key})).expect("PATCH");
+        let queued = app
+            .worker_service
+            .update_worker(id.as_str(), patch.clone())
+            .await;
+        assert_eq!(
+            next().is_some(),
+            allowed,
+            "original={original}, dial={dial}"
+        );
+        let data = create_worker_update_workflow_data(
+            grpc.to_owned(),
+            patch,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let found = FindWorkerToUpdateStep.execute(&mut ctx).await;
+        if allowed {
+            queued.expect("accepted for queuing");
+            found.expect("accepted for rebuilding");
+        } else {
+            for error in [
+                queued.expect_err("queue").to_string(),
+                found.expect_err("apply").to_string(),
+            ] {
+                assert!(error.contains("explicit grpc:// URL"), "{error}");
+                assert!(!error.contains("new-key"));
+            }
+            assert!(ctx.data.workers_to_update.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_queued_key_must_fit_a_grpc_header_before_any_rank_is_rebuilt() {
     use smg_worker::worker::{RuntimeType, WorkerStatus, WorkerType};
 

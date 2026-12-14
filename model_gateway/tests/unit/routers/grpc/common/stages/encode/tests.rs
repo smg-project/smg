@@ -463,15 +463,20 @@ fn grpc_encode_item() -> PreparedEncodeItem {
     PreparedEncodeItem::tokenspeed(image, false, 0)
 }
 
-/// A gRPC encode worker registered with an API key gets it on every encode
-/// call, and a worker registered again under its address without the key
-/// sends none: the pool keyed for the first is not reused.
+/// Ranks sharing a dial address must never inherit a previous registration's key.
 #[tokio::test]
 async fn an_encode_call_sends_the_workers_api_key() {
+    use mock_worker::overrides::for_port;
+    use smg_grpc_client::{
+        channel::credential_refusal, tokenspeed_encoder::TokenSpeedEncoderClient,
+    };
+
     use crate::routers::grpc::test_engine::mock_encoder_asking;
 
     const KEY: &str = "made-up-key";
     let (http_url, engine) = mock_encoder_asking(KEY).await;
+    let address = http_url.parse::<http::Uri>().expect("mock URL");
+    let encoder = for_port(address.port_u16().expect("mock port"));
     let url = http_url.replacen("http://", "grpc://", 1);
     let ambiguous = BasicWorkerBuilder::new(&http_url)
         .connection_mode(ConnectionMode::Grpc)
@@ -483,11 +488,17 @@ async fn an_encode_call_sends_the_workers_api_key() {
         .await
         .expect_err("the key needs an explicit grpc:// URL");
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
-    for (rank, key) in [
-        (None, Some(KEY)),
-        (Some(0), Some(KEY)),
-        (Some(1), None),
-        (None, None),
+    assert_eq!(encoder.key_refusals(), 0);
+    let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
+    for (rank, key, accepted) in [
+        (None, Some(KEY), true),
+        (Some(0), Some(KEY), true),
+        (Some(1), None, false),
+        (None, None, false),
+        (Some(1), Some(KEY), true),
+        (Some(0), Some("wrong"), false),
+        (None, Some(KEY), true),
+        (None, Some(""), false),
     ] {
         let mut builder = BasicWorkerBuilder::new(&url)
             .connection_mode(ConnectionMode::Grpc)
@@ -498,6 +509,7 @@ async fn an_encode_call_sends_the_workers_api_key() {
         if let Some(key) = key {
             builder = builder.api_key(key);
         }
+        let before = encoder.key_refusals();
         let sent = grpc_encode_item()
             .dispatch(
                 &builder.build(),
@@ -506,11 +518,16 @@ async fn an_encode_call_sends_the_workers_api_key() {
                 CountAtSend::default(),
             )
             .await;
-        match key {
-            Some(_) => sent.expect("the keyed encode call is accepted"),
-            None => assert!(sent.expect_err("refused").contains("asks for its API key")),
+        if accepted {
+            sent.expect("the keyed encode call is accepted");
+            assert_eq!(encoder.key_refusals(), before);
+        } else {
+            assert_eq!(encoder.key_refusals(), before + 1);
+            let error = sent.expect_err("the encoder refused the call");
+            assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
         }
     }
+    TokenSpeedEncoderClient::forget_cached(&url);
     engine.abort();
 }
 

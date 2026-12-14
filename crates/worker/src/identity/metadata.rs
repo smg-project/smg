@@ -153,18 +153,31 @@ impl WorkerKeyCheck {
             return;
         };
         let mode = spec.key_transport();
+        self.refusal = self.check(spec, mode, key).err();
+        if (mode == ConnectionMode::Grpc && key.is_empty())
+            || (self.original.is_some() && self.refusal.is_some())
+        {
+            spec.api_key = None;
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        spec: &WorkerSpec,
+        mode: ConnectionMode,
+        key: &str,
+    ) -> Result<(), &'static str> {
         if mode == ConnectionMode::Grpc && key.is_empty() {
-            spec.api_key = None;
-            self.refusal = None;
-            return;
+            return Ok(());
         }
-        let original = self.original.as_deref().map_or(Ok(()), |address| {
-            check_worker_key(address, Some(mode), true)
-        });
-        self.refusal = original.and_then(|()| spec.check_key()).err();
-        if self.original.is_some() && self.refusal.is_some() {
-            spec.api_key = None;
+        if let Some(original) = &self.original {
+            check_worker_key(original, Some(mode), true)?;
         }
+        check_worker_key(&spec.url, Some(mode), true)?;
+        if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
+            check_worker_key(base, Some(mode), true)?;
+        }
+        check_grpc_header(Some(mode), Some(key))
     }
 
     pub(crate) fn result(&self) -> Result<(), &'static str> {
@@ -245,15 +258,9 @@ impl WorkerSpec {
 
     /// Check the transport and header before queuing, probing or reusing a connection.
     pub fn check_key(&self) -> Result<(), &'static str> {
-        if self.api_key.is_none() {
-            return Ok(());
-        }
-        let mode = self.key_transport();
-        check_worker_key(&self.url, Some(mode), true)?;
-        if let (ConnectionMode::Grpc, Some(base)) = (mode, &self.dp_base_url) {
-            check_worker_key(base, Some(ConnectionMode::Grpc), true)?;
-        }
-        check_grpc_header(Some(mode), self.api_key.as_deref())
+        self.api_key.as_deref().map_or(Ok(()), |key| {
+            WorkerKeyCheck::default().check(self, self.key_transport(), key)
+        })
     }
 }
 

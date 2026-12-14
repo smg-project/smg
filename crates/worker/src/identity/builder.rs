@@ -142,6 +142,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         }
     }
 
+    /// A rebuild keeps the discovery address even when detection added a scheme to the URL.
+    pub fn check_replacement_key(worker: &dyn Worker, key: &str) -> Result<(), &'static str> {
+        let default = WorkerKeyCheck::default();
+        let previous = worker.as_any().downcast_ref::<BasicWorker>();
+        let policy = previous.map_or(&default, |worker| &worker.key_check);
+        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
+    }
+
     /// A builder over a live worker's resolved state: the spec, HTTP/2, the
     /// discovered labels, the health config and endpoint, the resilience,
     /// the breaker config, the connector, the ZMQ bounds, the overload block, a
@@ -684,6 +692,11 @@ mod tests {
                 None => builder.api_key(first),
             };
             let worker: Arc<dyn Worker> = Arc::new(initial.build());
+            assert_eq!(
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), next).is_ok(),
+                allowed,
+                "{original:?}, {first:?} -> {next:?}"
+            );
             let corrected: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::carrying(&worker)
                     .api_key(next)
