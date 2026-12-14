@@ -42,6 +42,13 @@ fast_image_resize = { version = "6.0.0", features = ["image"] }
 # HDR and farbfeld, which the reference image loader does not read: such a
 # file is refused the same way.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "pnm", "qoi"] }
+# The GIF decoder `image` builds on, at the version `image` resolves and with
+# the features it builds it with: a GIF is decoded by its palette indices
+# here, which `image`'s decoder does not offer. Bump it with `image`, to the
+# version `image` then resolves: the test
+# `the_gif_pin_is_the_one_gif_of_the_lock` (src/media/tests/gif_indices.rs)
+# fails where the lock holds a second `gif` or one other than this pin.
+gif = "=0.14.2"
 libloading = "0.8"
 ndarray = "0.17"
 once_cell = "1.21.4"
