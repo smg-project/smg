@@ -410,6 +410,57 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             "�",
             Some(vec![(-1.0, "�".as_bytes(), b"x".as_slice())]),
         ),
+        (
+            "a spelling ByteFallback reads as text ends the stream as the reader ends it",
+            sequence(json!([replace("<0xc3>", "ok�"), {"type": "ByteFallback"}])),
+            json!({"Hello": 0, "<0xc3>": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "Hellook�",
+            Some(vec![
+                (-1.0, b"Hello".as_slice(), b"x".as_slice()),
+                (-2.0, "ok�".as_bytes(), b"x"),
+            ]),
+        ),
+        (
+            "a trailing strip takes the bytes of the token it strips",
+            byte_level_then(json!({"type": "Strip", "content": "é", "start": 0, "stop": 1})),
+            json!({"Ã": 0, "©": 1, "Ã©": 2, "x": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "é",
+            Some(vec![
+                (-1.0, b"\xc3".as_slice(), b"x".as_slice()),
+                (-2.0, b"\xa9", b"x"),
+            ]),
+        ),
+        (
+            "a regex reads the window with its unfinished character",
+            byte_level_then(regex("^a$|z", "X")),
+            json!({"aÃ": 0, "©Ã": 1, "©z": 2, "x": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "aééX",
+            Some(vec![
+                (-1.0, b"a\xc3".as_slice(), b"x".as_slice()),
+                (-2.0, b"\xa9\xc3", b"x"),
+                (-3.0, b"\xa9X", b"x"),
+            ]),
+        ),
+        (
+            "a replacement of the U+FFFD ByteFallback writes for a byte",
+            sequence(json!([
+                {"type": "ByteFallback"}, {"type": "Fuse"}, strip, replace("�", "X")
+            ])),
+            json!({"<0xFF>": 0, "<0x20>": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "XX",
+            Some(vec![
+                (-1.0, b"X".as_slice(), b"x".as_slice()),
+                (-2.0, b"X", b"x"),
+            ]),
+        ),
     ] {
         let tokenizer = hf_tokenizer(decoder, vocab);
         let choice = choice_with_alternative(&spec, tokenizer, ids, "length", candidate)
@@ -479,23 +530,32 @@ async fn a_replayed_piece_owns_only_its_part_of_a_completed_character() {
 
 /// Every piece boundary here splits an `é`, so the stream holds until its end.
 #[tokio::test]
-async fn split_characters_under_a_replacement_keep_decode_work_linear() {
-    let tokenizer = |pattern: serde_json::Value| {
+async fn split_characters_under_a_later_stage_keep_decode_work_linear() {
+    let tokenizer = |rule: &serde_json::Value| {
         hf_tokenizer(
             json!({"type": "Sequence", "decoders": [
                 {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
-                {"type": "Replace", "pattern": pattern, "content": "�"}
+                rule
             ]}),
             json!({"Ã": 0, "©Ã": 1, "©": 2, "x": 3, "t": 4, "[UNK]": 5}),
         )
     };
+    let replace = |pattern| json!({"type": "Replace", "pattern": pattern, "content": "�"});
     let mut ids = vec![1; 4097];
     ids[0] = 0;
     ids[4096] = 2;
     let source = "é".repeat(4096);
-    for pattern in [json!({"String": "t"}), json!({"Regex": "t+"})] {
+    let (request, spec) = scoring_request(1);
+    for (rule, t) in [
+        (replace(json!({"String": "t"})), "�"),
+        (replace(json!({"Regex": "t+"})), "�"),
+        (
+            json!({"type": "Strip", "content": "!", "start": 0, "stop": 1}),
+            "t",
+        ),
+    ] {
         let counted = Arc::new(Counted {
-            inner: tokenizer(pattern.clone()),
+            inner: tokenizer(&rule),
             decoded: AtomicUsize::new(0),
             panic_outside: None,
         });
@@ -503,12 +563,9 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
         let (text, _, windows) = token_boundaries(&ids, &scorer, true, &source, source.len())
             .await
             .expect("boundaries");
-        let decoded = counted.decoded.load(Ordering::Relaxed);
+        let decoded = counted.decoded.swap(0, Ordering::Relaxed);
         assert_eq!(text, source);
-        assert!(
-            decoded <= 3 * ids.len(),
-            "{decoded} IDs decoded for {pattern}"
-        );
+        assert!(decoded <= 3 * ids.len(), "{decoded} IDs decoded for {rule}");
         assert_eq!(
             windows.ranges.iter().map(|range| range.len()).max(),
             Some(2)
@@ -521,37 +578,31 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
                 .iter()
                 .copied()
                 .inspect(|_| reads.set(reads.get() + 1));
-            assert_eq!(chain.preserved_start(window, [4], b"\xc3", b"t"), None);
+            let kept = chain.preserved_range(window, [4], b"\xc3", b"t");
+            assert_eq!(kept, (t == "t").then_some(0..1), "{rule}");
         }
         let reads = reads.get();
-        assert!(reads <= 3 * ids.len(), "{reads} pieces for {pattern}");
-    }
-    let inner = tokenizer(json!({"String": "t"}));
-    let (request, spec) = scoring_request(1);
-    for (candidate, expected) in [(3, "x"), (4, "�")] {
-        let counted = Arc::new(Counted {
-            inner: inner.clone(),
-            decoded: AtomicUsize::new(0),
-            panic_outside: None,
-        });
-        let choice = counted_choice(&spec, &counted, ids.clone(), candidate).await;
-        let decoded = counted.decoded.load(Ordering::Relaxed);
-        assert!(
-            decoded <= 16 * ids.len(),
-            "{decoded} IDs decoded for {candidate}"
-        );
-        let output = scored_output(choice, &request);
-        let rows = output[0]["content"][0]["logprobs"]
-            .as_array()
-            .expect("every token scored");
-        assert_eq!(rows.len(), ids.len());
-        for position in [1, 2, 4096] {
-            let bytes = &rows[position]["top_logprobs"][0]["bytes"];
-            assert_eq!(
-                bytes,
-                &json!(expected.as_bytes()),
-                "{candidate} at {position}"
+        assert!(reads <= 3 * ids.len(), "{reads} pieces for {rule}");
+        for (candidate, expected) in [(3, "x"), (4, t)] {
+            let choice = counted_choice(&spec, &counted, ids.clone(), candidate).await;
+            let decoded = counted.decoded.swap(0, Ordering::Relaxed);
+            assert!(
+                decoded <= 16 * ids.len(),
+                "{decoded} IDs decoded for {candidate} under {rule}"
             );
+            let output = scored_output(choice, &request);
+            let rows = output[0]["content"][0]["logprobs"]
+                .as_array()
+                .expect("every token scored");
+            assert_eq!(rows.len(), ids.len());
+            for position in [1, 2, 4096] {
+                let bytes = &rows[position]["top_logprobs"][0]["bytes"];
+                assert_eq!(
+                    bytes,
+                    &json!(expected.as_bytes()),
+                    "{candidate} at {position} under {rule}"
+                );
+            }
         }
     }
 }
@@ -601,8 +652,8 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
             .iter()
             .copied()
             .inspect(|_| reads.set(reads.get() + 1));
-        let start = chain.preserved_start(window, [5], pending_at(&text, index), b" there");
-        assert_eq!(start, Some(0), "{index}");
+        let kept = chain.preserved_range(window, [5], pending_at(&text, index), b" there");
+        assert_eq!(kept, Some(0..6), "{index}");
     }
     let reads = reads.get();
     assert!(reads <= 3 * ids.len(), "{reads} pieces");
@@ -622,5 +673,47 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
     for position in [1, 2, 3, ids.len() - 1] {
         let candidate = &rows[position]["top_logprobs"][0]["bytes"];
         assert_eq!(candidate, &json!(b" there"), "{position}");
+    }
+}
+
+/// A later replacement that matches nothing leaves every position's raw bytes.
+#[tokio::test]
+async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
+    let vocab = json!({"<0x74>": 0, "<0xC3>": 1, "<0xA9>": 2, "<0x78>": 3, "[UNK]": 4,
+                       "p": 5, "<0xEF>": 6, "<0xBF>": 7, "<0xBD>": 8});
+    let (request, spec) = scoring_request(2);
+    let mut replacements = [6, 7, 8].repeat(12);
+    replacements.push(0);
+    let repeated = format!("{}t", "�".repeat(12));
+    let unmatched = json!({"type": "Replace", "pattern": {"String": "tx"}, "content": "X"});
+    for decoders in [
+        json!([{"type": "ByteFallback"}, {"type": "Fuse"}]),
+        json!([{"type": "ByteFallback"}, {"type": "Fuse"}, unmatched]),
+    ] {
+        let decoder = json!({"type": "Sequence", "decoders": decoders});
+        let tokenizer = hf_tokenizer(decoder, vocab.clone());
+        for (ids, text) in [
+            (vec![1, 2, 0], "ét"),
+            (vec![1, 2, 3], "éx"),
+            (vec![1, 2, 0, 1, 2, 3], "étéx"),
+            (vec![1, 9, 2, 0], "ét"),
+            (vec![5, 1, 2, 0], "pét"),
+            (replacements.clone(), repeated.as_str()),
+        ] {
+            let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], text, "{decoders} {ids:?}");
+            let rows = part["logprobs"].as_array().expect("all bytes scored");
+            assert_eq!(rows.len(), text.len(), "{decoders} {ids:?}");
+            let positions = ids.iter().enumerate().filter(|&(_, &id)| id != 9);
+            for ((row, byte), (position, _)) in rows.iter().zip(text.bytes()).zip(positions) {
+                assert_eq!(row["logprob"], -((position + 1) as f64));
+                assert_eq!(row["bytes"], json!([byte]), "{decoders} {ids:?}");
+                let [unchosen, sampled] = [0, 1].map(|rank| &row["top_logprobs"][rank]["bytes"]);
+                assert_eq!(unchosen, &json!(b"t"), "{decoders} {ids:?}");
+                assert_eq!(sampled, &json!([byte]), "{decoders} {ids:?}");
+            }
+        }
     }
 }

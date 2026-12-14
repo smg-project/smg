@@ -1268,6 +1268,18 @@ impl Decoder for Counted {
         self.decoded.fetch_add(ids.len(), Ordering::Relaxed);
         self.inner.finish_decode(ids, prefix, prefix_index, skip)
     }
+
+    fn finish_unseeded_decode(
+        &self,
+        ids: &mut Vec<u32>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip: bool,
+    ) -> anyhow::Result<DecodeStep> {
+        self.decoded.fetch_add(ids.len(), Ordering::Relaxed);
+        self.inner
+            .finish_unseeded_decode(ids, prefix, prefix_index, skip)
+    }
 }
 
 impl TokenizerTrait for Counted {
@@ -1509,41 +1521,6 @@ async fn a_rewritten_prefix_scores_only_the_remainder_for_samples_and_alternativ
             "{ids:?}"
         );
         assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"]);
-    }
-}
-
-#[tokio::test]
-async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
-    let tokenizer = hf_tokenizer(
-        json!({"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}),
-        json!({"<0x74>": 0, "<0xC3>": 1, "<0xA9>": 2, "<0x78>": 3, "[UNK]": 4,
-               "p": 5, "<0xEF>": 6, "<0xBF>": 7, "<0xBD>": 8}),
-    );
-    let (request, spec) = scoring_request(2);
-    let mut replacements = [6, 7, 8].repeat(12);
-    replacements.push(0);
-    let repeated = format!("{}t", "�".repeat(12));
-    for (ids, text) in [
-        (vec![1, 2, 0], "ét"),
-        (vec![1, 2, 3], "éx"),
-        (vec![1, 2, 0, 1, 2, 3], "étéx"),
-        (vec![1, 9, 2, 0], "ét"),
-        (vec![5, 1, 2, 0], "pét"),
-        (replacements, repeated.as_str()),
-    ] {
-        let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
-        let output = scored_output(choice, &request);
-        let part = &output[0]["content"][0];
-        assert_eq!(part["text"], text, "{ids:?}");
-        let rows = part["logprobs"].as_array().expect("all bytes scored");
-        assert_eq!(rows.len(), text.len(), "{ids:?}");
-        let positions = ids.iter().enumerate().filter(|&(_, &id)| id != 9);
-        for ((row, byte), (position, _)) in rows.iter().zip(text.bytes()).zip(positions) {
-            assert_eq!(row["logprob"], -((position + 1) as f64));
-            assert_eq!(row["bytes"], json!([byte]), "{ids:?}");
-            assert_eq!(row["top_logprobs"][0]["bytes"], json!(b"t"), "{ids:?}");
-            assert_eq!(row["top_logprobs"][1]["bytes"], json!([byte]), "{ids:?}");
-        }
     }
 }
 

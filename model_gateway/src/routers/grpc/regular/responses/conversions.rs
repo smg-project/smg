@@ -1437,8 +1437,8 @@ impl ScoreDecoder<'_> {
             raw.extend_from_slice(&bytes);
             lengths.push(bytes.len());
         }
-        let mut removed = if exact {
-            0
+        let kept = if exact {
+            0..raw.len()
         } else {
             let chain = self.chain.as_ref()?;
             if self.windows.flushed_at == Some(start + ids.len())
@@ -1446,20 +1446,19 @@ impl ScoreDecoder<'_> {
             {
                 return Some(RawSplit::CutToken);
             }
-            let kept = |id: &u32| !self.windows.skipped.contains(id);
-            let window = self.window(start).iter().copied().filter(kept);
-            chain.preserved_start(window, ids.iter().copied().filter(kept), &[], &raw)?
+            let unskipped = |id: &u32| !self.windows.skipped.contains(id);
+            let window = self.window(start).iter().copied().filter(unskipped);
+            let ids = ids.iter().copied().filter(unskipped);
+            chain.preserved_range(window, ids, &[], &raw)?
         };
-        if &raw[removed..] != release.as_bytes() {
+        if raw[kept.clone()] != *release.as_bytes() {
             return None;
         }
+        let mut offset = 0;
         for length in &mut lengths {
-            if removed == 0 {
-                break;
-            }
-            let cut = removed.min(*length);
-            *length -= cut;
-            removed -= cut;
+            let end = offset + *length;
+            *length = end.min(kept.end).saturating_sub(offset.max(kept.start));
+            offset = end;
         }
         Some(RawSplit::Lengths(lengths))
     }
@@ -1472,11 +1471,12 @@ impl ScoreDecoder<'_> {
         mut raw: Vec<u8>,
     ) -> Option<Vec<u8>> {
         let window = self.window(index).iter().copied();
-        let start = self
+        let kept = self
             .chain
             .as_ref()?
-            .preserved_start(window, [id], pending, &raw)?;
-        raw.drain(..start);
+            .preserved_range(window, [id], pending, &raw)?;
+        raw.truncate(kept.end);
+        raw.drain(..kept.start);
         Some(raw)
     }
 
@@ -1744,7 +1744,7 @@ fn replay_boundaries(
     let finish = match incremental {
         Some(mut decoder) => decoder.finish_into(&mut text).map(|_| ()),
         None => tokenizer
-            .finish_decode(&mut retained, &mut prefix, &mut prefix_index, skip)
+            .finish_unseeded_decode(&mut retained, &mut prefix, &mut prefix_index, skip)
             .map(|tail| text.push_str(&tail.into_text())),
     };
     finish.map_err(|error| format!("Failed to finish decoding scored tokens: {error}"))?;

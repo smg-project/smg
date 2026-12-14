@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
+    ops::Range,
 };
 
 use anyhow::Result;
@@ -320,9 +321,7 @@ impl<'a> DecoderChain<'a> {
             _ => after.iter().try_fold(String::new(), |mut patterns, step| {
                 match step {
                     DecoderWrapper::Fuse(_) => {}
-                    DecoderWrapper::Strip(rule) if rule.start == 1 && rule.stop == 0 => {
-                        patterns.push(rule.content);
-                    }
+                    DecoderWrapper::Strip(rule) => patterns.push(rule.content),
                     DecoderWrapper::Replace(_) => {
                         patterns.push_str(&Self::replacement_chars(step)?);
                     }
@@ -462,17 +461,17 @@ impl<'a> DecoderChain<'a> {
         }
     }
 
-    /// The offset past a leading strip at which the raw bytes of `ids` survive
-    /// every later stage. Each stage must keep them intact at the end and render
-    /// what precedes them as it renders that part alone; a leading strip may
-    /// take them only when nothing precedes them.
-    pub fn preserved_start(
+    /// The part of the raw bytes of `ids` that every later stage leaves in place
+    /// after `window`. A stage that changes the window or the window with `ids`
+    /// must keep that part intact at the end and change what precedes it as it
+    /// changes the window alone; a strip cuts only where the window renders nothing.
+    pub fn preserved_range(
         &self,
         window: impl Iterator<Item = TokenIdType> + Clone,
         ids: impl IntoIterator<Item = TokenIdType>,
         pending: &[u8],
         raw: &[u8],
-    ) -> Option<usize> {
+    ) -> Option<Range<usize>> {
         let bytes = self.bytes?;
         let joined;
         let text = String::from_utf8_lossy(if pending.is_empty() {
@@ -481,64 +480,97 @@ impl<'a> DecoderChain<'a> {
             joined = [pending, raw].concat();
             &joined
         });
-        let matches = |patterns: &str| text.chars().any(|ch| patterns.contains(ch));
-        if self
-            .pattern_chars
-            .as_deref()
-            .is_some_and(|patterns| !matches(patterns))
-        {
-            return Some(0);
+        // The byte stage can render any byte as U+FFFD.
+        let untouched = |patterns: &str| {
+            !patterns.contains(char::REPLACEMENT_CHARACTER)
+                && !text.chars().any(|ch| patterns.contains(ch))
+        };
+        if self.pattern_chars.as_deref().is_some_and(untouched) {
+            return Some(0..raw.len());
         }
-        if self
-            .lone_strip_patterns
-            .as_deref()
-            .is_some_and(|patterns| !matches(patterns))
+        if self.lone_strip_patterns.as_deref().is_some_and(untouched)
             && window
                 .clone()
                 .enumerate()
                 .any(|(i, id)| self.spelling(id, i == 0).is_some_and(|s| !s.is_empty()))
         {
-            return Some(0);
+            return Some(0..raw.len());
         }
-        let spellings = window
-            .chain(ids)
+        let mut spellings = window
             .enumerate()
             .map(|(i, id)| self.spelling(id, i == 0))
             .collect::<Option<Vec<_>>>()?;
+        // An empty window renders no piece: `Strip` panics on an empty one.
+        let mut alone = if spellings.is_empty() {
+            Vec::new()
+        } else {
+            bytes.decode_chain(spellings.clone()).ok()?
+        };
+        for id in ids {
+            spellings.push(self.spelling(id, spellings.is_empty())?);
+        }
         let mut pieces = bytes.decode_chain(spellings).ok()?;
-        let mut start = 0;
+        let fuse = |pieces: &[String]| match pieces {
+            [] => Vec::new(),
+            _ => vec![pieces.concat()],
+        };
+        let mut kept = 0..raw.len();
+        let mut suffix = 0..text.len();
         for step in &self.after {
-            match step {
-                DecoderWrapper::Fuse(_) => pieces = vec![pieces.concat()],
-                DecoderWrapper::Strip(_) | DecoderWrapper::Replace(_) => {
-                    let next = step.decode_chain(pieces.clone()).ok()?;
-                    let suffix = &text[start..];
-                    match (step, pieces.as_slice()) {
-                        (DecoderWrapper::Strip(_), [whole])
-                            if next != pieces && pending.is_empty() && whole == suffix =>
-                        {
-                            let removed = whole.strip_suffix(next.first()?.as_str())?;
-                            raw[start..].strip_prefix(removed.as_bytes())?;
-                            start += removed.len();
-                        }
-                        _ if Self::preserves_suffix(step, &pieces, &next, suffix) => {}
-                        _ => return None,
+            let (next, next_alone) = match step {
+                DecoderWrapper::Fuse(_) => (fuse(&pieces), fuse(&alone)),
+                DecoderWrapper::Strip(_) | DecoderWrapper::Replace(_) => (
+                    step.decode_chain(pieces.clone()).ok()?,
+                    step.decode_chain(alone.clone()).ok()?,
+                ),
+                _ => return None,
+            };
+            let unchanged =
+                matches!(step, DecoderWrapper::Fuse(_)) || (next == pieces && next_alone == alone);
+            match (step, pieces.as_slice(), next.as_slice()) {
+                _ if unchanged => {}
+                (DecoderWrapper::Strip(rule), [whole], [stripped])
+                    if pending.is_empty() && *whole == text[suffix.clone()] =>
+                {
+                    let front = whole
+                        .chars()
+                        .take(rule.start)
+                        .take_while(|&ch| ch == rule.content)
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    let back = whole.len().checked_sub(front + stripped.len())?;
+                    let cut = &raw[kept.clone()];
+                    if front + back > cut.len()
+                        || !cut.starts_with(&whole.as_bytes()[..front])
+                        || !cut.ends_with(&whole.as_bytes()[whole.len() - back..])
+                    {
+                        return None;
                     }
-                    pieces = next;
+                    kept = kept.start + front..kept.end - back;
+                    suffix = suffix.start + front..suffix.end - back;
                 }
+                _ if Self::preserves_suffix(
+                    &pieces,
+                    &next,
+                    &text[suffix.clone()],
+                    [alone.last(), next_alone.last()],
+                ) => {}
                 _ => return None,
             }
+            pieces = next;
+            alone = next_alone;
         }
-        Some(start)
+        Some(kept)
     }
 
-    /// Whether `step` keeps `suffix` intact at the end, piece by piece, and
-    /// renders the part before it as it renders that part alone.
+    /// Whether a stage keeps `suffix` intact at the end, piece by piece, and
+    /// changes the text before it as it changes the window's own last piece,
+    /// leaving the rest of that piece (its unfinished character) alone.
     fn preserves_suffix(
-        step: &DecoderWrapper,
         pieces: &[String],
         next: &[String],
         mut suffix: &str,
+        [alone, alone_next]: [Option<&String>; 2],
     ) -> bool {
         for (before, after) in pieces.iter().zip(next).rev() {
             if suffix.is_empty() {
@@ -550,13 +582,16 @@ impl<'a> DecoderChain<'a> {
                 }
                 suffix = rest;
             } else {
-                let Some(prefix) = before.strip_suffix(suffix) else {
+                let (Some(prefix), Some(expected)) =
+                    (before.strip_suffix(suffix), after.strip_suffix(suffix))
+                else {
                     return false;
                 };
-                return after.strip_suffix(suffix).is_some_and(|expected| {
-                    step.decode_chain(vec![prefix.to_owned()])
-                        .is_ok_and(|result| result == [expected])
-                });
+                let alone_next = alone_next.map_or("", String::as_str);
+                return alone
+                    .map_or("", String::as_str)
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| alone_next.strip_prefix(expected) == Some(rest));
             }
         }
         suffix.is_empty()
