@@ -874,6 +874,41 @@ fn the_last_of_256_view_headers_is_named_by_its_place() {
     assert_eq!(made.make(engine.standing_spec()).facts.headers, [last]);
 }
 
+/// A stage is shown every listed header a request carries, in the view's order.
+#[test]
+fn a_request_is_shown_its_listed_headers_in_the_views_order_at_any_count() {
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.view.headers = (0..6).map(|at| format!("x-header-{at}")).collect();
+    let engine = engine_of(&document);
+    let values = ["a", "b", "c", "d", "e", "f"];
+    for count in 0..=values.len() {
+        // Carried last to first, beside a header the view does not list.
+        let mut carried: Vec<(String, &str)> = (0..count)
+            .rev()
+            .map(|at| (format!("x-header-{at}"), values[at]))
+            .collect();
+        carried.push(("x-unlisted".to_owned(), "z"));
+        let mut headers = HeaderMap::new();
+        for (name, value) in &carried {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("a header's name");
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::None)
+        };
+        let made = Made::new(&engine, &request, &[]);
+        let expected: Vec<Header<'_>> = (0..count)
+            .map(|at| Header {
+                name: u8::try_from(at).expect("under 256"),
+                value: values[at],
+            })
+            .collect();
+        let facts = made.make(engine.standing_spec()).facts;
+        assert_eq!(facts.headers, expected.as_slice(), "{count} carried");
+    }
+}
+
 /// A later document whose view differs in its header list alone keeps the
 /// profile's stages, however the list changed. A kept stage that reads a
 /// header by its place reads that place of the later list. A stage built

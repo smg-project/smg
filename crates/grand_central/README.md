@@ -38,6 +38,10 @@ A *binding* says which requests use which profile.
 This spec has no bindings, so its one profile serves every request that one worker answers alone, whatever its model.
 [Write a policy spec](docs/write-a-spec.md) covers the file's shape, and how to check a spec before it runs.
 
+A [`pd-pair` binding](docs/policy-spec.md#a-pair-beside-a-match-on-the-request) chooses a prefill worker and a decode worker.
+For example, long prompts can favor a worker that holds their prefix while short prompts take turns.
+When a policy matches on request facts, `epd` sides and shadow profiles cannot read prompt holders.
+
 ## How a decision works
 
 A profile runs three steps over the workers that serve the request's model:
@@ -61,6 +65,7 @@ If that still leaves no worker, the filters run once more and let in workers tha
 | Run it inside one gateway | [Run Grand Central inside the gateway](docs/run-in-the-gateway.md) |
 | Run one controller for several gateways | [Run Grand Central as a service](docs/run-as-a-service.md) |
 | Write or check a spec by hand | [Write a policy spec](docs/write-a-spec.md) |
+| Try a change to a spec before it decides every request | [Try a change safely](docs/try-a-change-safely.md) |
 | Send requests to the least busy worker | [Route by load](docs/route-by-load.md) |
 | Send requests to where their prompt is cached | [Route by cache](docs/route-by-cache.md) |
 | Keep a user's requests on one worker | [Keep a user on one worker](docs/keep-a-user-on-one-worker.md) |

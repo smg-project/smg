@@ -371,7 +371,7 @@ pub(super) fn composed(
             return Err(refused(at("shadow"), OWN_SHADOW));
         }
         if due.iter().any(|(side, _)| side == "encode") {
-            return Err(refused(at("profiles.encode"), ENCODE));
+            return Err(refused(at("profile.encode"), ENCODE));
         }
         let mut shadow = BTreeMap::new();
         for (side, name) in due {

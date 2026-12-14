@@ -77,6 +77,7 @@ impl Journal for Told {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        _: bool,
         models: Arc<[String]>,
     ) -> bool {
         self.0.lock().push(Word::Status((id, from, to, models)));
@@ -94,6 +95,11 @@ impl Journal for Told {
     }
 
     fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -258,7 +264,15 @@ impl Replica {
                 Word::Member(member) => (member.0, member.1.clone()),
                 Word::Status(status) => {
                     let &(id, from, to, _) = status;
-                    (MembershipChange::StatusChanged { id, from, to }, None)
+                    (
+                        MembershipChange::StatusChanged {
+                            id,
+                            from,
+                            to,
+                            overloaded: false,
+                        },
+                        None,
+                    )
                 }
             });
             events.collect()

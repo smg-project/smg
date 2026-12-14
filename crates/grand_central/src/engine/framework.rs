@@ -117,6 +117,8 @@ pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
+#[cfg(feature = "in-process")]
+pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
@@ -370,7 +372,7 @@ pub trait Scorer: Lifecycle + Debug {
     /// The engine asks this where it finds what decides a place, and at no
     /// request. By what a scorer orders is another word's to say
     /// ([`Self::orders_by_its_rows`]), read of a scorer that orders a
-    /// single request's rows.
+    /// single request's rows, a prefill's or a decode's.
     fn orders_at(&self, phase: Phase) -> bool {
         let _ = phase;
         true
@@ -472,18 +474,22 @@ pub trait Scorer: Lifecycle + Debug {
     /// are then handed every row the filters keep, the workers the rule
     /// refuses among them.
     ///
-    /// The word holds where the scorer orders a single request's rows
-    /// ([`Self::orders_at`]). A pair and an encode request are held by
-    /// their pickers' word alone. A request that states no rule is
-    /// decided as before, whatever is said here. A scorer may say yes
-    /// here and to [`Self::row_wise`]: behind a draw its figure is taken
-    /// over the rows drawn. Under a picker that draws two rows, a first
-    /// attempt that states no demand and no budget is drawn among the
-    /// workers its rule takes, where the document draws each single place
-    /// over a list of sixteen rows or more: the draw asks the rule of the
-    /// rows it lands on, and of no other. The engine reads the word of every
-    /// profile's scorers once at its build, bound or not, so a scorer
-    /// must answer the same for its life.
+    /// The word holds where the scorer orders a request's rows
+    /// ([`Self::orders_at`]): a single request's, or a prefill's or a
+    /// decode's in a profile that may decide that side of a pair or an
+    /// encode request. Such a pair's rule is asked of both lists ahead of
+    /// its first decision, and each list is decided among the workers the
+    /// rule takes. Under the crate's own pickers that draw two rows a pair
+    /// is not held so: the scorers are handed the two rows drawn. A
+    /// request that states no rule is decided as before, whatever is said
+    /// here. A scorer may say yes here and to [`Self::row_wise`]: behind a
+    /// draw its figure is taken over the rows drawn. Under a picker that
+    /// draws two rows, a first attempt that states no demand and no budget
+    /// is drawn among the workers its rule takes, where the document draws
+    /// each single place over a list of sixteen rows or more: the draw asks
+    /// the rule of the rows it lands on, and of no other. The engine reads
+    /// the word of every profile's scorers once at its build, bound or
+    /// not, so a scorer must answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
         false
     }
@@ -1409,7 +1415,7 @@ impl Profile {
     }
 
     /// Whether a scorer of this profile reads sent prefixes and no cache
-    /// events ([`Engine::reads_sent_alone_for`]): asked of its scorers at
+    /// events (`Engine::reads_sent_alone_for`): asked of its scorers at
     /// the engine's build.
     ///
     /// The cache events meant are a request's holders, which a scorer
@@ -1426,7 +1432,7 @@ impl Profile {
     }
 
     /// Whether this profile reads a request's holders in a tree alone
-    /// ([`Engine::reads_tree_alone_for`]): its scorers read sent prefixes
+    /// (`Engine::reads_tree_alone_for`): its scorers read sent prefixes
     /// alone ([`Self::reads_sent_alone`]), and neither a filter of it nor
     /// its picker reads a request's holders from the cache events. Any
     /// stage can turn it, a scorer, a filter or the picker: it is asked
@@ -1714,9 +1720,9 @@ pub struct Scratch {
     decode_found: SessionsFound,
     /// The place of the binding the last decision made through the keeping
     /// entry by a request found, where that binding's own profile decided
-    /// ([`Engine::decide_keeping_by_request`]). It is kept for the
+    /// (`Engine::decide_keeping_by_request`). It is kept for the
     /// request's shadow, which reads its binding there and looks none up
-    /// ([`Engine::shadow_kept`]). `None` where the binding's canary took
+    /// (`Engine::shadow_kept`). `None` where the binding's canary took
     /// the request and where no binding took it. That entry forgets the
     /// place before it first and writes it at each decision, and the
     /// shadow behind that entry reads it.
@@ -1728,9 +1734,9 @@ pub struct Scratch {
     /// at its one lookup, whatever the binding's canary answers, and
     /// writes none for a binding that names no such shadow and for a
     /// request that no binding takes. So one read says whether a pair's
-    /// side shadows may be due ([`Scratch::sides_shadowed`]). They read
+    /// side shadows may be due (`Scratch::sides_shadowed`). They read
     /// their binding there, right behind a decision that a profile made,
-    /// and look none up ([`Engine::shadow_found`]).
+    /// and look none up (`Engine::shadow_found`).
     found: Option<u32>,
     /// Whether the keeping entry made the last decision with this scratch.
     /// Only a debug build keeps it, for the shadow's stop on a mix of the
@@ -1874,15 +1880,15 @@ struct Buffers {
     unread: bool,
     /// Whether the caller of a decision made with these buffers reads its
     /// first target and no other: the word a front states to the scratch
-    /// ([`Scratch::first_alone`]).
+    /// (`Scratch::first_alone`).
     first_alone: bool,
     /// What a front said of the rows it wrote whole, for the decisions it
-    /// asks over them with these buffers ([`Scratch::whole`]).
+    /// asks over them with these buffers (`Scratch::whole`).
     whole: WholeRows,
     /// Whether a pick made with these buffers for a pair's own side that
     /// its stages decide takes no turn of the rows it kept
     /// ([`stages_turnless`]): the word a front states to the scratch
-    /// ([`Scratch::turnless`]).
+    /// (`Scratch::turnless`).
     turnless: bool,
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
@@ -1941,7 +1947,7 @@ impl DrawOf {
 }
 
 /// What a front that wrote a list's every row says of them to the scratch
-/// ([`Scratch::whole`]) ahead of the decisions it asks over them: the key
+/// (`Scratch::whole`) ahead of the decisions it asks over them: the key
 /// its list made once, which a pass would read every row to make. A whole
 /// pass reads the word for the very rows it was said of and for no other
 /// ([`Self::of`]). The default says nothing of any rows.
@@ -1997,7 +2003,7 @@ impl WholeRows {
     /// place and its count. The word outlives the decisions it was said
     /// for: it stands until the next borrow of the thread's buffers, which
     /// takes it back before it hands out the scratch
-    /// ([`Scratch::no_whole`]). So a pass reads only a word its own front
+    /// (`Scratch::no_whole`). So a pass reads only a word its own front
     /// said on the borrow the pass runs on, behind the write of the rows
     /// it names, and that front holds those rows shared until its
     /// decisions are answered: a slice at the word's place and of its
@@ -2641,7 +2647,7 @@ impl Buffers {
     /// The fewest rows a rank puts in front of a decision made with these
     /// buffers: as many as fill a decision's targets, and one where the
     /// decision's caller reads its first target and no other
-    /// ([`Scratch::first_alone`]). The rows in front are that caller's
+    /// (`Scratch::first_alone`). The rows in front are that caller's
     /// targets, however few.
     #[inline(always)]
     const fn least_front(&self) -> usize {
@@ -4439,7 +4445,7 @@ pub(crate) const UNWRITTEN_ROOM: &str = "a road of the decision returned ahead o
 /// [`run_profile`] for a side of a pair's own first decision. Where the
 /// stages run, they are asked by the function that reads the front's word
 /// that the decision's picks take no turn of a list ([`filter_side`],
-/// [`Scratch::turnless`]), and a name they answer goes to that side's own
+/// `Scratch::turnless`), and a name they answer goes to that side's own
 /// home ([`side_emptied`]). The prefill side runs this one, and the decode
 /// side the one that names no best row ([`run_profile_joined`]). The run
 /// over an encode request's encoders and a decode decided again are
@@ -4564,7 +4570,7 @@ const TURNLESS_NAME: u64 = 0x6e6f_5f74_7572_6e00;
 
 /// [`filter`] for a side of a pair's own decision ([`run_pair_side`]): the
 /// stages, behind one read of the front's word that the decision's picks
-/// take no turn of a list ([`Scratch::turnless`]). Under no word the
+/// take no turn of a list (`Scratch::turnless`). Under no word the
 /// stages are a jump away. Under the word they stand with the word's
 /// pick, out of line ([`stages_turnless`]). Its arguments are the stages'
 /// own, and it is never built into its caller. A side held to no place
@@ -4734,7 +4740,7 @@ fn fold_side(
 /// the rows at the places ([`keep_side_held`]).
 ///
 /// A side under the front's word that its pick takes no turn of a list
-/// ([`Scratch::turnless`]) is not this pass's. It says no at once, and
+/// (`Scratch::turnless`) is not this pass's. It says no at once, and
 /// the stages decide the side: they read the word ([`filter_side`]). Such
 /// a front states every place of the side's list, so the side always
 /// comes here.
@@ -5212,7 +5218,7 @@ fn run_single(
 /// pass with that veto lifted asks it ([`vetoed::emptied`]).
 ///
 /// A caller that reads the decision's first target and no other
-/// ([`Scratch::first_alone`]) has a door of its own ([`run_whole_first`]),
+/// (`Scratch::first_alone`) has a door of its own ([`run_whole_first`]),
 /// and the pass's callers ask the scratch's word between the two
 /// ([`run_whole_for_caller`]): this door holds nothing of that caller. Both
 /// doors run one body ([`whole_pass`]).
@@ -5235,7 +5241,7 @@ fn run_whole(
 
 /// The whole pass by the door its caller's word names: [`run_whole_first`]
 /// for a caller that reads the decision's first target and no other
-/// ([`Scratch::first_alone`]), and [`run_whole`] for any other. The word is
+/// (`Scratch::first_alone`), and [`run_whole`] for any other. The word is
 /// asked first: no front states it for a decision anybody reads further,
 /// which pays that one test.
 ///
@@ -5278,7 +5284,7 @@ fn run_whole_behind_draw(
 }
 
 /// The whole pass of a caller that reads the decision's first target and
-/// no other ([`Scratch::first_alone`]). It is answered by rank at any pool
+/// no other (`Scratch::first_alone`). It is answered by rank at any pool
 /// size, where the profile's ranks may put rows in front and every row
 /// holds a report ([`reports_stand`]), as the ranked pass asks from its
 /// floor up ([`RANK_FROM`]): the scoring half asks the stages by rank
@@ -6103,8 +6109,11 @@ impl Engine {
     /// that picks in a list's order ([`PICKS_IN_ORDER`]), by its builder's
     /// word ([`Self::made_by_a_catalog`]). No for a position past this
     /// document's profiles. The call that places a request asks it behind
-    /// a pick its route's rule refused, and nowhere else: under such a
-    /// picker the rule is asked on of the list in its order.
+    /// a pick its route's rule refused: under such a picker the rule is
+    /// asked on of the list in its order. A retry's one pick asks it too,
+    /// where the retry states a rule and names a worker it tried: that
+    /// walk leaves no worker out, so such a pick keeps each worker tried
+    /// ahead of it (`PoolMembers::pick_retry`).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn picks_in_order(&self, position: u16) -> bool {
@@ -7024,9 +7033,9 @@ fn profile_index(binding: &Binding, phase: Phase) -> Option<u16> {
 /// The profile a binding's place is asked its holders by at a phase
 /// ([`Engine::holders`]). Under the single plan it is the word the build
 /// wrote of the binding ([`Entry::holders_by`]): the binding's own profile,
-/// or its canary's where that one alone reads who holds a prompt. Under a
-/// pair's plan it is the side's own ([`profile_index`]): no pair's canary
-/// reads holders alone.
+/// or its canary's where that one alone reads who holds a prompt. A pair's
+/// table uses the side's own profile ([`profile_index`]) even when a
+/// canary decides the request.
 fn holders_index(entry: &Entry, phase: Phase) -> Option<u16> {
     match entry.binding.plan {
         Plan::Single => Some(entry.holders_by),
@@ -7055,7 +7064,7 @@ fn held_to<'l>(lives: &'l [u16; 2], side: PairSide, facts: &RequestFacts<'_>) ->
 }
 
 /// `entry` where its binding's plan pairs (`pd-pair` or `epd`): what makes
-/// a model's prefill entry its pair entry ([`Engine::pair_entry`]).
+/// a model's prefill entry its pair entry (`Engine::pair_entry`).
 fn paired(entry: &Entry) -> Option<&Entry> {
     matches!(entry.binding.plan, Plan::PdPair | Plan::Epd { .. }).then_some(entry)
 }
@@ -7230,11 +7239,11 @@ impl Glob {
 /// affinity column's place: the cap of each list
 /// ([`Engine::affinity_rows_cap`]), the one ruling of the warming rows
 /// ([`Engine::warm_up_rule_for`]), and the record of sent prefixes, whether
-/// the profile's pool keeps it ([`Engine::reads_sent_for`]) and whether
+/// the profile's pool keeps it (`Engine::reads_sent_for`) and whether
 /// its holders are named ahead of the index's
-/// ([`Engine::reads_sent_alone_for`]). Under a tree index the index names
+/// (`Engine::reads_sent_alone_for`). Under a tree index the index names
 /// nothing to a profile that reads its holders in a tree alone
-/// ([`Engine::reads_tree_alone_for`]). A naming that
+/// (`Engine::reads_tree_alone_for`). A naming that
 /// fills its cap is held to a test of the profile's own too
 /// ([`Engine::keeps_for`]). Every input of a naming that is a profile's
 /// own stands here: two profiles are named the same rows where
@@ -7264,7 +7273,7 @@ pub(crate) struct NamedBy {
     /// of it writes above zero: `0` where none does. Under it the record
     /// of sent prefixes speaks for every worker of a list whose model's
     /// index holds a block, while a placement is inside the time
-    /// ([`Engine::accounting_for`]).
+    /// (`Engine::accounting_for`).
     pub(crate) accounting: u32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
@@ -7272,12 +7281,16 @@ pub(crate) struct NamedBy {
 }
 
 impl NamedBy {
+    fn sent_prefixes(&self) -> Option<(bool, u32)> {
+        self.sent.then_some((self.sent_alone, self.accounting))
+    }
+
     /// Whether a profile named by `other` is named the rows this one is:
     /// by one cap, one ruling and one reading of the record. A naming
     /// that fills its cap is held to its profile's own test of a row. So
     /// under a cap that can fill, the two are held to one test too. A
     /// host that holds a naming to that test under any cap asks whether
-    /// the two are held alike itself ([`Engine::shadow_held_alike`]).
+    /// the two are held alike itself (`Engine::shadow_held_alike`).
     ///
     /// The two read their holders in a tree alone alike too. That word
     /// turns a naming under a tree index alone, and this test knows no
@@ -7324,6 +7337,18 @@ impl Held {
     }
 }
 
+/// Whether a request's prefill side looks up who holds its prompt, and states the overlap.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillHolders {
+    /// Look up, state nothing: a shadow may need the column the live pick does not state.
+    Unstated,
+    /// Look up and state the overlap.
+    Stated,
+    /// No lookup, and no send recorded.
+    Unnamed,
+}
+
 /// How a binding's shadow reads the rows its live decision was handed
 /// ([`Engine::shadow_for`]). A host names rows for the live profile by
 /// what that profile says it is named by ([`NamedBy`]). They are the
@@ -7346,7 +7371,7 @@ pub(crate) enum ShadowRows {
     /// one is named no row.
     /// A pool keeps one ruling of its warming rows and one record of
     /// sent prefixes, and both are the shadow profile's own there
-    /// ([`Engine::pool_rule_for`], [`Engine::pool_record_for`]). The
+    /// ([`Engine::pool_rule_for`], `Engine::pool_record_for`). The
     /// word carries no cap: every decision of a shadowed generation
     /// reads the word, and only one that names such rows reads the cap.
     Own,
@@ -7533,48 +7558,16 @@ fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [SideShado
     })
 }
 
-/// Whether the shadow profile at `shadow`, of `side` of a pair's
-/// `binding`, would be handed another column than its live side's pool
-/// carries. A pair names no rows: each side reads its pool's column. A
-/// pool is read by one ruling of its warming rows and keeps one record
-/// of sent prefixes: those of the profile a request of the pool's phase
-/// asked alone resolves to ([`Engine::pool_rule_for`],
-/// [`Engine::pool_record_for`]). A side reads the record its pool keeps
-/// by its own profile's word of it
-/// ([`Engine::side_reads_sent_alone`]). A shadow profile of another
-/// ruling than its side's, or of another reading of the record, would
-/// be handed another column live. One that reads no column is handed
-/// none either way.
-///
-/// A pair decided over a store's rows is handed each
-/// row's admission age and no overlap: a side reads no holder of a
-/// prefix there, live or in its shadow, so the test skips more than
-/// that column tells apart. A prefill-decode pair decided over worker
-/// lists reads its holders, a side at a time. The test compares the
-/// binding's live and shadow profiles for that side.
+/// Whether a shadow or canary needs a different column from the live side.
+/// Each side has one warmup rule and one way to read sent prefixes.
+/// A profile that reads no holders needs neither. A canary's accounting
+/// time is compared apart ([`Engine::decides_a_pairs_share`]).
 fn side_reads_another_column(
-    binding: &Binding,
-    side: PairSide,
-    shadow: u16,
+    live: u16,
+    second: u16,
     named_by: &[NamedBy],
     needs: &[Needs],
 ) -> bool {
-    let live = match side {
-        PairSide::Prefill => binding.profile,
-        PairSide::Decode => binding.decode_profile.unwrap_or(binding.profile),
-    };
-    reads_another_column(live, shadow, named_by, needs)
-}
-
-/// [`side_reads_another_column`] by the two profiles alone: whether the
-/// profile at `second` would be handed another column than the one a pool
-/// carries for its live profile at `live`. A binding's canary asks it of
-/// the encode side of an `epd` plan too: the encoders are handed the column
-/// of the binding's own encode profile, where their host hands one
-/// ([`Engine::decides_a_pairs_share`]).
-fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[Needs]) -> bool {
-    // The ruling, and the record where the pool keeps one: whether its
-    // holders are named ahead of the index's.
     let carried = |index: u16| {
         let by = named_by.get(usize::from(index))?;
         Some((by.rule, by.sent.then_some(by.sent_alone)))
@@ -7589,7 +7582,7 @@ fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[N
 /// the binding at `at` decides a pool of, by another binding of
 /// `bindings`. A model keeps one record under one bound, and each of its
 /// pools that keeps the record writes there
-/// ([`Engine::pool_record_for`]): a pool that kept it for a shadow alone
+/// (`Engine::pool_record_for`): a pool that kept it for a shadow alone
 /// would write under the bound that live profile's entries stand under.
 ///
 /// The answer is of the document, by the bindings' patterns, plans
@@ -7597,7 +7590,7 @@ fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[N
 /// it says yes for each of its models where it is so for one. It reads
 /// two bindings at a time, so it says yes too where a third takes the
 /// pools those two would share. A profile counts as a reader where its
-/// pool keeps the record for it ([`Engine::reads_sent_for`]).
+/// pool keeps the record for it (`Engine::reads_sent_for`).
 ///
 /// A pair's decode profile counts wherever the pair is found by its
 /// prefill. The decode pool keeps the record where that profile reads it.
@@ -7644,7 +7637,7 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
 pub struct Engine {
     /// Each profile behind a counted reference: the engine of a later
     /// spec keeps a profile's object where nothing it was built from
-    /// changed ([`Engine::keep_from`]), and the two engines then run one
+    /// changed (`Engine::keep_from`), and the two engines then run one
     /// set of stages.
     profiles: Vec<Arc<Profile>>,
     /// Beside each profile, the generation whose build made its object:
@@ -7698,7 +7691,7 @@ pub struct Engine {
     keyed: [bool; PHASES.len()],
     /// The session table this engine's decisions read and write: its own,
     /// made with it, or the one its host keeps across documents
-    /// ([`Self::share_sessions`]).
+    /// (`Self::share_sessions`).
     sessions: Arc<SessionTable>,
     assignment: AssignmentStages,
     /// Per profile, what its stages ask of a decision beyond the profile's
@@ -7741,7 +7734,7 @@ pub struct Engine {
     /// ([`NamedBy`]), said once at the build: the cap
     /// ([`Self::affinity_rows_cap`]), the warm-up ruling
     /// ([`Self::warm_up_rule_for`]), the record of sent prefixes
-    /// ([`Self::reads_sent_for`], [`Self::reads_sent_alone_for`]) and
+    /// (`Self::reads_sent_for`, `Self::reads_sent_alone_for`) and
     /// the test a full cap is held to ([`Self::keeps_for`]).
     named_by: Vec<NamedBy>,
     /// Per profile, the rows a request it decides is named its holders
@@ -7811,6 +7804,16 @@ pub struct Engine {
     /// binding looked up for this question ([`Self::pair_turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Per profile, whether a scorer orders a prefill's rows, then a
+    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows`]),
+    /// under a picker that draws no two rows ([`DRAWS_TWO`])
+    /// ([`Self::pair_held_for`], [`Self::read_as`]).
+    #[cfg(feature = "in-process")]
+    sides_by_rows: Box<[[bool; 2]]>,
+    /// Whether any profile holds a pair that states a route's rule: its
+    /// picker takes turns, or it holds a side by its rows.
+    #[cfg(feature = "in-process")]
+    some_hold_a_pair: bool,
     /// Per profile, whether one of its scorers orders a single request's
     /// rows by a figure it takes over them
     /// ([`Scorer::orders_by_its_rows`], [`Scorer::orders_at`]), as the
@@ -7842,7 +7845,7 @@ pub struct Engine {
     /// ahead of its making does, by its one lookup (`Engine::alone_for`).
     /// It is a table beside the marks, whose sixteen are taken. A profile
     /// kept from the engine before is one whose word there was the same
-    /// ([`Self::read_as`]).
+    /// (`Self::read_as`).
     reads_no_request: Box<[bool]>,
     /// Per profile, which of its leading stages are ranks ([`Order`]). A
     /// decision reads it where the profile's mark says so, and no other
@@ -7957,12 +7960,12 @@ pub struct Engine {
     /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
-    /// Each tenant's highest priority band, as the document's `tenants`
-    /// states it ([`Self::bound_tenants`]): none under a document that
-    /// writes no such section. The walk of the bindings holds it too
-    /// ([`ByModel::walked`]).
+    /// The document's table of priorities, with each tenant's own priority
+    /// and cap ([`Self::bound_tenants`]): none under a document that
+    /// neither states a priority nor reads one. The walk of the bindings
+    /// holds it too ([`ByModel::walked`]).
     #[cfg(feature = "in-process")]
-    tenant_bands: Option<Arc<request_match::TenantBands>>,
+    tenant_bands: Option<Arc<TenantBands>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -8183,7 +8186,7 @@ pub(crate) const LABELS: u8 = 16;
 /// by one test before it asks a pair what its canary answered.
 pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
-/// load limit ([`Engine::admit`]).
+/// load limit (`Engine::admit`).
 pub(crate) const ADMISSIONS: u8 = 64;
 /// A binding of the generation matches by a request's estimated uncached
 /// tokens ([`Engine::match_requests`]): the engine's own placing call takes
@@ -8833,13 +8836,13 @@ struct ByModel {
     /// alone is ([`Engine::canary_decode`]).
     #[cfg(feature = "in-process")]
     canary_decode_by_request: bool,
-    /// Each tenant's highest priority band, under a document that states
-    /// them (`tenants`) beside a request field
-    /// ([`Engine::match_requests`]): a binding's match reads a request's
+    /// Each tenant's cap, under a document that asks a request field
+    /// ([`Engine::match_requests`]) and states a priority or reads one
+    /// ([`Engine::bound_tenants`]): a binding's match reads a request's
     /// band as cut to it ([`Self::walked`]). `None` under every other
     /// document.
     #[cfg(feature = "in-process")]
-    bands: Option<Arc<request_match::TenantBands>>,
+    bands: Option<Arc<TenantBands>>,
 }
 
 impl ByModel {
@@ -9021,7 +9024,7 @@ struct Entry {
     /// The profile a binding of the single plan is asked its place's
     /// holders by ([`Engine::holders`]), by position: the binding's own, or
     /// its canary's where that profile alone reads who holds a prompt
-    /// ([`Canary::holds_alone`]). Written when the engine is built, so the
+    /// (`Canary::holds_alone`). Written when the engine is built, so the
     /// question reads one word of the binding and asks nothing of a canary.
     /// No pair's side is asked by it.
     holders_by: u16,
@@ -9030,7 +9033,7 @@ struct Entry {
     /// other binding. Written once when the engine is built. A pair's
     /// decision keeps it for its sides' shadows ([`Scratch::found`]), so
     /// that one read of the scratch says whether any is due
-    /// ([`Scratch::sides_shadowed`]): no other decision reads it.
+    /// (`Scratch::sides_shadowed`): no other decision reads it.
     sides: Option<u32>,
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
@@ -9694,6 +9697,27 @@ impl Engine {
             .collect();
         #[cfg(feature = "in-process")]
         let some_hold_ahead = some_take_turns || orders_by_rows.contains(&true);
+        // A side of a pair is read by its own phase: a scorer that orders
+        // no prefill's rows holds no pair by a figure over them. Nor does
+        // one under a picker that draws two rows: the scorers are handed
+        // the two rows drawn and no other, and holding such a pair would
+        // ask the rule of every worker where its draws ask it of the pick.
+        #[cfg(feature = "in-process")]
+        let sides_by_rows: Box<[[bool; 2]]> = profiles
+            .iter()
+            .map(|profile| {
+                let draws_two = DRAWS_TWO.contains(&profile.picker.name());
+                [Phase::Prefill, Phase::Decode].map(|side| {
+                    let by_rows = |stage: &WeightedScorer| {
+                        stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(side)
+                    };
+                    !draws_two && profile.scorers.iter().any(by_rows)
+                })
+            })
+            .collect();
+        #[cfg(feature = "in-process")]
+        let some_hold_a_pair =
+            some_take_turns || sides_by_rows.iter().any(|sides| sides.contains(&true));
         // A sessions rule that places a new key by a count scores the rows
         // itself, beside every profile ([`Self::place`]). The `manual`
         // picker leaves its placement to the rule, and reads what the
@@ -9841,10 +9865,11 @@ impl Engine {
                 .map(|binding| side_shadows(binding, &live, &marks))
                 .collect();
             let apart = |(binding, sides): (&Binding, &[SideShadow; 2])| {
+                let lives = live_sides(binding);
                 PairSide::BOTH.map(|side| {
                     sides[side.index()].index().is_some_and(|shadow| {
-                        let (by, needs) = (&named_by[..], &profile_needs[..]);
-                        side_reads_another_column(binding, side, shadow, by, needs)
+                        let own = lives[side.index()];
+                        side_reads_another_column(own, shadow, &named_by, &profile_needs)
                     })
                 })
             };
@@ -10084,6 +10109,10 @@ impl Engine {
             #[cfg(feature = "in-process")]
             some_take_turns,
             #[cfg(feature = "in-process")]
+            sides_by_rows,
+            #[cfg(feature = "in-process")]
+            some_hold_a_pair,
+            #[cfg(feature = "in-process")]
             orders_by_rows,
             #[cfg(feature = "in-process")]
             some_hold_ahead,
@@ -10228,12 +10257,12 @@ impl Engine {
 
     /// The counts' part of [`Self::succeed`]: each count of this engine
     /// takes over what the standing counts hold, by that call's rule,
-    /// and then its ends ([`Self::ends_behind`]). A push runs it twice:
+    /// and then its ends (`Self::ends_behind`). A push runs it twice:
     /// where that call stands, and once more as its last step
     /// (`Engine::succeed_again`). A second run reads the standing
     /// counts as they stand then: a map is taken again, a copy is made
     /// again, and what this engine's count held between the two is let
-    /// go. A copy that is told on is laid once ([`Self::copy_before`]).
+    /// go. A copy that is told on is laid once (`Self::copy_before`).
     /// A count this engine kept takes nothing over at either run:
     /// behind a keep, each count that goes on with a standing one
     /// (`Engine::keep_from`).
@@ -10729,7 +10758,8 @@ impl Engine {
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
     /// than its twin's of the later build is not kept. So is whether one
     /// of its scorers orders a single request's rows by a figure over
-    /// them ([`Scorer::orders_by_its_rows`]).
+    /// them ([`Scorer::orders_by_its_rows`]), and whether one orders a
+    /// side of a pair so.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -10741,6 +10771,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.sides_by_rows[at] == standing.sides_by_rows[stood]
             && self.orders_by_rows[at] == standing.orders_by_rows[stood]
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
@@ -11176,7 +11207,7 @@ impl Engine {
     /// word for ([`SessionVerdict::None`]: [`Self::dispatched_table`]
     /// passes it by): a stage's, and a count of sends at a dispatch. They
     /// stand as under the same document with no limit of tokens
-    /// ([`Self::hears_untrued`]).
+    /// (`Self::hears_untrued`).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(
@@ -11331,13 +11362,13 @@ impl Engine {
     /// leaves the count its load limits read where its request ends
     /// (`Engine::send_ended`). Under an admission that holds requests a
     /// release is taken too: a request given up ahead of its send books
-    /// its part no more ([`admission::Admitted::unbook`]).
+    /// its part no more (`admission::Admitted::unbook`).
     ///
     /// Under an admission that states a limit of tokens a lease's end and
     /// its release are taken, whatever counts the sends. The end trues the
-    /// request up ([`admission::Admitted::settled`]), and the release ends
+    /// request up (`admission::Admitted::settled`), and the release ends
     /// what the limits kept of its charge
-    /// ([`admission::Admitted::given_up`]).
+    /// (`admission::Admitted::given_up`).
     fn with_sends(&self, hears: EventSet) -> EventSet {
         let hears = self.with_counts(hears);
         #[cfg(feature = "in-process")]
@@ -11491,7 +11522,7 @@ impl Engine {
     /// ring its caller lends: the one that decides it and, for a pair
     /// asked at its prefill, its decode profile. One lookup of its
     /// binding: a prefill's own entry is its model's pair entry where
-    /// the plan pairs ([`Self::pair_entry`]), and the decode profile is
+    /// the plan pairs (`Self::pair_entry`), and the decode profile is
     /// read off it. What makes a request looks them up once and asks
     /// both of [`Self::key_place_of`] and [`Self::head_rule_of`].
     ///
@@ -11615,7 +11646,7 @@ impl Engine {
     /// where neither live side of the pair does. Such a pair's request
     /// states no place when it is made, so the side's shadow is asked for
     /// its own inside its run, as a single binding's is
-    /// ([`Self::shadow_ring_profile`]). A side's run asks behind its
+    /// (`Self::shadow_ring_profile`). A side's run asks behind its
     /// filter half where no filter of its profile declares the ring need
     /// ([`run_side_lent`]): a shadow that says none ahead of its profile
     /// ([`Self::shadow_side`]) and, there, one whose set the filters
@@ -11867,7 +11898,7 @@ impl Engine {
         self.head_rule_of(self.ring_profiles(model, phase))
     }
 
-    /// What `model`'s pair binding ([`Self::pair_binding`]) holds for
+    /// What `model`'s pair binding (`Self::pair_binding`) holds for
     /// `side`, one of [`PAIR_SIDES`]: the needs of that side's profile with
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
@@ -11937,12 +11968,6 @@ impl Engine {
     /// every request: the binding its prefill lookup resolves to, where
     /// that binding's plan pairs (`pd-pair` or `epd`). Both sides of a pair
     /// decision run under it then ([`Self::decide_pair`]).
-    /// The answer is also `None` where a request's facts
-    /// choose among the model's pair bindings: a pair's decision finds its
-    /// binding by its request there ([`Self::pair_entry_of`]), and what a
-    /// host asks here of the model alone is answered as for a model with
-    /// no pair binding. The engine over worker lists asks it, and no other
-    /// build does.
     #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
@@ -11956,11 +11981,11 @@ impl Engine {
         self.entry(model, Phase::Prefill).and_then(paired)
     }
 
-    /// [`Self::pair_entry`] by a request: the binding its prefill lookup
+    /// `Self::pair_entry` by a request: the binding its prefill lookup
     /// resolves to by the request's own facts ([`Self::entry_of`]), where
     /// that binding's plan pairs. Each of a pair's decisions runs under it:
     /// the first one, and a decode decided after its prefill. Under a
-    /// document that states no request field it is [`Self::pair_entry`] of
+    /// document that states no request field it is `Self::pair_entry` of
     /// the request's model. A pass that found the binding ahead of the
     /// labels' road lends it, and the lookup then runs nothing
     /// ([`Self::prefill_entry_of`]).
@@ -12387,15 +12412,8 @@ impl Engine {
     /// binding matches. A host that names a pool's warming rows enters it
     /// ([`WarmUpRule::list_warming_rows`]): it names a pool by one ruling, and
     /// a profile that applies two is named no rows
-    /// ([`Self::affinity_rows_cap`]). One binding takes every request of the
-    /// model and the phase, so a pool is decided by one profile and has one
-    /// ruling. Where the model's first binding asks a fact of the request
-    /// the ruling is that of the first profile of its bindings that reads
-    /// who holds a prompt. The validator holds every such profile of them
-    /// to one ruling, so a pool still has one. Over a catalog that says its
-    /// host reads holders by the profile it does not: a later profile may
-    /// rule by another, in a table of its own, and this answer is the
-    /// first profile's.
+    /// ([`Self::affinity_rows_cap`]). When a request chooses the binding,
+    /// the first profile that reads holders supplies the rule for this table.
     ///
     /// Under a binding of one profile whose canary profile alone reads who
     /// holds a prompt, the ruling is the canary profile's: the pool's one
@@ -12482,38 +12500,74 @@ impl Engine {
             .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].tree_alone)
     }
 
-    /// [`Self::reads_sent_alone_for`] of the profile that decides `side` of
-    /// `model`'s pair: the side's profile of the model's pair binding
-    /// ([`Self::pair_binding`]). The side's column is filled by
-    /// this word, whichever profile its pool keeps the record for
-    /// ([`Self::pool_record_for`]): the pool's table reads it once, beside
-    /// that record's word, and no decision asks it here. `false` where the
-    /// model has no pair binding, and for a phase its plan has no side for.
+    /// Each binding of `pd-pair` or `epd` behind a `single` binding that can be the first to match
+    /// a pair of a model the two share: its place, and the place of the first such `single`
+    /// binding. A pair is found by its prefill, which a `single` binding takes as a single
+    /// request's, so the pair is declined there; an encode request is found the same way
+    /// ([`Self::binds_epd`]). The engine warns of each (`InProcess::warn_of_start`).
+    ///
+    /// A `single` binding is not named where a binding ahead of it asks nothing of a request and
+    /// names every model of it, or of the pair's binding ([`Binding::names_every_model_of`]): that
+    /// binding takes those prefills first. No request is read, so a `single` binding that asks
+    /// more of a request than its model is named though it takes fewer pairs.
+    ///
+    /// The walk ends at the last pair's binding and finds each binding's first taker once: it
+    /// costs the square of the bindings' count at most, and one step a binding where every pair's
+    /// binding comes first or none is written.
     #[cfg(feature = "in-process")]
-    pub(crate) fn side_reads_sent_alone(&self, model: &str, side: Phase) -> bool {
-        self.side_named_by(model, side)
-            .is_some_and(|by| by.sent_alone)
+    pub(crate) fn pairs_behind_singles(&self) -> Vec<(usize, usize)> {
+        let pairs = |entry: &Entry| entry.binding.plan != Plan::Single;
+        let Some(last_pair) = self.bindings.iter().rposition(pairs) else {
+            return Vec::new();
+        };
+        let binding = |at: usize| &self.bindings[at].binding;
+        // The `single` bindings passed that no binding ahead of them shields, and the bindings
+        // passed that ask nothing of a request: each of the second kind takes every prefill of
+        // the models it names.
+        let mut singles = Vec::new();
+        let mut unasking = Vec::new();
+        let mut behind = Vec::new();
+        for (place, entry) in (0_u32..).zip(&self.bindings[..=last_pair]) {
+            let at = place as usize;
+            let own = &entry.binding;
+            // The first binding passed that takes each prefill of this binding's models.
+            let first_taker = |unasking: &[usize]| {
+                let mut ahead = unasking.iter().copied();
+                ahead.find(|&taker| binding(taker).names_every_model_of(own))
+            };
+            if own.plan == Plan::Single {
+                if first_taker(&unasking).is_none() {
+                    singles.push(at);
+                }
+            } else if !singles.is_empty() {
+                // A `single` binding behind this binding's taker is not reached by its pairs.
+                let taker = first_taker(&unasking);
+                let up_to_taker = |single: &&usize| taker.is_none_or(|taker| **single <= taker);
+                let shares = |single: &&usize| binding(**single).shares_a_model(own);
+                if let Some(&single) = singles.iter().take_while(up_to_taker).find(shares) {
+                    behind.push((at, single));
+                }
+            }
+            if !self.asks_at(place) {
+                unasking.push(at);
+            }
+        }
+        behind
     }
 
-    /// Whether the pool of the profile that decides `side` of `model`'s
-    /// pair keeps the record of sent prefixes for it: a stage of that
-    /// profile reads sent prefixes ([`Self::reads_sent_for`] of the side's
-    /// profile). A side of that word can be decided inside the tree its
-    /// host lends for the side's phase. Read once a table, as
-    /// [`Self::side_reads_sent_alone`] is. `false` where the model has no
-    /// pair binding, and for a phase its plan has no side for.
-    #[cfg(feature = "in-process")]
+    /// For a side that reads sends, whether it reads them alone and the accounting time in ms.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn side_named_by(&self, model: &str, side: Phase) -> Option<(bool, u32)> {
+        let index = match self.pair_binding(model) {
+            Some(binding) => profile_index(binding, side)?,
+            None => self.asked_side(model, side)?,
+        };
+        self.named_by.get(usize::from(index))?.sent_prefixes()
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn side_reads_sent(&self, model: &str, side: Phase) -> bool {
-        self.side_named_by(model, side).is_some_and(|by| by.sent)
-    }
-
-    /// What the build kept of the profile that decides `side` of `model`'s
-    /// pair: the side's profile of the model's pair binding
-    /// ([`Self::pair_binding`]).
-    #[cfg(feature = "in-process")]
-    fn side_named_by(&self, model: &str, side: Phase) -> Option<&NamedBy> {
-        let index = profile_index(self.pair_binding(model)?, side)?;
-        self.named_by.get(usize::from(index))
+        self.side_named_by(model, side).is_some()
     }
 
     /// The record of sent prefixes a host keeps for a pool, for the
@@ -12532,23 +12586,13 @@ impl Engine {
     /// the same model ([`live_reader_beside`]): the entries kept for a
     /// shadow share a bound with no live reader's.
     ///
-    /// A pair's decode side runs under the pair's binding
-    /// ([`Self::pair_binding`]). The decode pool checks the live profile,
-    /// then the pair's decode profile, then the shadow as above. The side
-    /// reads the record by its own profile's word
-    /// ([`Self::side_reads_sent_alone`]).
+    /// The decode pool checks the live profile, then the pair's decode side, then the shadow.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn pool_record_for(&self, model: &str, phase: Phase) -> Option<bool> {
         if self.reads_sent_for(model, phase) {
             return Some(self.reads_sent_alone_for(model, phase));
         }
-        // A pair's decode side reads the decode pool by its own profile.
-        let side = (phase == Phase::Decode)
-            .then(|| self.pair_binding(model))
-            .flatten()
-            .and_then(|binding| profile_index(binding, Phase::Decode))
-            .and_then(|index| self.named_by.get(usize::from(index)));
-        if side.is_some_and(|by| by.sent) {
+        if phase == Phase::Decode && self.side_reads_sent(model, phase) {
             return Some(false);
         }
         // The shadow's rows are its own with another record than the
@@ -12634,18 +12678,6 @@ impl Engine {
         })
     }
 
-    /// [`Self::accounting_for`] of the profile that decides `side` of
-    /// `model`'s pair, as [`Self::side_reads_sent_alone`] finds it: the
-    /// time a side's column is read under. `0` where the model has no
-    /// pair binding, and for a phase its plan has no side for.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn side_accounting(&self, model: &str, side: Phase) -> u32 {
-        self.pair_binding(model)
-            .and_then(|binding| profile_index(binding, side))
-            .and_then(|index| self.named_by.get(usize::from(index)))
-            .map_or(0, |by| by.accounting)
-    }
-
     /// The cap of each list of rows a host names in the affinity column's
     /// place for a decision of `phase` for `model`, where the profile that
     /// decision resolves to reads the column by its own stages and its
@@ -12665,13 +12697,8 @@ impl Engine {
     /// phases and a binding's sessions rule, and says where to ask. The cap
     /// is the profile's own, said once at the build: a decision reads it.
     ///
-    /// For a model whose first binding asks a fact of the request the cap
-    /// is that of the first profile of its bindings that reads who holds
-    /// a prompt, as every word a host reads a list's table of holders by
-    /// is. The validator holds every such profile of them to the same
-    /// words. Over a catalog that says its host reads holders by the
-    /// profile it does not: a later profile may read rows of its own, and
-    /// this answer is the first profile's.
+    /// When a request chooses the binding, the first profile that reads holders
+    /// supplies the cap. Only `single` profiles can have separate tables.
     ///
     /// Under a binding of one profile whose canary profile alone reads who
     /// holds a prompt, the cap is the canary profile's, as every word a
@@ -12705,33 +12732,28 @@ impl Engine {
             })
     }
 
-    /// Whether the profile a decision of `phase` for `model` resolves to
-    /// reads affinity by its own stages: the word of [`Self::needs_for`]
-    /// less the binding's shadow profile, its sessions rule and, for a
-    /// decode decision, the model's pair binding. `false` where no binding
-    /// matches. A pick's overlap is stated by this word: rows a host names
-    /// for a shadow alone say nothing of the live pick. Under a binding
-    /// whose canary alone reads who holds a prompt it is the canary
-    /// profile's word, as every word of the place's holders is
-    /// ([`Self::holders`]).
+    /// The model's first holder profile may differ from the request's own profile.
     #[cfg(feature = "in-process")]
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
         self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
     }
 
-    /// Whether the pass of a pair of `model`, or of an encode request of
-    /// it, states what its prefill holds: [`Self::profile_reads_affinity`]
-    /// at the prefill phase, behind the document's own word of it. Under a
-    /// document whose every binding that can be a model's first binding of
-    /// the prefill phase reads who holds a prompt by its own profile (the
-    /// bindings up to the first that names every model), the word is said
-    /// with no lookup: the lookup answers by the model's first binding,
-    /// and a model that no binding names has no pick to state of. Under
-    /// any other document the model's binding is asked. Like the lookup,
-    /// it is the model's answer and no request's own: under a document
-    /// that states a request field, a request that a later binding
-    /// decides is stated by it all the same.
+    /// Whether `facts`' prefill side looks up holders, by the profile that decides it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
+        if !self.needs_for_phase(Phase::Prefill).affinity {
+            PrefillHolders::Unnamed
+        } else if self.matches_requests() {
+            self.asked_prefill_holders(facts)
+        } else if self.states_prefill(facts.model) {
+            PrefillHolders::Stated
+        } else {
+            PrefillHolders::Unstated
+        }
+    }
+
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn states_prefill(&self, model: &str) -> bool {
@@ -12893,7 +12915,7 @@ impl Engine {
     /// or by a header could be asked of the facts a request's own hold
     /// states, and is not: it holds as a share does. So the request is held
     /// where either profile holds one, as a pair is by each profile that
-    /// may decide a side of it ([`Self::pair_turns_for`]): where the other
+    /// may decide a side of it ([`Self::pair_held_for`]): where the other
     /// then decides it, it is decided among its rule's workers, and it pays
     /// the rule's pass ahead. The rotation is said where both pick by it. A
     /// canary whose profile the engine does not hold decides no request
@@ -12949,14 +12971,14 @@ impl Engine {
         !self.takes_turns[at] && self.orders_by_rows[at]
     }
 
-    /// Whether any profile's picker takes turns, bound or not: the build's
-    /// mark, one read. Under a document where none does, the call that
-    /// places a pair or an encode request opens no hold for a route's rule
-    /// ([`Self::pair_turns_for`]).
+    /// Whether any profile holds a pair that states a route's rule, bound
+    /// or not: the build's mark, one read. Under a document where none
+    /// does, the call that places a pair or an encode request opens no
+    /// hold for a route's rule ([`Self::pair_held_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) const fn some_take_turns(&self) -> bool {
-        self.some_take_turns
+    pub(crate) const fn some_hold_a_pair(&self) -> bool {
+        self.some_hold_a_pair
     }
 
     /// Whether any profile holds a single request that states a route's
@@ -13031,6 +13053,47 @@ impl Engine {
     fn asked_pair_turns(&self, model: &str) -> bool {
         let mut takers = self.pair_takers(model);
         takers.any(|entry| self.turns_a_side(entry))
+    }
+
+    /// Whether a pair of `model` that states a route's rule is held to its
+    /// rule's workers ahead of its first decision: a picker that may decide
+    /// a side of it takes turns ([`Self::pair_turns_for`]), or a scorer
+    /// orders that side by its rows ([`Self::sides_by_rows`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_held_for(&self, model: &str) -> bool {
+        self.some_hold_a_pair
+            && match self.pair_entry(model) {
+                Some(entry) => self.turns_a_side(entry) || self.orders_a_side(entry),
+                None => self.asked_pair_holds(model),
+            }
+    }
+
+    /// Whether a scorer of a profile that may decide a side of a pair under
+    /// `entry`'s binding, or its canary's, orders that side by its rows.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn orders_a_side(&self, entry: &Entry) -> bool {
+        let by_rows = |sides: [u16; 2]| {
+            let side = |(at, index): (usize, u16)| {
+                let rows = self.sides_by_rows.get(usize::from(index));
+                rows.is_some_and(|rows| rows[at])
+            };
+            sides.into_iter().enumerate().any(side)
+        };
+        let next = || entry.canary.as_ref().map(Canary::sides);
+        by_rows(live_sides(&entry.binding)) || next().is_some_and(by_rows)
+    }
+
+    /// [`Self::pair_held_for`] where no one binding takes the model's
+    /// every request ([`Self::pair_takers`]). Out of line: a model with
+    /// one pair binding walks nothing.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn asked_pair_holds(&self, model: &str) -> bool {
+        let mut takers = self.pair_takers(model);
+        takers.any(|entry| self.turns_a_side(entry) || self.orders_a_side(entry))
     }
 
     /// Whether the picker of each side of a pair of `model` is the crate's
@@ -13188,7 +13251,7 @@ impl Engine {
     /// ([`Self::names_holders`]).
     ///
     /// A third place: under a binding whose canary alone reads who holds a
-    /// prompt ([`Canary::holds_alone`]), the answer is the canary's
+    /// prompt (`Canary::holds_alone`), the answer is the canary's
     /// profile, by the word the build wrote of the binding
     /// ([`holders_index`]). The binding's own profile reads no holder
     /// there, so the list's one table is read by the canary profile's cap,
@@ -13383,6 +13446,39 @@ impl Engine {
             && self.row_tests[at].is_some_and(|tests| {
                 tests.tests_tried() && tests.health_or(RowTests::held_by_a_pass(Phase::Single))
             })
+    }
+
+    /// Whether a retry of the profile at `position` is one pick of its picker over a pool
+    /// ([`Picker::pick_alone`]): `Some(true)` where the profile lists the filter of the workers
+    /// tried ([`RowTests::tests_tried`]), so the pick leaves them, and `Some(false)` where it keeps
+    /// them. The whole pass keeps the same workers, and the picker picks among them by its rule
+    /// alone ([`OwnPicker`]).
+    ///
+    /// `None` where the whole pass alone answers the retry: under the crate's own rotation, whose
+    /// retry turns the set it is left ([`Self::turns_at_rest`]), under a host's own picker, under
+    /// a scorer or a filter that is no test of a row's health, and for every profile of an engine
+    /// built in code ([`Self::made_by_a_catalog`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn retries_alone(&self, position: u16) -> Option<bool> {
+        let at = usize::from(position);
+        let own = self.own_picker(position)?;
+        if own == OwnPicker::Turns || !self.profiles.get(at)?.scorers.is_empty() {
+            return None;
+        }
+        let tests = (*self.row_tests.get(at)?)?;
+        tests
+            .health_or(RowTests::held_by_a_pass(Phase::Single))
+            .then(|| tests.tests_tried())
+    }
+
+    /// Whether a profile of the document answers a retry by one pick
+    /// ([`Self::retries_alone`]). A walk of the profiles: the document in
+    /// force keeps the answer, and no request asks it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn some_retry_alone(&self) -> bool {
+        (0..self.profiles.len())
+            .filter_map(|at| u16::try_from(at).ok())
+            .any(|at| self.retries_alone(at).is_some())
     }
 
     /// Whether every profile of the document answers a retry over a list
@@ -13860,9 +13956,9 @@ impl Engine {
     /// `CANARY` says what the entry reads of its binding's canary. Under
     /// [`OWN`] nothing: the binding's own profile decides. Under [`TAKEN`]
     /// the decision runs under the canary's profile and its placing, in
-    /// the place of the binding's own ([`Self::decide_by_canary`]). Under
+    /// the place of the binding's own (`Self::decide_by_canary`). Under
     /// [`canary::ASKED`] it does so where the canary takes the request, asked here
-    /// of the binding this lookup found ([`Self::decide_by_request`]). Each
+    /// of the binding this lookup found (`Self::decide_by_request`). Each
     /// is a parameter of the type, so no entry tests it. Always inlined:
     /// each entry is this body.
     #[inline(always)]
@@ -14214,7 +14310,7 @@ impl Engine {
     /// its rows to a plugin, under its open scope ([`Self::shadow_shown`]):
     /// the same decision, with no scope left to open. `FOUND` is the run
     /// behind a live decision that kept the place of the request's binding
-    /// ([`Self::shadow_kept`]): the binding is read at that place.
+    /// (`Self::shadow_kept`): the binding is read at that place.
     ///
     /// In line in its callers. A shadow profile that shows its rows to no
     /// plugin runs the code it ran, and each answer is written where its
@@ -14512,7 +14608,7 @@ impl Engine {
     /// which places on its own ring. A profile that reads no ring is apart
     /// from none, and a live profile that reads none states no place: its
     /// shadow under a single binding is stated one of its own inside its
-    /// run ([`Self::shadow_ring_profile`]), and so is a side's shadow
+    /// run (`Self::shadow_ring_profile`), and so is a side's shadow
     /// under a pair neither side of which reads a ring
     /// ([`Self::side_ring_profile`]).
     ///

@@ -337,7 +337,7 @@ impl EdgeBody {
         // Put out ahead of this frame, the request's body goes here: the
         // placement ends with it, and that end hands the request's room on.
         if let Some(placed) = self.placed.take() {
-            if !placed.first_byte() {
+            if !placed.commit() {
                 self.inner = Body::empty();
                 return false;
             }

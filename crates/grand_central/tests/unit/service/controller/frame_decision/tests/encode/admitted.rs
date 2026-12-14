@@ -40,15 +40,15 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// A frame with items under an `epd` binding whose admission is on. The
 /// service asks the admission once a request, at the deciding thread's
 /// entry, and decides the request for its pair and its item's encoder.
-/// The load limit counts the prefills' sends against a capacity the case does
+/// The load limit counts the prefills' sends against a limit the case does
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let line = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
         "profile": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
-    let applied = store.apply(admitting(line, binding));
+    let applied = store.apply(admitting("prefill", line, binding));
     applied.expect("above the unbound start");
     let objects = holder(&store);
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
@@ -65,8 +65,8 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
 }
 
 /// A document of generation 1 whose `epd` binding names the admission
-/// `batch`: on under `enforce`, holding band 0 alone, with one load limit a
-/// side of the pair, of `capacity` sends a worker.
+/// `batch`: on under `enforce`, holding band 0 and every band under it,
+/// with one load limit a side of the pair, of `capacity` sends a worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
@@ -75,17 +75,21 @@ fn holding_document(capacity: u32) -> PolicySpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "load_limits": [
-                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }},
-                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }}
-                ],
+                "load_limits": {{
+                    "prefill": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}],
+                    "decode": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}]
+                }},
                 "scheduler": {{
                   "mode": "enforce",
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
-                    "priority": {{ "min": 0, "max": 0 }}, "size": 2, "timeout_ms": 60000
+                    "priority": 0, "size": 2, "timeout_ms": 60000
                   }}]
                 }}
               }} }},
@@ -182,9 +186,7 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let taken = AppliedSpec::validate_in(&document, &served, &[]);
     assert!(taken.is_ok(), "the service holds such a request: {taken:?}");
-    let own = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let own = StageRegistry::builtin().holding_requests();
     let taken = AppliedSpec::validate_in(&document, &own, &[]);
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }
@@ -423,29 +425,29 @@ fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
 }
 
 /// [`holding_document`] of one send a worker, whose admission holds the
-/// bands from -100 to -1 in the place of band 0. Its first queue gives
-/// the bands from -10 to -1 the right to put a placed request of a lower
-/// band out (`can_preempt`), and its second holds the bands under them.
+/// bands under 0. Its first queue gives bands -10 to -1 the right to put
+/// a placed request of a lower queue out (`can_preempt`), and its second
+/// holds every band under -10.
 /// Two requests wait at the most.
 fn granting_document() -> PolicySpec {
     let mut document = holding_document(1);
     let written = serde_json::json!({
-        "load_limits": [
-            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-            { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        ],
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 2,
             "queues": [
                 {
-                    "priority": { "min": -10, "max": -1 },
+                    "priority": -1,
                     "size": 2,
                     "timeout_ms": 60000,
                     "can_preempt": true,
                 },
-                { "priority": { "min": -100, "max": -11 }, "size": 2, "timeout_ms": 60000 },
+                { "priority": -11, "size": 2, "timeout_ms": 60000, "preemptible": "before_first_byte" },
             ],
         },
     });

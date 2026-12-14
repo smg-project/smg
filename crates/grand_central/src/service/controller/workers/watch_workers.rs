@@ -57,7 +57,8 @@
 //! A step that finds its own replica's fence leading stands under that
 //! term from there, and ends as a watch opened there does. A step between
 //! that replica's take and the opening of its fence ends the watch: the
-//! standby's loop forgets its frame once the replica holds the lease.
+//! take's write tells the lag this replica's own take, for which no frame
+//! of the last leader counts.
 //!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the
@@ -173,6 +174,7 @@ pub(crate) struct Feed {
     /// The wake of the feed's one task: one a watched write, issued once
     /// the store has let the write's locks go.
     landed: Arc<Notify>,
+    moved: Arc<watch::Sender<()>>,
     /// The streams that wait on the log: that task wakes them.
     parked: Arc<Mutex<Parked>>,
     /// The feed's one task ([`Feed::start`]), ended with the last feed.
@@ -199,11 +201,17 @@ impl Feed {
         Self {
             log,
             landed,
+            moved: Arc::default(),
             parked: Arc::default(),
             teller: Arc::default(),
             unwired: Arc::default(),
             rows: Arc::default(),
         }
+    }
+
+    /// Told by the feed's task at each watched write, off the writer's thread.
+    pub(crate) fn moved(&self) -> watch::Receiver<()> {
+        self.moved.subscribe()
     }
 
     /// Starts the feed's one task where none lives. The serve starts it
@@ -220,9 +228,9 @@ impl Feed {
     ///
     /// While the list of `store`'s replica is unproven, the task wakes once
     /// a [`LOOK`] too. It reads the proof there and turns the word where
-    /// the rows are settled ([`Looks::look`]). A write or a word that wakes
-    /// the task first puts the look off by one [`LOOK`]: a list that is
-    /// written still is not settled. The word's bound is read at every
+    /// the rows are settled ([`Looks::look`]). Only a membership or status
+    /// change puts the look off by one [`LOOK`]. Vetoes can arrive faster
+    /// than that on a settled list. The word's bound is read at every
     /// turn, whatever woke the task ([`Looks::bound`]): a list written more
     /// often than a look still ends at its bound. A turn that turns the
     /// word wakes the parked streams as any wake does: a held one then
@@ -252,10 +260,14 @@ impl Feed {
             return;
         }
         let (landed, parked) = (Arc::clone(&self.landed), Arc::clone(&self.parked));
+        let moved = Arc::clone(&self.moved);
         teller.spawn(async move {
             // The wakers of one turn, and whether the role is told still.
             let (mut woken, mut told) = (Vec::new(), true);
             let mut looks = Looks::default();
+            let mut timer = time::interval(LOOK);
+            timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            let mut seen = None;
             // The clock a stream's step reads, and the timer below.
             let now = || time::Instant::now().into_std();
             loop {
@@ -266,10 +278,19 @@ impl Feed {
                 // stream that read the hold ahead of the bound and parked
                 // behind this task's last wake is woken by it.
                 let unproven = store.list_owes_a_look();
+                if unproven {
+                    let epoch = store.list_epoch();
+                    if seen.replace(epoch) != Some(epoch) {
+                        timer.reset();
+                    }
+                }
                 tokio::select! {
-                    () = landed.notified() => {}
+                    biased;
+                    _ = timer.tick(), if unproven => looks.look(&store, now()),
                     word = role.changed(), if told => told = word.is_ok(),
-                    () = time::sleep(LOOK), if unproven => looks.look(&store, now()),
+                    () = landed.notified() => {
+                        moved.send_replace(());
+                    }
                 }
                 // The bound is read at every turn, whatever woke the task:
                 // a list written more often than a look puts every look

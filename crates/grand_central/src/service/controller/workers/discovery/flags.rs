@@ -305,7 +305,7 @@ const MAX_START_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
 /// How long a registration waits for a found worker that is still
 /// starting, in whole seconds: what the start's three timing flags state,
 /// under a gateway's names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct StartTiming {
     /// How long a starting worker is polled before its registration fails:
     /// `--worker-startup-timeout-secs`.

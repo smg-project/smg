@@ -92,21 +92,9 @@
 //! the stock maker keeps eight places of a list in the list itself and a
 //! longer list on the heap.
 //!
-//! **Who holds the prompt.** A side whose phase reads affinity is handed
-//! its own list's column for the decision: what each worker of the side
-//! holds of the request, by the host's index of cache events and by the
-//! record of sent prefixes, read at the side's phase. The record is read
-//! by the side's own profile's word of it: for every worker where that
-//! profile reads sent prefixes alone. Behind a pick its profile is told
-//! of, each side's record keeps where the prompt went. One function reads
-//! the two columns and writes the two records around the decision
-//! ([`overlap::decide_by_columns`]). A pair's first pick
-//! states what its prefill holds of the request, by the prefills' column
-//! ([`overlap::state`]): a host observes its cache series from it. Nothing
-//! is stated of the decode. The decode asked again
-//! reads the decodes' column alone. The two sides write into the model's
-//! one record under its one bound: a pair's request spends a placement a
-//! block for each side, where a single's spends one.
+//! **Who holds the prompt.** The sides share the model's record and bound.
+//! A request that matches a prefill profile reading no holders skips that
+//! column and records no prefill send. A later decode reads only its own column.
 //!
 //! **Named signals.** Under a document a stage of which reads a named
 //! signal, a side whose profile reads one is lent its own list's signal
@@ -174,7 +162,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
-            Engine, FollowsBy, Issuing, PairPools, Scratch, ShedOver, UNWRITTEN_ROOM,
+            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
+            UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -913,9 +902,10 @@ impl<'a> PairLists<'a> {
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call cuts the band in the request's facts to it, ahead of the
-    /// admission's judge. A first decision whose band it lowers is counted.
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of the
+    /// admission's judge. The facts state that band whole: no header is
+    /// read for it. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -1173,9 +1163,10 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        // One value for both lists' records: this call's instant on the
-        // clock and the host's snapshot, as the host holds it.
-        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key).unread(unread);
+        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref())
+            .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -1239,7 +1230,7 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let mut decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first), the decision is
             // the pair's first (a decode asked again is no draw's, and
@@ -1361,7 +1352,7 @@ impl<'a> PairLists<'a> {
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
-                    decode_live = live.counted_under(decode_key);
+                    decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         prefill_records.refused_draw(&fallback, facts.now_micros);
                     }
@@ -1666,6 +1657,11 @@ impl<'a> PairLists<'a> {
                     }
                 }
             };
+            let holders = if held.is_some() {
+                PrefillHolders::Unnamed
+            } else {
+                engine.prefill_holders(facts)
+            };
             // What a pair turns in its pick where the pick stands, ahead of
             // the records' writes. Handed beside the decision: turned inside
             // the closure that makes it, the decision was copied once more
@@ -1710,18 +1706,7 @@ impl<'a> PairLists<'a> {
                         ask_sides(loaded, request, sides, read, held, decision, scratch, said);
                     }
                 }
-                // A pair states what its prefill holds of the request: its
-                // first target is that prefill, and the prefills' column is
-                // the one this decision was given. Stated at a first
-                // decision alone, where the request's own profile reads who
-                // holds the prompt at the prefill phase: the decode asked
-                // again has no prefill to state of, and a shadow's rows say
-                // nothing of the live pick. The document's own word of
-                // that profile stands ahead of the model's lookup.
-                if held.is_none()
-                    && engine.needs_for_phase(Phase::Prefill).affinity
-                    && engine.states_prefill(facts.model)
-                {
+                if holders == PrefillHolders::Stated {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
@@ -1734,13 +1719,8 @@ impl<'a> PairLists<'a> {
                     pick.targets.decode_placed_as(&held);
                 }
             };
-            // A side whose phase reads who holds the prompt is handed its
-            // own list's column, and its record keeps where the prompt went
-            // behind the pick. The decode asked again reads the decodes'
-            // alone: its prefill ran already.
-            let first = held
-                .is_none()
-                .then_some(|| listed(prefill, prefill_records));
+            let first =
+                (holders != PrefillHolders::Unnamed).then_some(|| listed(prefill, prefill_records));
             // The road that asks each side's tree is an instance of this
             // function of its own: on the other, each closure handed here
             // is called at one place, as before. That road answers a value,

@@ -5,9 +5,10 @@ use std::{
 
 use axum::http::{HeaderMap, HeaderValue};
 use tracing::{Level, Subscriber};
-use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, Layer};
+use tracing_subscriber::{filter::LevelFilter, Layer};
 
 use super::{is_otel_enabled, with_trace_context_http, CustomOtelFilter};
+use crate::observability::logging::test_support::test_subscriber;
 
 /// While tracing is off (no test of this binary turns it on) nothing is
 /// written into the headers, so the caller's map is lent, not copied.
@@ -61,14 +62,13 @@ impl<S: Subscriber> Layer<S> for Recorder {
 fn the_filter_admits_the_trace_targets_at_its_own_level() {
     let seen = |log_level: LevelFilter| {
         let levels = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(
+        let subscriber = test_subscriber(
             Recorder(Arc::clone(&levels)).with_filter(CustomOtelFilter::with_log_level(log_level)),
         );
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(target: "smg::otel-trace", "an info event of a trace target");
-            tracing::debug!(target: "smg::otel-trace", "a debug event of a trace target");
-            tracing::info!(target: "smg::elsewhere", "an info event of another target");
-        });
+        tracing::info!(target: "smg::otel-trace", "an info event of a trace target");
+        tracing::debug!(target: "smg::otel-trace", "a debug event of a trace target");
+        tracing::info!(target: "smg::elsewhere", "an info event of another target");
+        drop(subscriber);
         let levels = levels.lock().unwrap().clone();
         levels
     };
