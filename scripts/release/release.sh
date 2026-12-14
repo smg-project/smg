@@ -259,7 +259,10 @@ repo = crv.Repo(Path.cwd())
 root_lock = repo.show(ref, "Cargo.lock") is not None if ref else Path("Cargo.lock").is_file()
 # a line cut before the checker judged these lock files refreshes Cargo.lock alone
 standalone_locks = getattr(crv, "standalone_locks", lambda *_, **__: {})
-locks = (["Cargo.lock"] if root_lock else []) + list(standalone_locks(repo, ref=ref))
+try:
+    locks = (["Cargo.lock"] if root_lock else []) + list(standalone_locks(repo, ref=ref))
+except crv.Fatal as error:
+    sys.exit(str(error))
 if locks:
     print("\n".join(locks))  # printed whole or not at all: a partial list is never read as the full one
 PYEOF
@@ -903,22 +906,29 @@ else:
 after_text() { # <count> <bump|publish time>: the commits a published version misses, and from where they are counted
   if [ "$2" = bump ]; then printf '%s commit(s) after its bump; the registry gave no publish time' "$1"; else printf '%s commit(s) after it was published (%s)' "$1" "$2"; fi
 }
-commits_changing() { # <path> <rev-list range...>: how many commits of the range change <path>, by the version checker's rule: a
-  # commit whose only change there moves version lines of lock files under it (a bump's refresh) does not count. Fails when a
-  # read of git does
-  local path=$1 locks=":(glob)$1/**/Cargo.lock" changed touched commit diff; shift
+commits_changing() { # <ref> <path> <manifest> <publish time or empty>
+  # Skip commits that only refresh lock versions. A failed history read or diff filter invalidates the count.
+  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff
+  if [ -n "$published" ]; then
+    # Committer dates count a pick merged after publication even if it was written earlier.
+    set -- --after="$published" "$ref"
+  else
+    moved=$(git log -1 --format=%H -G'^version = ' "$ref" -- "$manifest") || return 1
+    set -- "${moved:-$ref}..$ref"
+  fi
   changed=$(git rev-list "$@" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
   touched=$(git rev-list "$@" -- "$locks") || return 1
   for commit in $touched; do
     diff=$(git show --no-color --format= -U0 "$commit" -- "$locks") || return 1
-    if awk '/^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { more = 1 } END { exit !more }' <<< "$diff"; then
-      changed="$changed"$'\n'"$commit"
-    fi
+    changed+=$'\n'$(awk -v commit="$commit" '
+      /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { print commit; exit }
+    ' <<< "$diff") || return 1
   done
   sed '/^$/d' <<< "$changed" | sort -u | wc -l | tr -d ' '
 }
 registry_report() { # <ref> <list>: "name version held|free|unread <commits after> <bump|publish time>" per line of <list> (publishable's output), one registry read at a time
-  local ref=$1 list=$2 kind name version manifest path moved published after state line when pypi=0
+  # Both the gate and the plan need a complete report, even under `if` where set -e is off.
+  local ref=$1 list=$2 kind name version manifest path published after state line when pypi=0
   while read -r kind name version manifest path; do
     state=free; published=""
     if [ "${REGISTRY:-1}" = 0 ]; then
@@ -930,13 +940,7 @@ registry_report() { # <ref> <list>: "name version held|free|unread <commits afte
         [ "$line" = "$version" ] && { state=held; published=$when; }
       done < <(registry_versions "$kind" "$name")
     fi
-    if [ -n "$published" ]; then
-      # the commits that landed after the publish (committer dates: a pick merged later counts, a pick merged before does not)
-      after=$(commits_changing "$path" --after="$published" "$ref") || die "the commits on $path could not be read"
-    else
-      moved=$(git log -1 --format=%H -G'^version = ' "$ref" -- "$manifest")
-      after=$(commits_changing "$path" "${moved:-$ref}..$ref") || die "the commits on $path could not be read"
-    fi
+    after=$(commits_changing "$ref" "$path" "$manifest" "$published") || die "the commits on $path could not be read"
     printf '%s %s %s %s %s\n' "$name" "$version" "$state" "$after" "${published:-bump}"
   done < "$list" | sort
 }
@@ -1012,7 +1016,7 @@ publish_plan() { # <version> <ref>: the plan for v<version> as read at <ref> (th
     say "   crate versions at $tagname (a crate whose manifest says publish = false or publish = [] is never published and not listed; a version crates.io holds already is skipped by the dispatch and marked):"
     list=$(mktemp); marks=$(mktemp)
     component_list "$ref" "$list" || die "publish-plan: the crates and packages at $ref are unknown; nothing listed"
-    registry_report "$ref" "$list" > "$marks"
+    registry_report "$ref" "$list" > "$marks" || return 1
     while read -r crate_name crate_version; do
       say "     $crate_name $crate_version$(registry_mark "$marks" "$crate_name" crates.io)"
     done < <(awk '$1 == "crate" { print $2, $3 }' "$list")
@@ -1093,22 +1097,27 @@ registry_rows() { # <ref> <branch>: the gate's registry rows for the crates and 
   # release ships none of them. 0 when the row is green, 1 when it is red, 2 when the registries were not read (REGISTRY=0,
   # an answer missing). The component list is read first, with its exit status: a list the checker could not produce is a
   # failure of this item, never a shorter list that passes.
-  local ref=$1 branch=$2 list listed name carried state after from held="" quiet="" unread=0 read=0 failed=0
+  local ref=$1 branch=$2 list listed report name carried state after from held="" quiet="" unread=0 read=0 failed=0
   list=$(mktemp)
   if ! listed=$(component_list "$ref" "$list" 2>&1); then
     say "[FAIL] registry: $listed; nothing was compared with crates.io or PyPI"
     return 1
   fi
+  report=$(registry_report "$ref" "$list") || failed=1
   while read -r name carried state after from; do
+    [ -n "$name" ] || continue
     read=$((read + 1))
     case $state in
       held) if [ "$after" -gt 0 ]; then held="$held, $name $carried ($(after_text "$after" "$from"))"; else quiet="$quiet, $name $carried"; fi ;;
       unread) unread=$((unread + 1)) ;;
     esac
-  done < <(registry_report "$ref" "$list")
+  done <<< "$report"
   if [ "$read" -ne "$(grep -c . "$list")" ]; then
     say "[FAIL] registry: $read of $(grep -c . "$list") crates and packages compared with crates.io / PyPI (the report is short)"
-    failed=1
+    return 1
+  elif [ "$failed" -ne 0 ]; then
+    say "[FAIL] registry: the report at $ref could not be read"
+    return 1
   elif [ "${REGISTRY:-1}" = 0 ]; then
     say "[....] registry: crates.io and PyPI not read (REGISTRY=0): a version they hold already is skipped by its publish dispatch"
     failed=2

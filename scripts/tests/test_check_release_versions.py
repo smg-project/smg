@@ -728,6 +728,19 @@ def lock_file(*packages: tuple[str, str, str | None]) -> str:
     return "version = 4\n\n" + "\n".join(entries)
 
 
+@pytest.mark.parametrize(
+    "ref,location", [(None, "bench/Cargo.lock"), ("HEAD", "bench/Cargo.lock at HEAD")]
+)
+def test_a_malformed_lock_names_its_path_and_ref(mod, repo, ref, location):
+    put(repo, "bench/Cargo.lock", "[[package\n")
+    git(repo, "add", "bench/Cargo.lock")
+    git(repo, "commit", "-q", "-m", "chore: a broken lock")
+    with pytest.raises(mod.Fatal) as caught:
+        mod.standalone_locks(mod.Repo(repo), ref=ref)
+    assert str(caught.value).startswith(f"{location} is not TOML: ")
+    assert "line 1" in str(caught.value)
+
+
 def test_a_lock_file_of_its_own_that_records_a_workspace_crate_follows_its_manifest(mod, repo):
     """A tracked Cargo.lock outside the root (a harness built with --locked) that records a workspace crate by path
     fails the check, named, while it records another version than the crate's manifest; a crate it takes from a

@@ -449,6 +449,14 @@ class Repo:
         (self.root / path).write_text(text, encoding="utf-8")
 
 
+def parse_toml(text: str, path: str, ref: str | None = None) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        location = f"{path} at {ref}" if ref else path
+        raise Fatal(f"{location} is not TOML: {error}") from None
+
+
 def standalone_locks(
     repo: Repo, crates: Sequence[Component] = CRATES, ref: str | None = None
 ) -> dict[str, dict[str, str]]:
@@ -464,7 +472,7 @@ def standalone_locks(
         if not lock.endswith("/Cargo.lock"):
             continue
         text = repo.git("show", f"{ref}:{lock}") if ref else repo.read(lock)
-        packages = tomllib.loads(text).get("package", [])
+        packages = parse_toml(text, lock, ref).get("package", [])
         # a package with no source is the lock's own or one it reaches by path; a registry's is not ours
         recorded = {
             p["name"]: p["version"] for p in packages if "source" not in p and p["name"] in names
@@ -827,10 +835,7 @@ def manifest_at(repo: Repo, ref: str, component: Component) -> dict:
     )
     if text is None:
         return {}
-    try:
-        return tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} at {ref} is not TOML: {error}") from None
+    return parse_toml(text, component.version_file, ref)
 
 
 def dependency_entries(manifest: dict) -> list[tuple[str, object]]:
@@ -882,11 +887,9 @@ def direct_requirements(
     the requirement. A direct entry names the package (its ``package =``, else its key), not the
     root's workspace key. Read from the working tree, as cargo reads it and as the fix leaves it."""
     try:
-        manifest = tomllib.loads(repo.read(component.version_file))
+        manifest = parse_toml(repo.read(component.version_file), component.version_file)
     except FileNotFoundError:
         return []
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} is not TOML: {error}") from None
     packages = {
         c.name for c in crates
     }  # a direct entry names the package: its `package =`, else its key

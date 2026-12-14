@@ -2677,66 +2677,69 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     assert len(repo.curl_calls()) == calls, "REGISTRY=0 reads nothing"
 
 
-def test_the_registry_row_reads_a_version_refresh_of_a_lock_file_in_a_crate_as_no_change_of_it(
-    repo: Sandbox,
-) -> None:
-    """A commit whose only change inside a held crate moves the versions a lock file there records (another
-    crate's bump refreshing it) is no change the published version misses, as the version checker counts it; a
-    commit that moves more of that lock file is one."""
+def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> None:
     lock = "crates/symphony/bench/Cargo.lock"
-
-    def bench_lock(openapi: str, more: str = "") -> str:
-        return f'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "{openapi}"\n{more}'
-
-    repo.commit_main("chore(symphony): a bench lock", lock, bench_lock("0.2.0"))
+    original = 'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+    repo.commit_main("chore(symphony): a bench lock", lock, original)
     repo.cut()  # smg-symphony 0.6.0
     repo.git("switch", "--quiet", "release/1.14")
-    repo.put(
-        "clients/openapi-gen/Cargo.toml", versioned("openapi-gen", "0.2.1") + "publish = false\n"
-    )
-    repo.put(lock, bench_lock("0.2.1"))
+    manifest = versioned("openapi-gen", "0.2.1") + "publish = false\n"
+    repo.put("clients/openapi-gen/Cargo.toml", manifest)
+    repo.put(lock, original.replace("0.2.0", "0.2.1"))
     repo.git("commit", "--quiet", "-am", "chore(openapi-gen): bump, the bench lock follows")
     repo.land_on_release()
-    repo.git("switch", "--quiet", "main")
     refreshed = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
     assert "[ok]   registry:" in refreshed.stdout
     assert "smg-symphony 0.6.0" in refreshed.stdout.split("[note] registry:")[-1]
 
     repo.git("config", "color.ui", "always")  # a forced colour hides no line of the diff
-    repo.git("switch", "--quiet", "release/1.14")
     registry = 'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "00"\n'
-    repo.put(
-        lock, bench_lock("0.2.1", f'\n[[package]]\nname = "serde"\nversion = "1.0.0"\n{registry}')
-    )
+    serde = '\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+    repo.put(lock, repo.read(lock) + serde + registry)
     repo.git("commit", "--quiet", "-am", "chore(symphony): the bench takes serde")
     repo.land_on_release()
     repo.git("switch", "--quiet", "main")
     moved = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
-    assert (
-        "smg-symphony 0.6.0 (1 commit(s) after its bump; the registry gave no publish time)"
-        in moved.stdout
-    )
+    missed = "1 commit(s) after its bump; the registry gave no publish time"
+    assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
 
 
-def test_the_registry_row_fails_when_the_commits_on_a_component_cannot_be_read(
-    repo: Sandbox,
-) -> None:
-    """A failed read of the commits after a published version is no count of none: the row fails on a short
-    report, and the read that failed is named."""
-    repo.cut()
-    stub = repo.bin / "git"
+@pytest.mark.parametrize(
+    "tool,pattern,status",
+    [
+        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128),
+        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128),
+        ("git", "rev-list *:(glob)crates/symphony/*", 128),
+        ("git", "show *:(glob)crates/symphony/*", 128),
+        ("awk", "*version*", 1),
+        ("awk", "*version*", 2),
+    ],
+)
+def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, status: int) -> None:
+    repo.cut("1.14.0")
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put("crates/symphony/bench/Cargo.lock", harness_lock("0.6.0"))
+    repo.git("add", "crates/symphony")
+    repo.git("commit", "--quiet", "-m", "chore: the bench takes smg-symphony")
+    repo.land_on_release()
+    repo.git("tag", "v1.14.0")
+    stub = repo.bin / tool
     stub.write_text(
         "#!/usr/bin/env bash\n"
-        'case " $* " in *":(exclude,glob)crates/symphony/"*) [ -z "${GIT_FAILS-}" ] || exit 128 ;; esac\n'
-        f'exec {shutil.which("git")} "$@"\n'
+        f'[[ "$*" == $FAIL_ARGS ]] && exit {status}\n'
+        f'exec {shutil.which(tool)} "$@"\n'
     )
     stub.chmod(0o755)
-    done = repo.tool(
-        "check", "1.14.0-rc.1", check=False, GIT_FAILS="1", CRATES_STUB="smg-symphony=0.6.0"
-    )
-    assert done.returncode == 1
-    assert "the commits on crates/symphony could not be read" in done.stderr
-    assert "crates and packages compared with crates.io / PyPI (the report is short)" in done.stdout
+    env = {"FAIL_ARGS": pattern, "CRATES_STUB": "smg-symphony=0.6.0"}
+    error = "the commits on crates/symphony could not be read"
+    gate = repo.tool("check", "1.14.0", check=False, **env)
+    assert gate.returncode == 1 and error in gate.stderr
+    assert "[FAIL] registry:" in gate.stdout and "the report is short" in gate.stdout
+    plan = repo.tool("publish-plan", "1.14.0", check=False, **env)
+    assert plan.returncode == 1 and error in plan.stderr
+    ship = repo.tool("ship", "1.14.0", "--from", "publish", check=False, **env)
+    assert not [call for call in repo.gh_calls() if call.startswith("gh workflow run ")]
+    assert ship.returncode == 1 and error in ship.stderr and "nothing is dispatched" in ship.stderr
 
 
 def test_check_fails_the_registry_item_when_the_component_list_cannot_be_read(
@@ -3474,18 +3477,15 @@ def test_bump_main_gives_a_main_still_below_the_release_its_development_version(
 def test_a_move_stops_before_its_first_edit_when_the_lock_files_cannot_be_listed(
     repo: Sandbox,
 ) -> None:
-    """The lines that finish main's move by hand name every lock file it refreshes: when a tracked lock file cannot
-    be read, the move stops before its first edit, not with a recipe that leaves the lock files out."""
+    """A partial list of locks would leave the instructions for finishing the move by hand incomplete."""
     finished_release(repo)
-    repo.commit_main(
-        "chore: a lock file cargo cannot read", "bench/broken/Cargo.lock", "[[package\n"
-    )
+    repo.commit_main("chore: a broken lock", "bench/broken/Cargo.lock", "[[package\n")
     done = repo.tool("bump-main", "1.14.0", check=False)
     assert done.returncode == 1
-    assert (
-        "the lock files to refresh could not be listed (the cause is above; nothing is edited yet)"
-        in done.stderr
-    )
+    assert "bench/broken/Cargo.lock is not TOML: " in done.stderr
+    assert "Traceback" not in done.stderr
+    assert "the lock files to refresh could not be listed" in done.stderr
+    assert "nothing is edited yet" in done.stderr
     assert "cargo update" not in done.stderr
     assert repo.git("status", "--porcelain") == ""
     assert repo.version_of("crates/symphony/Cargo.toml") == "0.5.0"
