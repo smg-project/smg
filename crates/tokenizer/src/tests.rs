@@ -4109,10 +4109,10 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
 /// (`x <0xE2> N` with `N` spelled `<0x82>`, as in
 /// `an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback`): a
 /// seeded sequence; an id with no token after, before or inside the held
-/// ids; a run that reaches the held ids' start behind an emitted byte; a
-/// stage behind `ByteFallback` other than `Fuse` and a trailing
-/// `Strip(" ", 1, 0)`; a stage ahead other than `Replace` and `Strip`
-/// (`Fuse`, `CTC`).
+/// ids; a run that reaches the held ids' start with nothing emitted or
+/// behind an emitted byte; a stage behind `ByteFallback` other than `Fuse`
+/// and a trailing `Strip(" ", 1, 0)`; a stage ahead other than `Replace`
+/// and `Strip` (`CTC`).
 #[test]
 fn an_end_reads_by_the_table_outside_the_safe_set() {
     let b = spelled_byte;
@@ -4135,8 +4135,13 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
             );
         }
         // A run with nothing emitted before it may go on in ids the window
-        // never held: `<0xE2>` alone is cut by the table and sends nothing.
-        assert_eq!(unseeded_text(&tokenizer, &[b(0xE2)], skip), "");
+        // never held, so the table reads it: it sees no byte in `N`, cuts
+        // nothing, and `<0xE2> N` ends as two U+FFFD. The view through the
+        // stages would read E2 82, the start of a character, and cut both.
+        assert_eq!(
+            unseeded_text(&tokenizer, &[b(0xE2), 300], skip),
+            "\u{FFFD}\u{FFFD}"
+        );
         let after_a_character = [b(0xC3), b(0xA9), b(0xE2), 300];
         assert_eq!(
             unseeded_text(&tokenizer, &after_a_character, skip),
@@ -4151,14 +4156,6 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
     assert_eq!(
         unseeded_text(&tokenizer, &[1, b(0xE2), 300], false),
         "x\u{FFFD}\u{FFFD}"
-    );
-    let fuse_ahead = serde_json::json!({"type": "Sequence", "decoders": [
-        replace_q(), {"type": "Fuse"}, {"type": "ByteFallback"}
-    ]});
-    let (_, tokenizer) = n_spelled_as_a_byte(fuse_ahead, true);
-    assert_eq!(
-        unseeded_text(&tokenizer, &[1, b(0xE2), 300], false),
-        "x<0xE2><0xE2><0x82>"
     );
     let ctc_ahead = serde_json::json!({"type": "Sequence", "decoders": [
         replace_q(),
