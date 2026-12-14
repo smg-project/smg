@@ -509,7 +509,11 @@ pub(crate) fn outbound(
 
 /// `503 inference_pool_unavailable`
 pub(crate) fn pool_unavailable(message: impl Into<String>) -> Response {
-    error::service_unavailable("inference_pool_unavailable", message)
+    use super::common::retry::mark_non_retryable;
+
+    let mut response = error::service_unavailable("inference_pool_unavailable", message);
+    mark_non_retryable(&mut response);
+    response
 }
 
 /// `503 inference_pool_unsupported_mode`
