@@ -3391,18 +3391,36 @@ fn text_that_leaves_nfc_after_raw_tokens_encodes_as_the_reference() {
         "USER",
         "\u{436}\u{436}",
     ];
-    let (mut refused, mut first_gap_in_nfc) = (0, 0);
+    let (mut in_the_first_gap, mut in_a_later_gap) = (0, 0);
     for _ in 0..4000 {
         let len = 1 + (pseudo_random(&mut state) % 14) as usize;
         let text: String = (0..len)
             .map(|_| pieces[(pseudo_random(&mut state) % pieces.len() as u64) as usize])
             .collect();
-        if !native.in_form(&text) {
-            refused += 1;
-            let first = raw.iter().filter_map(|token| text.find(token)).min();
-            if first.is_some_and(|first| first > 0 && library_is_nfc(&text[..first])) {
-                first_gap_in_nfc += 1;
-            }
+        // The gaps of the text, cut at the leftmost raw token each time,
+        // and the first of them not in NFC. A text the check refuses whole
+        // can have every gap in NFC (a mark after a raw token composes
+        // with the token's last letter in the unsplit text): it counts as
+        // neither kind.
+        let mut gaps = Vec::new();
+        let mut rest = text.as_str();
+        while let Some((at, len)) = raw
+            .iter()
+            .filter_map(|token| rest.find(token).map(|at| (at, token.len())))
+            .min()
+        {
+            gaps.push(&rest[..at]);
+            rest = &rest[at + len..];
+        }
+        gaps.push(rest);
+        match gaps
+            .iter()
+            .filter(|gap| !gap.is_empty())
+            .position(|gap| !library_is_nfc(gap))
+        {
+            Some(0) => in_the_first_gap += 1,
+            Some(_) => in_a_later_gap += 1,
+            None => {}
         }
         let reference = tokenizer.encode(text.as_str(), false).expect("encode");
         let ids = native
@@ -3410,11 +3428,11 @@ fn text_that_leaves_nfc_after_raw_tokens_encodes_as_the_reference() {
             .unwrap_or_else(|fallback| panic!("{text:?} declined as {fallback:?}"));
         assert_eq!(ids, reference.get_ids(), "{text:?}");
     }
-    // Both kinds are read: texts the check refuses in their first gap, and
-    // texts it refuses after a first gap in NFC.
+    // Both kinds are read: texts whose first gap is not in NFC, and texts
+    // with a gap in NFC before the first one that is not.
     assert!(
-        refused - first_gap_in_nfc >= 500 && first_gap_in_nfc >= 500,
-        "{refused} refused, {first_gap_in_nfc} after a first gap in NFC"
+        in_the_first_gap >= 500 && in_a_later_gap >= 500,
+        "{in_the_first_gap} not in NFC in the first gap, {in_a_later_gap} in a later one"
     );
 }
 

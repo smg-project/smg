@@ -763,13 +763,19 @@ mod tests {
             // of ASCII and one of ideographs between (the stretches the
             // walk skips by its scans). Beyond the plane the first five,
             // where the walk asks the library of each character.
-            let contexts = if code < 0x1_0000 { 9 } else { 5 };
             for text in [
                 format!("{ch}"),
                 format!("a{ch}"),
                 format!("a{ch}{ch}a"),
                 format!("e{ch}\u{301}"),
                 format!("a\u{323}{ch}\u{301}x"),
+            ] {
+                assert_normalizes_as_the_library(&quick, &text);
+            }
+            if code >= 0x1_0000 {
+                continue;
+            }
+            for text in [
                 format!("\u{915}\u{94D}{ch}\u{93C}"),
                 format!("a\u{436}\u{436}{ch}\u{3042}"),
                 format!("a\u{3042}\u{3042}{ch}\u{436}"),
@@ -778,11 +784,8 @@ mod tests {
                     "plain ascii ".repeat(4),
                     "漢字".repeat(8)
                 ),
-            ]
-            .iter()
-            .take(contexts)
-            {
-                assert_normalizes_as_the_library(&quick, text);
+            ] {
+                assert_normalizes_as_the_library(&quick, &text);
             }
         }
     }
