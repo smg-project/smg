@@ -193,7 +193,8 @@ fn open_poll(
         answers.resize(members.len(), None);
     }
     let engine = members.iter().cloned().zip(answers).collect();
-    let completed = PollAnswer::new(asked, None, engine);
+    let version = monitor.classic.as_ref().and_then(|sink| sink.version());
+    let completed = PollAnswer::new(asked, version, engine);
     open.answers.push(Box::pin(async move { completed }));
     open
 }
@@ -413,7 +414,34 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
-/// A poll that takes a rank out of the verdict judges again, in either flush order.
+/// A host's overload writer that counts the readings it is given.
+#[derive(Default)]
+struct CountedWriter(AtomicU64);
+
+impl OverloadWriter for CountedWriter {
+    fn version(&self) -> Option<(u64, u64)> {
+        Some((1, 1))
+    }
+
+    fn write(&self, _: &Arc<dyn Worker>, _: bool, _: (u64, u64)) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+impl LoadConsumer for CountedWriter {
+    fn needs_loads(&self) -> bool {
+        true
+    }
+
+    fn reconcile_in_flight(&self, _: &dyn Worker) {}
+
+    fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+        Some(self)
+    }
+}
+
+/// A poll that drops a rank from the verdict judges again; a writer needs a polled row.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
@@ -427,7 +455,8 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
     let mut alone = answer_of(1, 0);
     alone.loads[0].max_total_num_tokens = 100;
     let saturated = || pushed(0).token_usage(1.0);
-    // The pushed rank, record and receipt, the polled answer, the veto after the poll.
+    // The pushed rank, record and receipt, the polled answer, the veto after
+    // the poll, and whether a writer takes the poll as a reading.
     let cases = [
         (
             1,
@@ -435,6 +464,7 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
             before,
             of(answer_of(0, 0), 2),
             false,
+            true,
         ),
         (
             1,
@@ -442,14 +472,23 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
             before,
             of(WorkerLoadResponse::default(), 2),
             false,
+            false,
         ),
-        (0, pushed(0), before, of(full, 2), true),
-        (1, saturated(), now, of(answer_of(1, 0), 2), true),
-        (1, saturated(), now, of(alone, 1), true),
+        (0, pushed(0), before, of(full, 2), true, true),
+        (1, saturated(), now, of(answer_of(1, 0), 2), true, false),
+        (1, saturated(), now, of(alone, 1), true, false),
     ];
-    for flushed in [false, true] {
-        for (rank, record, received, answer, vetoed) in &cases {
-            let (registry, monitor) = build_monitor();
+    for (writer, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (rank, record, received, answer, vetoed, reading) in &cases {
+            let readings = Arc::new(CountedWriter::default());
+            let (registry, monitor) = if writer {
+                let registry = Arc::new(WorkerRegistry::new());
+                let consumer = Arc::clone(&readings);
+                let monitor = WorkerMonitor::new(Arc::clone(&registry), consumer, 5, false, false);
+                (registry, Arc::new(monitor))
+            } else {
+                build_monitor()
+            };
             let worker = overload_worker("http://w:1");
             registry.register(Arc::clone(&worker)).expect("registered");
             for idle in 0..2 {
@@ -466,16 +505,22 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
                 monitor.flush_pushed();
             }
             let case = format!(
-                "flushed={flushed}, pushed rank={rank}, polled {:?}",
+                "writer={writer}, flushed={flushed}, pushed rank={rank}, polled {:?}",
                 rows(answer)
             );
+            let written = readings.0.load(Ordering::Relaxed);
             let members = std::slice::from_ref(&worker);
             finish_poll(
                 &monitor,
                 open_poll(&monitor, members, now, Some(answer.clone())),
             )
             .await;
-            assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
+            if writer {
+                let polled = readings.0.load(Ordering::Relaxed) - written;
+                assert_eq!(polled, u64::from(*reading), "{case}");
+            } else {
+                assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
+            }
         }
     }
 }

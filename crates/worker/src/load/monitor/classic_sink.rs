@@ -76,8 +76,9 @@ impl<G: Generation> ClassicLoadSink<G> {
     }
 
     // A poll reads the rows a push's verdict reads, under either sink. A
-    // report made entirely of pushes has already voted in `record_at`,
-    // unless the poll took a row out of the rows that vote read.
+    // report made entirely of pushes has already voted in `record_at`. The
+    // default sink judges it again if the poll took a row out of the rows
+    // that vote read. A writer does not: it would count one push twice.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
@@ -86,7 +87,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
+        let rejudge = version.is_none() && merged.dropped_from_verdict;
+        if merged.pushed == report.loads.len() && !rejudge {
             return;
         }
         let reading = match file {

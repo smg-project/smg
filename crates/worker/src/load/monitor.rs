@@ -1555,8 +1555,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
-                // refreshed, but only when this poll wrote a verdict (an empty
-                // poll on an `OverloadWriter` host writes none).
+                // refreshed, unless the poll listed no row on an
+                // `OverloadWriter` host (an empty poll is no reading there).
                 if !newer && !leaving && (version.is_none() || listed > 0) {
                     excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
