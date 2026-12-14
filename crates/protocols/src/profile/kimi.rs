@@ -442,6 +442,7 @@ struct SchemaGraph<'a> {
     literals: IndexMap<LiteralKey<'a>, &'a Value>,
     literal_ids: HashMap<*const Value, Literal>,
     targets: HashMap<*const str, Option<&'a Value>>,
+    aliases: HashMap<*const Value, &'a Value>,
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     required: VecDeque<NodeToRead<'a>>,
     deferred: [VecDeque<Deferred<'a>>; Phase::Optional as usize + 1],
@@ -1525,20 +1526,30 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// Only references without sibling constraints share their target's identity.
+    /// Each link of a chain ends where the chain does, so it is followed once.
+    /// Where a cycle closes depends on its start, so a cycle is not remembered.
     fn resolved(&mut self, mut at: &'a Value) -> WalkResult<&'a Value> {
-        let mut seen = HashSet::new();
-        while seen.insert(from_ref(at)) {
+        let mut chain = HashSet::new();
+        let end = loop {
+            if let Some(&end) = self.aliases.get(&from_ref(at)) {
+                break end;
+            }
+            if !chain.insert(from_ref(at)) {
+                return Ok(at);
+            }
             let (targets, local) = self.reference_and_keywords(at)?;
             let &[Some(target)] = targets.as_slice() else {
-                break;
+                break at;
             };
             if local.is_some_and(|map| map.keys().any(|key| !reference_or_annotation(key))) {
-                break;
+                break at;
             }
             self.spend(1)?;
             at = target;
-        }
-        Ok(at)
+        };
+        self.aliases
+            .extend(chain.into_iter().map(|link| (link, end)));
+        Ok(end)
     }
 
     /// Only the root resource participates in dynamic scope here.

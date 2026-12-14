@@ -439,28 +439,6 @@ fn a_walk_that_outgrows_its_parameters_stops_and_serves_them() {
     let graph = read(&cycle);
     assert!(graph.stopped);
     assert!(graph.has_endless_schema());
-    let chain = |at: usize| json!({"$ref": format!("#/$defs/Link{at}")});
-    const LINKS: usize = 10_000;
-    let mut links: Map<String, Value> = (0..LINKS - 1)
-        .map(|at| (format!("Link{at}"), chain(at + 1)))
-        .collect();
-    links.insert(format!("Link{}", LINKS - 1), json!({"type": "object"}));
-    let mut aliases = json!({"type": "object", "$defs": links, "allOf": (0..LINKS)
-        .map(|at| json!({"properties": {"x": chain(at)}})).collect::<Vec<_>>()});
-    assert!(read(&aliases).stopped);
-    let mut map = aliases.clone();
-    map["minProperties"] = json!(2);
-    map["additionalProperties"] = json!({"$ref": "#"});
-    let graph = read(&map);
-    assert!(graph.stopped);
-    assert!(graph.has_endless_schema());
-    aliases["properties"] = json!({"next": {"$ref": "#"}});
-    for required in [["next", "x"], ["x", "next"]] {
-        aliases["required"] = json!(required);
-        let graph = read(&aliases);
-        assert!(graph.stopped);
-        assert!(graph.has_endless_schema(), "{required:?}");
-    }
     let plain = json!({"type": "object", "properties": {"a": {"type": "string"}}});
     assert!(!read(&plain).stopped);
 }
@@ -741,4 +719,50 @@ fn each_match_clause_bounds_the_tail_before_clauses_combine() {
         .map(|(shape, ..)| *shape)
         .collect();
     assert!(wrong.is_empty(), "judged wrongly: {wrong:?}");
+}
+
+/// Each link of a `$ref` chain is followed once, however many schemas reach it.
+#[test]
+fn a_reference_chain_many_schemas_share_is_followed_once() {
+    let chain = |at: usize| json!({"$ref": format!("#/$defs/Link{at}")});
+    const LINKS: usize = 10_000;
+    let mut links: Map<String, Value> = (0..LINKS - 1)
+        .map(|at| (format!("Link{at}"), chain(at + 1)))
+        .collect();
+    links.insert(format!("Link{}", LINKS - 1), json!({"type": "object"}));
+    let mut aliases = json!({"type": "object", "$defs": links, "allOf": (0..LINKS)
+        .map(|at| json!({"properties": {"x": chain(at)}})).collect::<Vec<_>>()});
+    let mut map = aliases.clone();
+    map["minProperties"] = json!(2);
+    map["additionalProperties"] = json!({"$ref": "#"});
+    let graph = read(&aliases);
+    assert!(!graph.stopped);
+    assert!(!graph.has_endless_schema());
+    let mut cycles = vec![map];
+    aliases["properties"] = json!({"next": {"$ref": "#"}});
+    for required in [["next", "x"], ["x", "next"]] {
+        aliases["required"] = json!(required);
+        cycles.push(aliases.clone());
+    }
+    let mut properties: Map<String, Value> = (0..200)
+        .map(|i| {
+            (
+                format!("p{i}"),
+                json!({"$ref": format!("#/properties/p{}", i + 1)}),
+            )
+        })
+        .collect();
+    properties.insert("p199".to_owned(), json!({}));
+    for name in ["l", "r"] {
+        properties.insert(name.to_owned(), json!({"$ref": "#"}));
+    }
+    let schema = json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                        "properties": properties,
+                        "anyOf": [{"required": ["l"]}, {"required": ["r"]}]});
+    let graph = read(&schema);
+    assert!(!graph.stopped);
+    assert!(graph.has_endless_schema());
+    for cycle in &cycles {
+        assert!(read(cycle).has_endless_schema());
+    }
 }
