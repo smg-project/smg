@@ -164,9 +164,9 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
 /// a scheduler with the retry range and one queue of the bands under 0,
 /// which states its size and its longest wait.
 pub(in crate::document) fn least_admission() -> Admission {
-    let written = r#"{"load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
+    let written = r#"{"load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
         "scheduler":{"retry_after_s":{"min":1,"max":2},
-        "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}"#;
+        "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}"#;
     serde_json::from_str(written).expect("a well-formed admission")
 }
 
@@ -1301,8 +1301,8 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
               ],
               "pick": { "best-with-temperature": { "temperature": 0.05 } }
             },
-            "least_load": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
-            "spare": { "pick": "random" }
+            "least_load": { "filter": ["healthy", "not-overloaded"], "score": ["least-load"], "pick": "best" },
+            "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
           "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },

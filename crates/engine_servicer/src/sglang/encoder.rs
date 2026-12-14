@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::sync_channel,
+        mpsc::{sync_channel, RecvTimeoutError},
         Arc, Mutex,
     },
     time::Duration,
@@ -381,6 +381,20 @@ impl EncoderArtifact {
     }
 }
 
+/// Build the compact v2 artifact JSON envelope consumed by Python's `RustPreprocessorBridge`.
+pub fn compact_artifact_v2(
+    shm_name: Option<&str>,
+    shm_nbytes: usize,
+    batches: &[NativeBatchMeta],
+) -> Value {
+    serde_json::json!({
+        "kind": "compact",
+        "shm_name": shm_name,
+        "shm_nbytes": shm_nbytes,
+        "batches": batches,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct CachedSourceMeta {
     item_key_hex: String,
@@ -714,6 +728,8 @@ pub struct EncoderRuntime {
     cpu: Arc<Semaphore>,
     cpu_budget: Arc<CpuBudget>,
     draining: AtomicBool,
+    drain_tx: watch::Sender<bool>,
+    warmup_inflight: AtomicUsize,
     quarantined: AtomicUsize,
     fatal: Mutex<Option<String>>,
     cancel_grace: Duration,
@@ -751,6 +767,7 @@ impl EncoderRuntime {
         } else {
             config.max_active.saturating_mul(config.max_control_bytes)
         };
+        let (drain_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
             execution: Arc::new(Semaphore::new(config.execution_capacity)),
             cpu: Arc::new(Semaphore::new(config.max_cpu)),
@@ -765,6 +782,8 @@ impl EncoderRuntime {
             owners: Mutex::new(OwnerLedger::default()),
             pre_decode_cache: Mutex::new(PreDecodeCache::new(PRE_DECODE_CACHE_MAX_ENTRIES)),
             draining: AtomicBool::new(false),
+            drain_tx,
+            warmup_inflight: AtomicUsize::new(0),
             quarantined: AtomicUsize::new(0),
             fatal: Mutex::new(None),
             cancel_grace,
@@ -1285,12 +1304,7 @@ impl EncoderRuntime {
                 if let Some(fields) = command.as_object_mut() {
                     fields.insert(
                         "artifact_v2".into(),
-                        serde_json::json!({
-                            "kind": "compact",
-                            "shm_name": shm_name,
-                            "shm_nbytes": shm_nbytes,
-                            "batches": batches,
-                        }),
+                        compact_artifact_v2(shm_name.as_deref(), shm_nbytes, &batches),
                     );
                 }
                 (inline_pixels, shm_guard, metas)
@@ -1394,9 +1408,90 @@ impl EncoderRuntime {
         }
     }
 
+    /// Preprocess one image URL through the configured media pipeline for startup warmup
+    /// without registering an encode owner or populating the pre-decode cache.
+    ///
+    /// Once `self.processor` starts, the returned future must run to completion (for example in
+    /// a detached task) so both the CPU concurrency permit and `EncoderMemory` byte reservation
+    /// remain held until any blocking image transform finishes.
+    pub async fn prepare_warmup_image(
+        &self,
+        image_url: String,
+    ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
+        self.prepare_warmup_image_with_deadline(image_url, None)
+            .await
+    }
+
+    /// Preprocess one warmup image URL while enforcing an optional absolute `deadline` before
+    /// starting `self.processor` and registering `warmup_inflight` before the final drain check.
+    async fn prepare_warmup_image_with_deadline(
+        &self,
+        image_url: String,
+        deadline: Option<Instant>,
+    ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
+        if image_url.is_empty() {
+            return Err(Status::invalid_argument(
+                "warmup image URL must not be empty",
+            ));
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::deadline_exceeded(
+                "encoder warmup preprocessing timed out",
+            ));
+        }
+        let mut drain = self.drain_tx.subscribe();
+        if *drain.borrow_and_update() || self.draining.load(Ordering::SeqCst) {
+            return Err(Status::cancelled("encoder shutting down"));
+        }
+        let _cpu = match deadline {
+            Some(limit) => tokio::select! {
+                biased;
+                _ = drain.wait_for(|&draining| draining) => {
+                    return Err(Status::cancelled("encoder shutting down"));
+                }
+                () = tokio::time::sleep_until(limit) => {
+                    return Err(Status::deadline_exceeded(
+                        "encoder warmup preprocessing timed out",
+                    ));
+                }
+                permit = self.cpu.clone().acquire_owned() => {
+                    permit.map_err(|_| Status::unavailable("encoder CPU supply closed"))?
+                }
+            },
+            None => tokio::select! {
+                biased;
+                _ = drain.wait_for(|&draining| draining) => {
+                    return Err(Status::cancelled("encoder shutting down"));
+                }
+                permit = self.cpu.clone().acquire_owned() => {
+                    permit.map_err(|_| Status::unavailable("encoder CPU supply closed"))?
+                }
+            },
+        };
+        // Register in-flight BEFORE the final drain check using SeqCst ordering against
+        // `drain()` + `active()` so shutdown cannot miss a processor allowed to start.
+        let _inflight = WarmupInflightGuard::new(&self.warmup_inflight);
+        if *drain.borrow() || self.draining.load(Ordering::SeqCst) {
+            return Err(Status::cancelled("encoder shutting down"));
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::deadline_exceeded(
+                "encoder warmup preprocessing timed out",
+            ));
+        }
+        let memory = self.cpu_memory();
+        let items = vec![EncoderMediaItem {
+            url: image_url,
+            detail: None,
+        }];
+        let artifact = (self.processor)(EncoderModality::Image, items, memory.clone()).await?;
+        Ok((artifact, memory))
+    }
+
     /// Begin draining active requests and reject new admissions.
     pub fn drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        self.draining.store(true, Ordering::SeqCst);
+        self.drain_tx.send_replace(true);
         if let Ok(ledger) = self.owners.lock() {
             for owner in ledger.owners.values() {
                 owner.cancel.send_replace(true);
@@ -1409,6 +1504,22 @@ struct CancelOnDrop(watch::Sender<bool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.send_replace(true);
+    }
+}
+
+/// Counts in-flight warmup preprocessing until the processor future finishes or drops.
+struct WarmupInflightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WarmupInflightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WarmupInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1632,6 +1743,7 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
 pub struct EncoderServer {
     thread: ServerThread,
     runtime: Arc<EncoderRuntime>,
+    handle: tokio::runtime::Handle,
 }
 
 impl EncoderServer {
@@ -1665,7 +1777,7 @@ impl EncoderServer {
                     runtime: runtime.clone(),
                 };
                 ready
-                    .send(runtime.clone())
+                    .send((runtime.clone(), tokio::runtime::Handle::current()))
                     .map_err(|error| error.to_string())?;
                 let draining = shutdown.clone().map(move |_| runtime.drain()).shared();
                 let grpc = tonic::transport::Server::builder()
@@ -1684,10 +1796,72 @@ impl EncoderServer {
                 crate::servicer::serve_with_grace(grpc, shutdown).await
             },
         )?;
-        let runtime = state
+        let (runtime, handle) = state
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| ServicerError::Startup(error.to_string()))?;
-        Ok(Self { thread, runtime })
+        Ok(Self {
+            thread,
+            runtime,
+            handle,
+        })
+    }
+
+    /// Preprocess one image URL for startup warmup on the encoder server runtime, bounded by `timeout`.
+    ///
+    /// On timeout or drain, the caller receives the error promptly while the detached owner task
+    /// keeps the CPU concurrency permit and `EncoderMemory` byte reservation until any in-flight
+    /// blocking work inside the processor finishes, then drops any late artifact and SHM guard.
+    pub fn prepare_warmup_image(
+        &self,
+        image_url: String,
+        timeout: Duration,
+    ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
+        if timeout.is_zero() {
+            return Err(Status::deadline_exceeded(
+                "encoder warmup preprocessing timed out",
+            ));
+        }
+        if !self.running() {
+            return Err(Status::unavailable("encoder server is not running"));
+        }
+        let (tx, rx) = sync_channel(1);
+        let (done_tx, done_rx) = oneshot::channel();
+        let deadline = Instant::now() + timeout;
+        let runtime = self.runtime.clone();
+        self.handle.spawn(async move {
+            let outcome = runtime
+                .prepare_warmup_image_with_deadline(image_url, Some(deadline))
+                .await;
+            let _ = done_tx.send(outcome);
+        });
+        let mut drain = self.runtime.drain_tx.subscribe();
+        let waiter = self.handle.spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = drain.wait_for(|&draining| draining) => {
+                    Err(Status::cancelled("encoder shutting down"))
+                }
+                result = done_rx => match result {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(Status::unavailable(
+                        "encoder server runtime stopped during warmup preprocessing",
+                    )),
+                },
+            };
+            let _ = tx.send(outcome);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                waiter.abort();
+                Err(Status::deadline_exceeded(
+                    "encoder warmup preprocessing timed out",
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(Status::unavailable(
+                "encoder server runtime stopped during warmup preprocessing",
+            )),
+        }
     }
 
     /// Begin draining active requests and reject new admissions.
@@ -1702,10 +1876,10 @@ impl EncoderServer {
         Ok(memory)
     }
 
-    /// Return the total number of currently running and queued encode requests.
+    /// Return the total number of currently running, queued, and in-flight warmup encode operations.
     pub fn active(&self) -> usize {
         let (running, waiting) = self.runtime.loads();
-        running + waiting
+        running + waiting + self.runtime.warmup_inflight.load(Ordering::SeqCst)
     }
 
     /// Return whether the background gRPC server thread is still running.

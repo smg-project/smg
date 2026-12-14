@@ -219,12 +219,16 @@ fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
 /// under its accounting too.
 #[test]
 fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
-    use crate::document::spec::ScoreSpec;
+    use crate::document::spec::{Bounds, ScoreSpec};
 
     let asked = prompt(1_000, 4);
     let nobody = [(0, 0); 3];
-    for time in [None, Some(200)] {
+    for (time, by_size) in [(None, false), (Some(200), false), (Some(200), true)] {
         let spec = paired_as(|mut document| {
+            document.bindings[0].matcher.prompt_tokens = by_size.then_some(Bounds {
+                min: Some(1),
+                max: None,
+            });
             for profile in document.profiles.values_mut() {
                 for stage in &mut profile.score {
                     if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {

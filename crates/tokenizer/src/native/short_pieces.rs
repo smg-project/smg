@@ -165,6 +165,32 @@ impl ShortPieceKey {
         }
     }
 
+    /// [`Self::at`] with its range tested once ([`Self::len_between`]).
+    /// `encode_single_stage` and the uncased block walks read their keys by
+    /// it, the other walks by [`Self::at`] (see
+    /// `NativeEncoder::tokenize_piece_at_folded`). Near the end of the text
+    /// a piece of up to three bytes is read by its bytes, which keeps that
+    /// read free of a loop behind the one range test.
+    #[inline(always)]
+    pub(super) fn at_folded(text: &[u8], start: usize, end: usize) -> Option<Self> {
+        #[cfg(test)]
+        super::Walks::count_folded_read();
+        let len = Self::len_between(start, end)?;
+        match Self::window(text, start) {
+            Some(window) => Some(Self::of_window(window, len)),
+            None => {
+                let piece = text.get(start..end)?;
+                let bytes = match *piece {
+                    [a] => u128::from(a),
+                    [a, b] => u128::from(u16::from_le_bytes([a, b])),
+                    [a, b, c] => u128::from(u32::from_le_bytes([a, b, c, 0])),
+                    _ => return Self::of(piece),
+                };
+                Some(Self(bytes | ((len as u128) << LENGTH_SHIFT)))
+            }
+        }
+    }
+
     /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
     /// with fewer than sixteen bytes of the text from its start on, which
     /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
@@ -177,6 +203,22 @@ impl ShortPieceKey {
         }
         let window = text.get(start..)?.first_chunk::<16>()?;
         Some(Self::of_window(window, len))
+    }
+
+    /// The length of `start..end` when a key can stand for it, `1..=15`:
+    /// one test for an end before the start, an empty range and one too
+    /// long, since the length of an end before its start wraps past them
+    /// for every start a slice can index (`isize::MAX` at most). A start
+    /// within 15 of `usize::MAX` wraps back into `1..=15` (`usize::MAX..0`
+    /// gives 1); the caller's `get` of the text refuses it.
+    fn len_between(start: usize, end: usize) -> Option<usize> {
+        let len = end.wrapping_sub(start);
+        (len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES).then_some(len)
+    }
+
+    /// The sixteen bytes of `text` from `start` on, when there are as many.
+    fn window(text: &[u8], start: usize) -> Option<&[u8; 16]> {
+        text.get(start..)?.first_chunk::<16>()
     }
 
     /// The key of the piece of `len` bytes, `1..=15`, that `window` opens
@@ -234,6 +276,22 @@ impl Entry {
         key: 0,
         ids: [0; INLINE_IDS],
     };
+
+    /// Whether the entry is the one of `key`: their bytes and lengths equal,
+    /// the stored count left out, by shifting it out of the high half.
+    fn holds(&self, key: ShortPieceKey) -> bool {
+        #[cfg(test)]
+        super::Walks::count_folded_compare();
+        const {
+            assert!(
+                64 < COUNT_SHIFT && LENGTH_SHIFT + 4 <= COUNT_SHIFT,
+                "the count must lie in the high half, above the length, to be shifted out"
+            );
+        }
+        debug_assert_eq!(key.0 >> COUNT_SHIFT, 0, "a probe key has no count");
+        let differ = self.key ^ key.0;
+        (((differ >> 64) as u64) << (128 - COUNT_SHIFT)) | (differ as u64) == 0
+    }
 
     /// Appends the entry's ids to `out` when it holds them inline, all four
     /// and then the length set to the count, and answers true; false, with
@@ -462,6 +520,18 @@ impl ShortPieceTable {
         }
     }
 
+    /// [`Self::lookup`] by [`Self::probe_folded`].
+    #[inline(always)]
+    pub(super) fn lookup_folded(&self, key: ShortPieceKey, out: &mut Vec<u32>) -> Option<Vacancy> {
+        match self.probe_folded(key) {
+            Ok(entry) => {
+                self.append(entry, out);
+                None
+            }
+            Err(vacancy) => Some(vacancy),
+        }
+    }
+
     /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
     /// the answer of an entry with inline ids there: such a hit appends the
     /// ids. `Err` for every other piece: with the vacancy of a miss, or with
@@ -490,6 +560,33 @@ impl ShortPieceTable {
             if found == tag {
                 let entry = &self.entries[slot];
                 if entry.key & KEY_MASK == key.0 {
+                    return Ok(entry);
+                }
+            } else if found == EMPTY_TAG {
+                return Err(Vacancy {
+                    key,
+                    slot: slot as u32,
+                    mask: self.mask as u32,
+                    tag,
+                });
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// [`Self::probe`] comparing keys by [`Entry::holds`], for the walks
+    /// that read keys by [`ShortPieceKey::at_folded`]. A walk of its own
+    /// beside [`Self::probe`], as [`Self::lookup_hashed`] is: one walk with
+    /// the compare as a parameter cost the uncased block walk instructions
+    /// on short warm texts (counted).
+    #[inline(always)]
+    pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
+        let (mut slot, tag) = self.first_slot(key);
+        loop {
+            let found = self.tags[slot];
+            if found == tag {
+                let entry = &self.entries[slot];
+                if entry.holds(key) {
                     return Ok(entry);
                 }
             } else if found == EMPTY_TAG {
@@ -784,15 +881,17 @@ pub(crate) struct ShortVocab {
 }
 
 impl ShortVocab {
-    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes.
-    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)>) -> Self {
-        let short: Vec<(ShortPieceKey, u32)> = vocab
-            .filter_map(|(piece, id)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id)))
-            .collect();
-        let mut table = ShortPieceTable::for_entries(short.len());
+    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes. The
+    /// vocabulary is walked twice, once to count its short pieces and once
+    /// to store them, so no list of them is made on the way.
+    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)> + Clone) -> Self {
+        let short =
+            |(piece, id): (&'a str, u32)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id));
+        let count = vocab.clone().filter_map(short).count();
+        let mut table = ShortPieceTable::for_entries(count);
         let mut took_every = true;
-        for &(key, id) in &short {
-            took_every &= table.insert(key, &[id], short.len());
+        for (key, id) in vocab.filter_map(short) {
+            took_every &= table.insert(key, &[id], count);
         }
         Self { table, took_every }
     }
@@ -1060,6 +1159,143 @@ mod tests {
             }
         }
         assert_eq!(ShortPieceKey::in_window(&text, 5, 4), None);
+    }
+
+    /// The folded read answers as [`ShortPieceKey::at`] does on texts of 0
+    /// to 40 bytes, for every range whose ends lie at most two bytes past
+    /// the text (ranges that end before they start, empty, too long or past
+    /// the text, and pieces near the end of the text read on their own, one
+    /// to three bytes and more) and for six ranges that wrap around or end
+    /// far past it.
+    #[test]
+    fn the_folded_read_answers_as_the_read_of_the_other_walks() {
+        let edges = [
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX - 3, 5),
+            (10, 10 + (1 << 16) + 3),
+            (41, 42),
+            (100, 101),
+        ];
+        for len in 0..=40usize {
+            let text: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37) ^ 0xA5)
+                .collect();
+            for start in 0..=len + 2 {
+                for end in 0..=len + 2 {
+                    assert_eq!(
+                        ShortPieceKey::at_folded(&text, start, end),
+                        ShortPieceKey::at(&text, start, end),
+                        "{len}: {start}..{end}"
+                    );
+                }
+            }
+            for (start, end) in edges {
+                assert_eq!(
+                    ShortPieceKey::at_folded(&text, start, end),
+                    ShortPieceKey::at(&text, start, end),
+                    "{len}: {start}..{end}"
+                );
+            }
+        }
+    }
+
+    /// An entry is the one of a key whatever count it stores, and of no key
+    /// that differs from its own only in the length's highest bit, only in
+    /// the highest bit of a fifteen-byte piece (the bits nearest the count),
+    /// or only in the highest or the lowest bit of the key's low half.
+    #[test]
+    fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
+        let long = key(&[0xFF; 15]);
+        let mut other = [0xFF; 15];
+        other[14] = 0x7F;
+        let short = key(&[0x41]);
+        let nine = key(&[0x41, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The eighth byte's highest bit is bit 63 of the key, the first
+        // byte's lowest is bit 0.
+        let high_of_low = key(&[0x41, 0, 0, 0, 0, 0, 0, 0x80, 0]);
+        let low_of_low = key(&[0x40, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for count in 1..=MAX_IDS as u128 {
+            for (stored, same, near) in [
+                (long, long, key(&other)),
+                (short, short, nine),
+                (nine, nine, short),
+                (nine, nine, high_of_low),
+                (high_of_low, high_of_low, nine),
+                (nine, nine, low_of_low),
+            ] {
+                let entry = Entry {
+                    key: stored.0 | (count << COUNT_SHIFT),
+                    ids: [0; INLINE_IDS],
+                };
+                assert!(entry.holds(same), "{count}");
+                assert!(!entry.holds(near), "{count}");
+            }
+        }
+    }
+
+    /// The folded probe answers as [`ShortPieceTable::probe`] does. The
+    /// table holds pieces that probe from one slot, two of them with one
+    /// tag, pieces that probe from the last slot (their run wraps), pieces
+    /// alone in their slots, and entries whose ids are in the spill. A
+    /// stored piece is found in the same entry by both, and an absent one,
+    /// one of them with the tag of two stored pieces of its slot, misses at
+    /// the same vacancy.
+    #[test]
+    fn the_folded_probe_answers_as_the_probe() {
+        const BOUND: usize = 1 << 20;
+        const SLOTS: usize = 4_096;
+        let mut groups = homed(SLOTS, &[(0, 300), (SLOTS - 1, 4), (700, 2), (701, 2)]);
+        let mut table = ShortPieceTable::with_slots(SLOTS, SLOTS);
+        // Of 300 pieces that probe from slot 0, three share one of the 128
+        // tags: two are stored, so the second is found past the first, and
+        // the third is absent, so its miss compares with both.
+        let from_zero = groups.remove(0);
+        let mut by_tag = vec![Vec::new(); 256];
+        for piece in &from_zero {
+            by_tag[usize::from(table.first_slot(key(piece)).1)].push(*piece);
+        }
+        let alike = by_tag
+            .into_iter()
+            .find(|pieces| pieces.len() >= 3)
+            .expect("three of 300 pieces share a tag");
+        let mut stored = vec![alike[0], alike[1]];
+        let mut absent = vec![alike[2]];
+        stored.extend(
+            from_zero
+                .iter()
+                .copied()
+                .filter(|piece| !alike[..3].contains(piece))
+                .take(4),
+        );
+        for group in &groups {
+            let (last, rest) = group.split_last().expect("a group of pieces");
+            stored.extend_from_slice(rest);
+            absent.push(*last);
+        }
+        for (i, piece) in stored.iter().enumerate() {
+            // Every third piece has more ids than an entry holds.
+            let count = if i % 3 == 0 { INLINE_IDS + 2 } else { 1 };
+            let ids: Vec<u32> = (0..count as u32).map(|n| i as u32 * 16 + n).collect();
+            assert!(table.insert(key(piece), &ids, BOUND));
+        }
+        assert_eq!(table.slots(), SLOTS);
+        for piece in &stored {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Ok(folded), Ok(masked)) => assert!(std::ptr::eq(folded, masked), "{piece:?}"),
+                _ => panic!("a stored piece is found by both probes: {piece:?}"),
+            }
+        }
+        for piece in &absent {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Err(folded), Err(masked)) => assert_eq!(
+                    (folded.key, folded.slot, folded.mask, folded.tag),
+                    (masked.key, masked.slot, masked.mask, masked.tag),
+                    "{piece:?}"
+                ),
+                _ => panic!("an absent piece is missed by both probes: {piece:?}"),
+            }
+        }
     }
 
     #[test]

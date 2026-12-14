@@ -1,0 +1,21 @@
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  headers: []
+  boundaries: []
+  max_block_hashes: 256
+  routing_key:
+    sources: [{ header: x-smg-routing-key }]
+profiles:
+  prefix_hash:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 8.0
+          prefix_tokens: 512
+          bounded_load: { factor: 1.5, abs_margin: 5 }
+      - least-requests
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: prefix_hash

@@ -107,15 +107,15 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
 fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
-    let lines = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-    ]);
+    let lines = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let written = serde_json::json!({
         "load_limits": lines,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
@@ -126,7 +126,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
     let engine = spec.engine();
     let admitted = engine.admitted().expect("an admission that is on");

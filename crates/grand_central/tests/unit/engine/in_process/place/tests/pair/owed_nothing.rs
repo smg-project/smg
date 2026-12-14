@@ -133,6 +133,7 @@ fn a_rule_that_panics_over_a_pair_that_holds_no_lease_owes_nothing() {
     let plain = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let ruled = PlaceRequest {
         admits: Some(&failing),
+        made: Default::default(),
         ..plain
     };
     let before = ids(engine);

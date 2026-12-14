@@ -18,6 +18,7 @@ fn row(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -273,6 +274,22 @@ fn a_rows_card_carries_the_parsers_its_labels_name() {
     let card = made.models().into_iter().next().expect("a card");
     assert_eq!(card.tool_parser, None);
     assert_eq!(card.reasoning_parser, None);
+}
+
+/// A row that states the window by its fact alone states none until a report of the worker does.
+#[test]
+fn an_object_states_the_running_window_that_its_rows_labels_name() {
+    let window = ("max_running_requests".to_string(), "4".to_string());
+    let labelled = object(&row(WorkerFacts {
+        labels: BTreeMap::from([window]),
+        ..at(URL)
+    }));
+    assert_eq!(labelled.max_running_requests(), Some(4));
+    let by_its_fact = object(&row(WorkerFacts {
+        max_running: Some(4),
+        ..at(URL)
+    }));
+    assert_eq!(by_its_fact.max_running_requests(), None);
 }
 
 /// What a row's cards cost is held to a number, whatever its labels say. A
