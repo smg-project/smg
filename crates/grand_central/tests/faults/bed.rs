@@ -56,6 +56,7 @@ const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const OPERATOR: &str = "faults-operator";
 const GATEWAY_HOST: &str = "faults";
 const DECISION_PRECISION: Duration = Duration::from_micros(1);
+const ASKS_FOR_A_DATE: u32 = 3;
 
 /// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
@@ -241,16 +242,39 @@ impl Receipt {
             .ok_or_else(|| format!("{source} explanation timed out for request {}", self.id))
     }
 
+    /// A server's two clock reads can only date a pick late: re-ask past entry, keep the earliest.
+    async fn earliest(
+        &self,
+        source: &str,
+        deadline: time::Instant,
+        date: impl Fn(SystemTime) -> Instant,
+        mut ask: impl AsyncFnMut() -> PickTime,
+    ) -> Result<PickTime, String> {
+        let mut answer = self.lookup(source, deadline, ask()).await?;
+        for _ in 1..ASKS_FOR_A_DATE {
+            let Ok(Some(at)) = answer else { break };
+            if date(at) <= self.entered + DECISION_PRECISION {
+                break;
+            }
+            if let Ok(Ok(Some(again))) = self.lookup(source, deadline, ask()).await {
+                answer = Ok(Some(at.min(again)));
+            }
+        }
+        Ok(answer)
+    }
+
     async fn explain(
         &mut self,
-        acquired: Instant,
+        kill_to_acquisition: &Range<Instant>,
+        killed_wall: SystemTime,
         deadline: time::Instant,
-        local: impl Future<Output = PickTime>,
-        controller: impl Future<Output = PickTime>,
+        local: impl AsyncFnMut() -> PickTime,
+        controller: impl AsyncFnMut() -> PickTime,
     ) -> Result<(), String> {
-        self.pick = match self.lookup("gateway", deadline, local).await? {
-            Ok(None) if self.entered >= acquired => self
-                .lookup("controller", deadline, controller)
+        let date = |at| on_receipts_clock(at, kill_to_acquisition.start, killed_wall);
+        self.pick = match self.earliest("gateway", deadline, date, local).await? {
+            Ok(None) if self.entered >= kill_to_acquisition.end => self
+                .earliest("controller", deadline, date, controller)
                 .await?
                 .map(|at| at.map(Pick::Controller)),
             local => local.map(|at| at.map(Pick::Local)),
@@ -285,11 +309,7 @@ impl Receipt {
                 Pick::Local(at) => (at, true),
                 Pick::Controller(at) => (at, false),
             };
-            let at = match at.duration_since(killed_wall) {
-                Ok(age) => killed + age,
-                Err(earlier) => killed - earlier.duration(),
-            };
-            (at, local)
+            (on_receipts_clock(at, killed, killed_wall), local)
         });
         let local = match decision {
             Some((at, _))
@@ -318,6 +338,13 @@ impl Receipt {
             left,
             local,
         })
+    }
+}
+
+fn on_receipts_clock(at: SystemTime, killed: Instant, killed_wall: SystemTime) -> Instant {
+    match at.duration_since(killed_wall) {
+        Ok(age) => killed + age,
+        Err(earlier) => killed - earlier.duration(),
     }
 }
 
@@ -415,6 +442,7 @@ impl Fleet {
     pub async fn observe<T>(
         &self,
         kill_to_acquisition: Range<Instant>,
+        killed_wall: SystemTime,
         gateways: [SocketAddr; 2],
         mut local: impl AsyncFnMut(SocketAddr, usize, &str) -> PickTime,
         mut picked: impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime,
@@ -458,11 +486,14 @@ impl Fleet {
             } else {
                 time::Instant::now() + ROOM
             };
+            let (id, worker) = (row.id, row.worker);
+            let url = self.urls[worker].as_str();
             row.explain(
-                kill_to_acquisition.end,
+                &kill_to_acquisition,
+                killed_wall,
                 until,
-                local(gateway, row.id, &self.urls[row.worker]),
-                picked(gateway, row.id, row.worker),
+                async || local(gateway, id, url).await,
+                async || picked(gateway, id, worker).await,
             )
             .await?;
             match &row.pick {
@@ -1547,6 +1578,7 @@ async fn receipts_keep_their_explanations_through_history_rollover_and_drain() {
         };
         let observe = fleet.observe(
             killed..led,
+            UNIX_EPOCH,
             [loopback(); 2],
             async |_, _, _: &str| Ok(None),
             picked,

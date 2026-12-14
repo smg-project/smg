@@ -128,6 +128,7 @@ async fn a_current_term_receipt_can_precede_the_leading_log() {
         let (first, ()) = fleet
             .observe(
                 killed..killed + acquired,
+                wall,
                 [loopback(); 2],
                 async |_, _, _: &str| Ok(None),
                 async |_, _, _| Ok(Some(wall + ms(3_000))),
@@ -199,10 +200,11 @@ async fn only_writes_begun_before_exit_can_use_an_old_pick() {
             )),
         });
         row.explain(
-            outage.end,
+            &(killed..outage.end),
+            UNIX_EPOCH,
             time::Instant::now() + ROOM,
-            ready(Ok(None)),
-            picked(loopback(), 7, 0),
+            async || Ok(None),
+            async || picked(loopback(), 7, 0).await,
         )
         .await
         .expect("the lookup completed");
@@ -272,10 +274,11 @@ async fn every_explained_pick_must_fit_between_the_write_and_worker_entry() {
             let mut row = receipt((7, entered));
             let picked = UNIX_EPOCH + us(micros);
             row.explain(
-                outage.end,
+                &(killed..outage.end),
+                UNIX_EPOCH,
                 time::Instant::now() + ROOM,
-                ready(Ok(local.then_some(picked))),
-                ready(Ok((!local).then_some(picked))),
+                async || Ok(local.then_some(picked)),
+                async || Ok((!local).then_some(picked)),
             )
             .await
             .expect("both lookups fit");
@@ -302,6 +305,86 @@ async fn every_explained_pick_must_fit_between_the_write_and_worker_entry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pick_dated_past_worker_entry_is_asked_again_and_its_earliest_date_stands() {
+    use std::cell::Cell;
+
+    let url = "http://worker";
+    let killed = time::Instant::now().into_std();
+    let us = Duration::from_micros;
+    let acquired = killed + us(3_000_000);
+    let entered = killed + us(3_100_000);
+    let next = entered + PACE;
+    let write = killed + us(3_050_000);
+    let rows: &[(&[Option<u64>], usize, bool)] = &[
+        (&[Some(3_100_000)], 1, true),
+        (&[Some(3_100_001)], 1, true),
+        (&[Some(3_101_800), Some(3_099_800)], 2, true),
+        (&[Some(3_101_800), None, Some(3_099_800)], 3, true),
+        (
+            &[Some(3_101_800), Some(3_102_500), Some(3_100_001)],
+            3,
+            true,
+        ),
+        (
+            &[Some(3_101_800), Some(3_100_900), Some(3_100_002)],
+            3,
+            false,
+        ),
+        (&[Some(3_049_998)], 1, false),
+    ];
+    for &(answers, asks, valid) in rows {
+        for local in [true, false] {
+            let fleet = received(url, [(7, entered), (0, next), (1, next)]);
+            let asked = Cell::new(0);
+            let answer = || {
+                let n = asked.get();
+                asked.set(n + 1);
+                answers[n.min(answers.len() - 1)]
+                    .map(|micros| Some(UNIX_EPOCH + us(micros)))
+                    .ok_or_else(|| "unavailable".to_owned())
+            };
+            let gateway = async |_, id: usize, _: &str| {
+                if local && id == 7 {
+                    answer()
+                } else {
+                    Ok(None)
+                }
+            };
+            let controller = async |_, id: usize, _| match id {
+                7 => answer(),
+                _ => Ok(Some(UNIX_EPOCH + (next - killed))),
+            };
+            let (first, ()) = fleet
+                .observe(
+                    killed..acquired,
+                    UNIX_EPOCH,
+                    [loopback(); 2],
+                    gateway,
+                    controller,
+                    ready(Ok(())),
+                )
+                .await
+                .expect("both gateways see a confirmed pick");
+            let routes = [0, 1, 7].map(|id| (id, (loopback(), url, write..=write)));
+            let mut recovery = recovery_with_local_sends(first, u64::from(local));
+            let result = fleet.usage(
+                routes.into(),
+                killed,
+                UNIX_EPOCH,
+                write..acquired,
+                &mut recovery,
+            );
+            assert_eq!(
+                (asked.get(), result.is_ok()),
+                (asks, valid),
+                "local={local}, answers {answers:?}: {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_conflict_cannot_date_recovery_or_hide_behind_an_old_write() {
     let url = "http://worker";
     let killed = time::Instant::now().into_std();
@@ -323,6 +406,7 @@ async fn a_conflict_cannot_date_recovery_or_hide_behind_an_old_write() {
         let (first, ()) = fleet
             .observe(
                 killed..promoted,
+                UNIX_EPOCH,
                 [loopback(); 2],
                 gateway,
                 controller,
@@ -394,7 +478,14 @@ async fn both_explanations_share_the_placement_deadline() {
             }
             Ok(Some(UNIX_EPOCH + PACE))
         };
-        let first = fleet.observe(at..at, [loopback(); 2], local, picked, ready(Ok(())));
+        let first = fleet.observe(
+            at..at,
+            UNIX_EPOCH,
+            [loopback(); 2],
+            local,
+            picked,
+            ready(Ok(())),
+        );
         let error = time::timeout(ROOM + PACE, first)
             .await
             .expect("a lookup cannot extend the placement deadline")
@@ -473,6 +564,7 @@ async fn only_a_receipt_explained_by_the_promoted_leader_dates_recovery() {
         let actual = fleet
             .observe(
                 promoted - PACE..promoted,
+                UNIX_EPOCH,
                 gateways,
                 local,
                 leader_picks(vec![42], explain),
@@ -554,7 +646,14 @@ async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
         let picked =
             async |_, id: usize, _| Ok((id < 2).then_some(killed + Duration::from_secs(3)));
         let result = fleet
-            .observe(signal..promoted, [gateway; 2], local, picked, ready(Ok(())))
+            .observe(
+                signal..promoted,
+                killed,
+                [gateway; 2],
+                local,
+                picked,
+                ready(Ok(())),
+            )
             .await
             .and_then(|(first, ())| {
                 let mut recovery = recovery_with_local_sends(first, count);
@@ -614,7 +713,14 @@ async fn both_gateways_count_decisions_at_recovery_even_when_receipts_and_scrape
             ))
         });
         let (first, ()) = fleet
-            .observe(killed..at(3), gateways, local, picked, ready(Ok(())))
+            .observe(
+                killed..at(3),
+                UNIX_EPOCH,
+                gateways,
+                local,
+                picked,
+                ready(Ok(())),
+            )
             .await
             .expect("a new placement for each gateway");
         assert_eq!(first, [at(5), at(7)]);
