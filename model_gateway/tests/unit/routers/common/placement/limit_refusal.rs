@@ -962,9 +962,7 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
     }
 }
 
-/// Rows: the engine's side, whether the request may use the prefill and the
-/// decode, and the role answered. Only a pair whose both sides it may use is
-/// refused for overload, and only that refusal counts a shed.
+/// Rows: the engine's side, whether the request may use the prefill and the decode, the role.
 #[test]
 fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_request() {
     let registry = one_pair();
@@ -976,14 +974,17 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
         1
     )));
     for (side, takes, expected) in [
+        (Some(PairSide::Prefill), [true, false], WorkerRole::Decode),
+        (Some(PairSide::Decode), [false, true], WorkerRole::Prefill),
         (Some(PairSide::Prefill), [true, true], WorkerRole::Prefill),
         (Some(PairSide::Decode), [true, true], WorkerRole::Decode),
         (None, [true, true], WorkerRole::Decode),
-        (Some(PairSide::Prefill), [true, false], WorkerRole::Decode),
-        (Some(PairSide::Decode), [false, true], WorkerRole::Prefill),
     ] {
-        let filter =
-            |worker: &dyn Worker| takes[usize::from(worker.worker_type() == &WorkerType::Decode)];
+        let reads = AtomicUsize::new(0);
+        let filter = |worker: &dyn Worker| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            takes[usize::from(worker.worker_type() == &WorkerType::Decode)]
+        };
         let inputs = PlacementInputs {
             candidate_filter: Some(&filter),
             ..PlacementInputs::default()
@@ -1009,6 +1010,7 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
                 assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert!(hint(&refusal).is_some());
                 assert!(counted);
+                assert_eq!(reads.load(Ordering::Relaxed), 2, "one worker of each side");
             }
             PlacementFailure::ShedUnder(_) if takes != [true, true] => assert!(!counted),
             other => panic!("{takes:?}: {other:?}"),

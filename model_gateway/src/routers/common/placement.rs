@@ -4356,7 +4356,7 @@ fn pair_unplaced(
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
-        // A side that holds no worker the request may use answers first.
+        // A side with no worker the request may use is a lasting gap, answered ahead of overload.
         _ if refuses_overloaded(unplaced)
             && pairs.prefill.iter().any(admitted)
             && pairs.decode_pool.iter().any(admitted) =>

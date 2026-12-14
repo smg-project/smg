@@ -172,7 +172,8 @@ impl PolicySpec {
     }
 
     /// An ordinary shadow replaces one binding. An audit replaces all its
-    /// bindings together and carries its override-only profiles under `audit/`.
+    /// bindings together, each side running the definition the audited
+    /// revision gives it, and carries its override-only profiles under `audit/`.
     fn promoted(&self, ordinary: Option<usize>) -> Self {
         let mut promoted = self.clone();
         if let Some(at) = ordinary {

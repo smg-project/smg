@@ -3906,7 +3906,6 @@ impl Router {
             // The refusal names the model used for placement while the body stays unread.
             Err(Some(refusal)) => {
                 let site = "Router::route_streaming_request";
-                let scope = scope_of_extensions(req.extensions());
                 let judged = |miss| self.miss_refusal(site, served, served, scope, miss);
                 return Ok(self.refused_unread(
                     route,

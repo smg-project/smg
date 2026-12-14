@@ -542,7 +542,7 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
     }
 }
 
-/// Rows: the standing `shared`, the audited profiles, and whether each binding's shadow sheds.
+/// Rows: the standing `shared` and override-only `spare`, the audited profiles, each shadow's rule.
 #[cfg(all(
     feature = "in-process",
     feature = "operator",
@@ -563,7 +563,7 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
     let random = profile("has-capacity", "random");
     let refuse = profile(&says(true), "round-robin");
     let steer = profile(&says(false), "round-robin");
-    // `manual` on both sides of the pair is no override: its rule covers the prefill alone.
+    // `manual` cannot be named on both sides: the sessions rule covers the prefill alone.
     let manual_refuse = profile(&says(true), "manual");
     let manual_steer = profile(&says(false), "manual");
     let revision = |profiles: &[(&str, &str)], prefill: &str| {
@@ -597,12 +597,25 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
             AllVetoed::Steer
         }
     };
-    for (shared, audited, sheds) in [
-        (&bare, [&bare, &steer, &manual_refuse], [true, false]),
-        (&bare, [&bare, &random, &refuse], [true, true]),
-        (&refuse, [&refuse, &random, &manual_steer], [false, true]),
+    for (shared, spare, audited, sheds) in [
+        (&bare, None, [&bare, &steer, &manual_refuse], [true, false]),
+        (&bare, None, [&bare, &random, &refuse], [true, true]),
+        (
+            &refuse,
+            None,
+            [&refuse, &random, &manual_steer],
+            [false, true],
+        ),
+        (
+            &bare,
+            Some(&refuse),
+            [&bare, &steer, &random],
+            [false, false],
+        ),
     ] {
-        let standing = revision(&[("shared", shared), ("dec", &bare)], "shared");
+        let mut standing = vec![("shared", shared.as_str()), ("dec", bare.as_str())];
+        standing.extend(spare.map(|spare| ("spare", spare.as_str())));
+        let standing = revision(&standing, "shared");
         manager
             .enforce("", standing.into_bytes(), Format::Yaml)
             .expect("no guard")
