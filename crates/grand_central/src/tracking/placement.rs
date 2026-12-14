@@ -65,7 +65,7 @@ use std::{fmt, num::NonZeroU16, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{Worker, WorkerLoadGuard};
 #[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
@@ -74,6 +74,7 @@ use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
     lease::{Outcome, Side},
+    placed::AheadGuard,
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -81,8 +82,9 @@ use crate::{
     engine::{
         decision::{Decision, Share},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
-        in_process::{InProcess, Loaded},
-        records::worker_id,
+        framework::admission::booked,
+        in_process::{InFlightDrop, InProcess, Loaded},
+        records::{stated_rank, worker_id},
         view::{Session, WorkerId},
         Overlap, PlaceRequest, SessionVerdict, Unplaced,
     },
@@ -701,6 +703,43 @@ impl Encoders {
             let owes = owes || named.tell().is_some_and(Tell::owes);
             owes
         })
+    }
+
+    /// Whether an unleased send behind the pointer has not yet been said.
+    #[inline]
+    fn owes_send(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|named| match named.send.as_ref() {
+                Some(Owed::Counts(send)) => send.owes == Owes::Send,
+                Some(Owed::Table(pin)) => pin.owes == Owes::Send,
+                None => false,
+            })
+    }
+
+    /// Whether an owed send behind the pointer will report its end to the
+    /// engine via [`InProcess::sent_ended`] when dropped.
+    fn sends_end(&self) -> bool {
+        matches!(
+            self.0.as_deref().and_then(|named| named.send.as_ref()),
+            Some(Owed::Counts(send)) if send.ends != 0
+        )
+    }
+
+    /// The in-process engine door, `(worker, dp_rank)`, and lease id (`None`
+    /// under no lease) of a send owed behind the pointer.
+    fn in_flight_target(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        match self.0.as_deref()?.send.as_ref()? {
+            Owed::Counts(send) => Some((send.door, (send.worker, send.dp_rank), None)),
+            Owed::Table(pin) => Some((
+                pin.door,
+                (pin.stated.worker, stated_rank(&worker.metadata().spec)),
+                None,
+            )),
+        }
     }
 
     /// The id of the worker a send owed behind the pointer goes to: the
@@ -1398,6 +1437,54 @@ impl Placement<'_> {
         }
     }
 
+    /// For an in-process single placement, returns the engine door,
+    /// `(worker, dp_rank)`, and optional lease id so extra guards on the same
+    /// `Placed` can report added in-flight load to `sent.in_flight` admission
+    /// limits and update any preemption listing.
+    pub(super) fn in_flight_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        if let Some(held) = self.held.guard() {
+            let door = *held.door()?;
+            let target = held.target();
+            let lease = held.lease().map(|leased| leased.lease.id.0);
+            return Some((door, (target.id, target.dp_rank), lease));
+        }
+        self.encoders.in_flight_target(self.worker.as_ref())
+    }
+
+    /// For an unleased single placement whose drop does not call
+    /// [`InProcess::sent_ended`] (e.g. a pinned-table send or an owed send
+    /// with `ends == 0`), returns the in-process engine door and target rank so
+    /// [`PlacementSide::drop`](super::PlacementSide) can still rejudge live
+    /// `sent.in_flight` members behind `worker.decrement_load()`.
+    pub(super) fn in_flight_unreported_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16))> {
+        if self.decode.is_some()
+            || self.held.guard().is_some_and(DecisionGuard::owes)
+            || self.encoders.sends_end()
+        {
+            return None;
+        }
+        let (door, target, _) = self.in_flight_target()?;
+        Some((door, target))
+    }
+
+    /// For a booked in-process single placement, returns the engine door and
+    /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
+    /// can pair its primary guard with the standing booking before dispatch.
+    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+        if self.decode.is_some() {
+            return None;
+        }
+        let held = self.held.guard()?;
+        let door = *held.door()?;
+        let leased = held.lease()?;
+        let key = booked::booked(held.decision(), &leased.lease)?;
+        Some((door, key))
+    }
+
     /// The id of a pair's decode worker: the host's own id of it, as
     /// [`Self::id`] answers the prefill's. `None` for a single request.
     #[must_use]
@@ -1864,6 +1951,12 @@ impl Placement<'_> {
     /// side but an encode's, as a single request's lease goes out. One
     /// that followed its key's settled pin tells the session table its
     /// dispatch here, once, as its lease would.
+    ///
+    /// Hosts holding a standalone [`WorkerLoadGuard`] beside `Placement` under
+    /// `sent.in_flight` acquire each guard through [`Self::guard`] (or
+    /// [`Self::guard_ahead`] before calling `sent`) so the booking transfers
+    /// into `worker.load()` atomically and preemption lookahead tracks every
+    /// guard's lifetime.
     pub fn sent(&mut self, side: Side) {
         let Some(held) = self.held.guard_mut() else {
             self.encoders.send_said(side);
@@ -1881,6 +1974,141 @@ impl Placement<'_> {
                 held.dispatched_decode(Instant::now());
             }
             Side::Single | Side::Prefill | Side::Decode => held.dispatched(Instant::now()),
+        }
+    }
+
+    /// Acquires a standalone [`WorkerLoadGuard`] for this single placement and
+    /// records its dispatch (`Side::Single`) on the first guard.
+    ///
+    /// Hosts that dispatch through [`Placed::guard`](crate::tracking::Placed::guard)
+    /// track guards automatically; hosts that hold their own
+    /// [`WorkerLoadGuard`] beside `Placement` under
+    /// [`StageRegistry::counting_worker_load`](crate::stages::StageRegistry::counting_worker_load)
+    /// acquire each guard here (or via [`Self::guard_ahead`] before calling
+    /// [`Self::sent`]) instead of constructing a raw [`WorkerLoadGuard`]
+    /// separately. Creating the primary guard here transfers the booking's
+    /// unsent `sent.in_flight` unit into `worker.load()` in one lock-free
+    /// transaction so a concurrent load report, sweep, or batch refresh never
+    /// counts both the guard and the unsent booking.
+    ///
+    /// Calling this again on an already-sent single placement acquires and
+    /// registers an additional guard for `sent.in_flight` (e.g. a multi-guard
+    /// batch) without repeating the dispatch. Host payloads attached via
+    /// [`WorkerLoadGuard::keeping`] on the returned guard are preserved in
+    /// [`WorkerLoadGuard::kept`] alongside any internal release hook.
+    #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
+    pub fn guard(&mut self, key: Option<&str>) -> WorkerLoadGuard {
+        if self.decode.is_some() {
+            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        }
+        let unsent = match self.held.guard() {
+            Some(held) => held.is_unsent(),
+            None => self.encoders.owes_send(),
+        };
+        let target = self.in_flight_target();
+        if unsent {
+            let booking = self.in_flight_booking_key();
+            let (guard, _) = match booking
+                .map(|(door, _)| door)
+                .or_else(|| target.map(|(door, ..)| door))
+            {
+                Some(door) => door.pair_primary_guard(
+                    booking.map(|(_, key)| key),
+                    target.map(|(_, wr, _)| wr),
+                    false,
+                    || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                ),
+                None => (
+                    WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                    None,
+                ),
+            };
+            let hold = target.and_then(|(door, (worker, rank), lease)| {
+                InProcess::primary_guard_added(door, worker, rank, lease)
+            });
+            self.sent(Side::Single);
+            if let Some(hold) = hold {
+                return guard.keeping_with_release(Box::new(hold));
+            }
+            if let Some((door, (worker, rank), _)) = target {
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+            }
+            return guard;
+        }
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        if let Some((door, (worker, rank), lease)) = target {
+            if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                return guard.keeping_with_release(Box::new(hold));
+            }
+            return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+        }
+        guard
+    }
+
+    /// Acquires a standalone [`WorkerLoadGuard`] for this single placement
+    /// ahead of [`Self::sent`], atomically transferring the unsent booking's
+    /// `sent.in_flight` unit into `worker.load()` in one lock-free transaction.
+    ///
+    /// If the returned guard drops while the placement is still unsent, its
+    /// release moves the unit back to the booking in the same change as its
+    /// load decrement. Once [`Self::sent`] runs, the guard's drop releases the
+    /// worker's in-flight load and wakes any waiting tickets (or hands an
+    /// evicted listing's room). On an already-sent single placement, behaves
+    /// like [`Self::guard`] for an additional batch guard.
+    #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
+    pub fn guard_ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
+        if self.decode.is_some() {
+            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        }
+        let unsent = match self.held.guard() {
+            Some(held) => held.is_unsent(),
+            None => self.encoders.owes_send(),
+        };
+        let target = self.in_flight_target();
+        if !unsent {
+            let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+            if let Some((door, (worker, rank), lease)) = target {
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    return guard.keeping_with_release(Box::new(hold));
+                }
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+            }
+            return guard;
+        }
+        let booking = self.in_flight_booking_key();
+        let door = booking
+            .map(|(door, _)| door)
+            .or_else(|| target.map(|(door, ..)| door));
+        let (guard, paired) = match door {
+            Some(door) => door.pair_primary_guard(
+                booking.map(|(_, key)| key),
+                target.map(|(_, wr, _)| wr),
+                true,
+                || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+            ),
+            None => (
+                WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                None,
+            ),
+        };
+        let hold = target.and_then(|(door, (worker, rank), lease)| {
+            InProcess::primary_guard_added(door, worker, rank, lease)
+        });
+        let has_hold = hold.is_some();
+        let guard = match paired {
+            Some(state) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+            }
+            None => match target {
+                Some((door, (worker, rank), _)) if !has_hold => {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+                }
+                _ => guard,
+            },
+        };
+        match hold {
+            Some(hold) => guard.keeping_with_release(Box::new(hold)),
+            None => guard,
         }
     }
 

@@ -437,11 +437,10 @@ pub(crate) enum PlacementFailure {
     /// the fleet's state, judged from no pool. Carries the refusal
     /// ([`decision_failed`]).
     DecisionFailed(Response),
-    /// Grand Central refused the request by a typed word of its own
-    /// ([`EngineRefusal`]): a limit of the policy spec in force, a full
-    /// hold of it or its closed step. The spec's verdict, judged from no
-    /// pool. Carries the answer ([`refusal_answer`]). So is a request that
-    /// names a profile its binding cannot take ([`unknown_profile`]).
+    /// Grand Central refused the request by a typed word of its own ([`EngineRefusal`]): a limit of
+    /// the policy spec in force, a full hold of it or its closed step. The spec's verdict, judged
+    /// from no pool. Carries the answer ([`refusal_answer`]). So is a request that names a profile
+    /// its binding cannot take ([`unknown_profile`]).
     Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
@@ -486,6 +485,24 @@ pub(crate) struct PairFailure {
 impl PrefillCandidateError for PairFailure {
     fn is_at_capacity(&self) -> bool {
         self.verdict.is_at_capacity()
+    }
+}
+
+/// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
+pub(crate) enum EngineMiss {
+    Pair(Box<PairFailure>),
+    Saturated,
+}
+
+impl EngineMiss {
+    pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
+        match self {
+            Self::Pair(failure) => failure,
+            Self::Saturated => Box::new(PairFailure {
+                role: WorkerRole::Decode,
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+            }),
+        }
     }
 }
 
@@ -631,7 +648,10 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
     }
 }
 
-/// Keep the miss at two words. Only a refusal or a decline needs a box.
+/// Why a single placement placed nobody, in the words a route answers by. A classic pass says
+/// nothing ([`Self::UNSAID`]). Under Grand Central it is the engine's answer ([`Unplaced`]), read
+/// once where the engine is asked ([`Self::of`]). The miss stays two words wide: only a refusal or
+/// a decline needs a box. The engine's own line keeps the whole answer ([`report_unplaced`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SingleMiss {
     /// Stage for `classify_miss` and the refusal log. After typed refusals and declines,
@@ -1987,7 +2007,8 @@ pub(crate) fn miss_failure(
     }
 }
 
-/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags.
+/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
+/// and `shedding`.
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
@@ -2003,7 +2024,8 @@ pub(crate) fn classify_miss(
         return Other(NoCandidates);
     }
     let by_pool = |stage: Option<&'static str>| {
-        if shedding && overload::selection_overloaded(candidates, stage.is_some()) {
+        let saturated = stage.is_some();
+        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
             AllOverloaded
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
@@ -3908,43 +3930,23 @@ fn pair_by_engine<'k>(
         |_| {},
         answer(),
     )
+    .map_err(|miss| miss.into_failure(model_id))
 }
 
-/// The one body of the engine's two arms, inlined by force into each: a
-/// pair's own placement ([`pair_by_engine`]), and the encode stage's arm
-/// for a request with items, where `encode` holds what such a request adds
-/// ([`EncodeAsk`]). For a pair's own, `encode` is `None` of the type with
-/// no value ([`NoEncode`]): its placement is compiled with no line of the
-/// encode side's and answers the pair alone.
+/// One placement for a pair and any encode items. Inlining with the uninhabited
+/// [`NoEncode`] removes the encode path from [`pair_by_engine`]. With items,
+/// [`EncodeAsk`] adds the third list to the same call.
 ///
-/// `answer` is the controller's answer where the route holds one
-/// ([`AskedPair`]): the request is then placed by it, and by the gateway's
-/// own engine where the route holds none. An arm that asks no controller
-/// hands `None`.
+/// The controller's `answer` places the request when supplied. Otherwise the
+/// gateway's engine places it. Only the pair consults the route's rule.
 ///
-/// An encode request is placed by one call over its three lists: its pair
-/// as the engine places a pair's own, and each item's encoder. `read` reads
-/// such a request's placement ahead of its split, and is called for no
-/// other request: the encoders stand in the items' order, one alone where
-/// the items were placed as one. The route's rule is the pair's: the engine
-/// asks it of no encoder.
+/// Only an encode placement calls `read`, before the split. Encoders follow item
+/// order, with one encoder for items placed together. The encode stage counts
+/// them separately because the trace records only the pair.
 ///
-/// Four misses of an encode request are answered here, and none writes a
-/// row of a traced request's record. Prefills all at the admission limit
-/// answer as a pair's do, and the route waits. A decision the engine
-/// refused is [`PlacementFailure::DecisionFailed`], as a pair's is: judged
-/// from no pool and for no side. A limit's refusal of the policy spec is
-/// [`PlacementFailure::Refused`], as a pair's is ([`rate_limited`]). A
-/// request the engine declined because
-/// the policy spec in force binds its model no plan with an encode side
-/// ([`Unplaced::declined`]) answers [`PlacementFailure::NoPlanBound`], as a
-/// pair with no pair plan does, in the words of its own plan. Any other miss is
-/// judged by nobody here, and its failure names no side to read: the
-/// encode stage answers the request by its classic lines, which name a gap
-/// of the fleet or ask this placement for the pair alone.
-///
-/// No row of a traced request's record is an encoder's, as none is under
-/// the classic policies. The encode stage's arm counts each encoder.
+/// An encode miss writes no trace row. The route diagnoses gaps in encoder
+/// and pair membership before answering saturation or retrying another miss
+/// with its own pair filter.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -3963,16 +3965,13 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
-    let fail =
-        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
-    // No refusal of an encode request is named here: its stage's classic
-    // lines name it, behind the gaps of its encoders.
+) -> Result<(PlacedPair, LiftedVeto), EngineMiss> {
+    let fail = |role, verdict| EngineMiss::Pair(Box::new(PairFailure { role, verdict }));
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     }
     if let Some(failure) = unpairable(policies, model_id, pairs) {
-        return Err(failure);
+        return Err(EngineMiss::Pair(failure));
     }
     let stated = stated();
     let side_row = |side: RowSide, label| row_name(policies, Some(side), label);
@@ -4104,30 +4103,21 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
                 return Err(fail(WorkerRole::Single, verdict));
             }
-            // A refusal by the engine's typed word, a limit of the spec:
-            // no side's either, and judged from no pool.
-            let typed = refused.refusal();
-            if let Some(answer) =
-                typed.and_then(|refusal| refusal_answer(refusal, details.as_ref()))
+            if let Some(answer) = refused
+                .refusal()
+                .and_then(|refusal| refusal_answer(refusal, details.as_ref()))
             {
                 return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
-            // The spec's own verdict, judged from no pool: the pair's
-            // whole, as an unbound pair's is, and as a pair's is that
-            // names a profile its binding cannot take.
-            match refused.declined() {
+            let verdict = match refused.declined() {
                 Some(Declined::Unbound) => {
-                    let refusal = no_plan_bound(model_id, "encode");
-                    let verdict = PlacementFailure::NoPlanBound(refusal);
-                    return Err(fail(WorkerRole::Single, verdict));
+                    PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
-                Some(Declined::Profile) => {
-                    let verdict = PlacementFailure::Refused(unknown_profile());
-                    return Err(fail(WorkerRole::Single, verdict));
-                }
-                _ => {}
-            }
-            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+                Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
+                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
+            };
+            return Err(fail(WorkerRole::Single, verdict));
         }
         Err(unplaced) => {
             // A pair that the gateway's own engine shed while a worker of
@@ -4155,9 +4145,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     inputs,
                     stated_before(stated),
                     no_answer,
-                );
+                )
+                .map_err(EngineMiss::Pair);
             }
-            return Err(pair_unplaced(
+            return Err(EngineMiss::Pair(pair_unplaced(
                 registry,
                 policies,
                 model_id,
@@ -4168,7 +4159,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 details.as_ref(),
                 prefill_seen,
                 decode_seen,
-            ));
+            )));
         }
     };
     let Some(pair) = pair else {
@@ -4346,11 +4337,16 @@ fn pair_unplaced(
     if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let admitted = |worker: &Arc<dyn Worker>| {
+        WireConstraint::admits(wire, worker.as_ref())
+            && inputs
+                .candidate_filter
+                .is_none_or(|accepts| accepts(worker.as_ref()))
+    };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
-            let verdict = PlacementFailure::NoPlanBound(refusal);
-            return fail(WorkerRole::Single, verdict);
+            return fail(WorkerRole::Single, PlacementFailure::NoPlanBound(refusal));
         }
         // A name its binding cannot take is the request's own fault: no
         // side's, and no pool is judged for it.
@@ -4363,14 +4359,18 @@ fn pair_unplaced(
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
+        // A side with no worker the request may use is a lasting gap, answered ahead of overload.
+        _ if refuses_overloaded(unplaced)
+            && pairs.prefill.iter().any(admitted)
+            && pairs.decode_pool.iter().any(admitted) =>
+        {
+            let role = named.unwrap_or(WorkerRole::Decode);
+            row(role);
+            let refusal = overload::selection_shed(model_id);
+            return fail(role, PlacementFailure::AllOverloaded(refusal));
+        }
         _ => {}
     }
-    let admitted = |worker: &Arc<dyn Worker>| {
-        WireConstraint::admits(wire, worker.as_ref())
-            && inputs
-                .candidate_filter
-                .is_none_or(|accepts| accepts(worker.as_ref()))
-    };
     // A side stands open where a worker of it that the request may use is
     // available. Where the sides' own reads close one, both stand open
     // over a pair that stands over the vetoes alone. The pairs are walked
@@ -4406,14 +4406,19 @@ fn pair_unplaced(
     let judged = admitted_pool(pool, wire, inputs);
     let shedding = registry.overload_shed_enabled();
     let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
-        // The engine's word, for the line of a role whose side is neither
-        // empty nor shed whole for overload.
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }
         (verdict, _) => verdict,
     };
     fail(role, verdict)
+}
+
+/// Whether the engine shed `unplaced` as saturated: a spec that refuses a
+/// pool over on every worker, answered as the overload refusal with no
+/// worker flag asked.
+fn refuses_overloaded(unplaced: &Unplaced) -> bool {
+    matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::Saturated)
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement
