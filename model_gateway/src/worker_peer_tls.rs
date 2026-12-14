@@ -64,6 +64,10 @@ use crate::{
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::refused_backs},
 };
 
+/// The waits that run, each under its worker's id: the number of the wait
+/// ([`Counted`]) and the worker it dials.
+type Waiting = HashMap<WorkerId, (u64, Weak<dyn Worker>)>;
+
 /// What the waits of [`readmit`] share, for as long as the rules live.
 #[derive(Debug)]
 struct Waits {
@@ -82,7 +86,7 @@ struct Waits {
     /// never reach an interval of 60 seconds.
     ///
     /// Beside the worker stands the number of its wait ([`Counted`]).
-    waiting: Mutex<HashMap<WorkerId, (u64, Weak<dyn Worker>)>>,
+    waiting: Mutex<Waiting>,
     /// How many waits were counted so far: the number of the next.
     begun: AtomicU64,
 }
@@ -196,7 +200,7 @@ impl Counted {
 
     /// Takes this wait out of `waiting`. Another wait, counted under the
     /// same id since, is left.
-    fn forget(&self, waiting: &mut HashMap<WorkerId, (u64, Weak<dyn Worker>)>) {
+    fn forget(&self, waiting: &mut Waiting) {
         if waiting
             .get(&self.id)
             .is_some_and(|(number, _)| *number == self.number)
