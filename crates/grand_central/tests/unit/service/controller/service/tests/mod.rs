@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -26,7 +26,7 @@ use crate::{
         controller,
         controller::{
             config::Scope,
-            decision_slots::{tests as bed, Job, TERM_MARK},
+            decision_slots::{tests as bed, DecideCounter, Job, TERM_MARK},
             gateways::tests::PATIENT,
             policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
             principal::{
@@ -414,8 +414,8 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
         busies.iter().all(|reason| *reason == Reason::NotLeader),
         "{busies:?}"
     );
-    let unleased = &shared.deciders.counts().unleased;
-    assert_eq!(unleased.load(Ordering::Relaxed), 0);
+    let unleased = shared.deciders.counts().count(DecideCounter::LeaseIdsSpent);
+    assert_eq!(unleased, 0);
     // The term before decided up to its mark and past it, the next one
     // from its first id on, and no id came twice.
     let old = picks.iter().take_while(|id| **id >> 32 == 1).count();

@@ -10,34 +10,33 @@ fn a_width_of_four_makes_four_rows_in_one_write() {
 }
 
 fn check_four_rows(open: Open) -> Result<(), &'static str> {
-    let (_, door) = open();
-    let mut facts = ranked(4);
-    facts.rotate_left(2);
-    for row in &mut facts[..2] {
-        row.health.probes = false;
+    for (ready, epoch) in [(0, 4), (2, 6), (4, 8)] {
+        let (store, door) = open();
+        let mut facts = ranked(4);
+        facts.rotate_left(2);
+        for row in &mut facts[..ready] {
+            row.health.probes = false;
+        }
+        let answer = find_rows(&*door, &Registrant::Control, &facts).map_err(|_| "registered")?;
+        assert_eq!(answer.len(), 4);
+        assert_eq!(store.epoch(), epoch);
+        let mut first = None;
+        for (index, stated) in facts.iter().enumerate() {
+            let row = door.read_under(&stated.key).ok_or("the registered rank")?;
+            assert_eq!(answer[index], MembershipWriteOutcome::Registered(row.id));
+            assert_eq!(row.facts.key, stated.key);
+            assert_eq!(row.facts.engine, URL);
+            assert_eq!((row.facts.dp_rank, row.facts.dp_size), (stated.dp_rank, 4));
+            let status = if index < ready {
+                WorkerStatus::Ready
+            } else {
+                WorkerStatus::Pending
+            };
+            assert_eq!(row.status, status);
+            let number = row.facts.incarnation;
+            assert_eq!(number, *first.get_or_insert(number) + index as u64);
+        }
     }
-    let answer = find_rows(&*door, &Registrant::Control, &facts).map_err(|_| "registered")?;
-    assert_eq!(answer.len(), 4);
-    let mut lives = Vec::new();
-    for (index, stated) in facts.iter().enumerate() {
-        let row = door.read_under(&stated.key).ok_or("the registered rank")?;
-        assert_eq!(answer[index], MembershipWriteOutcome::Registered(row.id));
-        assert_eq!(row.facts.key, stated.key);
-        assert_eq!(row.facts.engine, URL);
-        assert_eq!((row.facts.dp_rank, row.facts.dp_size), (stated.dp_rank, 4));
-        let status = if index < 2 {
-            WorkerStatus::Ready
-        } else {
-            WorkerStatus::Pending
-        };
-        assert_eq!(row.status, status);
-        lives.push(row.facts.incarnation);
-    }
-    let steps: Vec<_> = lives
-        .windows(2)
-        .map(|pair| pair[1].checked_sub(pair[0]))
-        .collect();
-    assert_eq!(steps, [Some(2), Some(2), Some(1)], "{lives:?}");
     Ok(())
 }
 
