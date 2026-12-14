@@ -61,6 +61,9 @@ warning otherwise.
 - `serde(rename)` that doesn't match OpenAI/Anthropic API spec field names
 - Worker registry mutations without proper locking (DashMap vs bare HashMap)
 - Silent fallbacks to `None`/default when config validation should fail loudly
+- Worker data kept outside `crates/worker`: a second map of load, health or cache state in `model_gateway/` or `crates/grand_central/`
+- A read of worker data on a request's path that is not O(1): a scan of the worker list or a candidate set, a keyed lookup repeated per candidate, a table built per request
+- A wait, gate or branch on a missing or late load report (a first-report wait, a report-age rule, "no report means overloaded")
 
 ## Domain knowledge
 
@@ -68,6 +71,8 @@ warning otherwise.
 - The gRPC pipeline has 10 constructors in pipeline.rs — changes to shared stages must work for all of them
 - HTTP and gRPC routers are two separate code paths that must handle the same API contract
 - PD disaggregation adds dual-dispatch complexity on top of regular routing
+- `crates/worker` owns all worker data (membership, metadata, health, load, KV events, capacity) and keeps the snapshot readers look up by key; the gateway and Grand Central read it and keep no copy. New code that breaks this, or does one of the three worker-data items above, is 🔴 Important
+- gRPC workers push KV events and load on `SubscribeKvEvents`; health checks and metadata are pulled. HTTP workers are polled for everything (`crates/worker/src/load/monitor.rs`)
 
 ## Skip
 
