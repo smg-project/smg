@@ -6708,6 +6708,7 @@ mod torch_aa_test {
         RAN.take()
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn fma_hidden() -> bool {
         FMA_HIDDEN.get()
     }
@@ -10082,9 +10083,11 @@ mod tests {
 
     /// Each call site of the choice takes the passes that leave the width pass
     /// out exactly where the width is kept: through `torch_aa_resize` on the
-    /// fused multiply-add body (this host's), and with the instruction hidden,
-    /// where off x86-64 the portable passes choose and on x86-64 the width
-    /// pass runs as before. A site that decides for itself fails here.
+    /// fused multiply-add body, and with the instruction hidden, where off
+    /// x86-64 the portable passes choose and on x86-64 the width pass runs
+    /// whatever the width. A site that decides for itself fails here. The
+    /// first half needs a host with the instruction: an x86-64 host without
+    /// it runs only the second half, and there no test holds the FMA site.
     #[test]
     fn torch_aa_resize_takes_the_kept_body_where_the_width_is_kept() {
         #[cfg(target_arch = "x86_64")]
