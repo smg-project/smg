@@ -792,18 +792,89 @@ fn a_worker_refused_again_while_it_was_dialled_waits_on() {
     let engine = Engine::refused();
     let (registry, id, worker) = registry_over(&engine);
     registry.transition_status(&id, WorkerStatus::NotReady);
+    let waits = Arc::new(Waits::new());
+    let counted = waits.begins(&id, &worker).expect("the worker's wait");
 
     // The dial passed: no refusal stands when the step begins.
     engine.stand(None);
     let dialled = registry.with_another_write_before_the_lock(
-        |registry| put_back(registry, &id, &worker),
+        |registry| put_back(registry, &counted, &worker),
         |_| engine.refuse(),
     );
     assert_eq!(dialled, Dialled::Waits);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
+    assert!(!counted.is_over(&registry, &worker), "the wait goes on");
 
     engine.stand(None);
-    assert_eq!(put_back(&registry, &id, &worker), Dialled::PutBack);
+    assert_eq!(put_back(&registry, &counted, &worker), Dialled::PutBack);
     assert_eq!(worker.status(), WorkerStatus::Ready);
-    assert_eq!(put_back(&registry, &id, &worker), Dialled::Moved);
+    assert_eq!(put_back(&registry, &counted, &worker), Dialled::Moved);
+}
+
+/// The step that puts a worker back ends its wait, under the worker's lock.
+/// The mesh takes the worker out for its health in the moment after, before
+/// the wait looks at it again. The worker is the wait's no more: a wait
+/// that went on would put it back at its next round, with no handshake
+/// asked, as nothing refuses its certificate. And when the rules refuse the
+/// worker again, no count is left of the wait that ended: one starts.
+#[tokio::test(start_paused = true)]
+async fn the_step_that_puts_a_worker_back_ends_its_wait() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    let waits = Arc::new(Waits::new());
+    let counted = waits.begins(&id, &worker).expect("the worker's wait");
+
+    // The dial passed.
+    engine.stand(None);
+    assert_eq!(put_back(&registry, &counted, &worker), Dialled::PutBack);
+    assert!(
+        waits.waiting.lock().is_empty(),
+        "the wait is counted past the step that put its worker back"
+    );
+
+    // The mesh's word, before the wait looks again.
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    assert!(
+        counted.is_over(&registry, &worker),
+        "the wait goes on over a worker it put back: its next round undoes the mesh's word"
+    );
+
+    // Refused again, while the wait that ended is not gone yet: a wait
+    // starts, and the end of the first leaves its count.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    engine.refuse();
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    drop(counted);
+    engine.admit();
+    waits.rules_changed();
+    assert!(
+        is_put_back(&worker, every(&worker) / 2).await,
+        "no wait dials a worker refused after its wait ended"
+    );
+}
+
+/// A wait puts its worker back and is over. The mesh then takes the worker
+/// out for its health. No wait is left to dial it, and it stays out: it is
+/// its health checks' owner, and not the rules, that put it back.
+#[tokio::test(start_paused = true)]
+async fn a_worker_taken_out_for_its_health_after_its_wait_stays_out() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    engine.admit();
+    waits.rules_changed();
+    assert!(is_put_back(&worker, every(&worker) / 2).await);
+    let dials = engine.dials();
+
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    waits.rules_changed();
+    assert!(
+        !is_put_back(&worker, 5 * every(&worker)).await,
+        "a wait that was over put back a worker the mesh took out"
+    );
+    assert_eq!(engine.dials(), dials);
+    assert!(waits.waiting.lock().is_empty());
 }

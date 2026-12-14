@@ -35,7 +35,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -125,6 +125,7 @@ impl Waits {
             waits: Arc::downgrade(self),
             id: id.clone(),
             number,
+            ended: AtomicBool::new(false),
         })
     }
 }
@@ -144,11 +145,32 @@ struct Counted {
     /// The id the wait's worker stands under.
     id: WorkerId,
     number: u64,
+    /// Whether the wait ended as it put its worker back ([`Self::ends`]).
+    ended: AtomicBool,
 }
 
 impl Counted {
+    /// Ends the wait, and counts it no more: its worker is put back. The
+    /// caller holds the worker's lock, and makes the worker ready as it
+    /// lets go ([`put_back`]).
+    ///
+    /// Whoever takes the worker out after that step finds no wait, and
+    /// starts one. And the worker is this wait's no more, whatever becomes
+    /// of it. The mesh may take it out for its health a moment later. A
+    /// wait that looked at its worker then, and went on for a worker out
+    /// of service, would put it back at its next round: nothing refuses
+    /// the certificate, so no handshake is asked, and the mesh's word
+    /// would be undone.
+    fn ends(&self) {
+        self.ended.store(true, Ordering::Release);
+        if let Some(waits) = self.waits.upgrade() {
+            self.forget(&mut waits.waiting.lock());
+        }
+    }
+
     /// Whether the wait for `worker` is over. One that is over is counted
-    /// no more.
+    /// no more. One that put its worker back is over with that step
+    /// ([`Self::ends`]).
     ///
     /// While the rules live, the worker is looked at where the waits are
     /// counted. Whoever takes it out after this look finds no wait, and
@@ -158,6 +180,9 @@ impl Counted {
     /// with no wait. With the rules gone nothing takes a worker out, and
     /// nothing is counted.
     fn is_over(&self, registry: &WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+        if self.ended.load(Ordering::Acquire) {
+            return true;
+        }
         let Some(waits) = self.waits.upgrade() else {
             return !still_waits(registry, &self.id, worker);
         };
@@ -510,11 +535,12 @@ fn under_its_lock<T>(
 /// at each change of the rules and every `every`, under the rules in use,
 /// and the first handshake that passes makes it ready again.
 ///
-/// The wait ends with the worker `demoted`: once it is gone, another is
-/// laid in its place, it is ready with a certificate that passes, or
-/// anyone moved it to a status that is neither ([`still_waits`]). The
-/// worker is known by itself and not by its revision, which the mesh
-/// raises in place for a worker that goes on as it is.
+/// The wait ends with the step that puts its worker back ([`put_back`]).
+/// It ends too with the worker `demoted`: once it is gone, another is laid
+/// in its place, it is ready with a certificate that passes, or anyone
+/// moved it to a status that is neither ([`still_waits`]). The worker is
+/// known by itself and not by its revision, which the mesh raises in place
+/// for a worker that goes on as it is.
 ///
 /// It is the worker's one wait, and `counted` is its count, which goes
 /// with this task however it ends ([`Counted`]). `changed` holds the
@@ -546,15 +572,16 @@ async fn readmit(
         // engine answers is not asked: the worker's health checks are off,
         // and it was in service unasked until the rules refused it.
         let _ = worker.check_health_async().await;
-        if put_back(&registry, &counted.id, &worker) == Dialled::PutBack {
+        if put_back(&registry, &counted, &worker) == Dialled::PutBack {
             info!(
                 worker = worker.redacted_url(),
                 "the worker's certificate passes the rules of grpcs:// workers again: \
                  it is back in service"
             );
         }
-        // Asked again, whatever the dial left: a worker put back and taken
-        // out before this look is this wait's still.
+        // Asked again, whatever the dial left. A wait that put its worker
+        // back is over with that step. One whose worker was stated ready
+        // by another, and is refused still, goes on.
         if counted.is_over(&registry, &worker) {
             return;
         }
@@ -574,23 +601,27 @@ enum Dialled {
 }
 
 /// Makes `worker` ready again if it still waits for that and this side no
-/// longer refuses its certificate.
+/// longer refuses its certificate, and ends the wait `counted` in the same
+/// step ([`Counted::ends`]).
 ///
 /// Both are read under the worker's lock. A read of the files that refused
 /// the worker while it was dialled wrote the refusal before it looked at
 /// the worker's status ([`demote_refused`]): the refusal is seen here and
 /// the worker waits on, or the worker is ready by then and that read takes
 /// it out again.
-fn put_back(registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> Dialled {
+fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worker>) -> Dialled {
     // By the revision of now. One raised between this read and the lock
     // makes this step none, and the next round takes it.
-    let applied = registry.apply_if_revision(id, worker.revision(), |standing| {
+    let applied = registry.apply_if_revision(&counted.id, worker.revision(), |standing| {
         if !Arc::ptr_eq(standing, worker) || standing.status() != WorkerStatus::NotReady {
             return (Dialled::Moved, None);
         }
         match standing.peer_refusal() {
             Some(_) => (Dialled::Waits, None),
-            None => (Dialled::PutBack, Some(WorkerStatus::Ready)),
+            None => {
+                counted.ends();
+                (Dialled::PutBack, Some(WorkerStatus::Ready))
+            }
         }
     });
     applied.map_or(Dialled::Waits, |(dialled, _)| dialled)
