@@ -58,6 +58,9 @@ use crate::{
         metrics::{method_to_static_str, Metrics},
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
+    routers::error::{
+        extract_error_code_from_response, is_admission_refusal, POLICY_PREEMPTED_CODE,
+    },
     server::ClientCertIdentity,
 };
 
@@ -482,11 +485,16 @@ impl<B> OnResponse<B> for ResponseLogger {
         span.record("status_code", status_code);
         // Use microseconds as integer to avoid format! string allocation
         span.record("latency", latency.as_micros() as u64);
+        // A refusal block may give a policy refusal a 5xx; it keeps its code.
+        let policy_refusal = status
+            .is_server_error()
+            .then(|| extract_error_code_from_response(response))
+            .filter(|&code| is_admission_refusal(code) || code == POLICY_PREEMPTED_CODE);
         // The span's status, so the trace backend can filter by outcome: a
-        // 5xx is the server's failure (as is a body that fails later, see
-        // `StreamFailureLogger`); anything else is left unset, as the HTTP
-        // server conventions have it.
-        if status.is_server_error() {
+        // 5xx other than a policy refusal is the server's failure (as is a
+        // body that fails later, see `StreamFailureLogger`); anything else is
+        // left unset, as the HTTP server conventions have it.
+        if status.is_server_error() && policy_refusal.is_none() {
             span.record("otel.status_code", "ERROR");
         }
 
@@ -506,6 +514,12 @@ impl<B> OnResponse<B> for ResponseLogger {
             debug!(
                 target: "smg::response",
                 "request refused; reported by the refusing router"
+            );
+        } else if let Some(error_code) = policy_refusal {
+            warn!(
+                target: "smg::response",
+                error_code,
+                "request refused by policy"
             );
         } else if status.is_server_error() {
             error!(
