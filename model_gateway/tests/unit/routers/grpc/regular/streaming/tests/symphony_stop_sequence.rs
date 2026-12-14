@@ -1537,6 +1537,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let stop = StringOrArray::String("d".into());
     let stop_ids = marked_ids("g");
+    let engine_stop_ids = marked_ids("h");
     let mut decoder = utils::create_stop_decoder(
         &tokenizer,
         Some(&stop),
@@ -1553,9 +1554,14 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
     let check = |chunk: ProtoGenerateStreamChunk, scored: &str, published: &[usize]| {
         let counted = Arc::new(Marked::default());
         let tokenizer: Arc<dyn Tokenizer> = counted.clone();
-        let Some(scores) =
-            PendingLogprobs::default().read(&chunk, 2, &decoder, &tokenizer, Some(1))
-        else {
+        let Some(scores) = PendingLogprobs::default().read(
+            &chunk,
+            2,
+            &decoder,
+            &engine_stop_ids,
+            &tokenizer,
+            Some(1),
+        ) else {
             assert!(published.is_empty(), "{scored}: no rows");
             return;
         };
@@ -1583,10 +1589,12 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         // Rows before one no token of the chunk takes scored earlier chunks.
         ("cdef", "cbd", &[2]),
         ("cdef", "cbe", &[]),
-        // A last stop ID no token of the chunk takes scored a stop the worker
-        // trimmed; any other such last row scored earlier chunks.
+        // A last stop ID, the decoder's or the engine's alone, that no token of
+        // the chunk takes scored a stop the worker trimmed; any other such last
+        // row scored earlier chunks.
         ("cdef", "dg", &[0]),
         ("cdef", "bdg", &[1]),
+        ("cdef", "dh", &[0]),
         ("adef", "ab", &[]),
     ] {
         let ids = marked_ids(scored);

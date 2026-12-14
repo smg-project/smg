@@ -124,6 +124,9 @@ pub(crate) struct ChatResponseSpec {
     pub symphony: Assignment,
     /// Thought boundaries shared by all choices, each with its own stop decoder.
     pub stop_rest: Option<Arc<StopRest>>,
+    /// Stop token IDs the table sends the engine beyond the request's own
+    /// (`helpers::table_stop_ids`); the decoder does not stop on them.
+    pub engine_stop_ids: Vec<u32>,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
@@ -205,6 +208,7 @@ impl ChatResponseSpec {
             image_tokens: None,
             symphony: assignment,
             stop_rest: None,
+            engine_stop_ids: Vec::new(),
         }
     }
 }

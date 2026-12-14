@@ -3861,6 +3861,7 @@ impl<'a> ChatStream<'a> {
             chunk,
             prior,
             stop_decoder,
+            &self.spec.engine_stop_ids,
             &self.tokenizer,
             self.spec.top_logprobs,
         );

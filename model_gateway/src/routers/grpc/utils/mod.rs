@@ -99,6 +99,7 @@ impl PendingLogprobs {
         chunk: &'a ProtoGenerateStreamChunk,
         prior: usize,
         decoder: &StopSequenceDecoder,
+        engine_stop_ids: &[u32],
         tokenizer: &Arc<dyn Tokenizer>,
         top: Option<u32>,
     ) -> Option<StreamLogprobs<'a>> {
@@ -118,7 +119,9 @@ impl PendingLogprobs {
         }
         let requested = Some(requested_alternatives(top));
         let decode = token_decoder(tokenizer);
-        let mut positions = scored_positions(ids, view, |id| decoder.stops_on_id(id));
+        let mut positions = scored_positions(ids, view, |id| {
+            decoder.stops_on_id(id) || engine_stop_ids.contains(&id)
+        });
         if decoder.is_stopped() {
             let kept = decoder.tokens_resolved().saturating_sub(prior);
             positions.truncate(positions.partition_point(|&(_, at)| at < kept));
