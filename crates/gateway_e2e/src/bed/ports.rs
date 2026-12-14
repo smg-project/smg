@@ -63,6 +63,15 @@ impl Ports {
     pub(super) fn numbers(&self) -> &[u16] {
         &self.numbers
     }
+
+    /// `count` ports more, picked as the first were and handed to the same bed.
+    pub(super) fn pick_more(&mut self, count: usize) -> Result<Vec<u16>> {
+        let mut picked = self.from.pick(count)?;
+        // Moved out, so that `picked` gives none of them back when it goes.
+        let numbers = std::mem::take(&mut picked.numbers);
+        self.numbers.extend(&numbers);
+        Ok(numbers)
+    }
 }
 
 impl Drop for Ports {
