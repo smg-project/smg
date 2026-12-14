@@ -3,3 +3,5 @@ corpus
 artifacts
 coverage
 Cargo.lock
+logs
+documents

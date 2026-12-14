@@ -72,6 +72,15 @@ repos:
         files: ^crates/symphony/fuzz/
         pass_filenames: false
 
+      - id: rustfmt-grand-central-fuzz
+        name: rustfmt (grand central fuzz workspace)
+        description: Format the Grand Central fuzz crate, a workspace of its own that `cargo fmt --all` from the root does not reach
+        entry: cargo +nightly fmt --manifest-path crates/grand_central/fuzz/Cargo.toml --all --
+        language: system
+        types: [rust]
+        files: ^crates/grand_central/fuzz/
+        pass_filenames: false
+
       - id: clippy
         name: clippy
         description: Lint Rust code with clippy
