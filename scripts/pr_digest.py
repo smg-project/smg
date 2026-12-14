@@ -12,7 +12,9 @@ import urllib.request
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import cache
+from itertools import zip_longest
 from operator import itemgetter
+from urllib.error import HTTPError
 
 OUTSIDE = "From outside contributors"
 READY = "Ready for a maintainer"
@@ -36,12 +38,11 @@ query($cursor: String) {
 """
 
 PULL = """
-query($number: Int!, $files: String, $labels: String, $reviewRequests: String,
-      $reviews: String, $contexts: String, $rules: String) {
+query($number: Int!, $files: String, $reviews: String, $contexts: String, $rules: String) {
   repository(owner: "smg-project", name: "smg") {
     pullRequest(number: $number) {
       number state isDraft title headRefOid baseRefName baseRefOid author { login __typename }
-      authorAssociation createdAt updatedAt additions deletions
+      authorAssociation createdAt updatedAt additions deletions changedFiles
       baseRef {
         refUpdateRule { requiredStatusCheckContexts }
         rules(first: 100, after: $rules) {
@@ -50,11 +51,6 @@ query($number: Int!, $files: String, $labels: String, $reviewRequests: String,
         }
       }
       files(first: 100, after: $files) { nodes { path changeType } pageInfo { hasNextPage endCursor } }
-      labels(first: 100, after: $labels) { nodes { name } pageInfo { hasNextPage endCursor } }
-      reviewRequests(first: 100, after: $reviewRequests) {
-        nodes { requestedReviewer { ... on Actor { login } ... on Team { slug } } }
-        pageInfo { hasNextPage endCursor }
-      }
       reviews(first: 100, after: $reviews, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) {
         nodes { author { login __typename } state submittedAt commit { oid } }
         pageInfo { hasNextPage endCursor }
@@ -114,17 +110,17 @@ def collect() -> Iterator[dict]:
 
 
 def pull_details(number: int, *, retry: bool = True) -> dict | None:
-    def restart() -> dict | None:
+    def restart(reason: str = "Head or base changed") -> dict | None:
         if retry:
             return pull_details(number, retry=False)
-        raise RuntimeError(f"Head or base changed while paging through #{number}")
+        raise RuntimeError(f"{reason} while paging through #{number}")
 
-    fields = ("files", "labels", "reviewRequests", "reviews", "contexts", "rules")
-    rows: dict[str, list] = {name: [] for name in fields}
-    cursors: dict[str, str | None] = dict.fromkeys(fields)
+    fields = ("files", "reviews", "contexts", "rules")
+    earlier_pages: dict[str, list] = {name: [] for name in fields}
+    cursors = {}
     refs = itemgetter("headRefOid", "baseRefName", "baseRefOid")
     revision = None
-    while cursors:
+    while True:
         pr = graphql(PULL, number=number, **cursors)["pullRequest"]
         if pr["isDraft"] or pr["state"] != "OPEN":
             return None
@@ -135,17 +131,32 @@ def pull_details(number: int, *, retry: bool = True) -> dict | None:
         base = pr.pop("baseRef") or {}
         pr["rules"] = base.get("rules")
         pr["refUpdateRule"] = base.get("refUpdateRule")
-        for name in list(cursors):
+        more = False
+        for name in fields:
             page = pr[name]
-            if page:
-                rows[name].extend(page["nodes"])
-            if page and page["pageInfo"]["hasNextPage"]:
-                cursors[name] = page["pageInfo"]["endCursor"]
-            else:
-                del cursors[name]
+            if page is None:
+                if name == "files" or name in cursors:
+                    return restart(f"Incomplete {name}")
+                continue
+            if not page["pageInfo"]["hasNextPage"]:
+                continue
+            cursor = page["pageInfo"]["endCursor"]
+            if not cursor or cursor == cursors.get(name):
+                return restart(f"Incomplete {name}")
+            earlier_pages[name].extend(page["nodes"])
+            cursors[name] = cursor
+            more = True
+        if not more:
+            break
+
+    for name in fields:
+        pr[name] = earlier_pages[name] + (pr[name]["nodes"] if pr[name] else [])
+    found = len({file["path"] for file in pr["files"]})
+    if found != pr["changedFiles"]:
+        return restart(f"Incomplete files ({found} of {pr['changedFiles']})")
 
     # Only REST supplies the old names. Check the refs again after its last page.
-    renamed = [file for file in rows["files"] if file["changeType"] == "RENAMED"]
+    renamed = [file for file in pr["files"] if file["changeType"] == "RENAMED"]
     if renamed:
         output = github(
             f"repos/smg-project/smg/pulls/{number}/files?per_page=100",
@@ -161,7 +172,7 @@ def pull_details(number: int, *, retry: bool = True) -> dict | None:
         previous = dict(json.loads(line) for line in output.splitlines())
         for file in renamed:
             file["previous_filename"] = previous[file["path"]]
-    return pr | rows
+    return pr
 
 
 def codeowners(text: str) -> list[tuple[str, set[str]]]:
@@ -254,10 +265,10 @@ def entry(pr: dict, rules: list[tuple[str, set[str]]], now: datetime) -> dict:
         and pr["authorAssociation"] not in {"MEMBER", "OWNER", "COLLABORATOR"}
     ):
         group = OUTSIDE
-    elif passed and not bot_changes and missing:
-        group = READY
     elif human_changes or bot_changes:
         group = WAITING
+    elif passed and missing:
+        group = READY
     elif now - datetime.fromisoformat(pr["updatedAt"]) >= timedelta(days=7):
         group = STALE
 
@@ -268,12 +279,12 @@ def entry(pr: dict, rules: list[tuple[str, set[str]]], now: datetime) -> dict:
         "deletions": pr["deletions"],
         "paths": paths,
         "area": area,
-        "age": (now - datetime.fromisoformat(pr["createdAt"])).days,
+        "age": max(0, (now - datetime.fromisoformat(pr["createdAt"])).days),
         "checks_pass": passed,
         "human_changes": human_changes,
         "bot_changes": bot_changes,
         "group": group,
-        "critical": "!" in pr["title"]
+        "critical": re.match(r"[a-z]+(?:\([^)]+\))?!:", pr["title"]) is not None
         or pr["baseRefName"].startswith("release/")
         or any(path.startswith(CRITICAL_PATHS) or path.endswith(".proto") for path in paths),
     }
@@ -309,13 +320,12 @@ def plain(text: str, paths: Sequence[str] = (), *, clause: bool = False) -> str:
     forbidden = "@`|*~" + ("<>" if clause else "")
     text = "".join(c if c.isprintable() and c not in forbidden else " " for c in text)
     text = re.sub(r"(?<!\w)_+|_+(?!\w)", " ", text)
-    filenames = {name for path in paths for name in (path, path.rsplit("/", 1)[-1])}
     words = []
     for word in text.split():
         if URL.search(word):
             # A changed filename can look like a domain. Keep its stem, never the link.
             name = word.lstrip("([{\"'").rstrip(")]},.:;!?\"'")
-            if name not in filenames:
+            if not any(path == name or path.endswith("/" + name) for path in paths):
                 continue
             stem = name.rsplit(".", 1)[0].replace(".", "-")
             word = word.replace(name, stem)
@@ -397,8 +407,15 @@ def rank(entries: list[dict]) -> dict[int, str]:
         if result["status"] != "completed" or content["type"] != "output_text":
             raise ValueError("Incomplete response")
         return validate(content["text"], {row["number"]: row["paths"] for row in listed})
-    except Exception:
-        print("Ranking unavailable. Using titles.", file=sys.stderr)
+    except Exception as error:
+        reason = type(error).__name__
+        if isinstance(error, HTTPError):
+            reason = f"HTTP {error.code}"
+        elif isinstance(error, KeyError) and error.args:
+            key = error.args[0]
+            if key in ("CODEX_MODEL", "OPENAI_PLACEHOLDER_KEY"):
+                reason = f"missing {key}"
+        print(f"Ranking unavailable ({reason}). Using titles.", file=sys.stderr)
         return {}
 
 
@@ -412,6 +429,8 @@ def render(entries: list[dict], ranking: dict[int, str]) -> tuple[str, str]:
     # Reserve a header and at least one row for each group, plus the closing count.
     visible = {rows[0]["number"] for rows in groups.values() if rows}
     capacity = LINE_LIMIT - len(visible) - 1
+    if not ranking:
+        listed = [row for turn in zip_longest(*groups.values()) for row in turn if row]
     for row in listed:
         if len(visible) >= capacity:
             break
@@ -435,7 +454,7 @@ def render(entries: list[dict], ranking: dict[int, str]) -> tuple[str, str]:
                 url = f"https://github.com/smg-project/smg/pull/{number}"
                 link = f"[#{number}]({url})" if markdown else f"<{url}|#{number}>"
                 flag = f"{bold}critical{bold} " if row["critical"] else ""
-                clause = ranking.get(number) or plain(row["title"], row["paths"])[:CLAUSE_LIMIT]
+                clause = ranking.get(number) or plain(row["title"][:CLAUSE_LIMIT], row["paths"])
                 area = plain(row["area"], row["paths"]) or "general"
                 lines.append(
                     f"{link} {flag}{escape(clause or 'Untitled')} · {row['age']}d · {escape(area)}"

@@ -15,7 +15,7 @@ permissions: {}
 jobs:
   digest:
     if: github.repository == 'smg-project/smg'
-    runs-on: ${{ vars.SMG_RUNNER_REVIEW || 'k8s-runner-cpu' }}
+    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     timeout-minutes: 15
     permissions:
       contents: read

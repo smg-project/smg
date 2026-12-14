@@ -16,8 +16,7 @@
     "baseRefOid": "main123",
     "refUpdateRule": null,
     "rules": [],
-    "labels": [{"name": "private-label"}],
-    "reviewRequests": [{"requestedReviewer": {"login": "private-request"}}],
+    "changedFiles": 1,
     "files": [{"path": "crates/worker/src/lib.rs", "changeType": "MODIFIED"}],
     "reviews": [],
     "contexts": [

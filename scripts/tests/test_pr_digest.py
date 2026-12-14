@@ -5,6 +5,7 @@ from datetime import datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 import yaml
@@ -32,13 +33,25 @@ def test_each_pull_has_only_the_first_applicable_group():
     old = {"updatedAt": "2026-12-06T16:00:00Z"}
     assert entry(**old, authorAssociation="NONE", reviews=[BOT])["group"] == OUTSIDE
     assert entry(**old, authorAssociation="CONTRIBUTOR")["group"] == OUTSIDE
-    assert entry(**old, reviews=[OWNER | {"state": "CHANGES_REQUESTED"}])["group"] == READY
+    assert entry(**old, reviews=[OWNER | {"state": "CHANGES_REQUESTED"}])["group"] == WAITING
     assert entry(**old, reviews=[BOT])["group"] == WAITING
     assert entry(**old, reviews=[OWNER])["group"] == STALE
     assert entry(updatedAt="2026-12-06T16:00:01Z", reviews=[OWNER])["group"] is None
     for association in ("MEMBER", "OWNER", "COLLABORATOR"):
         assert entry(authorAssociation=association)["group"] == READY
     assert entry(authorAssociation="NONE", author=BOT["author"])["group"] == READY
+
+
+@pytest.mark.parametrize(
+    ("created", "days"),
+    [
+        ("2026-12-12T16:00:00Z", 1),
+        ("2026-12-13T16:00:00Z", 0),
+        ("2026-12-13T16:00:01Z", 0),
+    ],
+)
+def test_age_in_whole_days_includes_pulls_opened_during_collection(created, days):
+    assert entry(createdAt=created)["age"] == days
 
 
 def test_only_current_decisive_reviews_count_and_bots_cannot_approve_for_owners():
@@ -107,8 +120,21 @@ def test_critical_paths(path):
     assert entry(files=[{"path": path}])["critical"]
 
 
-def test_critical_title_or_release_base_and_path_boundaries():
-    assert entry(title="fix!: drop old encoding")["critical"]
+@pytest.mark.parametrize(
+    ("title", "critical"),
+    [
+        ("fix!: drop old encoding", True),
+        ("feat(api)!: remove a field", True),
+        ("docs: say hello!", False),
+        ("fix(parser): handle the != operator", False),
+        ("docs: explain feat!: in the guide", False),
+    ],
+)
+def test_only_a_breaking_marker_makes_a_title_critical(title, critical):
+    assert entry(title=title)["critical"] is critical
+
+
+def test_critical_release_base_and_path_boundaries():
     assert entry(baseRefName="release/1.2")["critical"]
     assert not entry(files=[{"path": "crates/authz/a.proto.bak"}])["critical"]
 
@@ -167,6 +193,14 @@ def render_text(row, ranked):
     return digest.render([row], ranking)
 
 
+@pytest.mark.parametrize("suffix", ["1", "_x"])
+def test_title_limit_cannot_create_a_link(suffix):
+    prefix = "x" * 111
+    row = entry(title=f"{prefix} evil.com{suffix}")
+    for text in digest.render([row], {}):
+        assert f"{prefix} · 10d" in text
+
+
 @pytest.mark.parametrize("ranked", [False, True], ids=["title", "clause"])
 def test_changed_filenames_keep_their_stems_without_allowing_links(ranked):
     row = entry(**DATA["filenames"])
@@ -179,6 +213,23 @@ def test_changed_filenames_keep_their_stems_without_allowing_links(ranked):
 
 
 @pytest.mark.parametrize("ranked", [False, True], ids=["title", "clause"])
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("single.rs", "Edit single"),
+        ("place/single.rs", "Edit place/single"),
+        ("src/place/single.rs", "Edit src/place/single"),
+        ("lace/single.rs", "Edit"),
+        ("evil.com/y.rs", "Edit evil-com/y"),
+    ],
+)
+def test_filename_matches_start_at_path_boundaries(name, expected, ranked):
+    files = [{"path": "src/place/single.rs"}, {"path": "x/evil.com/y.rs"}]
+    for text in render_text(entry(title=f"Edit {name}", files=files), ranked):
+        assert f"{expected} · 10d" in text
+
+
+@pytest.mark.parametrize("ranked", [False, True], ids=["title", "clause"])
 def test_only_the_digest_can_format_a_critical_badge(ranked):
     row = entry(title=DATA["markup"])
     slack, markdown = render_text(row, ranked)
@@ -188,15 +239,30 @@ def test_only_the_digest_can_format_a_critical_badge(ranked):
     assert "**critical**" not in markdown
 
 
-def test_the_line_limit_counts_headers_and_footer_and_keeps_critical_rows_first():
+@pytest.mark.parametrize("ranked", [False, True])
+def test_the_line_limit_counts_headers_and_footer_and_keeps_critical_rows_first(ranked):
     rows = [entry(number=n) for n in range(1, 61)]
     rows += [entry(number=61, reviews=[OWNER]), entry(number=62, reviews=[BOT])]
-    rows += [entry(number=63, title="critical!"), entry(number=64, authorAssociation="NONE")]
-    slack, markdown = digest.render(rows, {pr["number"]: "change" for pr in rows})
+    rows += [entry(number=63, title="fix!: critical"), entry(number=64, authorAssociation="NONE")]
+    ranking = {pr["number"]: "change" for pr in rows if pr["group"]} if ranked else {}
+    slack, markdown = digest.render(rows, ranking)
     assert len(slack.splitlines()) == len(markdown.splitlines()) == 40
     assert slack.index(OUTSIDE) < slack.index(READY) < slack.index("|#63>") < slack.index("|#1>")
     assert WAITING in slack and "|#61>" not in slack
     assert "1 other" in slack.splitlines()[-1] and "27 more" in slack.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    ("outside", "ready", "shown"),
+    [(36, 6, (31, 6)), (36, 36, (19, 18)), (6, 36, (6, 31))],
+)
+def test_unranked_lists_take_turns_until_the_line_limit(outside, ready, shown):
+    rows = [entry(number=n, authorAssociation="NONE") for n in range(1, outside + 1)]
+    rows += [entry(number=100 + n, createdAt=DATA["now"]) for n in range(ready)]
+    for text in digest.render(rows, {}):
+        assert len(text.splitlines()) == 40
+        assert tuple(section.count("/pull/") for section in text.split(READY)) == shown
+        assert f"{outside + ready - sum(shown)} more omitted" in text
 
 
 def page(nodes, cursor=None):
@@ -214,11 +280,13 @@ def test_collection_pages_open_pulls_and_each_nested_connection(monkeypatch):
                 return {"pullRequests": page([{"number": 41, "isDraft": False}])}
             return {"pullRequests": page([{"number": 40, "isDraft": True}], "next")}
         assert variables["number"] == 41
-        assert "baseRefOid" in query and "changeType" in query
+        for name in ("labels", "reviewRequests"):
+            assert name not in query and name not in variables
+        assert "baseRefOid" in query and "changeType" in query and "changedFiles" in query
         pr = DATA["pull"].copy()
-        for name in ("files", "labels", "reviewRequests", "reviews", "contexts", "rules"):
+        for name in ("files", "reviews", "contexts", "rules"):
             nodes = pr[name] if name != "reviews" else [BOT]
-            if name in ("files", "contexts", "reviews") and variables.get(name) != name:
+            if variables.get(name) != name:
                 pr[name] = page([], name)
             else:
                 pr[name] = page(nodes)
@@ -234,11 +302,75 @@ def test_collection_pages_open_pulls_and_each_nested_connection(monkeypatch):
 def details(path, cursor=None, *, change_type="MODIFIED", **changes):
     pr = DATA["pull"] | changes
     pr["files"] = page([{"path": path, "changeType": change_type}], cursor)
-    for name in ("reviews", "labels", "reviewRequests"):
-        pr[name] = page(pr[name])
+    pr["reviews"] = page(pr["reviews"])
     pr["statusCheckRollup"] = {"contexts": page(pr.pop("contexts"))}
     pr["baseRef"] = {"rules": page(pr.pop("rules")), "refUpdateRule": pr.pop("refUpdateRule")}
     return {"pullRequest": pr}
+
+
+@pytest.mark.parametrize(
+    ("latest", "group"),
+    [
+        ({"reviews": [BOT]}, WAITING),
+        ({"reviews": [OWNER | {"state": "CHANGES_REQUESTED"}]}, WAITING),
+        ({"reviews": [OWNER]}, None),
+        ({"contexts": []}, None),
+        ({"rules": [{"parameters": {"requiredStatusChecks": [{"context": "build"}]}}]}, None),
+    ],
+)
+def test_same_head_uses_the_latest_reviews_checks_and_rules(monkeypatch, latest, group):
+    first = details("a", "next", changedFiles=2)
+    last = details("b", changedFiles=2, **latest)
+    api = Mock(side_effect=[first, last])
+    monkeypatch.setattr(digest, "graphql", api)
+    row = entry(**digest.pull_details(41))
+    assert row["group"] == group
+    assert row["paths"] == ["a", "b"]
+
+
+def test_paged_reviews_keep_their_prefix_when_the_final_check_passes(monkeypatch):
+    run, status, optional = DATA["pull"]["contexts"]
+    first, middle = details("a"), details("a")
+    first["pullRequest"]["reviews"] = page([OWNER], "reviews")
+    first["pullRequest"]["statusCheckRollup"]["contexts"] = page([run], "second")
+    middle["pullRequest"]["statusCheckRollup"]["contexts"] = page([optional], "third")
+    required = {"requiredStatusCheckContexts": ["finish", "DCO"]}
+    last = details("a", reviews=[BOT], contexts=[status], refUpdateRule=required)
+    api = Mock(side_effect=[first, middle, last])
+    monkeypatch.setattr(digest, "graphql", api)
+    pr = digest.pull_details(41)
+    assert pr["reviews"] == [OWNER, BOT]
+    assert pr["contexts"] == [run, optional, status]
+    assert api.call_args.kwargs["reviews"] == "reviews"
+    assert digest.checks_pass(pr) and entry(**pr)["group"] == WAITING
+
+
+@pytest.mark.parametrize(
+    "last_page",
+    [None, page([]), page([{"path": "README.md", "changeType": "MODIFIED"}]), page([], "next")],
+    ids=["null", "short", "duplicate", "stuck-cursor"],
+)
+def test_incomplete_file_pages_retry_before_classifying(monkeypatch, last_page):
+    first = details("README.md", "next", changedFiles=2, reviews=[OWNER])
+    last = details("README.md", changedFiles=2, reviews=[OWNER])
+    last["pullRequest"]["files"] = last_page
+    retry = details("README.md", changedFiles=2, reviews=[OWNER])
+    retry["pullRequest"]["files"]["nodes"].append(
+        {"path": "crates/protocols/lib.rs", "changeType": "MODIFIED"}
+    )
+    api = Mock(side_effect=[first, last, retry])
+    monkeypatch.setattr(digest, "graphql", api)
+    row = entry(**digest.pull_details(41))
+    assert row["paths"] == ["README.md", "crates/protocols/lib.rs"]
+    assert row["critical"] and row["group"] == READY
+    assert api.call_args.kwargs.get("files") is None
+
+
+def test_persistently_short_file_listing_reports_the_pull(monkeypatch):
+    api = Mock(side_effect=[details("a", changedFiles=2) for _ in range(2)])
+    monkeypatch.setattr(digest, "graphql", api)
+    with pytest.raises(RuntimeError, match=r"Incomplete files.*#41"):
+        digest.pull_details(41)
 
 
 @pytest.mark.parametrize(
@@ -321,26 +453,42 @@ def test_one_tool_free_request_gets_only_listed_facts(monkeypatch):
     assert "crates/worker/src/lib.rs" in payload["input"]
 
 
-def test_skipped_failed_or_invalid_response_falls_back_to_titles(monkeypatch):
-    calls = []
-
-    def broken(*args, **kwargs):
-        calls.append(1)
-        if len(calls) == 1:
-            raise TimeoutError
-        return BytesIO(b'{"status":"completed","output":[]}')
-
-    monkeypatch.setattr(digest.urllib.request, "urlopen", broken)
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        (TimeoutError("private-url"), "TimeoutError"),
+        (HTTPError("private-url", 400, "private-reason", None, None), "HTTP 400"),
+        (BytesIO(b'{"status":"completed","output":[]}'), "ValueError"),
+    ],
+)
+def test_ranking_falls_back_with_a_safe_reason(monkeypatch, capsys, result, reason):
+    request = Mock(side_effect=[result])
+    monkeypatch.setattr(digest.urllib.request, "urlopen", request)
     monkeypatch.delenv("AI_KEY_PROXY", raising=False)
-    assert digest.rank([entry()]) == {} and not calls
+    assert digest.rank([entry()]) == {}
+    request.assert_not_called()
     monkeypatch.setenv("AI_KEY_PROXY", "http://127.0.0.1:8787")
     monkeypatch.setenv("OPENAI_PLACEHOLDER_KEY", "placeholder")
     monkeypatch.setenv("CODEX_MODEL", "gpt-6.3-astra")
-    for _ in range(2):
-        ranking = digest.rank([entry()])
-        assert ranking == {}
-        assert "Keep A &amp; B" in digest.render([entry()], ranking)[0]
-    assert len(calls) == 2
+    ranking = digest.rank([entry()])
+    assert ranking == {}
+    assert "Keep A &amp; B" in digest.render([entry()], ranking)[0]
+    request.assert_called_once()
+    log = capsys.readouterr().err
+    assert reason in log and "Using titles" in log
+    assert "private-" not in log
+
+
+@pytest.mark.parametrize("setting", ["CODEX_MODEL", "OPENAI_PLACEHOLDER_KEY"])
+def test_missing_ranking_configuration_names_the_setting(monkeypatch, capsys, setting):
+    request = Mock()
+    monkeypatch.setattr(digest.urllib.request, "urlopen", request)
+    monkeypatch.setenv("AI_KEY_PROXY", "http://127.0.0.1:8787")
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6.3-astra")
+    monkeypatch.delenv(setting, raising=False)
+    assert digest.rank([entry()]) == {}
+    request.assert_not_called()
+    assert setting in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -438,7 +586,7 @@ def test_workflow_has_only_scheduled_and_manual_read_access_and_scopes_the_webho
     assert workflow[True]["schedule"] == [{"cron": "0 16 * * 1,3,5"}]
     assert workflow[True]["workflow_dispatch"]["inputs"]["dry_run"]["type"] == "boolean"
     (job,) = workflow["jobs"].values()
-    assert "vars.SMG_RUNNER_REVIEW" in job["runs-on"]
+    assert job["runs-on"] == "${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}"
     assert workflow["permissions"] == {}
     assert job["permissions"] == dict.fromkeys(
         ("contents", "checks", "statuses", "issues", "pull-requests"), "read"
