@@ -1,7 +1,4 @@
-use smg_grand_central::{
-    document::{operator::MAX_DOCUMENT_BYTES, PlanName},
-    engine::Decision,
-};
+use smg_grand_central::document::{operator::MAX_DOCUMENT_BYTES, PlanName, SpecError};
 
 use super::*;
 
@@ -22,18 +19,21 @@ fn inputs(count: usize) -> impl Iterator<Item = Vec<u8>> {
 
 #[test]
 fn an_empty_or_unclosed_document_is_refused_by_the_reader() {
-    assert!(check(b"").is_err(), "an empty document is refused");
-    assert!(
-        check(b"profiles: [").is_err(),
-        "an unclosed flow sequence is refused"
-    );
+    for document in ["", "profiles: ["] {
+        let result = check(document.as_bytes());
+        assert!(
+            matches!(result, Err(SpecRejected::Unparsed { .. })),
+            "the reader refuses {document:?}, got {result:?}"
+        );
+    }
 }
 
 #[test]
-fn a_spec_without_profiles_is_refused() {
+fn a_spec_with_an_empty_profiles_map_is_refused_by_the_validator() {
+    let result = check(b"apiVersion: smg.policy/v1\nprofiles: {}\n");
     assert!(
-        check(b"apiVersion: smg.policy/v1\nprofiles: {}\n").is_err(),
-        "a spec with an empty profiles map is refused"
+        matches!(result, Err(SpecRejected::Invalid(SpecError::Empty))),
+        "the validator refuses a spec with no profile as empty, got {result:?}"
     );
 }
 
@@ -64,15 +64,45 @@ fn a_pair_binding_picks_a_prefill_and_a_decode_worker() {
 }
 
 #[test]
-fn every_committed_spec_unedited_is_checked_without_a_panic() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/specs");
+fn an_epd_binding_places_an_encoder_beside_its_pair() {
+    let document = "apiVersion: smg.policy/v1
+profiles:
+  main: { pick: round-robin }
+bindings:
+  - match: { model: vision }
+    plan: epd
+    profile: { encode: main, prefill: main, decode: main }
+";
+    let spec = Format::Yaml.read(document.as_bytes()).unwrap();
+    let applied = AppliedSpec::validate(&spec).unwrap();
+    let mut placed = EncodePlaced::new();
+    let decision = decision::decide_once(&spec, applied.engine(), &mut placed);
+    assert!(
+        matches!(
+            &decision,
+            Decision::Pick(pick) if pick.targets.first().is_some_and(|target| target.pair.is_some())
+        ),
+        "the epd binding picks a pair, got {decision:?}"
+    );
+    assert_eq!(
+        placed.encoders().len(),
+        1,
+        "the epd binding places the one encoder"
+    );
+}
+
+#[test]
+fn every_base_unedited_is_checked_without_a_panic() {
     let mut read = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        let _ = check(&std::fs::read(&path).unwrap());
+    for document in shaped::bases() {
+        let _ = check(document.as_bytes());
         read += 1;
     }
-    assert!(read >= 6, "the six committed specs are read, read {read}");
+    // Six spec fixtures and 28 corpus items, before the specs the pages show.
+    assert!(
+        read >= 34,
+        "the fixtures and the corpus are bases, of {read}"
+    );
 }
 
 #[test]
@@ -94,7 +124,7 @@ fn empty_bytes_give_the_first_base_unedited_and_it_reaches_a_pick() {
 }
 
 #[test]
-fn the_same_bytes_give_the_same_document() {
+fn a_second_call_with_the_same_bytes_gives_the_same_document() {
     for bytes in inputs(256) {
         assert_eq!(
             shaped::document(&bytes),
@@ -105,7 +135,7 @@ fn the_same_bytes_give_the_same_document() {
 }
 
 #[test]
-fn random_bytes_give_yaml_that_reaches_pair_and_encode_picks_and_both_kinds_of_refusal() {
+fn random_bytes_give_yaml_that_reaches_a_pick_under_each_plan_and_both_kinds_of_refusal() {
     let (mut unread, mut invalid, mut picked) = (0, 0, 0);
     let (mut pair_picks, mut encode_pair_picks) = (0, 0);
     for bytes in inputs(4096) {
@@ -125,8 +155,7 @@ fn random_bytes_give_yaml_that_reaches_pair_and_encode_picks_and_both_kinds_of_r
             Ok(Decision::Pick(_)) => picked += 1,
             _ => {}
         }
-        // `decision::exercise` takes its path from the first binding's plan, so a pick for a
-        // spec whose first binding is `epd` is the pick `decide_encode_pair` made.
+        // The plan of the first binding, which is the one the decision is asked for.
         let plan = Format::Yaml.read(document.as_bytes()).ok().map(|spec| {
             spec.bindings
                 .first()

@@ -1,5 +1,5 @@
 #![no_main]
 
-use grand_central_fuzz::{fuzz_target, run, shaped};
+use grand_central_fuzz::{fuzz_target, run, shaped::Shaped};
 
-fuzz_target!(|data: &[u8]| run(shaped::document(data).as_bytes()));
+fuzz_target!(|document: Shaped| run(document.0.as_bytes()));

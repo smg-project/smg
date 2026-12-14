@@ -1,19 +1,37 @@
 //! Spec-shaped documents: a committed policy spec with a few edits the fuzz bytes choose.
 //!
-//! The bases are the specs under `tests/specs` and the expected spec of each `tests/corpus` item.
-//! The bytes pick one and up to [`MAX_EDITS`] edits, each of which walks down as far as the bytes
-//! say and there sets a scalar, removes the node, or grafts or inserts what a base holds at the
-//! same **slot**. A value's slots are its key and each of its parent's slots with `/*` appended,
-//! so every profile is in `profiles/*` and every binding in `bindings/*`. The same bytes give the
-//! same document, empty bytes the first base unedited, and the size is bounded by the bases.
+//! The **bases** are the documents the crate already holds (`SOURCES`): its spec fixtures, each
+//! corpus item's expected spec and the specs its pages show. The bytes pick one and up to
+//! [`MAX_EDITS`] edits. An edit walks down as far as the bytes say and there sets a scalar,
+//! removes the node, or grafts or inserts what a base holds at the same **slot**. A value's slots
+//! are its key and each of its parent's slots with `/*` appended, so every profile is in
+//! `profiles/*` and every binding in `bindings/*`.
+//!
+//! The same bytes give the same document, and empty bytes the first base unedited. An edit adds
+//! at most one node of a base, so a document is no larger than [`MAX_EDITS`] + 1 bases. A key is
+//! one a base writes: a field no base writes is out of this generator's reach.
+//!
+//! The bases are read where the crate was built, at the first document. Bytes mean a document
+//! only beside the bases they were made with, so a failure is kept as its YAML ([`Shaped`]),
+//! which `spec_bytes` replays whatever the bases have become.
 
-use std::{collections::BTreeMap, fs, path::Path, sync::LazyLock};
+use std::{collections::BTreeMap, fmt, fs, path::Path, sync::LazyLock};
 
-use libfuzzer_sys::arbitrary::{Result, Unstructured};
+use libfuzzer_sys::arbitrary::{Arbitrary, Error, Result, Unstructured};
 use serde_yaml::{Mapping, Value};
 
 /// The most edits one input makes to its base.
 pub const MAX_EDITS: usize = 8;
+
+/// Where the bases are, under the Grand Central crate: a `.yaml` file is one document, and a
+/// `.md` page holds one in each fenced `yaml` block that writes `profiles`.
+const SOURCES: [&str; 5] = [
+    "tests/specs",
+    "tests/corpus",
+    "README.md",
+    "REFERENCE.md",
+    "docs",
+];
 
 /// The longest string an edit makes up rather than takes from the bases.
 const MAX_STRING: usize = 16;
@@ -28,27 +46,36 @@ struct Bases {
 
 static BASES: LazyLock<Bases> = LazyLock::new(|| {
     let mut bases = Bases::default();
-    for (dir, extension) in [("specs", "yaml"), ("corpus", "md")] {
-        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests")).join(dir);
-        let mut paths: Vec<_> = fs::read_dir(&dir)
-            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().is_some_and(|found| found == extension))
-            .collect();
-        // Sorted, so a byte picks the same base on every machine.
-        paths.sort();
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    for source in SOURCES.map(|source| root.join(source)) {
+        let mut paths = vec![source.clone()];
+        if source.is_dir() {
+            let entries = fs::read_dir(&source)
+                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+            paths = entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<_>>()
+                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+            // Sorted, so a byte picks the same base on every machine.
+            paths.sort();
+        }
         for path in paths {
+            let page = path.extension().is_some_and(|extension| extension == "md");
+            if !page && path.extension().is_none_or(|extension| extension != "yaml") {
+                continue;
+            }
             let text = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let document = (extension == "yaml").then_some(&*text);
-            let spec: Value = serde_yaml::from_str(
-                document
-                    .or_else(|| expected_spec(&text))
-                    .unwrap_or_else(|| panic!("{}: no expected spec", path.display())),
-            )
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            bases.file(&spec, &[String::new()]);
-            bases.specs.push(spec);
+            let documents = if page { fenced(&text) } else { vec![&*text] };
+            for document in documents {
+                let spec: Value = serde_yaml::from_str(document)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                // A page's block that writes no profile is a fragment, not a spec.
+                if !page || spec.get("profiles").is_some() {
+                    bases.file(&spec, &[String::new()]);
+                    bases.specs.push(spec);
+                }
+            }
         }
     }
     bases.strings.sort();
@@ -56,12 +83,18 @@ static BASES: LazyLock<Bases> = LazyLock::new(|| {
     bases
 });
 
-/// The fenced YAML under a corpus item's `## Expected spec` heading, found as the corpus test
-/// finds it.
-fn expected_spec(item: &str) -> Option<&str> {
-    let section = &item[item.find("## Expected spec")?..];
-    let body = &section[section.find("```yaml")? + "```yaml".len()..];
-    Some(&body[..body.find("```")?])
+/// The fenced `yaml` blocks of a Markdown page.
+fn fenced(page: &str) -> Vec<&str> {
+    page.split("```yaml\n")
+        .skip(1)
+        .filter_map(|block| block.split("```").next())
+        .collect()
+}
+
+/// Every base, unedited, as [`document`] writes one.
+pub fn bases() -> impl Iterator<Item = String> {
+    let written = |spec| serde_yaml::to_string(spec).unwrap_or_default();
+    BASES.specs.iter().map(written)
 }
 
 /// The slots of a child of a node in `slots`: its key, where it has one, and each of `slots`
@@ -105,18 +138,38 @@ pub fn document(data: &[u8]) -> String {
     let mut u = Unstructured::new(data);
     let mut spec = u.choose(&bases.specs).cloned().unwrap_or(Value::Null);
     let edits = u.int_in_range(0..=MAX_EDITS).unwrap_or(0);
-    // Out of bytes, every choice is its first, so further edits would all be the same one.
     for _ in 0..edits {
-        if u.is_empty() || edit(&mut spec, &[String::new()], &mut u, bases).is_err() {
+        if edit(&mut spec, &[String::new()], &mut u, bases).is_err() {
             break;
         }
     }
     serde_yaml::to_string(&spec).unwrap_or_default()
 }
 
+/// A document [`document`] makes of a fuzz input, kept as its YAML: a failure's report prints
+/// the document itself, not bytes that mean it only beside the bases they were made with.
+pub struct Shaped(pub String);
+
+impl<'a> Arbitrary<'a> for Shaped {
+    fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
+        Ok(Self(document(u.bytes(u.len())?)))
+    }
+}
+
+impl fmt::Debug for Shaped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Walks down from `node` while the bytes say so and changes the node it stops at. Returns
 /// whether the caller is to remove that node.
 fn edit(node: &mut Value, slots: &[String], u: &mut Unstructured, bases: &Bases) -> Result<bool> {
+    // Out of bytes every choice is its first: the walk would end at the document's first leaf
+    // and set it to the first scalar, whatever the edits before it made.
+    if u.is_empty() {
+        return Err(Error::NotEnoughData);
+    }
     let children =
         node.as_mapping().map_or(0, Mapping::len) + node.as_sequence().map_or(0, Vec::len);
     if children > 0 && u.ratio(2, 3)? {
@@ -177,9 +230,20 @@ fn scalar(old: &Value, u: &mut Unstructured, bases: &Bases) -> Result<Value> {
     };
     Ok(match u.int_in_range(kinds)? {
         0 => {
-            // Zero or a power of two at a width's bound, one either side, of either sign.
-            let edge = *u.choose(&[0, 64, 1 << 16, 1 << 32, 1 << 63, 1 << 64])?
-                + i128::from(u.int_in_range(-1..=1i8)?);
+            // Zero, the largest sample (64) or a power of two at an integer width's bound, one
+            // either side, of either sign. One past 64 bits is written as the nearest double.
+            let bounds = [
+                0,
+                64,
+                1 << 8,
+                1 << 15,
+                1 << 16,
+                1 << 31,
+                1 << 32,
+                1 << 63,
+                1 << 64,
+            ];
+            let edge = *u.choose(&bounds)? + i128::from(u.int_in_range(-1..=1i8)?);
             let edge = if u.arbitrary()? { -edge } else { edge };
             let wide = u64::try_from(edge).map(Value::from);
             i64::try_from(edge)

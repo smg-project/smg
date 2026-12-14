@@ -1,39 +1,47 @@
-//! The policy spec fuzz harness: a document either is refused with a reason or makes one decision.
+//! The policy spec fuzz harness: a document is either refused with a message or makes one decision.
 //!
-//! [`run`] reads the bytes as YAML the way the operator does, validates the spec and, where it
-//! validates, builds the engine and asks it for one decision. A refusal must carry a message, and
-//! nothing on the way may panic (#11404).
+//! [`run`] reads the bytes as YAML the way a host reads its spec file, validates the spec into the
+//! generation a gateway would apply and asks that generation's engine for one decision. A refusal
+//! carries a message, and nothing on the way panics (#11404). An assertion that fails names its
+//! class after the word `breach`, so a run's failures can be told apart by their text.
 
 mod decision;
 pub mod shaped;
 
 pub use libfuzzer_sys::fuzz_target;
 use smg_grand_central::{
-    document::operator::{Format, SpecRejected},
-    engine::Decision,
+    document::{
+        operator::{Format, SpecRejected},
+        AppliedSpec,
+    },
+    engine::{Decision, EncodePlaced},
 };
 
-/// Read the exact bytes the operator receives, including malformed or oversized documents.
+/// One document through the reader, the validator and one decision, whatever its bytes.
 pub fn run(data: &[u8]) {
     let _ = check(data);
 }
 
 fn check(data: &[u8]) -> Result<Decision, SpecRejected> {
     let spec = Format::Yaml.read(data).inspect_err(|error| {
-        // Display adds the format and field path even if the reader supplied no reason.
+        // The reader's own words: `Display` puts the form and the field's path before them, so
+        // the whole text is never empty.
         if let SpecRejected::Unparsed { message, .. } = error {
-            assert!(!message.trim().is_empty(), "empty parser message");
-        } else {
-            assert!(!error.to_string().trim().is_empty(), "empty read error");
+            assert!(
+                !message.trim().is_empty(),
+                "breach empty-reader-message: {error:?}"
+            );
         }
     })?;
-    let engine = spec.validate().inspect_err(|error| {
+    let applied = AppliedSpec::validate(&spec).inspect_err(|error| {
+        // Every refusal of the validator writes fixed words today: this holds a later one to it.
         assert!(
             !error.to_string().trim().is_empty(),
-            "empty validation error"
+            "breach empty-validator-message: {error:?}"
         );
     })?;
-    Ok(decision::exercise(&spec, &engine))
+    let mut placed = EncodePlaced::new();
+    Ok(decision::decide_once(&spec, applied.engine(), &mut placed))
 }
 
 #[cfg(test)]

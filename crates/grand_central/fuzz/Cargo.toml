@@ -15,7 +15,9 @@ name = "grand_central_fuzz"
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_yaml = "0.9"
-smg-grand-central = { path = "..", default-features = false, features = ["operator"] }
+# The features a gateway reads and validates a spec under. Without `in-process` the validator
+# leaves its admission and priority checks out of the build.
+smg-grand-central = { path = "..", default-features = false, features = ["in-process", "operator"] }
 
 # Its own workspace: the targets build on nightly with coverage instrumentation, which the
 # repository's workspace does not require of its members.

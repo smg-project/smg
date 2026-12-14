@@ -2,8 +2,13 @@
 //!
 //! The request names the binding's model, or a stand-in where there is no binding, and the
 //! workers are the ones its plan places: one single worker, a prefill and decode pair, or that
-//! pair and an encoder for a request with one image. The workers share one pair class and all
-//! take images, so the prefill, the decode and the encoder can be placed together.
+//! pair and an encoder for a request with one image. The prefill, the decode and the encoder
+//! share one pairing class and all take images, so they can be placed together.
+//!
+//! The decision is shallow on purpose. The workers are idle, and the request states no tenant,
+//! header, session key or priority, so the engine places it and never sheds or queues it. A first
+//! binding that matches on one of those is passed over, and the request is decided by a later
+//! binding or declined.
 
 use smg_grand_central::{
     document::{PlanName, PolicySpec},
@@ -14,7 +19,13 @@ use smg_grand_central::{
     store::EncodeHandoff,
 };
 
-pub(crate) fn exercise(spec: &PolicySpec, engine: &Engine) -> Decision {
+/// The decision `engine` makes for `spec`'s first binding. `placed` holds the encoders an `epd`
+/// plan placed, and stays empty under any other plan.
+pub(crate) fn decide_once(
+    spec: &PolicySpec,
+    engine: &Engine,
+    placed: &mut EncodePlaced,
+) -> Decision {
     let (model, plan) = spec
         .bindings
         .first()
@@ -89,6 +100,6 @@ pub(crate) fn exercise(spec: &PolicySpec, engine: &Engine) -> Decision {
         &constraints,
         &constraints,
         &mut scratch,
-        &mut EncodePlaced::new(),
+        placed,
     )
 }
