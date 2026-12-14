@@ -42,7 +42,7 @@ use super::{
 #[cfg(feature = "in-process")]
 use super::{
     pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
-    WRITTEN_PAIR_FROM,
+    PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
 };
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
@@ -1058,80 +1058,78 @@ impl Engine {
         })
     }
 
-    /// A pair's decision where each side is
-    /// asked by its draw: [`Self::pair_drawn_for`] said yes, both lists
-    /// stand, and every row of a side pairs with every row of the other.
-    /// The prefill by the draw of its profile, then the decode by the draw
-    /// of its own, joined as [`Self::decide_pair`] joins its two picks.
-    /// The answer is whether the draws decided the pair: `false` where a
-    /// side's draw answers no pick, and the caller then decides whole, over
-    /// records it writes itself.
-    ///
-    /// The decision is written into `room`, which the caller lends, and is
-    /// read there behind a `true` alone. A draw that gives up leaves the
-    /// room to the whole pass, which writes it on every road. The prefill
-    /// side's pick stands in a room of this call, and the decode side's is
-    /// made in `room`, where it becomes the pair's. Answered as a value,
-    /// the decision was copied out of this call and into its caller's
-    /// room, and each side's targets were copied into its pick.
-    ///
-    /// One copy a kind of pair, the kind of the answer it is handed
-    /// ([`PairDrawn`]), each out of line: a pick of two's runs the code it
-    /// ran before a draw could be its pass's. `PASS` is a pair whose draws
-    /// are their passes' ([`DrawnPair::ItsPass`]): its prefills hand out
-    /// one target, which the join takes, and each side's trace is its
-    /// whole pass's.
+    /// Both lists stand, every prefill pairs with every decode and [`Self::pair_drawn_for`]
+    /// approved the draw. Read `room` only on success. Otherwise the whole pass rewrites it.
+    /// The decode pick becomes the pair in place to avoid copying both sides' targets.
+    /// Each kind runs out of line. Under `PASS` the prefill hands out one target
+    /// for the join and both traces match the whole pass.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the pair's facts, each side's rows with its writer, the engine's scratch and the room"
+        reason = "the pair's inputs, both sides, the host's sets, scratch and both outputs"
     )]
     #[inline(never)]
-    pub(crate) fn decide_pair_drawn<const PASS: bool>(
+    pub(crate) fn decide_pair_drawn<'a, const PASS: bool>(
         &self,
         drawn: PairDrawn<PASS>,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         prefills: DrawnSide<'_>,
         decodes: DrawnSide<'_>,
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
         room: &mut Decision,
+        fallback: &mut PairFallback,
     ) -> bool {
         let PairDrawn {
             profiles: [prefill_index, decode_index],
         } = drawn;
+        let tests_gate = |index: u16, phase| {
+            self.row_tests[usize::from(index)].is_some_and(|tests| {
+                // Both masks include not-tried. Only the side's mask adds its gate.
+                tests.with(RowTests::held_by_a_pass(Phase::Single))
+                    == tests.with(RowTests::held_by_a_pass(phase))
+            })
+        };
+        let tests_capacity = tests_gate(prefill_index, Phase::Prefill);
+        let tests_room = tests_gate(decode_index, Phase::Decode);
+        let (prefill_set, decode_set) = if !PASS && (tests_capacity || tests_room) {
+            refused_places()
+        } else {
+            (None, None)
+        };
+        let prefill_set = prefill_set
+            .filter(|_| tests_capacity)
+            .and_then(|set| set.with_open_count(prefills.0.len()));
+        let decode_set = decode_set
+            .filter(|_| tests_room)
+            .and_then(|set| set.with_open_count(decodes.0.len()));
         scratch.shed_over = None;
         scratch.single.no_lift();
-        // One copy of the request's facts serves both sides, each behind
-        // the other: the prefill side's fields are written over it here,
-        // and the decode side's behind the prefills' run. A copy for each
-        // side cost this decision a second copy of the whole record.
+        // Reuse the prefill facts to save a second copy of the whole record.
         let mut side_facts = *facts;
         side_facts.phase = Phase::Prefill;
         side_facts.named = None;
         side_facts.signal_cells = None;
         side_facts.decode_ring_positions = None;
-        // One copy of the side's function a kind of side: the prefills'
-        // hand out one target where their draw is their pass's.
-        let (fixed, rows, write) = prefills;
+        // A prefill whose draw is its pass hands the join only its first target.
         let mut prefill_room = undecided();
-        let prefill = run_side_drawn_written::<PASS, PASS>(
+        let Some(prefill_pick) = run_side_drawn_written::<PASS, PASS>(
             self,
-            prefill_index,
+            (prefill_index, tests_capacity),
             &side_facts,
             pool,
-            fixed,
-            rows,
-            write,
+            prefills,
+            prefill_set,
             cx,
             &mut scratch.single,
             &mut prefill_room,
-        );
-        let Some(prefill_pick) = prefill else {
+            fallback,
+        ) else {
             return false;
         };
-        let Some(prefill_target) = prefill_pick.targets.iter().next() else {
+        let Some(prefill_target) = prefill_pick.targets.first() else {
             return false;
         };
         // The decode side's facts: its phase, its own draw sequence, and
@@ -1140,24 +1138,22 @@ impl Engine {
         side_facts.phase = Phase::Decode;
         side_facts.seed = Draw::new(facts.seed).next_u64();
         side_facts.ring_positions = facts.decode_ring_positions.unwrap_or(facts.ring_positions);
-        let (fixed, rows, write) = decodes;
-        let paired = run_side_drawn_written::<PASS, false>(
+        let Some(paired) = run_side_drawn_written::<PASS, false>(
             self,
-            decode_index,
+            (decode_index, tests_room),
             &side_facts,
             pool,
-            fixed,
-            rows,
-            write,
+            decodes,
+            decode_set,
             cx,
             &mut scratch.decode,
             room,
-        );
-        // The decode side's pick stands in the caller's room, and becomes
-        // the pair's there.
-        let Some(paired) = paired else {
+            fallback,
+        ) else {
             return false;
         };
+        // The decode side's pick stands in the caller's room, and becomes
+        // the pair's there.
         let Pick {
             targets,
             trace,

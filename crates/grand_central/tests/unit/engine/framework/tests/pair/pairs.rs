@@ -1349,16 +1349,24 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         // Each row states its own bits, which the profiles' filters read.
         let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
         let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
-        engine.decide_pair_drawn(
+        let mut fallback = Default::default();
+        let decided = engine.decide_pair_drawn(
             drawn,
             facts,
             &pool,
             (&prefills, &mut left, &mut write_left),
             (&decodes, &mut right, &mut write_right),
+            || (None, None),
             &cx,
             &mut Scratch::new(),
             room,
-        )
+            &mut fallback,
+        );
+        assert!(
+            !fallback.retried(),
+            "an open pair keeps the original tie stream"
+        );
+        decided
     };
     let mut room = undecided();
     let mut decided = 0u32;
