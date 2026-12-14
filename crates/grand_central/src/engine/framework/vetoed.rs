@@ -315,8 +315,9 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 ///   overload veto too under a steering binding; one that sheds keeps it as it stands.
 /// - Nothing harder is lifted: a worker not ready, behind an open breaker, draining,
 ///   or under a hold of the host ([`Constraints::held`]) stays refused in every pass.
-/// - A pool the last pass leaves nobody is shed at the stage that ended it (as
-///   saturated where that is the overload veto).
+/// - A pool the last pass leaves nobody is shed at the stage that ended it, as saturated
+///   where that is the overload veto. Under [`AllVetoed::Shed`] it is saturated where a pass
+///   with the overload and liveness vetoes lifted keeps a row, else shed at that pass's stage.
 #[cold]
 #[inline(never)]
 pub(super) fn emptied(
@@ -386,9 +387,12 @@ pub(super) fn emptied(
     // A doubt is a row's own bit or the host's mask. The liveness tier opens
     // only for a row the request may take that the doubt alone refuses and
     // no hold of the host stands on: lifting the doubt gains no other row.
+    let own = || {
+        places::rows(candidates, cx)
+            .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err())
+    };
     if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
-        let own = places::rows(candidates, cx)
-            .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
+        let own = own();
         // The two lengths answer for the rows only where every held row is a
         // row of the mask, named once: a host that fills the constraints
         // owes it.
@@ -397,21 +401,54 @@ pub(super) fn emptied(
             "a held row is no row of the mask"
         );
         if own || (cx.stalled.len() > cx.held.len() && mask_doubts(candidates, cx)) {
-            return doubted(emptied_by, own, profile, facts, cx, buf, set);
+            let stage = doubted(emptied_by, own, profile, facts, cx, buf, set);
+            if steers || !buf.is_empty() {
+                return stage;
+            }
+            ended = stage;
         }
     }
-    // A strict pass names overload only if lifting it would leave a usable slot.
-    let capacity =
-        ended == HasCapacity.name() || (ended == NotOverloaded.name() && lists(HasCapacity.name()));
-    if !steers && !cx.overload_lifted && capacity {
-        let pass = lifted_cx(cx, true, false);
-        if let Some(hard) = filter(profile, facts, &pass, buf, set.shedding()) {
-            return hard;
+    // Under the binding's word the shed names overload in any order of the filters, and only
+    // where the overload veto alone refuses every row the liveness tier could not take. A pass
+    // put to no rule names it only where lifting the veto would leave a usable slot.
+    let judged = match set.vetoed {
+        AllVetoed::Shed => {
+            // Rows the veto refused pass every hard filter if only the veto follows its first one.
+            let mut hard = profile
+                .filters
+                .iter()
+                .filter(|f| !f.soft())
+                .map(|f| f.name());
+            let refused_last = ended == NotOverloaded.name()
+                && hard.position(|name| name == ended).is_some()
+                && hard.all(|name| name == ended);
+            !refused_last && (lists(NotOverloaded.name()) || lists(HasCapacity.name()))
         }
-        buf.keep_none();
-        return NotOverloaded.name();
+        AllVetoed::Unasked => {
+            ended == HasCapacity.name()
+                || (ended == NotOverloaded.name() && lists(HasCapacity.name()))
+        }
+        AllVetoed::Steer => false,
+    };
+    if !judged || cx.overload_lifted {
+        return ended;
     }
-    ended
+    let doubts = set.vetoed == AllVetoed::Shed;
+    let pass = lifted_cx(cx, true, doubts);
+    let stage = buf.with_undoubted(doubts && own(), candidates, |buf, rows| {
+        let lifted = Set {
+            candidates: rows,
+            ..set.shedding()
+        };
+        filter(profile, facts, &pass, buf, lifted)
+    });
+    match stage {
+        Some(stage) => stage,
+        None => {
+            buf.keep_none();
+            NotOverloaded.name()
+        }
+    }
 }
 
 /// The pass that lifts the overload veto, over `set` under `cx`: `None` where
@@ -464,17 +501,13 @@ fn doubted(
         ..*facts
     };
     let pass = lifted_cx(cx, set.vetoed == AllVetoed::Steer, true);
-    let stage = if own {
-        buf.with_undoubted(set.candidates, |buf, rows| {
-            let lifted = Set {
-                candidates: rows,
-                ..set.shedding()
-            };
-            filter(profile, &whole, &pass, buf, lifted)
-        })
-    } else {
-        filter(profile, &whole, &pass, buf, set.shedding())
-    };
+    let stage = buf.with_undoubted(own, set.candidates, |buf, rows| {
+        let lifted = Set {
+            candidates: rows,
+            ..set.shedding()
+        };
+        filter(profile, &whole, &pass, buf, lifted)
+    });
     match stage {
         None => {
             buf.lift_liveness();
@@ -506,15 +539,20 @@ fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
 }
 
 impl Buffers {
-    /// Runs `pass` on these buffers and the rows of `candidates` with no doubt
-    /// ([`undoubted`]), and returns its answer. The rows' buffer is taken out for
-    /// the pass and put back behind it, so the pass writes every other buffer
-    /// freely and the next such pass finds the room this one sized.
+    /// Runs `pass` on these buffers and the rows of `candidates`, read with no
+    /// doubt ([`undoubted`]) where a row carries its own (`own`), and returns its
+    /// answer. The rows' buffer is taken out for the pass and put back behind
+    /// it, so the pass writes every other buffer freely and the next such pass
+    /// finds the room this one sized.
     fn with_undoubted<R>(
         &mut self,
+        own: bool,
         candidates: &[Candidate],
         pass: impl FnOnce(&mut Self, &[Candidate]) -> R,
     ) -> R {
+        if !own {
+            return pass(self, candidates);
+        }
         let mut rows = std::mem::take(&mut self.undoubted);
         undoubted(candidates, &mut rows);
         let answer = pass(self, &rows);
@@ -847,14 +885,9 @@ impl<'a> Half<'a> {
         // The rows are written again only where one carries a doubt.
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         // The mark is left with the rows the pass keeps.
-        let keep = |buf: &mut Buffers, read: &[Candidate]| {
+        buf.with_undoubted(own, self.rows, |buf, read| {
             buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
-        };
-        if own {
-            buf.with_undoubted(self.rows, keep);
-        } else {
-            keep(buf, self.rows);
-        }
+        });
     }
 
     /// The side's row that `at` names: an index of the side's rows, as a

@@ -39,13 +39,14 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, InProcess,
+        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LentList, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
         PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
         Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
         Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
+    stages::NotOverloaded,
     tracking::{KeyRead, Placement, PlacementSide},
 };
 use smg_worker::{
@@ -499,7 +500,7 @@ impl EngineMiss {
             Self::Pair(failure) => failure,
             Self::Saturated => Box::new(PairFailure {
                 role: WorkerRole::Decode,
-                verdict: PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id)),
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
             }),
         }
     }
@@ -653,9 +654,8 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
 /// a decline needs a box. The engine's own line keeps the whole answer ([`report_unplaced`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SingleMiss {
-    /// Grand Central shed the request under this name. The one judge reads the pool's state, and
-    /// where that reads unavailable the name is for the refusal line of that answer
-    /// ([`PlacementFailure::ShedUnder`]).
+    /// Stage for `classify_miss` and the refusal log. After typed refusals and declines,
+    /// `from_call` restores `not-overloaded` for `Saturated` even if a controller hid the stage.
     Shed(&'static str),
     /// `None` leaves the answer to the pool or the request's ticket.
     Unnamed(Option<Box<Unnamed>>),
@@ -671,8 +671,6 @@ pub(crate) enum Unnamed {
     Profile,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
-    /// Grand Central shed the request as saturated ([`ShedReason::Saturated`]).
-    Saturated,
     Typed(EngineRefusal, Option<RefusalDetails>),
 }
 
@@ -701,30 +699,8 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Unbound))
     }
 
-    pub(crate) fn refuses_stream(&self) -> bool {
-        matches!(self.reason(), Some(Unnamed::Typed(..) | Unnamed::Saturated))
-    }
-
-    /// Paired token counts stop here because building an overload reply records a shed.
-    pub(crate) fn failure_before_load(
-        &self,
-        candidates: &[Arc<dyn Worker>],
-        model_id: &str,
-    ) -> Option<PlacementFailure> {
-        if candidates.is_empty() {
-            return Some(PlacementFailure::NoCandidates);
-        }
-        Some(match self.reason()? {
-            Unnamed::Unbound => {
-                PlacementFailure::NoPlanBound(no_plan_bound(model_id, "single-request"))
-            }
-            Unnamed::Profile => PlacementFailure::Refused(unknown_profile()),
-            Unnamed::Refused => PlacementFailure::DecisionFailed(decision_failed(model_id)),
-            Unnamed::Typed(refusal, details) => {
-                PlacementFailure::Refused(refusal_answer(*refusal, details.as_ref())?)
-            }
-            Unnamed::Saturated => return None,
-        })
+    pub(crate) fn is_typed(&self) -> bool {
+        matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
     fn of(unplaced: &Unplaced) -> Self {
@@ -732,18 +708,16 @@ impl SingleMiss {
     }
 
     #[cold]
-    fn from_call(unplaced: &Unplaced, details: Option<RefusalDetails>) -> Self {
-        if let Some(refusal) = unplaced.refusal() {
-            return Self::unnamed(Unnamed::Typed(refusal, details));
-        }
-        match *unplaced {
-            Unplaced::Refused(_) => Self::unnamed(Unnamed::Refused),
-            Unplaced::Shed { emptied_by, .. } => match unplaced.declined() {
-                Some(Declined::Unbound) => Self::unnamed(Unnamed::Unbound),
-                Some(Declined::Profile) => Self::unnamed(Unnamed::Profile),
-                _ if refuses_overloaded(unplaced) => Self::unnamed(Unnamed::Saturated),
-                _ => Self::Shed(emptied_by),
-            },
+    pub(in crate::routers) fn from_call(miss: &Unplaced, details: Option<RefusalDetails>) -> Self {
+        match (miss.refusal(), miss.declined(), miss) {
+            (Some(refusal), _, _) => Self::unnamed(Unnamed::Typed(refusal, details)),
+            (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
+            (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
+            (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
+                Self::Shed(NotOverloaded.name())
+            }
+            (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
+            (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
             _ => Self::UNSAID,
         }
     }
@@ -2014,38 +1988,61 @@ pub(crate) fn single_failure(
     )
 }
 
-/// After empty pools and known refusals, saturation means 503 regardless of worker flags.
-/// Other misses, including unknown typed refusals, follow the pool and `--worker-overload-shed`.
+/// The streamed route can still discard a refusal. Count only the shed it answers.
+pub(crate) enum MissVerdict {
+    AllOverloaded,
+    Other(PlacementFailure),
+}
+
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    miss_verdict(miss, candidates, model_id, shedding).unwrap_or_else(|| {
-        PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
-    })
+    use MissVerdict::{AllOverloaded, Other};
+    match classify_miss(miss, candidates, model_id, shedding) {
+        AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+        Other(failure) => failure,
+    }
 }
 
-/// [`miss_failure`], or `None` where that is the overload refusal: building it counts a shed, so
-/// a caller that answers later builds it there.
-pub(crate) fn miss_verdict(
+/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
+/// and `shedding`.
+pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
     shedding: bool,
-) -> Option<PlacementFailure> {
-    if let Some(failure) = miss.failure_before_load(candidates, model_id) {
-        return Some(failure);
+) -> MissVerdict {
+    use MissVerdict::{AllOverloaded, Other};
+    use PlacementFailure::{
+        DecisionFailed, NoCandidates, NoPlanBound, Refused, ShedUnder, Unavailable,
+    };
+
+    if candidates.is_empty() {
+        return Other(NoCandidates);
     }
-    let saturated = matches!(miss.reason(), Some(Unnamed::Saturated));
-    if saturated || (shedding && overload::all_overloaded(candidates)) {
-        return None;
+    let by_pool = |stage: Option<&'static str>| {
+        let saturated = stage.is_some();
+        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
+            AllOverloaded
+        } else {
+            Other(stage.map_or(Unavailable, ShedUnder))
+        }
+    };
+    match miss {
+        SingleMiss::Shed(name) if name != NotOverloaded.name() => Other(ShedUnder(name)),
+        SingleMiss::Shed(name) => by_pool(Some(name)),
+        SingleMiss::Unnamed(None) => by_pool(None),
+        SingleMiss::Unnamed(Some(reason)) => match *reason {
+            Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
+            Unnamed::Profile => Other(Refused(unknown_profile())),
+            Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
+            Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
+                .map_or_else(|| by_pool(None), |answer| Other(Refused(answer))),
+        },
     }
-    Some(match miss {
-        SingleMiss::Shed(name) => PlacementFailure::ShedUnder(name),
-        SingleMiss::Unnamed(_) => PlacementFailure::Unavailable,
-    })
 }
 
 /// Classify a failed placement from the candidates it drew from. `shed` is
@@ -2056,13 +2053,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    if candidates.is_empty() {
-        return PlacementFailure::NoCandidates;
-    }
-    if let Some(shed) = overload::shed_if_all_overloaded(candidates, model_id, shedding) {
-        return PlacementFailure::AllOverloaded(shed);
-    }
-    PlacementFailure::Unavailable
+    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
 }
 
 /// Seconds a client is told to wait before retrying a request every worker
@@ -4375,7 +4366,7 @@ fn pair_unplaced(
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
-            let refusal = overload::refuse_all_overloaded(model_id);
+            let refusal = overload::selection_shed(model_id);
             return fail(role, PlacementFailure::AllOverloaded(refusal));
         }
         _ => {}

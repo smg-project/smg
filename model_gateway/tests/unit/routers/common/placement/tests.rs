@@ -4654,8 +4654,8 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     // A shed under `binding` for another reason is no unbound plan.
     let other = SingleMiss::Shed(BINDING);
     assert_eq!(shed(ShedReason::NoEndpoints, BINDING), other);
-    // A shed as saturated keeps no name: it is the overload refusal.
-    let saturated = SingleMiss::unnamed(Unnamed::Saturated);
+    // A shed as saturated is named by the overload filter, whichever stage the engine named.
+    let saturated = SingleMiss::Shed("not-overloaded");
     assert_eq!(shed(ShedReason::Saturated, "has-capacity"), saturated);
     assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
     assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
@@ -4666,97 +4666,83 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     );
 }
 
-/// The one function's order for a single route. A pool nobody is in
-/// keeps its answer under every miss, as the gateway's own selection
-/// answers a model nobody serves (`failure_from`, in
-/// `model_gateway/src/routers/common/placement.rs`). Then
-/// the engine's own verdict, judged from no pool: no plan bound, or a
-/// decision it refused. The gateway's own selection has no like case
-/// for either: it reads no spec, and it has no engine to refuse. Then
-/// the pool's state, where a miss that says nothing answers what
-/// `failure_from` answers, and a shed's name stands on the verdict of a
-/// pool that is neither empty nor shed whole for overload. A pool shed
-/// whole for overload keeps its shed, whatever the engine named. The
-/// engine's own verdict stands ahead of each state: over an open pool,
-/// over one that is down and over one shed whole for overload.
+/// Empty pools win, then the engine's verdict. Only an unnamed miss depends on worker flags.
 #[test]
 fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
-    let registry = http_registry(&["http://h:1", "http://h:2"]);
-    let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+    use PlacementFailure::{
+        AllOverloaded, DecisionFailed, NoCandidates, NoPlanBound, ShedUnder, Unavailable,
+    };
+
+    let registry = registry_with(&[("grpc://g:1", ConnectionMode::Grpc, RuntimeType::Sglang)]);
+    let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
     let pool = pool.as_slice();
     let unbound = || SingleMiss::unnamed(Unnamed::Unbound);
     let refused = || SingleMiss::unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound(), refused(), shed.clone()] {
-        let verdict = miss_failure(miss.clone(), &[], MODEL, false);
-        assert!(
-            matches!(verdict, PlacementFailure::NoCandidates),
-            "{miss:?}: {verdict:?}"
-        );
+    let saturated = SingleMiss::of(&Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "controller",
+        retry_after_secs: 1,
+        side: None,
+    });
+    for miss in [
+        SingleMiss::UNSAID,
+        unbound(),
+        refused(),
+        shed.clone(),
+        saturated.clone(),
+    ] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, true);
+        assert!(matches!(verdict, NoCandidates), "{miss:?}: {verdict:?}");
     }
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    let refusal = match miss_failure(unbound(), pool, MODEL, false) {
-        PlacementFailure::NoPlanBound(refusal) => refusal,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        refusal_reason(&refusal),
-        Some("the policy spec in force binds no single-request plan for model 'm'")
-    );
-    let verdict = miss_failure(refused(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::DecisionFailed(_)),
-        "{verdict:?}"
-    );
-    // The engine's own verdict, whatever the pool's state and the shed's
-    // switch.
-    let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound(), pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::NoPlanBound(_)),
-            "{state}: {verdict:?}"
+    for (status, flagged, shedding, classic_sheds, policy_sheds) in [
+        (WorkerStatus::Ready, false, true, false, true),
+        (WorkerStatus::Ready, true, true, true, true),
+        (WorkerStatus::Ready, true, false, false, true),
+        (WorkerStatus::Ready, false, false, false, true),
+        (WorkerStatus::NotReady, false, true, false, false),
+        (WorkerStatus::NotReady, true, true, false, false),
+    ] {
+        let worker = &pool[0];
+        worker.set_status(status);
+        registry.set_worker_overloaded(worker, flagged);
+        let judge = |miss| miss_failure(miss, pool, MODEL, shedding);
+        let refusal = match judge(unbound()) {
+            NoPlanBound(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(matches!(judge(refused()), DecisionFailed(_)));
+        assert_eq!(
+            refusal_reason(&refusal),
+            Some("the policy spec in force binds no single-request plan for model 'm'")
         );
-        let verdict = miss_failure(refused(), pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::DecisionFailed(_)),
-            "{state}: {verdict:?}"
-        );
-    };
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
-    engines_own("a pool that is down", false);
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::Ready);
-        registry.set_worker_overloaded(&worker, true);
-    }
-    engines_own("a pool overloaded whole", true);
-    for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss.clone(), pool, MODEL, true);
-        assert!(
-            matches!(verdict, PlacementFailure::AllOverloaded(_)),
-            "{miss:?}: {verdict:?}"
-        );
+        assert!(matches!(judge(shed.clone()), ShedUnder("a-filter")));
+        for (miss, expected) in [
+            (SingleMiss::UNSAID, classic_sheds),
+            (saturated.clone(), policy_sheds),
+        ] {
+            let verdict = judge(miss.clone());
+            assert_eq!(
+                matches!(verdict, AllOverloaded(_)),
+                expected,
+                "{miss:?} on {status:?}, flagged={flagged}, shedding={shedding}: {verdict:?}"
+            );
+            match (miss, verdict) {
+                (_, AllOverloaded(response)) => {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        error::extract_error_code_from_response(&response),
+                        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+                    );
+                    assert!(response.headers().contains_key(RETRY_AFTER));
+                    assert!(!is_retryable_response(&response));
+                }
+                (SingleMiss::Unnamed(None), Unavailable)
+                | (SingleMiss::Shed(_), ShedUnder("not-overloaded")) => {}
+                other => panic!("{other:?}"),
+            }
+        }
     }
     assert_eq!(
         shed_under("a-filter", None),

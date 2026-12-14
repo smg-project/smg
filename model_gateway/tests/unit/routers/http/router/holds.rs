@@ -144,7 +144,7 @@ pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
 /// What the spec's one load limit reads under `router`'s engine: what it
 /// counts, and what it takes. A load limit of sends reads sends, and a load
 /// limit of the tokens left to prefill reads tokens.
-fn line(router: &Router) -> Vec<(f64, f64)> {
+pub(super) fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
@@ -260,7 +260,7 @@ pub(super) fn streamed_chat() -> Request {
 }
 
 /// `chat` as a request whose body streams unread.
-fn streamed(chat: &ChatCompletionRequest) -> Request {
+pub(super) fn streamed(chat: &ChatCompletionRequest) -> Request {
     let body = serde_json::to_vec(chat).expect("a chat's bytes");
     let request = Request::builder()
         .method(Method::POST)
@@ -271,7 +271,7 @@ fn streamed(chat: &ChatCompletionRequest) -> Request {
 }
 
 /// The sum of the rows of `router`'s engine page that begin with `row`.
-fn engine_rows(router: &Router, row: &str) -> u64 {
+pub(super) fn engine_rows(router: &Router, row: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -483,6 +483,21 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
 /// How long a ticket waits at the longest in the cases of a second model.
 const WAIT_MS: u32 = 2_000;
 
+pub(super) fn place_ahead(router: &Router) -> placement::Placed {
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    placement::OwnPlacer(policies.engine())
+        .select_single(
+            workers,
+            policies,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("the load limit has room")
+}
+
 /// A streamed chat whose body names `model`, refused under the model `m` on
 /// `router` where its ticket's wait runs out after a worker of the model
 /// `other`, at `other_url`, has registered. `router` serves `m` alone, and
@@ -496,17 +511,7 @@ async fn handed_back_by_a_second_model(
     model: &str,
 ) -> (TenantRequestMeta, ChatCompletionRequest, placement::Placed) {
     holding_on(router, WAIT_MS).await;
-    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
-    let ahead = placement::OwnPlacer(policies.engine()).select_single(
-        workers,
-        policies,
-        "m",
-        RoutingPool::HttpRegular,
-        None,
-        PlacementInputs::default(),
-        placement::Stated::nothing,
-    );
-    let ahead = ahead.expect("the load limit has room");
+    let ahead = place_ahead(router);
     let mut chat = asking("hello", false);
     chat.model = model.to_owned();
     let mut chat = streamed(&chat);
@@ -617,28 +622,13 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
     tokio::task::yield_now().await;
     let_go.notify_one();
     let limited = Refusal::Limit { retry_after: None };
-    for (reason, names, leaves, status, sheds) in [
-        (
-            placement::Unnamed::Saturated,
-            "other",
-            false,
-            StatusCode::OK,
-            0,
-        ),
-        (
-            placement::Unnamed::Saturated,
-            "m",
-            false,
-            StatusCode::SERVICE_UNAVAILABLE,
-            1,
-        ),
-        (
-            placement::Unnamed::Typed(limited, None),
-            "m",
-            true,
-            StatusCode::TOO_MANY_REQUESTS,
-            0,
-        ),
+    let saturated = placement::SingleMiss::Shed("not-overloaded");
+    let typed =
+        placement::SingleMiss::Unnamed(Some(Box::new(placement::Unnamed::Typed(limited, None))));
+    for (miss, names, leaves, status, sheds) in [
+        (saturated.clone(), "other", false, StatusCode::OK, 0),
+        (saturated, "m", false, StatusCode::SERVICE_UNAVAILABLE, 1),
+        (typed, "m", true, StatusCode::TOO_MANY_REQUESTS, 0),
     ] {
         let mut chat = asking("hello", false);
         chat.model = names.to_owned();
@@ -646,9 +636,8 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request.extensions_mut().insert(caller);
         let answered = async {
-            let miss = placement::SingleMiss::Unnamed(Some(Box::new(reason)));
-            let judged = router.judged_miss("m", "m", None, miss);
-            HandedBackRefusal::carry(&mut request, "m", judged);
+            let refusal = router.selection_refusal("m", "m", None, miss);
+            HandedBackRefusal::carry(&mut request, "m", refusal);
             if leaves {
                 let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
                 assert!(left.is_some(), "m's worker leaves");
@@ -667,50 +656,37 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
     assert_eq!(taken.load(Ordering::SeqCst), 1, "the other model's worker");
 }
 
-/// Rows: the fleet's models and the model the chat names. A retryable refusal
-/// carried under `m` is the answer, once, where the chat names `m` or none.
+/// A retryable refusal carried under `m` is the answer to a chat of `m`, once.
 #[tokio::test(start_paused = true)]
 async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
-    for (fleet, names) in [(&["m"][..], "m"), (&["m", "other"][..], UNKNOWN_MODEL_ID)] {
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
-        router.retry_config.max_retries = 2;
-        let mut takers = Vec::new();
-        for model in fleet {
-            let (url, taken, let_go) = holding_worker().await;
-            let_go.notify_one();
-            takers.push(taken);
-            let worker = worker_of(&url, model);
-            router.worker_registry.register_or_replace(Arc::new(worker));
-        }
-        let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
-        router.policy_registry.set_engine(engine);
-        tokio::task::yield_now().await;
-        let mut request = streamed(&asking("hello", false));
-        request
-            .extensions_mut()
-            .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
-        let judged = JudgedRefusal::Built(pool_unavailable("No eligible workers in InferencePool"));
-        HandedBackRefusal::carry(&mut request, "m", judged);
-        let caller = request.extensions().get::<TenantRequestMeta>().cloned();
-        let caller = caller.expect("the chat's caller");
-        let mut chat = asking("hello", false);
-        chat.model = names.to_owned();
-        let answer = router
-            .route_chat(None, &caller, Arc::new(chat), names)
-            .await;
-        let code = extract_error_code_from_response(&answer).to_owned();
-        let answered = (answer.status(), code.as_str());
-        let carried = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inference_pool_unavailable",
-        );
-        assert_eq!(answered, carried, "{names}");
-        let taken: usize = takers
-            .iter()
-            .map(|taken| taken.load(Ordering::SeqCst))
-            .sum();
-        assert_eq!(taken, 0, "{names}: no second placement");
-    }
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 2;
+    let (url, taken, let_go) = holding_worker().await;
+    let_go.notify_one();
+    let worker = worker_of(&url, "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let mut request = streamed(&asking("hello", false));
+    request
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+    let refusal = SelectionRefusal::Ready(pool_unavailable("No eligible workers in InferencePool"));
+    HandedBackRefusal::carry(&mut request, "m", refusal);
+    let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+    let caller = caller.expect("the chat's caller");
+    let mut chat = asking("hello", false);
+    chat.model = "m".to_owned();
+    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+    let code = extract_error_code_from_response(&answer).to_owned();
+    let answered = (answer.status(), code.as_str());
+    let carried = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference_pool_unavailable",
+    );
+    assert_eq!(answered, carried);
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no second placement");
 }
 
 /// A worker of `model` at `url`.

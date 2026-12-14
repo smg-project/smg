@@ -4291,14 +4291,19 @@ impl RouterTrait for PDRouter {
                             RoutingPool::HttpPrefill,
                             None,
                         );
-                        miss.failure_before_load(prefills.as_slice(), model_id)
+                        Some(placement::classify_miss(
+                            miss,
+                            prefills.as_slice(),
+                            model_id,
+                            false,
+                        ))
                     };
                     return match judged {
-                        Some(
+                        Some(placement::MissVerdict::Other(
                             PlacementFailure::NoPlanBound(refusal)
                             | PlacementFailure::DecisionFailed(refusal)
                             | PlacementFailure::Refused(refusal),
-                        ) => self.report_refusal(
+                        )) => self.report_refusal(
                             "PDRouter::route_messages_count_tokens",
                             model_id,
                             refusal,
