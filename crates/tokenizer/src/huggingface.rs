@@ -148,10 +148,6 @@ pub struct HuggingFaceTokenizer {
     /// and a stream's end reads the bytes through the decoder's stages where
     /// it can (see [`HuggingFaceTokenizer::cut_tail_of_chain`]).
     byte_spellings_read: bool,
-    /// Whether the decoder is a chain the seed's byte handling models: every
-    /// token reaches ByteFallback as its decode spelling, and what it emits
-    /// reaches the text unchanged (see [`byte_fallback_text_kept`]).
-    byte_runs_modeled: bool,
     /// Whether the stages behind the decoder's ByteFallback are none, `Fuse`,
     /// or `Fuse` then `Strip(" ", 1, 0)` (see [`byte_fallback_text_kept`]):
     /// only there does a stream's end read a run otherwise than the table.
@@ -1801,7 +1797,6 @@ impl HuggingFaceTokenizer {
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
-        let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
@@ -1929,7 +1924,6 @@ impl HuggingFaceTokenizer {
             has_byte_fallback,
             byte_fallback_values,
             byte_spellings_read,
-            byte_runs_modeled,
             byte_run_behind_kept,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -2115,12 +2109,6 @@ impl HuggingFaceTokenizer {
     /// (see [`ByteTable::get_at_end`]).
     fn byte_value_at_end(&self, token_id: TokenIdType) -> Option<u8> {
         self.byte_fallback_values.get_at_end(token_id)
-    }
-
-    /// [`Self::byte_fallback_piece`] by [`Self::byte_value_at_end`].
-    fn byte_piece_at_end(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
-        self.byte_value_at_end(token_id).is_some()
-            || (skip_special_tokens && self.spelled_special(token_id))
     }
 
     /// The byte a ByteFallback byte token (`<0xHH>`) stands for.
@@ -2534,7 +2522,6 @@ impl HuggingFaceTokenizer {
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
-        let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
@@ -2576,7 +2563,6 @@ impl HuggingFaceTokenizer {
             has_byte_fallback,
             byte_fallback_values,
             byte_spellings_read,
-            byte_runs_modeled,
             byte_run_behind_kept,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -3504,143 +3490,6 @@ impl HuggingFaceTokenizer {
         })
     }
 
-    /// The window of a seeded sequence at its first generated token (every
-    /// id is seed, nothing pending, nothing emitted): `ids` is the seed, and
-    /// its text becomes the emitted `prefix`, never sent. The same state
-    /// also arises mid-stream, where a trailing `Strip` emptied the window's
-    /// text. On a chain whose byte table reads each id's spelling and whose
-    /// stages behind `ByteFallback` keep its text, see
-    /// [`Self::modeled_seed_window`]; on any other chain, by the table: an
-    /// unfinished trailing run stays decode context and the text before it
-    /// is the prefix, and a completed trailing run is cut off the window, so
-    /// later invalid bytes cannot rewrite it.
-    #[cold]
-    #[inline(never)]
-    fn seed_window(
-        &self,
-        ids: &mut Vec<TokenIdType>,
-        prefix: &mut String,
-        prefix_index: &mut usize,
-        skip_special_tokens: bool,
-    ) -> Result<()> {
-        // Where the window ends in no byte piece, every branch below makes
-        // the whole window the prefix: take it at once. A trailing `Strip`
-        // empties the text of such windows mid-stream, so this is the step's
-        // common case.
-        if ids
-            .last()
-            .is_some_and(|&last| !self.byte_piece_at_end(last, skip_special_tokens))
-        {
-            *prefix = self.window_decode(ids, skip_special_tokens)?;
-            *prefix_index = ids.len();
-            return Ok(());
-        }
-        // A seed whose decode ends in U+FFFD keeps its run as decode context
-        // (the handling at the end of this function), on a modeled chain
-        // too: its text is then emitted, which a caller reads as the whole
-        // decode.
-        // Whether the window's text ends in U+FFFD, without a decode where
-        // a table renders the window and its last id is no byte: then the
-        // table's own test answers.
-        let ends_in_replacement = match ids.last() {
-            Some(&last)
-                if (self.pieces.is_some() || self.token_texts().is_some())
-                    && !self.byte_piece_at_end(last, skip_special_tokens) =>
-            {
-                self.ends_window_in_replacement(last, skip_special_tokens)
-            }
-            _ => self
-                .window_decode(ids, skip_special_tokens)?
-                .ends_with('\u{FFFD}'),
-        };
-        if self.byte_runs_modeled && !ends_in_replacement {
-            return self.modeled_seed_window(ids, prefix, prefix_index, skip_special_tokens);
-        }
-        let prefill = self.window_decode(ids, skip_special_tokens)?;
-        let stable_seed_end = ids
-            .iter()
-            .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
-            .map_or(0, |index| index + 1);
-        if prefill.ends_with('\u{FFFD}') {
-            *prefix_index = stable_seed_end;
-            *prefix = self.window_decode(&ids[..stable_seed_end], skip_special_tokens)?;
-        } else if stable_seed_end < ids.len() {
-            ids.truncate(stable_seed_end);
-            *prefix_index = stable_seed_end;
-            *prefix = self.window_decode(ids, skip_special_tokens)?;
-        } else {
-            *prefix = prefill;
-        }
-        Ok(())
-    }
-
-    /// [`Self::seed_window`] on a modeled chain. A character the seed's end
-    /// cut short stays context past the prefix, so the text generated bytes
-    /// complete is generated text. The completed part of the trailing run
-    /// (before that character, if any) leaves the window, so that later
-    /// bytes cannot rewrite it (a literal U+FFFD in bytes among them), on
-    /// every modeled chain: under a trailing `Strip(" ", 1, 0)` a generated
-    /// token may then be the window's first and lose its leading space, as
-    /// on a window that starts there. A trailing run that is already invalid
-    /// starts the window at its first invalid byte, as the window
-    /// [`Self::lost_pending_run`] leaves for a lost run.
-    fn modeled_seed_window(
-        &self,
-        ids: &mut Vec<TokenIdType>,
-        prefix: &mut String,
-        prefix_index: &mut usize,
-        skip_special_tokens: bool,
-    ) -> Result<()> {
-        // One pass over the trailing run: its bytes the decode reads, and
-        // where each stands.
-        let start = ids
-            .iter()
-            .rposition(|&id| !self.byte_piece_at_end(id, skip_special_tokens))
-            .map_or(0, |index| index + 1);
-        let (at, bytes): (Vec<usize>, Vec<u8>) = (start..ids.len())
-            .filter(|&index| !(skip_special_tokens && self.spelled_special(ids[index])))
-            .filter_map(|index| Some((index, self.byte_value_at_end(ids[index])?)))
-            .unzip();
-        let complete = cut_start(&bytes);
-        // A byte only the end reads (see `ByteTable::get_at_end`) is read
-        // here only where its run completes and leaves the window: nothing
-        // of it stays for a later step or the end to read again. (A seed
-        // whose decode does not end in U+FFFD has a complete trailing run, so
-        // no input reaches this branch with an open one: it states the rule.)
-        let end_only = at
-            .iter()
-            .any(|&index| self.byte_fallback_value(ids[index]).is_none());
-        if end_only {
-            let leaves = complete == bytes.len() && std::str::from_utf8(&bytes).is_ok();
-            if leaves {
-                ids.truncate(start);
-            }
-            *prefix_index = ids.len();
-            *prefix = self.window_decode(ids, skip_special_tokens)?;
-            return Ok(());
-        }
-        // The character the seed's end cut short (as `cut_tail` finds it).
-        let mut end = at.get(complete).map_or(ids.len(), |&index| index);
-        if complete > 0 {
-            match std::str::from_utf8(&bytes[..complete]) {
-                Ok(_) => {
-                    ids.drain(start..end);
-                    end = start;
-                }
-                Err(error) if complete == bytes.len() && error.error_len().is_some() => {
-                    ids.drain(..at[error.valid_up_to()]);
-                    *prefix = self.window_decode(ids, skip_special_tokens)?;
-                    *prefix_index = ids.len();
-                    return Ok(());
-                }
-                Err(_) => {}
-            }
-        }
-        *prefix_index = end;
-        *prefix = self.window_decode(&ids[..end], skip_special_tokens)?;
-        Ok(())
-    }
-
     /// The byte `ByteFallback` reads in each of `ids`, through the decoder's
     /// own stages ahead of it: `None` for a special token the decode skips,
     /// `Some(None)` for an id with no token (it splits a run here, as in the
@@ -3893,8 +3742,36 @@ impl HuggingFaceTokenizer {
     ) -> Result<Stepped<'_>> {
         // Ids a lost run's window keeps: at most four and the latest byte.
         const TAINTED_WINDOW: usize = LOST_RUN_BYTES + 1;
-        // A seeded sequence's window is set up in the window step
-        // (`full_step_into`): with an empty prefix no shortcut below applies.
+        // A seeded sequence (every id so far is seed, nothing pending): its prompt
+        // text is context, never emitted. With pending ids behind the prefix
+        // (a skipped special token followed by an open byte run) the step
+        // algorithm's own prefix bookkeeping applies instead.
+        if self.has_byte_fallback
+            && !eager
+            && prefix.is_empty()
+            && *prefix_index > 0
+            && *prefix_index == ids.len()
+        {
+            let prefill = self.window_decode(&ids[..*prefix_index], skip_special_tokens)?;
+            let stable_seed_end = ids[..*prefix_index]
+                .iter()
+                .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
+                .map_or(0, |index| index + 1);
+            if prefill.ends_with('\u{FFFD}') {
+                // Keep an unfinished seed byte run as decode context, but
+                // suppress the stable prompt text before it.
+                *prefix_index = stable_seed_end;
+                *prefix = self.window_decode(&ids[..*prefix_index], skip_special_tokens)?;
+            } else if stable_seed_end < *prefix_index {
+                // A completed seed run is prompt text. Start new bytes at
+                // its boundary so later invalid bytes cannot rewrite it.
+                ids.truncate(stable_seed_end);
+                *prefix_index = stable_seed_end;
+                *prefix = self.window_decode(ids, skip_special_tokens)?;
+            } else {
+                *prefix = prefill;
+            }
+        }
         let lost_run =
             self.has_byte_fallback && !eager && self.tainted_run(ids, prefix, *prefix_index);
         let lost_byte = lost_run && self.byte_fallback_value(token_id).is_some();
@@ -3985,18 +3862,6 @@ impl HuggingFaceTokenizer {
         count: bool,
         out: &mut String,
     ) -> Result<FullStep> {
-        // A seeded sequence (every id so far is seed, nothing pending): its prompt
-        // text is context, never emitted. With pending ids behind the prefix
-        // (a skipped special token followed by an open byte run) the step
-        // algorithm's own prefix bookkeeping applies instead.
-        if self.has_byte_fallback
-            && !eager
-            && prefix.is_empty()
-            && *prefix_index > 0
-            && *prefix_index == ids.len()
-        {
-            self.seed_window(ids, prefix, prefix_index, skip_special_tokens)?;
-        }
         if let Some(prefix_mismatch) = self.step_decode_lenient_into(
             &[token_id],
             skip_special_tokens,
