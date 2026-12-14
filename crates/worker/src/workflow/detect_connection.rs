@@ -17,7 +17,10 @@ use super::{
         check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
         require_host, WorkflowHost,
     },
-    reach::{http_reachable_where_answered, http_reachable_with, try_grpc_reachable_with},
+    reach::{
+        http_reachable_where_answered, http_reachable_with, probe_grpc, require_healthy,
+        try_grpc_reachable_with,
+    },
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
@@ -170,7 +173,8 @@ fn record_http<H: WorkflowHost>(
     context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
-async fn probe_grpc<H: WorkflowHost>(
+/// One health probe of the gRPC engine, the key sent only to an explicit `grpc://` URL.
+async fn reach_grpc<H: WorkflowHost>(
     host: &H,
     config: &WorkerSpec,
     timeout: u64,
@@ -236,7 +240,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         Err(err) => Err(err),
                     }
                 }
-                ConnectionMode::Grpc => probe_grpc(host.as_ref(), config, timeout)
+                ConnectionMode::Grpc => reach_grpc(host.as_ref(), config, timeout)
                     .await
                     .map(|guard| context.data.pool_tls_policy_guard = guard),
                 // The host binds the ZMQ sockets and the engine dials in, so there is
@@ -261,7 +265,35 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             if url.contains(['?', '#']) {
                 return Err(failed(format!("{shown}: {KEYED_ADDRESS_NEEDS_TRANSPORT}")));
             }
-            match probe_grpc(host.as_ref(), config, timeout).await {
+            let connector = host.engine_connector();
+            let grpc = match check_plaintext_inference_pool(host.as_ref(), config) {
+                Ok(guard) => {
+                    let dial = EngineDial::default().with_policy_guard(guard.clone());
+                    probe_grpc(connector.as_ref(), &url, timeout, &dial, Ok)
+                        .await
+                        .map(|answer| (answer, guard))
+                }
+                Err(err) => Err(err),
+            };
+            match grpc {
+                Ok((answer, guard))
+                    if host.withholds_its_key_from_grpc()
+                        && matches!(
+                            context.data.asker,
+                            WorkerJobAsker::Startup | WorkerJobAsker::Discovery
+                        ) =>
+                {
+                    require_healthy(&answer).map_err(|err| failed(format!("{shown}: {err}")))?;
+                    debug!("{shown} detected as gRPC; registered without the host's key");
+                    context.data.config.api_key = None;
+                    context.data.pool_tls_policy_guard = guard;
+                    ConnectionMode::Grpc
+                }
+                Ok(_) => {
+                    return Err(failed(format!(
+                        "{shown} answers gRPC: {KEYED_GRPC_NEEDS_EXPLICIT_URL}"
+                    )));
+                }
                 Err(grpc_err) => {
                     let probe = probe_http(host.as_ref(), &context.data, timeout, KeyTo::HttpAnswerer)
                         .await
@@ -275,28 +307,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                     record_http(context, probe);
                     ConnectionMode::Http
                 }
-                Ok(guard)
-                    if host.withholds_its_key_from_grpc()
-                        && matches!(
-                            context.data.asker,
-                            WorkerJobAsker::Startup | WorkerJobAsker::Discovery
-                        ) =>
-                {
-                    debug!("{shown} detected as gRPC; registered without the host's key");
-                    context.data.config.api_key = None;
-                    context.data.pool_tls_policy_guard = guard;
-                    ConnectionMode::Grpc
-                }
-                Ok(_) => {
-                    return Err(failed(format!(
-                        "{shown} answers gRPC: {KEYED_GRPC_NEEDS_EXPLICIT_URL}"
-                    )))
-                }
             }
         } else {
             let (http_result, grpc_result) = tokio::join!(
                 probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any),
-                probe_grpc(host.as_ref(), config, timeout)
+                reach_grpc(host.as_ref(), config, timeout)
             );
 
             match (http_result, grpc_result) {

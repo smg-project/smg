@@ -22,7 +22,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::Endpoint,
-        metadata::check_worker_key,
+        metadata::{check_worker_key, http_route_url},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
@@ -126,7 +126,7 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
 ) -> Result<T, MetadataError> {
     match http_get_json_classified(
         client,
-        &format!("{base_url}/{endpoint}"),
+        &http_route_url(base_url, endpoint),
         api_key,
         policy_guard,
     )
@@ -137,7 +137,7 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
             warn!("'/{endpoint}' returned 404, falling back to deprecated '/get_{endpoint}'");
             http_get_json_classified(
                 client,
-                &format!("{base_url}/get_{endpoint}"),
+                &http_route_url(base_url, &format!("get_{endpoint}")),
                 api_key,
                 policy_guard,
             )
@@ -333,7 +333,7 @@ async fn read_info_routes_guarded(
     // local frontend does not expose the info routes.
     match http_get_json_classified::<ModelsResponse>(
         client,
-        &format!("{base}/v1/models"),
+        &http_route_url(&base, "/v1/models"),
         api_key,
         policy_guard,
     )
@@ -393,7 +393,7 @@ async fn read_model_list_and_path_guarded(
     // /v1/models: `root` is the model path, `id` the served model name
     match http_get_json_classified::<ModelsResponse>(
         client,
-        &format!("{base}/v1/models"),
+        &http_route_url(&base, "/v1/models"),
         api_key,
         policy_guard,
     )
@@ -420,7 +420,7 @@ async fn read_model_list_and_path_guarded(
     // The row's path
     match http_get_json_classified::<VersionResponse>(
         client,
-        &format!("{base}{path}"),
+        &http_route_url(&base, path),
         api_key,
         policy_guard,
     )

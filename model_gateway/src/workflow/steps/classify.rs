@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use openai_protocol::worker::{ConnectionMode, ProviderType, WorkerSpec};
 use reqwest::Client;
 use smg_worker::{
-    identity::{basic::RuntimeType, endpoint::Endpoint},
+    identity::{basic::RuntimeType, endpoint::Endpoint, metadata::http_route_url},
     inference_pool::is_inference_pool_spec,
     workflow::{http_base_url, try_grpc_reachable, try_http_reachable, WorkerKind, WorkflowHost},
 };
@@ -42,7 +42,7 @@ async fn probe_models_owned_by(
     api_key: Option<&str>,
 ) -> Option<String> {
     let base = http_base_url(url);
-    let models_url = format!("{base}/v1/models");
+    let models_url = http_route_url(&base, "/v1/models");
     let mut req = client
         .get(&models_url)
         .timeout(Duration::from_secs(timeout_secs));

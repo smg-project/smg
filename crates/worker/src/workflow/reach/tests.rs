@@ -215,7 +215,6 @@ fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
         "user:secret@10.0.0.11:8000/a://b",
         "10.0.0.11:8000/a://b",
         "10.0.0.11:8000/proxy/http://backend:9000",
-        "decode.internal:8000/v1?next=http://x",
     ] {
         assert_eq!(
             http_health_url(url).as_deref(),
@@ -228,6 +227,16 @@ fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
             "{url}"
         );
     }
+
+    let url = "decode.internal:8000/v1?next=http://x";
+    assert_eq!(
+        http_health_url(url).as_deref(),
+        Ok("http://decode.internal:8000/v1/health?next=http://x")
+    );
+    assert_eq!(
+        grpc_reachable_url(url).as_deref(),
+        Ok("grpc://decode.internal:8000/v1?next=http://x")
+    );
 
     let unknown = http_health_url("X-tls+v1.2://user:secret@worker:3000").unwrap_err();
     assert!(!unknown.contains("secret"), "{unknown}");
@@ -322,8 +331,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default())
-        .await
+    let err = require_healthy(&answer)
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
         err,
@@ -343,9 +351,10 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default())
+    let answer = grpc_health_answer(&connector, url, 5, runtime)
         .await
-        .expect("a healthy engine passes the probe");
+        .expect("the engine answers");
+    require_healthy(&answer).expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
         .await
         .expect("a healthy engine is reachable");

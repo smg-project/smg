@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -17,6 +17,7 @@ use tokio::{
     time,
 };
 
+use super::metadata::http_route_url;
 pub use super::metadata::WorkerMetadata;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
@@ -319,6 +320,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Get the current load (number of active requests)
     fn load(&self) -> usize;
+
+    /// Enable bounded load-transition recording on this worker for sample-time
+    /// baseline reconciliation. No-op for implementations without a timeline.
+    fn enable_load_timeline(&self) {}
+
+    /// Reconciled local in-flight count across `[start, end]`, or `None` when
+    /// unknown (timeline inactive, `start` predates retained history, or local
+    /// load changed across `(start, end]`). Defaults to `Some(self.load())`
+    /// only when `start == end` for minimal test doubles without a timeline.
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        (start == end).then(|| self.load())
+    }
 
     /// Increment the load counter
     fn increment_load(&self);
@@ -780,14 +793,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.base_url()
     }
 
-    /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
-    /// one allocation sized to the base and the route.
+    /// Join a route before the query of [`Self::http_base_url`] in one allocation.
     fn endpoint_url(&self, route: &str) -> String {
         let base = self.http_base_url();
-        let mut url = String::with_capacity(base.len() + route.len());
-        url.push_str(base);
-        url.push_str(route);
-        url
+        http_route_url(base, route)
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
@@ -971,7 +980,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "flush_cache")?;
                 admin_http_post(
                     &client,
-                    format!("{}/flush_cache", self.http_base_url()),
+                    self.endpoint_url("/flush_cache"),
                     self.api_key(),
                     None,
                     "flush_cache",
@@ -1005,7 +1014,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "start_profile")?;
                 admin_http_post(
                     &client,
-                    format!("{}/start_profile", self.http_base_url()),
+                    self.endpoint_url("/start_profile"),
                     self.api_key(),
                     Some(body),
                     "start_profile",
@@ -1033,7 +1042,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "stop_profile")?;
                 admin_http_post(
                     &client,
-                    format!("{}/stop_profile", self.http_base_url()),
+                    self.endpoint_url("/stop_profile"),
                     self.api_key(),
                     None,
                     "stop_profile",
@@ -1696,7 +1705,7 @@ impl BasicWorker {
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let health_url = format!("{}{}", self.http_base_url(), self.metadata.health_endpoint);
+        let health_url = self.endpoint_url(&self.metadata.health_endpoint);
 
         // A host that built no client for the worker cannot ask it: the
         // probe fails with why, as the check does for a worker with no
@@ -1883,6 +1892,14 @@ impl Worker for BasicWorker {
 
     fn load(&self) -> usize {
         self.runtime.load().load()
+    }
+
+    fn enable_load_timeline(&self) {
+        self.runtime.load().enable_load_timeline();
+    }
+
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        self.runtime.load().load_at_window(start, end)
     }
 
     fn increment_load(&self) {
