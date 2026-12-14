@@ -507,6 +507,7 @@ impl Leader {
             full: None,
             beat: self.at,
             next_look: self.at + BEAT,
+            sample_again_at: None,
             room: None,
             entries: Vec::new(),
             rate_limit_copies: false,
@@ -1374,21 +1375,6 @@ fn every_frame_states_the_logs_head_as_its_look_found_it() {
     let part = batch(lost.look(leader.at));
     assert!(part.snapshot.is_some());
     assert_eq!(part.head_seq, head.seq);
-}
-
-#[test]
-fn a_batch_puts_the_heartbeat_off_a_second() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(START, RING);
-    // The take's own event, sent 600 ms after the hello.
-    let sent = leader.at + Duration::from_millis(600);
-    assert!(!batch(feed.look(sent)).events.is_empty());
-    // A second after the hello, 600 ms after the batch: silent still.
-    assert!(matches!(
-        feed.look(leader.at + Duration::from_millis(1_200)),
-        Step::Idle
-    ));
-    assert!(batch(feed.look(sent + BEAT)).events.is_empty());
 }
 
 #[test]

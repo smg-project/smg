@@ -338,6 +338,21 @@ async fn a_redial_at_the_same_position_distinguishes_a_copy_from_a_pointer() {
     }
 }
 
+#[test]
+fn a_batch_puts_the_heartbeat_off_a_second() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(START, RING);
+    // The take's own event, sent 600 ms after the hello.
+    let sent = leader.at + Duration::from_millis(600);
+    assert!(!batch(feed.look(sent)).events.is_empty());
+    // A second after the hello, 600 ms after the batch: silent still.
+    assert!(matches!(
+        feed.look(leader.at + Duration::from_millis(1_200)),
+        Step::Idle
+    ));
+    assert!(batch(feed.look(sent + BEAT)).events.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_beat_sends_changed_spending_without_a_worker_write() {
     let leader = Leader::leading();
@@ -357,6 +372,52 @@ async fn the_beat_sends_changed_spending_without_a_worker_write() {
     };
     assert_eq!(next.events.len(), 1);
     let Some(Sent::RateLimits(copy)) = &next.events[0].event else {
+        panic!("the tenant copy");
+    };
+    assert_eq!(copy.tenant_fingerprints, [7]);
+}
+
+/// A write that wakes the stream inside a failed sample's wait samples nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_sample_is_taken_again_on_its_clock_not_at_a_write() {
+    let mut leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    to_the_take(&leader).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), true).await;
+    let Poll::Ready(Some(Ok(baseline))) = stream.poll() else {
+        panic!("the baseline");
+    };
+    assert_eq!(baseline.events.len(), 2);
+    assert!(stream.poll().is_pending());
+    // The same samples behind a door ahead of the store: a changed limit cannot be published.
+    stream.batches.feed.source = source.clone().telling(restores::door_ahead());
+    assert!(rate_limits::passes(&leader.store, 7, 0, leader.at));
+    tokio::time::advance(BEAT).await;
+    assert!(stream.poll().is_pending(), "a failed sample sends nothing");
+    // The retry falls past the take's renew deadline.
+    let renewed = leader.elector.tick(stream_now());
+    assert!(
+        matches!(renewed, Ok(TickOutcome::Renewed { .. })),
+        "{renewed:?}"
+    );
+    // The cause clears, and a write wakes the stream half a beat ahead of the retry.
+    stream.batches.feed.source = source;
+    tokio::time::advance(BEAT / 2).await;
+    let woken = stream.woken();
+    let mut told = leader.feed.moved();
+    leader.writes(0);
+    tokio::time::timeout(BEAT, told.changed())
+        .await
+        .expect("the feed's task tells the write")
+        .expect("the feed lives");
+    assert_eq!(stream.woken(), woken + 1, "the write's wake");
+    assert!(stream.poll().is_pending(), "the write's look took a sample");
+    tokio::time::advance(BEAT / 2).await;
+    let Poll::Ready(Some(Ok(retried))) = stream.poll() else {
+        panic!("the retry's batch");
+    };
+    assert_eq!(retried.events.len(), 2, "the write and the changed limit");
+    let Some(Sent::RateLimits(copy)) = &retried.events[1].event else {
         panic!("the tenant copy");
     };
     assert_eq!(copy.tenant_fingerprints, [7]);

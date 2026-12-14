@@ -185,7 +185,7 @@ fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot(
         .apply(rate_limits::PLAIN.into(), Format::Yaml)
         .expect("a later generation");
     for snapshot in [true, false] {
-        let leader = Leader::leading();
+        let mut leader = Leader::leading();
         let source = rate_limits::source(&leader);
         let place = if snapshot {
             past_the_head(&leader)
@@ -218,7 +218,14 @@ fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot(
             assert!(last.last);
             assert_eq!(last.part, 2);
         }
-        let next = batch(feed.look(now));
+        // Outside a snapshot the failed sample is taken again a beat on, past the renew deadline.
+        let again = now + BEAT;
+        let renewed = leader.elector.tick(again);
+        assert!(
+            matches!(renewed, Ok(TickOutcome::Renewed { .. })),
+            "{renewed:?}"
+        );
+        let next = batch(feed.look(again));
         assert_eq!(next.first_seq, head.seq + 1);
         assert!(matches!(next.events[0].event, Some(Sent::RateLimits(_))));
     }
@@ -240,17 +247,22 @@ fn a_replay_through_an_earlier_policys_copy_restores_for_that_reason() {
     assert_eq!(resync(&mut feed, leader.at), Why::Superseded);
 }
 
-/// A feed at `place` that takes copies through a door ahead of the
-/// leader's policy: every sample of the leader's limits is refused.
-fn unsampled_from(leader: &Leader, place: Position) -> Feed {
+/// A door ahead of every leader's policy: a source that tells it publishes no sample.
+pub(super) fn door_ahead() -> Arc<Generations> {
     use crate::service::controller::policy::generations::Format;
 
     let ahead = Leader::leading();
     let door = rate_limits::source(&ahead).documents.expect("the door");
     door.apply(rate_limits::PLAIN.into(), Format::Yaml)
         .expect("a later generation");
+    door
+}
+
+/// A feed at `place` that takes copies through a door ahead of the
+/// leader's policy: every sample of the leader's limits is refused.
+fn unsampled_from(leader: &Leader, place: Position) -> Feed {
     let mut feed = leader.feed(place, RING);
-    feed.source = rate_limits::source(leader).telling(door);
+    feed.source = rate_limits::source(leader).telling(door_ahead());
     feed.rate_limit_copies = true;
     feed
 }

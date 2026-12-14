@@ -1092,6 +1092,8 @@ struct Feed {
     /// each batch's and each heartbeat's.
     beat: Instant,
     next_look: Instant,
+    /// After a failed sample, when the next look may sample again.
+    sample_again_at: Option<Instant>,
     /// Subscribed ahead of a restore that found no room: a slot freed after
     /// that check wakes the stream.
     room: Option<watch::Receiver<()>>,
@@ -1177,6 +1179,7 @@ impl Feed {
             full: None,
             beat: now,
             next_look: now + BEAT,
+            sample_again_at: None,
             room: None,
             entries: Vec::with_capacity(Log::BATCH),
             rate_limit_copies: false,
@@ -1322,15 +1325,17 @@ impl Feed {
         Step::Idle
     }
 
-    /// A look whose sample failed with `status` sends nothing, and only its
-    /// clock wakes the next: a freed room is for full restores alone. After
-    /// [`UNSAMPLED`] of silence the stream ends with `status`.
+    /// A look whose sample failed with `status` sends nothing, and no look
+    /// samples again before its clock: a watched write or a freed room does
+    /// not hurry it. After [`UNSAMPLED`] of silence the stream ends with `status`.
     fn unsampled(&mut self, status: Status, now: Instant) -> Step {
         let ends = self.beat + UNSAMPLED;
         if now >= ends {
             return Step::Close(status);
         }
-        self.idle_until((now + BEAT).min(ends))
+        let again = (now + BEAT).min(ends);
+        self.sample_again_at = Some(again);
+        self.idle_until(again)
     }
 
     /// During a restore the last place sent still counts. An unheld hello never does.
@@ -1510,6 +1515,9 @@ impl Feed {
         let heartbeat = self.beat + BEAT;
         // A page can belong to an older set. Its age includes this scan too.
         let (wake, now) = if self.rate_limit_copies {
+            if self.sample_again_at.is_some_and(|again| now < again) {
+                return Step::Idle;
+            }
             match self.source.sample(self.term, now, false, clock) {
                 Ok(samples) => (samples.wake(heartbeat), clock()),
                 // The word and an announced snapshot's parts need no new sample.
