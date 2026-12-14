@@ -442,9 +442,11 @@ It never deletes or patches runner records. A clean snapshot can close the issue
 90 minutes after the last failure if it covers every affected pool.
 
 The trigger's `checked_at` records when it counted the runners. The monitor uses
-that time for runner failures, even when dispatch is delayed. Each write of the runner
-issue records that time for every pool the snapshot covers. A later snapshot changes a
-pool only if collected after it, even once the issue is closed.
+that time for runner failures, even when dispatch is delayed. A snapshot changes a pool
+only if collected after the newest time an open or recently closed runner issue records
+for that pool. The open issue then records the snapshot's time for those pools, also while
+its report stays unchanged. An issue from the earlier monitor counts its last report as
+that time for the four original pools.
 
 During the rollout, the old trigger still reports the three repository GPU pools
 and `k8s-runner-cpu`. A clean legacy snapshot drops recovered pools after 90 minutes

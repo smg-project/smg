@@ -24,17 +24,18 @@ class GitHub:
         self.rejected = set()
         self.writes = []
 
-    def open(self, key, age, nodes):
+    def open(self, key, age, nodes, pools=health.RUNNER_POOLS):
+        """A runner issue records its snapshot time for ``pools``."""
         number = 7 + len(self.issues)
         when = NOW - timedelta(minutes=age)
         check = health.CHECKS[key]
         findings = [health.Finding(check, node, "old finding") for node in nodes]
         first = NOW - timedelta(days=2)
         state = health.IssueState(
-            number, key, first, when, first, dict.fromkeys(nodes, first), nodes
+            number, key, first, when, first, dict.fromkeys(nodes, when), nodes
         )
         if key == "runner_failed":
-            state.snapshot_times = dict.fromkeys(health.RUNNER_POOLS, when)
+            state.snapshot_times = dict.fromkeys(pools, when)
         self.issues[number] = {
             "number": number,
             "state": "open",
@@ -244,18 +245,39 @@ def runner_snapshot(pools, age, failed=()):
 
 
 LEGACY, FULL = health.LEGACY_POOLS, health.RUNNER_POOLS
+OLD = frozenset()  # a marker written before the monitor recorded a time per pool
 CPU, REVIEW, GPU1, GPU2 = "k8s-runner-cpu", "smg-org-review", "1-gpu-h100", "2-gpu-h100"
 
 
 @pytest.mark.parametrize(
-    "snapshots,listed",
+    "reports,snapshots,expected",
     [
-        ([(60, LEGACY, [CPU]), (110, FULL, [CPU, REVIEW])], {CPU: 60, REVIEW: 110}),
-        ([(110, FULL, [GPU1]), (50, FULL, [GPU2]), (110, FULL, [GPU1])], {GPU2: 50}),
-        ([(100, FULL, [GPU1]), (110, FULL, [GPU2])], {GPU1: 100}),
-        ([(100, FULL, [GPU1]), (110, FULL, [])], {GPU1: 100}),
-        ([(100, FULL, [GPU1]), (40, FULL, []), (100, FULL, [GPU1])], {}),
-        ([(110, FULL, [REVIEW]), (60, LEGACY, [])], {REVIEW: 110}),
+        ([], [(60, LEGACY, [CPU]), (110, FULL, [CPU, REVIEW])], {7: {CPU: 60, REVIEW: 110}}),
+        ([], [(110, FULL, [GPU1]), (50, FULL, [GPU2]), (110, FULL, [GPU1])], {7: {GPU2: 50}}),
+        ([], [(100, FULL, [GPU1]), (110, FULL, [GPU2])], {7: {GPU1: 100}}),
+        ([], [(100, FULL, [GPU1]), (110, FULL, [])], {7: {GPU1: 100}}),
+        ([], [(100, FULL, [GPU1]), (40, FULL, []), (100, FULL, [GPU1])], {7: None}),
+        ([], [(110, FULL, [REVIEW]), (60, LEGACY, [])], {7: {REVIEW: 110}}),
+        (
+            [],
+            [(100, LEGACY, [CPU]), (115, FULL, [REVIEW]), (110, LEGACY, [])],
+            {7: {CPU: 100, REVIEW: 115}},
+        ),
+        ([], [(100, FULL, [GPU1]), (40, LEGACY, [GPU2]), (70, LEGACY, [GPU1])], {7: {GPU2: 40}}),
+        ([], [(60, LEGACY, [CPU]), (50, FULL, []), (110, FULL, [REVIEW])], {7: {CPU: 60}}),
+        ([(100, OLD, [CPU])], [(110, LEGACY, [])], {7: {CPU: 100}}),
+        ([(100, OLD, [CPU])], [(5, LEGACY, [])], {7: None}),
+        ([(100, OLD, [CPU])], [(110, FULL, [REVIEW])], {7: {CPU: 100, REVIEW: 110}}),
+        (
+            [(100, FULL, [CPU]), (160, FULL, [CPU])],
+            [(110, FULL, [])],
+            {7: {CPU: 100}, 8: {CPU: 160}},
+        ),
+        (
+            [(160, FULL, [CPU]), (100, FULL, [CPU])],
+            [(110, FULL, [])],
+            {7: {CPU: 160}, 8: {CPU: 100}},
+        ),
     ],
     ids=[
         "legacy-then-full",
@@ -264,22 +286,47 @@ CPU, REVIEW, GPU1, GPU2 = "k8s-runner-cpu", "smg-org-review", "1-gpu-h100", "2-g
         "older-clean",
         "after-close",
         "uncovered-pool",
+        "stale-pools-keep-their-time",
+        "newer-time-wins",
+        "clean-while-closing",
+        "old-marker",
+        "old-marker-newer-clean",
+        "old-marker-new-pool",
+        "newest-report-listed-first",
+        "newest-report-listed-last",
     ],
 )
 def test_a_snapshot_changes_only_pools_it_saw_after_their_newest_recorded_snapshot(
-    monitor, monkeypatch, snapshots, listed
+    monitor, monkeypatch, reports, snapshots, expected
 ):
     github, _ = monitor
+    for age, pools, failed in reports:
+        github.open("runner_failed", age, failed, pools)
     for age, pools, failed in snapshots:
         monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(pools, age, failed))
         assert health.main(["--repo", "x/y"]) == 0
-    assert list(github.issues) == [7]
-    issue = health.parse_issue(github.issues[7])
-    assert (github.issues[7]["state"] == "open") == bool(listed)
-    if listed:
-        ages = {pool: NOW - timedelta(minutes=age) for pool, age in listed.items()}
-        assert issue.nodes == ages
-        assert issue.last_seen == max(ages.values())
+    states = {number: health.parse_issue(issue) for number, issue in github.issues.items()}
+    reported = {
+        number: state.nodes if github.issues[number]["state"] == "open" else None
+        for number, state in states.items()
+    }
+    assert reported == {
+        number: ages and {pool: NOW - timedelta(minutes=age) for pool, age in ages.items()}
+        for number, ages in expected.items()
+    }
+    for number, nodes in reported.items():
+        assert nodes is None or states[number].last_seen == max(nodes.values())
+
+
+def test_a_replan_after_a_close_during_update_records_the_snapshot(monitor, monkeypatch):
+    github, _ = monitor
+    github.open("runner_failed", 100, [GPU1])
+    github.close_on_update = True
+    for age, failed in [(50, [GPU1]), (80, [REVIEW])]:
+        monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(FULL, age, failed))
+        assert health.main(["--repo", "x/y"]) == 0
+    assert list(github.issues) == [7, 8]
+    assert health.parse_issue(github.issues[8]).nodes == {GPU1: NOW - timedelta(minutes=50)}
 
 
 @pytest.mark.parametrize(

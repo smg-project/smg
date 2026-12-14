@@ -13,6 +13,7 @@ import re
 import signal
 import sys
 import time
+import urllib.error
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -190,15 +191,52 @@ def test_registered_prom_checks_keep_healthy_series(mod):
     assert "or 0 * max by (Hostname, gpu) (DCGM_FI_DEV_FB_USED)" in _promql(mod, "gpu_mem_leak")
 
 
-@pytest.mark.parametrize("error", [OSError("connection refused"), http.client.BadStatusLine("bad")])
-def test_prom_query_raises_prom_error_on_failure(mod, monkeypatch, error):
-    def boom(*args, **kwargs):
-        raise error
+def _http_response(status: int, body: bytes, length: int | None = None):
+    length = len(body) if length is None else length
+    head = f"HTTP/1.1 {status} {http.client.responses[status]}\r\nContent-Length: {length}\r\n\r\n"
+    socket = Mock()
+    socket.makefile.return_value = BytesIO(head.encode() + body)
+    response = http.client.HTTPResponse(socket)
+    response.begin()
+    return response
 
-    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
-    with pytest.raises(mod.PromError) as failure:
-        mod.Prom("http://127.0.0.1:1").query("up")
-    assert failure.value.__cause__ is error
+
+def _rejected(length: int | None = None):
+    body = _http_response(422, b'{"message": "Validation Failed"}', length)
+    return urllib.error.HTTPError("https://api", 422, "Unprocessable Entity", {}, body)
+
+
+TRANSPORT_FAILURES = {
+    "refused": lambda: ConnectionRefusedError("connection refused"),
+    "timeout": lambda: TimeoutError("timed out"),
+    "bad status line": lambda: http.client.BadStatusLine("bad"),
+    "disconnected": lambda: http.client.RemoteDisconnected("closed"),
+    "truncated body": lambda: _http_response(200, b'{"items": []}', length=50),
+    "invalid JSON": lambda: _http_response(200, b"<html>"),
+    "rejected": _rejected,
+    "rejected, truncated reason": lambda: _rejected(length=100),
+}
+
+
+@pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
+@pytest.mark.parametrize("client", ["prometheus", "github"])
+def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, client, failure):
+    outcome = TRANSPORT_FAILURES[failure]()
+
+    def urlopen(request, timeout):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
+    error, request = {
+        "prometheus": (mod.PromError, lambda: mod.Prom("http://prometheus").query("up")),
+        "github": (mod.GitHubError, lambda: mod.GitHub("x/y", None).get("issues")),
+    }[client]
+    with pytest.raises(error) as raised:
+        request()
+    assert raised.value.__cause__ is not None
+    assert ("422" in str(raised.value)) == failure.startswith("rejected")
 
 
 def test_prom_query_can_interrupt_a_body_that_keeps_the_socket_alive(mod, monkeypatch):

@@ -226,6 +226,26 @@ CHECKS: dict[str, Check] = {
 }
 
 
+# --- HTTP --------------------------------------------------------------------
+
+
+def _read_json(
+    request: urllib.request.Request, timeout: float, error: type[RuntimeError], what: str
+) -> object:
+    """Raise ``error`` for every transport failure, a truncated body or error reply included."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            reason = exc.read()[:200]
+        except (OSError, http.client.HTTPException):
+            reason = exc.reason
+        raise error(f"{what} -> {exc.code}: {reason!r}") from exc
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise error(f"{what} failed: {exc}") from exc
+
+
 # --- Prometheus --------------------------------------------------------------
 
 
@@ -257,10 +277,7 @@ class Prom:
         previous = signal.signal(signal.SIGALRM, _prom_timeout)
         try:
             signal.setitimer(signal.ITIMER_REAL, timeout)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.load(resp)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise PromError(f"prometheus query failed: {exc}") from exc
+            payload = _read_json(req, timeout, PromError, "prometheus query")
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -619,6 +636,16 @@ def _was_checked(coverage: CheckCoverage | None, key: str, scope: str | None = N
     return coverage is None or key in coverage or (scope is not None and (key, scope) in coverage)
 
 
+def _newest(*mappings: dict[str, datetime]) -> dict[str, datetime]:
+    """The newest time of each scope, whatever order the mappings come in."""
+    newest: dict[str, datetime] = {}
+    for mapping in mappings:
+        for scope, when in mapping.items():
+            if scope not in newest or when > newest[scope]:
+                newest[scope] = when
+    return newest
+
+
 def runner_failure_findings(
     snapshot: str,
     now: datetime,
@@ -674,10 +701,10 @@ def runner_failure_findings(
                 findings.append(Finding(CHECKS["runner_failed"], pool["name"], detail, checked_at))
         # A dispatch can be replayed within two hours. A pool changes only on a snapshot
         # collected after the newest one an open or recently closed issue recorded for it.
-        recorded = dict(recently_closed.get("runner_failed", {}))
-        for state in open_states:
-            if state.key == "runner_failed":
-                recorded |= state.snapshot_times
+        recorded = _newest(
+            recently_closed.get("runner_failed", {}),
+            *(state.snapshot_times for state in open_states if state.key == "runner_failed"),
+        )
         fresh = {name for name in names if name not in recorded or recorded[name] < checked_at}
         checked: set[str | tuple[str, str]] = {("runner_failed", name) for name in fresh}
         if fresh == RUNNER_POOLS:
@@ -720,13 +747,7 @@ class GitHub:
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.load(resp)
-        except urllib.error.HTTPError as exc:
-            raise GitHubError(f"{method} {path} -> {exc.code}: {exc.read()[:200]!r}") from exc
-        except (OSError, ValueError) as exc:
-            raise GitHubError(f"{method} {path} failed: {exc}") from exc
+        return _read_json(req, self.timeout, GitHubError, f"{method} {path}")
 
     def get(self, path: str, params: dict | None = None):
         """GET a repository-relative path."""
@@ -979,6 +1000,10 @@ def _marker(body: str | None) -> tuple[str, dict, str] | None:
     unchecked = marker.get("unchecked_firing", {})
     if not isinstance(unchecked, dict) or not unchecked.keys() <= nodes.keys() - firing:
         return None
+    # Older runner markers record no time per pool. Their snapshots covered the original
+    # pools and were collected by last_seen.
+    if marker["key"] == "runner_failed":
+        marker.setdefault("snapshot_times", dict.fromkeys(LEGACY_POOLS, marker.get("last_seen")))
     if not isinstance(marker.get("snapshot_times", {}), dict):
         return None
     return report, marker, notes
@@ -1100,8 +1125,8 @@ def plan_ops(
     Current findings take precedence over coverage. State issues keep unchecked
     scopes and drop clear ones on a new finding or after CLOSE_AFTER.
     Event issues keep all scopes for human review. Only current, unacknowledged
-    findings advance last_seen or enter comments. Each write records the
-    ``snapshot_times`` of its check.
+    findings advance last_seen or enter comments. Newer ``snapshot_times`` of a
+    check are written even when its report is unchanged.
     """
     ops: list[Op] = []
     by_key = {s.key: s for s in open_states}
@@ -1134,7 +1159,8 @@ def plan_ops(
         else:
             update = IssueUpdate(state, findings, times, now, run_url, docs_url)
             state = replace(state)
-        state.snapshot_times = state.snapshot_times | times
+        recorded = state.snapshot_times
+        state.snapshot_times = _newest(recorded, times)
         firing = _scopes(findings)
         carried = {
             scope
@@ -1145,9 +1171,14 @@ def plan_ops(
             if not state.update_firing(firing, evaluated, now):
                 continue
         elif not findings:
-            if now - state.last_seen < CLOSE_AFTER:
-                continue
-            if not _was_checked(evaluated, key) and carried == state.nodes.keys():
+            if now - state.last_seen < CLOSE_AFTER or (
+                not _was_checked(evaluated, key) and carried == state.nodes.keys()
+            ):
+                if state.snapshot_times != recorded:
+                    # The report stays. Later snapshots compare against the times it records.
+                    body = state.marked_body(state.previous_report, state.marker(check))
+                    title = state.original_text["title"]
+                    ops.append(Op("update", number, key, title, body, update))
                 continue
             if not carried:
                 body = state.marked_body(
@@ -1301,10 +1332,9 @@ def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, date
         if state is None or not issue.get("closed_at"):
             continue
         closed_at = parse_ts(issue["closed_at"])
-        per_scope = recently_closed.setdefault(state.key, {})
-        for scope, since in (state.event_times(closed_at) | state.snapshot_times).items():
-            if scope not in per_scope or since > per_scope[scope]:
-                per_scope[scope] = since
+        recently_closed[state.key] = _newest(
+            recently_closed.get(state.key, {}), state.event_times(closed_at), state.snapshot_times
+        )
     return list(open_by_number.values()), recently_closed
 
 
