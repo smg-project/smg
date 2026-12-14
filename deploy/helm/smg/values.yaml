@@ -52,9 +52,10 @@ router:
   #    a second values file, keeps every key the new one leaves out: give
   #    the document whole, in one place. To take a document away from a
   #    release that has one, set policySpec to null and upgrade with
-  #    --reset-then-reuse-values or --reset-values, and give the release's
-  #    other overrides again. {} joins the old map, and under --reuse-values
-  #    a null does not clear it either.
+  #    --reset-then-reuse-values (Helm 3.14 or later) or --reset-values,
+  #    which drops the release's other overrides, so they are given again.
+  #    {} joins the old map, and under --reuse-values a null does not
+  #    clear it either.
   policySpec: {}
 
   # -- The address of a Grand Central controller's gateway listener, as
