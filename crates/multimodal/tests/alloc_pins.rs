@@ -677,6 +677,47 @@ fn a_gif_frame_of_no_pixels_is_refused_before_a_large_buffer_is_taken() {
     assert_eq!(decode.large, 0, "no large buffer before the refusal");
 }
 
+/// A refusal of a GIF frame of no pixels allocates what a refusal made at the same point
+/// of the same file for another reason does (no colour table): the decoder's own reads of
+/// the request's file, and nothing for the refusal itself, which is made once a process
+/// and shared (a refusal made anew takes a decoder of its 32-byte file and its 8 KiB
+/// reader).
+#[test]
+fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
+    let _window = window();
+    let gif = |table: bool| {
+        let mut file = b"GIF89a".to_vec();
+        file.extend(40_u16.to_le_bytes());
+        file.extend(50_u16.to_le_bytes());
+        if table {
+            file.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        } else {
+            file.extend([0, 0, 0]);
+        }
+        file.extend([0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0x3B]);
+        file
+    };
+    let refuse = |file: &[u8]| {
+        let frame = frame(file);
+        counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)))
+    };
+    let (empty, no_table) = (gif(true), gif(false));
+    // Warm both: the first refusal of a frame of no pixels in the process makes the
+    // shared refusal.
+    assert!(
+        refuse(&empty).0.is_err() && refuse(&no_table).0.is_err(),
+        "both refused"
+    );
+    let (_, refused) = refuse(&empty);
+    let (_, reference) = refuse(&no_table);
+    assert!(
+        refused.bytes <= reference.bytes + 1024,
+        "a refusal of a frame of no pixels takes {} bytes, a refusal at the same point {}",
+        refused.bytes,
+        reference.bytes
+    );
+}
+
 /// The clip's output returns its buffer to the pool, as a sent request's does.
 fn returned(inputs: PreprocessedEncoderInputs) {
     match inputs.encoder_input {
