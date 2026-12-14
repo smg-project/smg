@@ -54,6 +54,7 @@ mod bands;
 mod decode_call;
 mod dispatched;
 mod each_worker;
+mod in_flight;
 mod limits;
 mod order;
 mod pushed;
