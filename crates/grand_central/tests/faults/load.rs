@@ -167,7 +167,6 @@ impl Outcomes {
             .collect()
     }
 
-    /// The answers of 200 that name no worker of `fleet`.
     pub fn unnamed(&self, fleet: &[&str]) -> Vec<&Outcome> {
         self.0
             .iter()
@@ -241,10 +240,8 @@ fn answer_of(response: &[u8], request_id: Option<usize>) -> Result<(u16, Option<
         let body = framed_body(&head, &response[split + 4..])?;
         let chat: ChatCompletionResponse = serde_json::from_slice(&body)
             .map_err(|error| format!("a 200 with no chat completion: {error}"))?;
-        if let Some(id) = request_id {
-            if chat.id != format!("chatcmpl-{id}") {
-                return Err(format!("request {id} got completion {}", chat.id));
-            }
+        if let Some(id) = request_id.filter(|id| chat.id != format!("chatcmpl-{id}")) {
+            return Err(format!("request {id} got completion {}", chat.id));
         }
         let answered = chat.object == "chat.completion"
             && !chat.choices.is_empty()

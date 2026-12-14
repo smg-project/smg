@@ -152,6 +152,7 @@ fn two_standbys_that_read_the_name_step_on_one_release_and_one_take_lands() {
         acquired_at_micros: 9,
         renewed_at_micros: 9,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     });
     assert_eq!(c.tick(word).expect("the race"), TickOutcome::Raced);
     assert_eq!(c.fence().leader_term(word), None);
@@ -395,6 +396,7 @@ fn a_term_counted_from_a_release_ahead_of_the_takes_first_sight_binds_no_name() 
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms: STATED,
+        ..LeaseRecord::default()
     };
     let written = lease.clone().write(None, &released);
     assert_eq!(written.expect("a write"), ConditionalWriteOutcome::Done);
@@ -596,6 +598,77 @@ fn the_bound_takes_release_put_back_behind_another_take_held_is_waited_out() {
     );
 }
 
+#[test]
+fn which_releases_preserve_sync_or_match_a_nomination() {
+    let mut standby = candidate(&MemoryLease::new(), "b@host:2");
+    let at = Instant::now() + AHEAD;
+    let held = held_by("a@host:1", 3, 3_000);
+    standby.observe(Some(&held), at);
+    named_held(&mut standby, held.term);
+    let same = Some((held.holder.as_str(), held.term));
+    for (term, stamp, released_by, synced, nominated) in [
+        (3, 1, same, true, true),
+        (4, 1, same, true, false),
+        (2, 1, same, false, false),
+        (3, 2, same, false, false),
+        (3, 1, Some(("a@host:1", 2)), false, false),
+        (4, 1, Some(("a@host:1", 4)), false, false),
+        (3, 1, Some(("c@host:3", 3)), false, false),
+        (3, 1, None, false, true),
+        (4, 1, None, false, false),
+        (3, 2, None, false, false),
+        (0, 1, same, false, false),
+        (0, 1, None, false, false),
+        (0, 0, same, false, false),
+        (0, 0, None, true, false),
+    ] {
+        let release = LeaseRecord {
+            term,
+            acquired_at_micros: stamp,
+            released_by: released_by.map(|(holder, under)| (holder.to_owned(), under)),
+            ..LeaseRecord::default()
+        };
+        assert_eq!(
+            (
+                standby.lease_take(Some(&release)).is_some(),
+                standby.named_leave(&release, at)
+            ),
+            (synced, nominated),
+            "{release:?}"
+        );
+    }
+    for (renewed_at_micros, duration_ms) in [(1, 0), (0, 1)] {
+        let partial = LeaseRecord {
+            renewed_at_micros,
+            duration_ms,
+            ..LeaseRecord::default()
+        };
+        assert_eq!(standby.lease_take(Some(&partial)), None, "{partial:?}");
+    }
+}
+
+#[test]
+fn a_nomination_cannot_waive_an_unseen_holders_wait_at_the_same_stamp() {
+    let mut lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut c = candidate(&lease, "c@host:3");
+    c.tick(t0).expect("c takes the lease");
+    let earlier = LeaseRecord {
+        holder: "a@host:1".to_owned(),
+        ..c.observed().expect("the take").clone()
+    };
+    assert!(c.release().expect("c releases inside its wait"));
+    let released = c.observed().expect("the release");
+    lease.write(Some(released), &earlier).expect("a's take");
+    let mut b = follows(&lease, "b@host:2", t0);
+    named_held(&mut b, 1);
+    lease.write(Some(&earlier), released).expect("c's release");
+    assert_eq!(
+        b.tick(t0 + S).expect("a look"),
+        TickOutcome::Gone { term: 1 }
+    );
+}
+
 /// A nominee bound to a's take reads b holding the lease under the same
 /// term and acquire stamp, after a's record was lost: that is another take,
 /// and its release is waited out as any other's.
@@ -609,6 +682,7 @@ fn a_nominee_that_reads_another_holder_under_the_same_term_and_stamp_waits_its_r
         acquired_at_micros: 7,
         renewed_at_micros: 7,
         duration_ms,
+        ..LeaseRecord::default()
     };
     let write = |record: &LeaseRecord| {
         let mut backend = lease.clone();
@@ -648,6 +722,7 @@ fn a_word_for_another_holders_take_under_the_term_seen_binds_nothing() {
             acquired_at_micros: stamp,
             renewed_at_micros: stamp,
             duration_ms,
+            ..LeaseRecord::default()
         };
         let mut backend = lease.clone();
         let current = backend.read().expect("read");
