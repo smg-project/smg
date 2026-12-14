@@ -210,6 +210,7 @@ async fn waives(namer: Namer, when: When, held: Held) -> bool {
             acquired_at_micros: stamp,
             renewed_at_micros: stamp,
             duration_ms,
+            ..LeaseRecord::default()
         };
         let mut backend = lease.clone();
         let current = backend.read().expect("read");

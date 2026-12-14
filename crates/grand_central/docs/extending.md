@@ -62,6 +62,7 @@ Validation then refuses a spec that names that stage.
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
 | `admission-closed` | `admission-limit` | `realtime` | `admission-preempted` |
+| `cache-partition` | | | |
 
 ### What a host says on its catalog
 
@@ -74,7 +75,7 @@ Over any other it refuses the field as not in this build.
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
-| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | No field. `share: auto` follows the count there, and hands out nothing until a first count. Without `stating_hosts` a host is one host alone and takes the whole. |
+| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
@@ -87,17 +88,17 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
-It does not say `answering_refusal_blocks`, so its start refuses a spec whose admission that is on writes a `refusal` block.
+It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
 
 The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
-It answers no request itself and does not say `answering_refusal_blocks`: it refuses a spec that writes such a block too.
-A call that asks it hands no block of its answer.
+The standalone controller does not declare `answering_refusal_blocks`.
+It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
 
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.
 Every catalog accepts a binding's `match.priority`, which reads the [band after the tenant's cap](policy-spec.md#tenants).
-Neither the SMG gateway's own table nor the standalone service says `stating_hosts` in this build.
+The SMG gateway's own table says `stating_hosts` where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`), and the standalone service does not say it.
 The reader of a controller's pushes says it for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
 
 `asking_by_placing_calls` is a sum.
@@ -112,7 +113,7 @@ A host that links the library runs an admission under `mode: count-only`, and un
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
-  `InProcess::admission_load_limits` tells each load limit's use, its ceiling and the workers it counts.
+  `InProcess::admission_load_limits` tells each load limit's sums over the workers it counts, which judge no request: their loads, their ceilings and their number.
   `InProcess::render_series` writes both as a scrape's text, and the engine logs a load limit's turns.
 
 - A placing call judges its request once, at its first ask.

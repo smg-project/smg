@@ -31,7 +31,7 @@ use crate::{
         AppliedSpec,
     },
     engine::{
-        decision::LimitAmount,
+        decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::EncodeItems,
@@ -567,6 +567,21 @@ pub struct PlaceRequest<'a> {
     /// A document that keeps a sample of its decisions or takes a word on
     /// a lease, a host's own picker and a call that holds places already
     /// decide again, as above.
+    /// A retry whose place one pick decides is picked among the workers
+    /// the rule takes: the rule is asked of each worker the pick lands on
+    /// that is eligible and that the retry did not try, and of the pick
+    /// once more. It is asked there of as many workers as a decision
+    /// names targets, at the most
+    /// ([`MAX_TARGETS`](crate::engine::MAX_TARGETS)): where it refuses
+    /// them all, the pick keeps nobody and the retry is decided as above.
+    /// At that pick the rule is asked as inside a decision: it asks the
+    /// engine nothing, and its panic reaches the caller.
+    /// Where it refuses the pick at that second call, the retry goes on
+    /// as a first attempt whose pick it refuses, above. Under
+    /// `passthrough` the rule is then asked on of the workers behind the
+    /// pick. So a retry that is held off the workers it tried is picked
+    /// there only where each of them stands ahead of the pick, and it is
+    /// handed none of them while another worker can be sent to.
     /// A first call may ask the
     /// rule of any worker
     /// of its lists, picked or not. A pick it is asked of is ready. A
@@ -752,6 +767,9 @@ pub struct PlaceRequest<'a> {
     /// the engine takes it at that ticket's turn. The crate's own word:
     /// a caller states none, and [`Self::of`] leaves it unset.
     pub(crate) unjudged: bool,
+    /// A host may lend a fresh cell to read the veto lifted for the accepted
+    /// target. A later decode reports only a new fallback.
+    pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
     /// call writes there at such a refusal alone, so a request that no
@@ -845,6 +863,7 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             ticket: None,
             unjudged: false,
+            lifted_veto_kept: None,
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
@@ -925,6 +944,27 @@ impl<'a> PlaceRequest<'a> {
         self.refusal_amount_kept.and_then(Cell::get)
     }
 
+    /// The accepted placement's fallback, if the host lent a cell for it.
+    #[must_use]
+    pub fn lifted_veto(&self) -> LiftedVeto {
+        self.lifted_veto_kept.map_or(LiftedVeto::None, Cell::get)
+    }
+
+    #[inline]
+    pub(super) fn note_lifted(&self, lifted: LiftedVeto) {
+        if lifted != LiftedVeto::None {
+            if let Some(kept) = self.lifted_veto_kept {
+                kept.set(lifted);
+            }
+        }
+    }
+
+    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
+        if decode != first {
+            self.note_lifted(decode);
+        }
+    }
+
     /// Writes in the cell the host lends ([`Self::would_refuse_kept`]) that
     /// a rate limit under `count-only` had no room for `amount`, by the
     /// rule of each cell that keeps that word ([`would_refuse_into`]).
@@ -951,12 +991,43 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
+    /// Whether the request is a retry: it states a retry number
+    /// ([`Self::attempt`]) or names a worker it tried ([`Self::tried`]).
+    pub(super) const fn is_retry(&self) -> bool {
+        self.attempt != 0 || !self.tried.is_empty()
+    }
+
     /// Whether the request asks a pair's decode again
     /// ([`Self::decode_again`]). The word is a pair's, over its two lists
     /// or an encode request's three: over one list, and over none, it asks
     /// nothing. The request made and its plain test both read this.
     pub(super) const fn asks_decode_again(&self) -> bool {
         self.decode_again && matches!(self.lists, WorkerLists::Pair(_) | WorkerLists::Encode(_))
+    }
+
+    #[inline]
+    fn plain_facts(&self) -> Plain {
+        Plain {
+            phase: self.phase(),
+            wires: WireModes::NONE,
+            prompt_tokens: prompt_tokens_of(self.prompt.tokens),
+        }
+    }
+
+    /// What a retry without an encode item or another decode states for one pick.
+    #[inline]
+    pub(super) fn retry_facts(&self) -> Option<(Plain, Retried<'a>)> {
+        if self.encode.is_some() || self.asks_decode_again() {
+            return None;
+        }
+        Some((
+            self.plain_facts(),
+            Retried {
+                tried: self.tried,
+                demands: self.demands,
+                admits: self.admits,
+            },
+        ))
     }
 }
 
@@ -1098,11 +1169,20 @@ pub(super) fn plain_of(
     let first = first && places.is_none();
     let again = request.asks_decode_again();
     let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
-    (first && !asks_more).then(|| Plain {
-        phase: request.phase(),
-        wires: WireModes::NONE,
-        prompt_tokens: prompt_tokens_of(request.prompt.tokens),
-    })
+    (first && !asks_more).then(|| request.plain_facts())
+}
+
+/// What holds a retry's one pick beside the plain request facts ([`PlaceRequest::retry_facts`]).
+#[derive(Clone, Copy)]
+pub(super) struct Retried<'a> {
+    /// The workers the retry's failed attempts were sent to
+    /// ([`PlaceRequest::tried`]).
+    pub(super) tried: &'a [WorkerId],
+    /// What the retry demands of its worker ([`PlaceRequest::demands`]).
+    pub(super) demands: Demands,
+    /// The retry's route's rule ([`PlaceRequest::admits`]), where it
+    /// states one.
+    pub(super) admits: Option<WorkerRule<'a>>,
 }
 
 /// A held request's place in its admission's order. The engine issues it

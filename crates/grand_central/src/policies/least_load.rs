@@ -213,7 +213,7 @@ impl LeastLoad {
         for (slot, &i) in out.iter_mut().zip(kept) {
             if *slot == PENDING {
                 let c = &candidates[i as usize];
-                let rate = if c.role == Role::Decode {
+                let rate = if Self::uses_default_rate(c.role) {
                     self.default_throughput
                 } else {
                     nominal
@@ -241,15 +241,29 @@ impl LeastLoad {
         }
     }
 
+    /// Whether `role` drains at `default_throughput` rather than `LoadRow.live_rate`.
+    ///
+    /// Both decode and aggregated (`Single`) workers run requests concurrently in a
+    /// batch, so their reported `gen_throughput` scales roughly linearly with
+    /// `num_running_reqs` (and drops during prefill-heavy intervals on aggregated
+    /// workers). Dividing owed work by `gen_throughput` cancels the running count
+    /// and pulls traffic onto the busiest worker. Done here so `LoadRow.live_rate`
+    /// stays as reported for plugins.
+    #[inline(always)]
+    fn uses_default_rate(role: Role) -> bool {
+        matches!(role, Role::Decode | Role::Single)
+    }
+
     /// The rate a reporting candidate contributes to the pool's mean rate:
-    /// `0` for decode workers (live `gen_throughput` scales with
-    /// `num_running_reqs` and is not a fixed drain rate), and `report.live_rate`
-    /// for all other roles.
+    /// `0` for decode and single (aggregated) workers (live `gen_throughput`
+    /// scales with `num_running_reqs` and is not a fixed drain rate), and
+    /// `report.live_rate` for prefill and encode roles.
     #[inline(always)]
     fn stated_rate(candidate: &Candidate, report: &LoadRow) -> u32 {
-        match candidate.role {
-            Role::Decode => 0,
-            Role::Single | Role::Prefill | Role::Encode => report.live_rate,
+        if Self::uses_default_rate(candidate.role) {
+            0
+        } else {
+            report.live_rate
         }
     }
 
@@ -318,10 +332,12 @@ impl LeastLoad {
                         u64::from(sent.requests),
                     );
                     let owed = self.owed_work(report, work);
-                    // A decode rate grows with the batch, so draining at it
-                    // would route more onto the busiest worker. Done here so
-                    // `LoadRow.live_rate` stays as reported for plugins.
-                    if c.role == Role::Decode {
+                    // Decode and aggregated (`Single`) `gen_throughput` grows with
+                    // the batch (and dips during prefill stalls on aggregated
+                    // servers), so draining at it cancels `running` and routes
+                    // more onto the busiest worker. Done here so `LoadRow.live_rate`
+                    // stays as reported for plugins.
+                    if Self::uses_default_rate(c.role) {
                         self.wait_of(report, owed, self.default_throughput)
                     } else if report.live_rate > 0 {
                         let rate = report.live_rate as f32;
@@ -402,7 +418,7 @@ impl LeastLoad {
                 let behind = places[LISTED - 1] as usize + 1;
                 for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
                     let c = &candidates[i as usize];
-                    if c.role != Role::Decode {
+                    if !Self::uses_default_rate(c.role) {
                         if let Some(r) = load(c) {
                             if r.live_rate == 0 {
                                 *slot = self.wait_of(r, *slot, drain);

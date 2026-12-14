@@ -174,7 +174,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        TokenKey,
+        RefusedPlaces, TokenKey,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -224,6 +224,13 @@ pub trait PairAdmission: fmt::Debug {
     fn open_sides(&self) -> (bool, bool) {
         (false, false)
     }
+
+    /// Borrowed prefill and decode hints from the worker snapshot, in list order.
+    /// A draw uses a hint only for a gate it tests, then checks the live gate.
+    /// `open_sides` requires an authoritative answer independently of these hints.
+    fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+        (None, None)
+    }
 }
 
 /// What a pair's host answered of the places one decision's draws asked
@@ -240,13 +247,9 @@ pub(super) struct GatesRead {
     decodes: Vec<(u32, bool)>,
 }
 
-/// The mask of the stream a pair's whole pass draws from behind a draw of
-/// the pair that its host's admission refused: the request's seed under
-/// it. The refused draw read the seed's own stream, and a whole pass that
-/// read the same values again would pick by the place that draw named:
-/// with several places refused, the places the host admits would not be
-/// picked alike. The mask is that pass's alone: the decision's trace keeps
-/// the request's seed. No other site derives that stream.
+/// A refused row or a lost rank can spend the values the whole pass
+/// would pick by. Reusing them biases the pick among the open places.
+/// Only that pass masks the seed. The trace keeps the request's seed.
 /// [`Draw`](crate::Draw) lists every stream a decision opens.
 const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
 
@@ -1159,9 +1162,10 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        // One value for both lists' records: this call's instant on the
-        // clock and the host's snapshot, as the host holds it.
-        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key).unread(unread);
+        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref())
+            .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -1225,7 +1229,7 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let mut decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first), the decision is
             // the pair's first (a decode asked again is no draw's, and
@@ -1243,17 +1247,11 @@ impl<'a> PairLists<'a> {
             // with a session key ask nothing more: none pays the
             // question that would refuse it. A retry
             // names the workers it tried on any list, with ranks or
-            // without, and is decided whole. The admission is asked
-            // behind the word, which read the classes' own, and behind the
-            // engine's own question and the lists': of each place a draw
-            // names a record of, where that record is written, and of no
-            // other place. A pair no draw is asked of pays none of it, and
-            // a pair whose draws give up leaves for the whole pass, which
-            // stamps the rows asked from the answers and asks the host of
-            // every other place. The refusal is written on the prefill
-            // list's records, and the list's pairs behind it are told no at
-            // the word. A place no draw names is not asked: where the host
-            // would refuse it, the pair is the draws' all the same.
+            // without, and is decided whole. Ask for sets only after the
+            // engine and both lists allow a pick of two. A host call can
+            // change the availability the pass relies on at rest.
+            // If the draws give up after a gate refusal, the prefill list
+            // holds off further draws for the window above.
             //
             // The whole pass behind a refused draw reads the request's
             // facts with a seed of its own (`apart`): by the seed as it
@@ -1300,25 +1298,21 @@ impl<'a> PairLists<'a> {
                 } = &mut buffers.gates;
                 asked_prefills.clear();
                 asked_decodes.clear();
-                // A row a draw writes takes its host's answer of its place,
-                // asked there and once: the host is asked of the places the
-                // draws name and of no other. Where the draws give up, the
-                // whole pass below reads the answers kept here.
+                // Ask once per drawn place. A fallback reuses those answers
+                // and asks the host about the remaining places.
                 let mut prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
                     let asks = || admission.has_capacity(at);
                     row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
-                    row.has_capacity
                 };
                 let mut decode_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
                     let asks = || admission.has_room(at);
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
-                    row.has_room
                 };
-                let drawn = PoolRecords::decide_pair_drawn(
+                let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
                     cx,
@@ -1329,11 +1323,10 @@ impl<'a> PairLists<'a> {
                             (decode_workers, &decode_live, &mut decode_stamp),
                         ),
                     ],
+                    || admission.refused_places(),
                     [prefills.taken(), decodes.taken()],
-                    &mut buffers.scratch,
-                    room,
-                );
-                if drawn {
+                    (&mut buffers.scratch, room),
+                ) else {
                     // The draws wrote the pair's decision into the room: as
                     // their value it was copied there once more. A draw
                     // that gave up leaves the room to the pass below, which
@@ -1345,7 +1338,7 @@ impl<'a> PairLists<'a> {
                     // row, as a side that reads none is shown.
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return;
-                }
+                };
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
                     // The host's admission was asked of a place ahead of
@@ -1358,17 +1351,17 @@ impl<'a> PairLists<'a> {
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
-                    decode_live = live.counted_under(decode_key);
+                    decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
-                        // The copy of the facts is this road's alone: a
-                        // pair no drawn place of which is refused runs
-                        // none of it.
-                        apart = RequestFacts {
-                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
-                            ..*facts
-                        };
-                        facts = &apart;
+                        prefill_records.refused_draw(&fallback, facts.now_micros);
                     }
+                }
+                if fallback.retried() {
+                    apart = RequestFacts {
+                        seed: facts.seed ^ REFUSED_DRAW_STREAM,
+                        ..*facts
+                    };
+                    facts = &apart;
                 }
             }
             // No call of the host stands between the word's read

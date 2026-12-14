@@ -1,21 +1,26 @@
-//! The look for a request to put out: what it credits a listed request with, and the order
-//! in which it reads the sums.
+//! The look for a request to put out: what it credits a listed request with, and what it reads
+//! of a worker whose restate is under way.
 
 use std::{
-    cell::RefCell,
-    sync::Arc,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{atomic::Ordering::SeqCst, Arc},
     time::{Duration, Instant},
 };
 
 use super::{
-    load_limit, room_holding, BandEntries, Hold, LoadLimitRule, Part, Room, COUNT_ONLY, FIRST,
+    load_limit, room_holding, BandEntries, Hold, LoadLimitRule, Part, Room, Worker, COUNT_ONLY,
+    FIRST,
 };
 use crate::{
-    document::spec::QueuePreemptible,
-    engine::framework::admission::{
-        booked::{Left, DECODES},
-        put_out::Carried,
-        BandTerms,
+    document::spec::{QueueOrder, QueuePreemptible},
+    engine::{
+        decision::{Pair, Target},
+        framework::admission::{
+            booked::{Key, DECODES},
+            put_out::Carried,
+            BandTerms,
+        },
     },
     stages::cost_terms::CostTerm,
     tracking::{
@@ -25,13 +30,11 @@ use crate::{
 };
 
 thread_local! {
-    /// What a case runs inside the look for a request to put out, between
-    /// its read of the host's part and its read of the workers' sums.
+    /// A step inside a worker's restate or between the two looks at a victim.
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
-/// Runs the look's step once, where one is set: `LoadLimits::lacks` calls it
-/// under the test gate.
+/// Run the step once where a case set one.
 pub(crate) fn run_the_look_step() {
     if let Some(mut step) = AT_THE_LOOK.with(RefCell::take) {
         step();
@@ -55,16 +58,6 @@ pub(super) fn putting_out() -> Hold {
     }
 }
 
-/// A part of `tokens` tokens, all of them left to prefill.
-const fn whole(tokens: u32) -> Part {
-    Part {
-        tokens,
-        uncached: tokens,
-    }
-}
-
-/// A listed request estimated at 4,096 tokens left goes to a worker that holds 1,024 of them:
-/// its send counts 3,072, and so does the look. One worker of 8,192 holds it and 5,120 more.
 #[test]
 fn the_look_credits_a_sent_request_what_its_send_counts() {
     let rule = || {
@@ -79,51 +72,67 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
             ..load_limit(&[], 8192.0, None)
         }
     };
-    let out = |arrival: u32| {
+    let out = |filed: u32, held: u32, rest: u32| {
         let room = room_holding(putting_out(), |_| vec![rule()], 1);
         let start = Instant::now();
         room.staffed(&room.loads(&[(0, 0)], start), start);
-        let load_limits = &room.load_limits;
-        let list = load_limits.put_out_list().expect("a right is stated");
-        assert!(load_limits.book(Left(whole(4096)), FIRST), "the victim");
-        let listed = list
-            .list(whole(4096), FIRST, -50, Carried::default())
-            .expect("listed");
-        room.admitted.sent_left(
-            room.ids[0],
-            0,
-            Part {
-                uncached: 0,
-                ..whole(4096)
-            },
-            1024,
+        let (admitted, load_limits) = (&room.admitted, &room.load_limits);
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let victim = Part {
+            tokens: 4096,
+            uncached: filed,
+        };
+        assert!(room.pick(1, 0, victim), "the victim");
+        let listed = admitted.list_placed(
+            load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
         );
-        load_limits.unbook(whole(4096), FIRST);
-        load_limits.sent_listed(&listed, Side::Single, Some(1024));
-        assert!(load_limits.book(Left(whole(5120)), FIRST), "the rest");
-        assert_eq!(room.first().0, 8192.0, "{arrival}: full");
-        let out = load_limits.put_out(whole(arrival), FIRST, 0);
+        let listed = listed.expect("a band under the right");
+        let sent = Part {
+            tokens: 4096,
+            uncached: 0,
+        };
+        let moved = admitted.sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sent, Some(held)));
+        assert!(moved, "the part stood on the worker it went to");
+        load_limits.sent_listed(&listed, Side::Single, Some((sent.tokens, held)));
+        let other = Part {
+            tokens: rest,
+            uncached: rest,
+        };
+        assert!(room.pick(2, 0, other), "the rest");
+        assert_eq!(room.first().0, 8192.0, "full");
+        let list = load_limits.put_out_list().expect("a right is stated");
+        let out = load_limits.put_out(0, None);
         if out.is_some() {
             assert!(listed.sent_none());
             assert!(list.let_go(&listed));
         } else {
             assert!(list.commit(&listed));
         }
-        assert_eq!(listed.part(), whole(4096), "a put-back keeps the estimate");
-        assert_eq!(load_limits.frees(&listed, 0), [1, 4096, 3072]);
+        assert_eq!(listed.part(), victim, "a put-back keeps the estimate");
+        assert_eq!(
+            load_limits.frees(&listed, 0),
+            [1, 4096, i64::from(4096 - held)]
+        );
         assert_eq!(list.ended(&listed), out.is_some());
         assert_eq!(load_limits.frees(&listed, 0), [0; 3]);
         out
     };
-    assert_eq!(out(3072), Some(-50), "the send's 3,072 make its room");
-    assert_eq!(out(3073), None, "and no more");
+    assert_eq!(
+        out(1024, 0, 4096),
+        Some(-50),
+        "the send's 4,096 bring the worker back"
+    );
+    assert_eq!(out(4096, 1024, 5120), None, "the send's 3,072 do not");
 }
 
-/// A restate moves a send of 8 from the host's part into its worker's while the look reads.
-/// The look reads it in one of the two or both, never in neither: the listed request of 2
-/// frees too little for an arrival of 4 under a ceiling of 10, and stays.
 #[test]
-fn a_restate_inside_the_look_leaves_the_send_it_moves_counted() {
+fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
     let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
@@ -136,78 +145,120 @@ fn a_restate_inside_the_look_leaves_the_send_it_moves_counted() {
         tokens: 2,
         uncached: 0,
     };
-    assert!(room.load_limits.book(victim, FIRST));
-    let list = room.load_limits.put_out_list().expect("a right is stated");
-    assert!(
-        list.list(victim, FIRST, -50, Carried::default()).is_some(),
-        "listed"
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim));
+    let listed = (victim, FIRST, -50);
+    let listed = room
+        .admitted
+        .list_placed(&room.load_limits, listed, &target, Carried::default());
+    assert!(listed.is_some(), "listed");
+    let inside = Rc::new(Cell::new(Some(Some(0))));
+    let looked = Rc::clone(&inside);
+    let look = move || looked.set(Some(room.load_limits.put_out(0, None)));
+    AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(look)));
+    inside.set(None);
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(inside.get(), Some(None), "the look inside the restate");
+    assert_eq!(room.first().0, 10.0, "the send, restated, and the victim");
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        None,
+        "and behind it: 8 over 5"
     );
-    let restate = move || room.admitted.swept(&room.clock, sent);
-    AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(restate)));
-    let arrival = Part {
-        tokens: 4,
+}
+
+#[test]
+fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let weight = f64::from(1_u32 << 30);
+    let rule = load_limit(&[(CostTerm::SentTokens, weight)], 1.0, Some(&tally));
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let large = Part {
+        tokens: 1 << 30,
         uncached: 0,
     };
-    assert_eq!(room.load_limits.put_out(arrival, FIRST, 0), None);
-    assert_eq!(room.first().0, 10.0, "the send, restated, and the victim");
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, large.tokens, sent);
+    let listed = (large, FIRST, -50);
+    let listed = room
+        .admitted
+        .list_placed(&room.load_limits, listed, &target, Carried::default());
+    assert!(listed.is_some(), "listed");
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, weight * weight, "restated");
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        Some(-50),
+        "its end empties the worker"
+    );
 }
 
-/// A decode's credit is what a count of sends holds of it: under 2^31 tokens.
 #[test]
-fn a_decode_is_credited_no_more_than_its_count_holds() {
-    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
-    let room = room_holding(putting_out(), |_| vec![rule], 1);
-    let load_limits = &room.load_limits;
-    let list = load_limits.put_out_list().expect("a right is stated");
-    let listed = list
-        .list(whole(1), FIRST | DECODES, -50, Carried::default())
-        .expect("listed");
-    load_limits.sent_listed(&listed, Side::Decode, Some(1 << 31));
-    assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 31) - 1, 0]);
-}
-
-/// A listed pair's decode grows from 1 token to 2 inside the first look, under a ceiling of 12
-/// that 9 other tokens share. The first look reads 10, and the new credit of 2 would put the
-/// pair out for an arrival of 4 that its end leaves at 13: the second look reads the 11 behind
-/// the credit, and keeps the pair.
-#[test]
-fn a_decode_that_grows_inside_the_look_is_judged_by_the_counts_behind_its_credit() {
+fn the_second_look_reads_the_decodes_credit_after_its_send() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = LoadLimitRule {
         role: "decode",
         pool: 1,
-        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 12.0, None)
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally))
     };
-    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
     let start = Instant::now();
-    let (workers, loads) = (
-        (&room.workers, &*room.ids, None),
-        room.loads(&[(0, 0)], start),
-    );
-    let load_limits = &room.load_limits;
+    let workers = (&room.workers, &*room.ids, None);
+    let loads = room.loads(&[(0, 0)], start);
+    let limits = &room.load_limits;
     room.admitted
-        .staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
-    let list = load_limits.put_out_list().expect("a right is stated");
-    assert!(load_limits.book(whole(9), DECODES), "the others");
-    assert!(load_limits.book(whole(1), DECODES), "the pair's decode");
-    let listed: &'static _ = Box::leak(Box::new(
-        list.list(whole(1), FIRST | DECODES, -50, Carried::default())
-            .expect("listed"),
-    ));
-    load_limits.sent_listed(listed, Side::Decode, Some(1));
-    let grows = move || {
-        assert!(
-            room.load_limits.book(whole(1), DECODES),
-            "the decode's growth"
-        );
-        room.load_limits.sent_listed(listed, Side::Decode, Some(2));
+        .staffed(limits, 1, workers, Some(&loads), &room.clock, start);
+    let target = Target {
+        pair: Some(Pair {
+            decode_id: room.ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
     };
-    AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(grows)));
-    assert_eq!(load_limits.put_out(whole(4), DECODES, 0), None);
+    let estimate = Part {
+        tokens: 6,
+        uncached: 0,
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            limits,
+            (estimate, DECODES, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 6, sent);
+    room.send(&tally, 0, 4, sent);
+    // The dispatch has moved the count. Its listing still credits the estimate.
+    let (room, victim) = (Arc::clone(limits), Arc::clone(&listed));
+    let dispatch = move || room.sent_listed(&victim, Side::Decode, Some((4, 0)));
+    AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(dispatch)));
+    assert_eq!(
+        limits.put_out(0, None),
+        None,
+        "six remain above the reopen mark of five"
+    );
+    assert_eq!(
+        limits.frees(&listed, 1),
+        [1, 4, 0],
+        "the first look chose it"
+    );
 }
 
-/// A pair's decode of 2^31 tokens fills a decode ceiling of 1: its count of sends holds it at
-/// 2^31 - 1, and so do the load limits' sums and the listing's credit. Its end frees the pool
-/// for an arrival of 1, both before the restate and behind it.
+/// A pair's decode of 2^31 tokens fills a decode worker of 1: its count of sends holds it at
+/// 2^31 - 1, and so do the load limits' counts and the listing's credit. Its end frees the
+/// worker, both before the restate and behind it.
 #[test]
 fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
     let out = |restated: bool| {
@@ -219,25 +270,188 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         };
         let room = room_holding(putting_out(), |_| vec![rule], 1);
         let start = Instant::now();
-        let (workers, loads) = (
-            (&room.workers, &*room.ids, None),
-            room.loads(&[(0, 0)], start),
+        let loads = room.loads(&[(0, 0)], start);
+        let (admitted, load_limits) = (&room.admitted, &room.load_limits);
+        let workers = (&room.workers, &*room.ids, None);
+        admitted.staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
+        let target = Target {
+            pair: Some(Pair {
+                decode_id: room.ids[0],
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        let pair = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let listed = admitted.list_placed(
+            load_limits,
+            (pair, DECODES, -50),
+            &target,
+            Carried::default(),
         );
-        let load_limits = &room.load_limits;
-        room.admitted
-            .staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
-        let list = load_limits.put_out_list().expect("a right is stated");
-        let listed = list
-            .list(whole(1), FIRST | DECODES, -50, Carried::default())
-            .expect("listed");
+        let listed = listed.expect("listed");
         let sent = start + Duration::from_secs(1);
         room.send(&tally, 0, 1 << 31, sent);
-        load_limits.sent_listed(&listed, Side::Decode, Some(1 << 31));
+        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 31, 0)));
+        assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 31) - 1, 0]);
         if restated {
-            room.admitted.swept(&room.clock, sent);
+            admitted.swept(&room.clock, sent);
         }
-        load_limits.put_out(whole(1), DECODES, 0)
+        load_limits.put_out(0, None)
     };
     assert_eq!(out(false), Some(-50), "before the restate");
     assert_eq!(out(true), Some(-50), "behind it");
+}
+
+/// Sets the step that runs once: inside the next restate, behind its take of
+/// the sends, or between the two looks at a victim.
+pub(super) fn on_the_look_step(step: impl FnMut() + 'static) {
+    AT_THE_LOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+/// A prefill worker and a decode worker, each under a load limit of ten tokens
+/// that holds it until its use falls under the limit, with one pair of one
+/// token listed on both. The bands that put out size their tickets. The
+/// prefill's count keeps a send for `ttl_ms` where it states one.
+struct Paired {
+    room: &'static Room,
+    tallies: [Arc<DispatchCredit>; 2],
+    sent: Instant,
+}
+
+impl Paired {
+    fn of(ttl_ms: Option<u32>) -> Self {
+        let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+            bands,
+            queue_order: QueueOrder::BestFit,
+            ..BandTerms::default()
+        });
+        let words = [
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ];
+        let hold = Hold {
+            entries: BandEntries::of(entries).putting_out(words),
+            ..putting_out()
+        };
+        let settings = [ttl_ms, None].map(|ttl_ms| SentSettings {
+            ttl_ms,
+            ..SentSettings::default()
+        });
+        let tallies = settings.map(|settings| Arc::new(DispatchCredit::new(settings)));
+        let rule = |pool: usize, role| LoadLimitRule {
+            role,
+            index: pool,
+            pool,
+            reopen: 100,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tallies[pool]))
+        };
+        let rules = vec![rule(0, "prefill"), rule(1, "decode")];
+        let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| rules, 2)));
+        let start = Instant::now();
+        let loads = room.loads(&[(0, 0), (1, 0)], start);
+        for pool in 0..2 {
+            // A pool keeps its list while the list stands.
+            let workers: Arc<[Arc<dyn Worker>]> = Arc::from(&room.workers[pool..=pool]);
+            let workers: &'static _ = Box::leak(Box::new(workers));
+            let list = (workers, &room.ids[pool..=pool], None);
+            let limits = &room.load_limits;
+            room.admitted
+                .staffed(limits, pool, list, Some(&loads), &room.clock, start);
+        }
+        let target = Target {
+            id: room.ids[0],
+            pair: Some(Pair {
+                decode_id: room.ids[1],
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        let pair = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let pools = FIRST | DECODES;
+        let limits = &room.load_limits;
+        assert!(room
+            .admitted
+            .record(Key::Seed(1), limits, pair, pools, &target));
+        let listed =
+            room.admitted
+                .list_placed(limits, (pair, pools, -50), &target, Carried::default());
+        assert!(listed.is_some(), "listed");
+        let sent = start + Duration::from_secs(1);
+        Self {
+            room,
+            tallies,
+            sent,
+        }
+    }
+
+    /// Sends `tokens` to the worker of `pool`.
+    fn send(&self, pool: usize, tokens: u32) {
+        self.room.send(&self.tallies[pool], pool, tokens, self.sent);
+    }
+
+    /// The look of an arrival of band 0 whose part of `tokens` books `pools`.
+    fn put_out(&self, tokens: u32, pools: u8) -> Option<i32> {
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        self.room.load_limits.put_out(0, Some((part, pools)))
+    }
+}
+
+#[test]
+fn a_count_that_keeps_its_sends_frees_no_room_for_an_arrival_by_an_end() {
+    for (ttl_ms, out) in [(None, Some(-50)), (Some(60_000), None)] {
+        let paired = Paired::of(ttl_ms);
+        paired.send(1, 9);
+        paired.send(0, 8);
+        // The decode is full and the pair's end reopens it. The prefill holds
+        // 9 of 10: the end leaves room for 2 more only where the count lets it go.
+        assert_eq!(paired.put_out(2, FIRST), out, "{ttl_ms:?}");
+    }
+}
+
+#[test]
+fn the_second_look_reads_anew_which_pools_take_the_arrival() {
+    for (dispatch, out) in [(false, Some(-50)), (true, None)] {
+        let paired = Paired::of(None);
+        paired.send(0, 9);
+        paired.send(1, 6);
+        // The prefill is full and the pair's end reopens it. The decode at 7
+        // of 10 takes 3 more, and at 9 it does not, even behind the pair's end.
+        let (room, tally, sent) = (paired.room, Arc::clone(&paired.tallies[1]), paired.sent);
+        if dispatch {
+            on_the_look_step(move || room.send(&tally, 1, 2, sent));
+        }
+        assert_eq!(paired.put_out(3, DECODES), out, "{dispatch}");
+        drop(AT_THE_LOOK.with(RefCell::take));
+    }
+}
+
+#[test]
+fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
+    for under_way in [false, true] {
+        let paired = Paired::of(None);
+        paired.send(0, 9);
+        paired.send(1, 8);
+        if under_way {
+            // The decode's restate took its sends and has not stated them yet.
+            let named = (paired.room.ids[1], 0);
+            let member = paired
+                .room
+                .admitted
+                .member_of(&paired.room.load_limits, 1, named);
+            let load = &member.expect("a load limit counts the decode").load;
+            load.restating.fetch_add(1, SeqCst);
+            load.on.less(load.sent.take());
+        }
+        // The decode holds 9 of 10: the pair's end leaves no room for 3 more.
+        assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
+    }
 }

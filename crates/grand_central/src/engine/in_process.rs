@@ -141,14 +141,15 @@ use self::{
     with_shadow::Beside,
 };
 use super::{
+    decision::{LiftedVeto, Target},
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
         Plain, Request, RequestMaker,
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
-        OwnPicker, Picker, Place, PoolWord, ShadowRows,
+        admission::FirstPass, release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing,
+        ModelTakers, NotAlone, OwnPicker, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -156,6 +157,8 @@ use super::{
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
+#[cfg(feature = "follower")]
+use crate::document::spec::Digest;
 // `Lifecycle` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::stages::Lifecycle;
@@ -231,6 +234,18 @@ pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 /// ([`InProcess::named_profile`]).
 pub(crate) const MAX_NAMED_PROFILE: usize = 256;
 
+/// The digest of the document an engine has in force, kept current by the engine.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct DigestInForce(Mutex<Option<Digest>>);
+
+#[cfg(feature = "follower")]
+impl DigestInForce {
+    pub(crate) fn get(&self) -> Option<Digest> {
+        *self.0.lock()
+    }
+}
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -302,12 +317,9 @@ pub struct InProcess {
     /// telling's lock, behind the telling of the document in force. The
     /// engine's own, for its life: the word is never taken back.
     asks: AtomicBool,
-    /// How many hosts decide alone under one spec, as the engine's host
-    /// stated it last ([`Self::set_hosts`]): zero until it states one.
-    /// The engine's own, and no document's: each document put in force
-    /// stands at it from its first request on ([`Self::apply`]), and the
-    /// upkeep follows a count that moved. No request reads it.
+    /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    first: FirstPass,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -347,6 +359,9 @@ pub struct InProcess {
     /// The requests placed in the controller's stead, for the engine's life.
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
+    /// The digest of the document in force, for a link that states it in each hello.
+    #[cfg(feature = "follower")]
+    digest: Arc<DigestInForce>,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -395,7 +410,7 @@ pub enum WorkerLists<'a> {
 pub trait LendsLists: RequestMaker {
     /// The workers the request may be sent to, where its host holds them:
     /// the lists the decision's targets name by position
-    /// ([`Target::position`](super::decision::Target::position),
+    /// ([`Target::position`](Target::position),
     /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
     /// The engine decides over these and refuses a request that hands
     /// none.
@@ -1236,10 +1251,17 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
+        let tickets = tickets::Tickets::under(&document);
+        let first = tickets.first_pass();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&first);
+        }
+        #[cfg(feature = "follower")]
+        let digest = Arc::new(DigestInForce(Mutex::new(document.spec.digest())));
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
-            tickets: tickets::Tickets::under(&document),
+            tickets,
             listings: put_out::Listings::default(),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
@@ -1250,6 +1272,7 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            first,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -1258,6 +1281,8 @@ impl InProcess {
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            digest,
             sheds: sheds::Sheds::new(),
         }
     }
@@ -1576,6 +1601,7 @@ impl InProcess {
         };
         if taken {
             self.told_held(document, held, said);
+            self.wake_owed(document);
         }
     }
 
@@ -1792,6 +1818,12 @@ impl InProcess {
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
+    }
+
+    /// The digest of the document in force, kept current by each [`Self::apply`].
+    #[cfg(feature = "follower")]
+    pub(crate) fn digest_in_force(&self) -> Arc<DigestInForce> {
+        Arc::clone(&self.digest)
     }
 
     /// The pairing of the document in force, its `plans.pd-pair.pairing`
@@ -3077,7 +3109,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn decide_decode_without_lease(
         self,
         maker: &impl LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3111,7 +3143,7 @@ impl Loaded<'_, '_> {
         self,
         #[cfg(not(test))] maker: &impl LendsLists,
         #[cfg(test)] maker: &dyn LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3494,7 +3526,7 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3511,7 +3543,7 @@ impl Loaded<'_, '_> {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
             if let Some(target) = target {
-                return Ok(target);
+                return Ok((target, LiftedVeto::None));
             }
         }
         self.first_decided(records, workers, live, facts)
@@ -3543,7 +3575,7 @@ impl Loaded<'_, '_> {
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
         takes: &impl Fn(&dyn Worker) -> bool,
-    ) -> Option<super::decision::Target> {
+    ) -> Option<Target> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3559,14 +3591,9 @@ impl Loaded<'_, '_> {
         super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
     }
 
-    /// The first target of the whole decision of `facts` over `records`,
-    /// the records of `workers`, read as `live` says
-    /// ([`records::decide`](super::records::decide)): what the decision
-    /// over a request's bare facts names first ([`Self::decide_bare_at`]),
-    /// by its whole pass or by its own draw. The decision is told what the
-    /// call's first ask of a request that states no rule tells it: nobody
-    /// reads its best rows where the document keeps none, and its first
-    /// target alone is read ([`single::decide`]).
+    /// The first target and any veto lifted by the full pass. As on a first
+    /// attempt without a route rule, skip the top scores when no stage or
+    /// sample reads them.
     ///
     /// Out of line: a draw that names its worker runs none of it.
     ///
@@ -3581,7 +3608,7 @@ impl Loaded<'_, '_> {
         workers: &[Arc<dyn Worker>],
         live: super::records::Live<'_>,
         facts: &mut super::view::RequestFacts<'_>,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let document = self.document;
         let live = live
             .unread(!document.reads_best_rows())
@@ -3589,8 +3616,9 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let first = place::picked(&decision)?.targets.as_slice().first();
-        first.copied().ok_or(unplaced::Unplaced::NoWorkers)
+        let pick = place::picked(&decision)?;
+        let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
+        Ok((*target, pick.trace.lifted))
     }
 
     /// The decision's pass: the place it answers, or its whole decision
@@ -3603,7 +3631,12 @@ impl Loaded<'_, '_> {
     /// asked that pick itself ahead of this pass and it kept nobody. A
     /// request its call held to the workers its route's rule takes, or to
     /// the ones that meet its hard demand, is not plain: `late` says so,
-    /// and its one pick is among those workers ([`Made::held`]).
+    /// and its one pick is among those workers ([`Made::held`]). A retry
+    /// that call made is not plain either: on the call's first ask `late`
+    /// says what it states, and its one pick is among the workers its
+    /// route's rule takes, off the workers it tried ([`Made::retried`],
+    /// [`PoolMembers::pick_retry`]), where the document allows it
+    /// ([`InForce::picks_retries`]).
     ///
     /// A request whose caller asked its pick ahead may be lent the place
     /// that ask's lookup found for its binding ([`Made::lent`]). The word
@@ -3782,6 +3815,31 @@ impl Loaded<'_, '_> {
                         let model = maker.model();
                         let pick = single::alone_among(self, model, plain, members, places);
                         pick.map(|pick| (pick, members, plain))
+                    }
+                    // The document keeps no sample and takes no word on a lease.
+                    _ if self.document.picks_retries => {
+                        match late.and_then(|made| Some((made, made.retried()?))) {
+                            Some((made, (plain, retried))) if plain.phase == Phase::Single => {
+                                let members = self.members_of(lent);
+                                asked = Some((lent.cell, members));
+                                let pick = members.pick_retry(
+                                    &self.document.spec,
+                                    &self.clock,
+                                    maker.model(),
+                                    plain,
+                                    retried,
+                                    |rule, worker| made.asked_at_a_pick(rule, worker),
+                                );
+                                // A rule that panicked at the pick is asked
+                                // no more, and the pass ends here: the call
+                                // raises the panic behind it.
+                                if pick.is_none() && made.panicked.get().is_some() {
+                                    return Ok(None);
+                                }
+                                pick.map(|pick| (pick, members, plain))
+                            }
+                            _ => None,
+                        }
                     }
                     _ => None,
                 }
@@ -4153,18 +4211,8 @@ impl DecisionEngine for InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        // A word of a decision made under an earlier document goes to the
-        // stages that stood when its lease was issued, and to no stage
-        // built since but by the part of one that hears on for what
-        // outlived a stage that stood. Its dispatch is counted by every
-        // count of sends in force: a send is a fact of its worker,
-        // whatever document decided it.
-        // A document that states a limit of tokens tells no lease in
-        // line: each word of one goes by the door out of line, where a
-        // lease's end is trued up ([`InForce::tells_own`]). A document
-        // that holds requests tells its leases here, as any other does:
-        // the engine itself hears where a booking ends
-        // ([`Issuing::BOOKS`]).
+        // Older leases still tell the issuing stages. Each dispatch also
+        // reaches the current counts. A token limit settles out of line.
         let document = self.in_force();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
@@ -4172,8 +4220,7 @@ impl DecisionEngine for InProcess {
             Side::Single => document.takes(kind),
             _ => document.hears_leases(),
         } {
-            let sends = document.spec.engine();
-            self.told_of(sends, sends, held, said);
+            self.told_in_line(&document, held, said);
         }
     }
 

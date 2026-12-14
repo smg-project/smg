@@ -112,6 +112,32 @@ impl Pair {
     }
 }
 
+/// After either side retries, the whole pass needs its own stream.
+/// Only a failed draw with a gate refusal pauses later draws.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) enum PairFallback {
+    #[default]
+    NoRetry,
+    Retried,
+    GateRefused,
+}
+
+#[cfg(feature = "in-process")]
+impl PairFallback {
+    pub(crate) fn retry(&mut self, gate_refused: bool) {
+        if gate_refused {
+            *self = Self::GateRefused;
+        } else if !self.retried() {
+            *self = Self::Retried;
+        }
+    }
+
+    pub(crate) const fn retried(&self) -> bool {
+        !matches!(self, Self::NoRetry)
+    }
+}
+
 /// One side of a pair decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -467,8 +493,8 @@ impl LimitAmount {
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
 /// answers `None` there, never a zero, and a reader prints the word, not a
 /// number. A pair decided by each side's draw holds a count only where its
-/// prefill draw refused no row: the size of its prefill list. The default
-/// is a count of zero.
+/// prefill draw refused no row and drew over every place: the size of its
+/// prefill list. The default is a count of zero.
 ///
 /// The count and its absence are one word of the record, written by one
 /// store as the bare count was: a trace that says whether it counted is the
@@ -515,10 +541,8 @@ impl fmt::Debug for Survivors {
 /// worker. A key handed on at its sessions rule's in-flight cap writes it
 /// too, where the veto as it stands kept no worker. So does a pair placed
 /// by its prefill profile that weighs load against affinity, where the veto
-/// as it stands kept no prefill. Every
-/// other pick reads `None`, the default. One mark is the decision's, since
-/// the pick and its alternates are of the one lifted pool. The mark sits in
-/// a byte the record had spare: the trace is no larger for it.
+/// as it stands kept no prefill. An encode request includes the overload
+/// veto lifted for its encoders. The pick and its alternates share one mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -628,7 +652,7 @@ impl Trace {
     /// ([`Engine::decide_keyed`](crate::engine::Engine::decide_keyed)): no
     /// pass ran for it either, and `top` is of the rows it hands out. A
     /// pair decided by each side's draw carries it only where its prefill
-    /// draw refused a row; otherwise its trace counts its prefill list.
+    /// draw retried or excluded a place. Otherwise it counts all prefills.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }
@@ -1495,6 +1519,8 @@ pub(crate) const REFERENCES: &str = "references";
 /// ([`UnmetDemand::Pipeline`](crate::engine::demands::UnmetDemand::Pipeline)).
 pub(crate) const PIPELINE: &str = "pipeline";
 
+pub(crate) const CACHE_PARTITION: &str = "cache-partition";
+
 /// The stage a pool is shed under when each of its rows states a context
 /// window that holds less than the request needs
 /// ([`UnmetDemand::Window`](crate::engine::demands::UnmetDemand::Window)).
@@ -1524,6 +1550,7 @@ impl crate::engine::UnmetDemand {
             Self::Vision => VISION,
             Self::References => REFERENCES,
             Self::Pipeline => PIPELINE,
+            Self::CachePartition => CACHE_PARTITION,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
             Self::Realtime => REALTIME,
@@ -1645,7 +1672,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 36] = [
+pub(crate) const KEPT: [&str; 37] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1659,6 +1686,7 @@ pub(crate) const KEPT: [&str; 36] = [
     VISION,
     REFERENCES,
     PIPELINE,
+    CACHE_PARTITION,
     CONTEXT_WINDOW,
     DECODING,
     REALTIME,

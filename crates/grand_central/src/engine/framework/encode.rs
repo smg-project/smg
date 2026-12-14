@@ -29,15 +29,15 @@ use std::ops::Range;
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
-    reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, PairPools,
-    PairSide, Plan, Profile, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
+    PairPools, PairSide, Plan, Profile, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
         decision::{
-            Decision, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING, DECODE_VISION,
-            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE, ENCODE_VISION,
-            PLACES, TARGET_WORKER,
+            Decision, LiftedVeto, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING,
+            DECODE_VISION, EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE,
+            ENCODE_VISION, PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
         sticky_sessions::SessionVerdict,
@@ -48,6 +48,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
+    stages::filters::{HasCapacity, NotOverloaded},
     store::EncodeHandoff,
     Draw,
 };
@@ -692,7 +693,8 @@ fn reached<'a>(
 /// The stage that left no encoder open, where it is the overload veto's. The encoders that take
 /// the request (at its places, if held to some: [`reached`]) meet the profile's hard filters in
 /// order; the stage that refuses the last of them left none. A stage ahead of the veto that leaves
-/// none is no saturation, nor is one behind it that refuses an encoder the veto kept.
+/// none is no saturation, nor is one behind it that refuses an encoder the veto kept. Where
+/// `has-capacity` left none, it is the veto's if lifting overload opens an encoder.
 /// Cold: a request an encoder is open for never comes here.
 #[cold]
 #[inline(never)]
@@ -706,12 +708,24 @@ fn saturation(
     let hard = || profile.filters.iter().filter(|f| !f.soft());
     // Where each of them is refused, counted over the hard filters: the
     // farthest of those places is the stage that left none.
-    let last = reached(encode, cx.places)
-        .filter(|(at, row, of)| of.class != 0 && wanted.takes(*at, row, **of))
-        .filter_map(|(_, row, _)| hard().position(|f| !f.keep(facts, row, cx)))
+    let taken = || {
+        reached(encode, cx.places)
+            .filter(|(at, row, of)| of.class != 0 && wanted.takes(*at, row, **of))
+            .map(|(_, row, _)| row)
+    };
+    let last = taken()
+        .filter_map(|row| hard().position(|f| !f.keep(facts, row, cx)))
         .max()?;
     let stage = hard().nth(last)?.name();
-    (reason_of(stage) == ShedReason::Saturated).then_some(stage)
+    if reason_of(stage) == ShedReason::Saturated {
+        return Some(stage);
+    }
+    let lifted = Constraints {
+        overload_lifted: true,
+        ..*cx
+    };
+    let opens = || taken().any(|row| hard().all(|f| f.keep(facts, row, &lifted)));
+    (stage == HasCapacity.name() && opens()).then(|| NotOverloaded.name())
 }
 
 /// The factor of the load bound over the encoders' mean load, as a
@@ -1251,11 +1265,19 @@ impl Engine {
         // The pair's decision is written into the caller's room and its pick read there; the room
         // holds the pass's answer from here on, but for a key that is turned away below.
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
-        let Decision::Pick(pick) = &*room else {
+        let Decision::Pick(pick) = room else {
             return;
         };
         if !needs {
             return;
+        }
+        // The encoders' overload lift marks a pick the pair left unmarked. A pair placed by its
+        // liveness lift keeps that mark, as the pair's own overload lift keeps it.
+        if key_cx.overload_lifted
+            && !encode_cx.overload_lifted
+            && pick.trace.lifted == LiftedVeto::None
+        {
+            pick.trace.lifted = LiftedVeto::Overload;
         }
         // The alternates of a pair keep its prefill, so the first target's
         // class is every target's.

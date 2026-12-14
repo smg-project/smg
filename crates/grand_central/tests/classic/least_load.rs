@@ -464,7 +464,7 @@ fn a_row_no_replay_can_run_is_a_defect_by_its_reason() {
 
 /// Rows copied from the recorded sheet: its eight short rows, whole.
 pub const INLINE: &str = r#"{
-  "recorded_from": "281cdaed37f653e57e3df057d2ff8b3b5b5846a6",
+  "recorded_from": "7b281d51c3970c29bbd040dd318e3aa50d4c540d",
   "policy": "least_load",
   "rows": [
     {
@@ -553,7 +553,7 @@ pub const INLINE: &str = r#"{
       "prompt_tokens": 16,
       "held": true,
       "steps": [{"picks": 30}],
-      "outcome": {"sequence": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1]}
+      "outcome": {"sequence": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
     }
   ]
 }"#;

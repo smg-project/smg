@@ -8,14 +8,11 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
-        HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
-    },
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use openai_protocol::rl::RlCallOutcome;
+use openai_protocol::{rl::RlCallOutcome, worker::ConnectionMode};
 use serde_json::Value;
 use tracing::info;
 
@@ -190,9 +187,6 @@ pub(crate) async fn call_worker_matching(
         }
     }
     let worker = &live;
-    // Control is independent of the data transport: what matters is that the
-    // gateway knows an HTTP control endpoint and has a client to reach it, or,
-    // without one, that the worker's engine connection carries the calls.
     let Some(control_url) = worker.control_url.as_deref() else {
         if let Some(calls) = &worker.control_calls {
             return call_over_engine_connection(state, worker, calls.as_ref(), req).await;
@@ -223,7 +217,15 @@ pub(crate) async fn call_worker_matching(
         builder = builder.header(name.clone(), value.clone());
     }
     if let Some(key) = &worker.api_key {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
+        if worker.connection_mode == ConnectionMode::Grpc
+            && !reqwest::Url::parse(&url).is_ok_and(|target| target.scheme() == "https")
+        {
+            return Err(no_control_endpoint(
+                worker,
+                "a gRPC worker with an API key requires an HTTPS control URL",
+            ));
+        }
+        builder = builder.bearer_auth(key);
     }
     if !req.body.is_empty() {
         builder = builder.body(req.body.clone());

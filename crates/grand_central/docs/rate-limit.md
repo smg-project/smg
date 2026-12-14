@@ -57,7 +57,7 @@ No flag is new.
 | 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, a new tenant passes that limit uncounted. The other roads: one shared counter, dropping the idlest, or one bound for a host's limits together. |
 | 4 | A use for the kept name `admission-limit`: the engine's refusal under the reason `FlowLimit`. | Yes. Main keeps the name since the admission step's first piece, so no kept name is new. No spec that validates today is refused. |
 | 5 | A meaning for a retry hint of zero, under that name alone: no retry helps. | Yes. The gateway then sends no `Retry-After`. |
-| 6 | An HTTP answer: 429 with `Retry-After`, under the code `policy_rate_limit_exceeded`. | Yes. |
+| 6 | The HTTP response defaults to 429 with `Retry-After` and the code `policy_rate_limit_exceeded`. | Yes. |
 | 7 | Two series, with no tenant label. The first counts by `result`: `passed`, `refused`, `would-refuse`, `no-tenant`, `past-bound`. | As [listed](#count-only-and-what-an-operator-sees). |
 | 8 | A value and a field on the wire: the client's door keeps `admission-limit`, and an ask states its body's size. No frame or protocol number is new. | Yes. |
 | 9 | What a gateway states under a limit: each request's tenant, where main states one only under a spec that reads it, and each prompt's own size. | Yes. [What a gateway states](#what-a-gateway-states) says why. |
@@ -76,19 +76,19 @@ No flag is new.
 
 ## Room and budget
 
-**A load limit guards room, and a rate limit guards a budget.**
+**A load limit guards the workers' capacity, and a rate limit guards a budget.**
 
 | | A load limit | A rate limit |
 |---|---|---|
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
-| Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
+| Whose number | Each worker's: its capacity, against what it reports. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
 | What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back. |
-| Counted over | One model's pool. | Every model that the admission's bindings take. |
+| Counted over | Each worker of one model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
 The engine counts each send once: one request, and its prompt's tokens.
-Those are `sent.requests` and `sent.tokens`, the part that a held request books on a load limit.
+Those are `sent.requests` and `sent.tokens`, the part that a pick puts on its worker under a load limit.
 A limit takes one request from its budget as well, and of tokens the body's own size, which a gateway states beside the prompt's.
 Both are counted where the engine decides, so one `share` gives each host its part of both, and a controller owns both counts.
 
@@ -166,7 +166,7 @@ To preserve counters on reload, change the spelling without renaming the admissi
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | The two words. | `count-only` |
 
 - A limit may state requests, tokens or both, in the gateway limiter's own two words.
-  The admission's `share` serves a budget as it serves a load limit's room.
+  The admission's `share` serves a budget as it serves each worker's ceiling.
 
 - **A limit may state a kind's budget too**, alone or beside the two.
   `tokens_per_minute` counts every token of a request, whatever its kind.
@@ -545,24 +545,23 @@ Its answers may hold 400,000 tokens.
 
 - Under this name alone, zero says that no retry helps: the request asks more than the amount that the limit states, whatever `share` the host reads.
 
-**The SMG gateway answers 429** with `Retry-After`, under a code of its own: `policy_rate_limit_exceeded`.
+**The SMG gateway defaults to 429** with `Retry-After` and the code `policy_rate_limit_exceeded`.
 A zero hint sends no `Retry-After`.
 The gateway's own limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell the two apart.
 
 That answer is built, and so is the shed that it answers: an engine sheds under the name since build piece 7.
 A route reads a limit's refusal and its hint through one typed read of the crate, `Unplaced::refusal`, where a zero hint reads as no retry.
-The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word.
+The gateway never retries a rate limit's refusal, even when the status would normally trigger a retry.
 Every other shed is answered as before.
 
 **A limit may state how its refusal is answered**, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
 The engine hands the request's host the block of the limit whose amount had no room, beside the refusal.
 The host lends a cell on its request, `PlaceRequest::refusal_block_kept`, and reads the block there: `PlaceRequest::refusal_block`.
-A limit that writes none hands 429 and no header.
+A limit without a block returns 429 with no extra headers.
 A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
 
-That is built in the crate, for a host that says `answering_refusal_blocks` on its catalog.
-The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block.
-A controller does not say it either, and a call that asks a controller hands no block of that controller's refusal.
+The SMG gateway declares `answering_refusal_blocks` and uses the limit's status and headers.
+A controller does not support refusal blocks and supplies none when it refuses a request.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens, cached tokens or input tokens, and the first in that order where several had none.
@@ -574,7 +573,7 @@ That is built in a host's own process and under a controller, for each amount th
 The engine's shed carries the amount, as `Shed::amount`.
 A decision record kept by a spec's `explain` sample writes it in JSON as the shed's `amount`, in the contract's word: `LIMIT_AMOUNT_TOKENS` for tokens.
 Where a host lends a cell on its request, `PlaceRequest::refusal_amount_kept`, a placing call writes the amount there, and the host reads it beside the typed refusal: `PlaceRequest::refusal_amount`.
-The gateway's 429 then ends `: no room in its requests`, or in the word of another amount: `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
+The message ends in `: no room in its requests` or names `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens` instead.
 
 A refusal that a controller makes names its amount at the gateway too: the wire's shed carries it, as `Shed.amount`.
 A controller older than that field sends none, and its gateway's message then names no amount.
@@ -601,7 +600,7 @@ If either part exceeds its enforced minute budget, no refill can admit that spli
 
 **In a host's own process** the engine keeps the counters.
 Gateways with no controller each count alone.
-Set `share` to one over their number, or together they hand out that many budgets.
+Where they state no count, set `share` to one over their number, or together they hand out that many budgets.
 Set so, each can still pass one request of up to the limit's amount on a full counter.
 
 **Under `share: auto`**, the default, a host's budget is one part of the amount, of as many as the hosts it states.
@@ -611,7 +610,7 @@ Until a first count, a limit has room for no request under its first amount: whe
 A request that asks more than the limit states keeps the hint zero.
 
 A host that states no count is one host alone, and its budget is the whole amount.
-An SMG gateway is such a host in this build, under its own spec.
+An SMG gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`) or its mesh is on, and is such a host anywhere else under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
@@ -1127,7 +1126,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    Nothing reads it before piece 6.
 
 3. **The gateway answers a limit's refusal.**
-   Built: its routes read the refusal and its retry hint through one typed read of the crate, and send the 429.
+   The routes read the refusal and retry hint together and use the limit's status, which defaults to 429.
    That read is one with the admission step's: it names a full hold and a closed step too.
 
 4. **The routes report use.**

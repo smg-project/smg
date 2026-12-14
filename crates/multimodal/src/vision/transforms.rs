@@ -4898,7 +4898,7 @@ fn torch_aa_weights(
     let mut bounds = Vec::with_capacity(out_size);
     let mut values = vec![0.0_f32; out_size * max_taps];
     for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
-        let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
+        let center = torch_aa_center(scale, i);
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
@@ -4920,6 +4920,15 @@ fn torch_aa_weights(
         stride: max_taps,
     };
     (bounds, weights)
+}
+
+/// The center of output sample `i` in source coordinates, as torch takes it:
+/// computed in `f64`, kept as `f32`. At a scale of 1 that is `i + 0.5` exactly
+/// for every `i` below `2^23`; from `2^23` an `f32` has no halves, so the
+/// center rounds to a whole number.
+#[inline(always)]
+fn torch_aa_center(scale: f32, i: usize) -> f32 {
+    (f64::from(scale) * (i as f64 + 0.5)) as f32
 }
 
 /// The taps' weights of one axis of the torch-style resize in one buffer:
@@ -4964,7 +4973,8 @@ fn torch_aa_plain_until(count: usize) -> usize {
 /// values on the byte scale out, nothing rounded. The kernel is Keys cubic
 /// `a = -0.5` widened by the downscale factor, with torch's `f32` weights and
 /// its compiled loop's order of roundings (`torch_aa_passes`), so an output is
-/// the reference's bit for bit; the width pass runs first.
+/// the reference's bit for bit; the width pass runs first, and is left out
+/// where the width does not change ([`torch_aa_width_is_kept`]).
 pub(crate) fn resize_bicubic_torch_aa_f32(
     data: &[u8],
     width: u32,
@@ -5090,9 +5100,10 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// by the downscale factor, with torch's `f32` weights and its compiled
 /// loop's order of roundings (`torch_aa_passes`), so an output is the
 /// reference's bit for bit; the width pass runs first, and reads the table
-/// instead of a normalized copy of the image. The rows go through a strip of
-/// one row, copied into their three planes as each is done, so no buffer of
-/// the whole output is taken.
+/// instead of a normalized copy of the image (where the width does not change
+/// the window reads the table instead, [`torch_aa_width_is_kept`]). The rows
+/// go through a strip of one row, copied into their three planes as each is
+/// done, so no buffer of the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
     data: &[u8],
     width: u32,
@@ -5166,7 +5177,9 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
-/// multiply-add body where the processor has the instruction.
+/// multiply-add body where the processor has the instruction and on the
+/// portable passes elsewhere; either leaves the width pass out where
+/// [`torch_aa_width_is_kept`].
 fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
@@ -5178,7 +5191,48 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    torch_aa_passes(data, in_w, x, &mut y, sample)
+    torch_aa_passes_chosen(data, in_w, x, &mut y, sample)
+}
+
+/// Whether the width pass of the torch-style resize over rows of `in_w`
+/// pixels is left out for the weights `x`: where the width does not change,
+/// at every width. That is what the reference does: torch's separable kernel
+/// passes an axis only where its size changes, so at an unchanged width every
+/// value reaches the height pass as it is.
+///
+/// The width pass gives the same bits only in part. At a scale of 1
+/// [`torch_aa_weights`] gives each output sample its own source sample at
+/// weight exactly 1 and its other taps weight exactly 0 up to a width of
+/// `2^23`, so each sum is the value and zeros, taken exactly, and the pass
+/// hands on every value that is finite and not `-0.0` unchanged. (A zero
+/// weight times an infinite neighbor is NaN, and `-0.0` plus the `+0.0` of a
+/// zero weight times a positive neighbor is `+0.0`.) Past `2^23` a center
+/// loses its half ([`torch_aa_center`]) and the taps shift. On those values
+/// and widths the width pass parted from the reference; leaving it out does
+/// not. Today's callers give only finite values that are not `-0.0` (bytes,
+/// and step3_vl's CLIP table), on which the two agree bit for bit up to a
+/// width of `2^23`.
+fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
+    x.bounds.len() == in_w
+}
+
+/// [`torch_aa_passes`], or the passes that leave the width pass out where
+/// [`torch_aa_width_is_kept`]: the passes of every processor without the
+/// fused multiply-add body ([`torch_aa_passes_fma`]), which chooses the same
+/// way.
+#[inline(always)]
+fn torch_aa_passes_chosen<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
+    } else {
+        torch_aa_passes(data, in_w, x, y, sample)
+    }
 }
 
 /// One axis of the torch-style resize: per output sample the first source
@@ -5219,6 +5273,25 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes`], with the width pass left out where `WIDTH_KEPT`
+/// ([`torch_aa_width_is_kept`]): the window's rows are then the source's
+/// values. A constant, so the passes that run the width pass compile without
+/// the other's branch. Under test it records which body ran and checks that
+/// each band's fill writes its rows of the window and nothing else
+/// ([`torch_aa_test`]).
+#[inline(always)]
+fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    #[cfg(test)]
+    torch_aa_test::ran(WIDTH_KEPT);
     let &mut TorchAaRows {
         axis: ref y,
         strip,
@@ -5260,10 +5333,13 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         "an output row's taps end no earlier than those of the row above"
     );
     let mut rows = plain_f32(kept * out_w * 3);
-    let mut band = plain_f32(in_w * BAND * 4);
+    // A kept width reads the source into the window and takes neither the
+    // band nor its sums.
+    let band_pixels = if WIDTH_KEPT { 0 } else { BAND * 4 };
+    let mut band = plain_f32(in_w * band_pixels);
     let (band, _) = band.as_chunks_mut::<4>();
     let (band, _) = band.as_chunks_mut::<BAND>();
-    let mut sums = plain_f32(out_w * BAND * 4);
+    let mut sums = plain_f32(out_w * band_pixels);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
@@ -5274,78 +5350,103 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
-        let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
-        // A whole band is filled a pixel at a time, its eight rows together:
-        // the four values of a pixel in a row are four bytes in a row of the
-        // source, so each is one load and one conversion, the eight write the
-        // pixel's two cache lines whole, and the steps of the loop are paid
-        // once for the eight. Each row is cut to its `in_w` pixels, so a
-        // pixel and the next index it without a bounds check.
-        let (all, _) = src.as_chunks::<3>();
-        if all.len() == BAND * in_w {
-            let lines: [&[[u8; 3]]; BAND] = std::array::from_fn(|row| &all[row * in_w..][..in_w]);
-            for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
-                for (values, pixels) in values.iter_mut().zip(&lines) {
-                    let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
-                    *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-                }
+        let (at, len) = ((index * BAND % kept) * out_w * 3, src.len() / in_w * out_w);
+        #[cfg(test)]
+        let window = WIDTH_KEPT.then(|| torch_aa_test::poison(&mut rows, at..at + len));
+        let dst = &mut rows[at..][..len];
+        if WIDTH_KEPT {
+            // The window's rows are the source's values (`torch_aa_width_is_kept`),
+            // read four pixels at a time so that their conversions run side by
+            // side; the source is whole pixels, so a value's channel is its
+            // index modulo three.
+            let (quads, rest) = src.as_chunks::<12>();
+            let (outs, outs_rest) = dst.as_chunks_mut::<12>();
+            for (out, quad) in outs.iter_mut().zip(quads) {
+                *out = std::array::from_fn(|k| sample(k % 3, quad[k]));
+            }
+            for (out, (k, &byte)) in outs_rest.iter_mut().zip(rest.iter().enumerate()) {
+                *out = sample(k % 3, byte);
             }
         } else {
-            // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
-            // every row of them before the next pixels. The rows of a pixel lie
-            // side by side, so a row filled across the whole width writes one
-            // value a cache line, and on a wide image the band has left the first
-            // cache level before the next row comes back to the same lines.
-            for first in (0..in_w).step_by(BAND_TILE) {
-                let tile = first..(first + BAND_TILE).min(in_w);
-                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                    let (pixels, _) = src.as_chunks::<3>();
-                    let nexts = pixels.get(first + 1..).unwrap_or_default();
-                    for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                        .iter_mut()
-                        .zip(&pixels[tile.clone()])
-                        .zip(nexts)
-                    {
-                        values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+            // A whole band is filled a pixel at a time, its eight rows together:
+            // the four values of a pixel in a row are four bytes in a row of the
+            // source, so each is one load and one conversion, the eight write the
+            // pixel's two cache lines whole, and the steps of the loop are paid
+            // once for the eight. Each row is cut to its `in_w` pixels, so a
+            // pixel and the next index it without a bounds check.
+            let (all, _) = src.as_chunks::<3>();
+            if all.len() == BAND * in_w {
+                let lines: [&[[u8; 3]]; BAND] =
+                    std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+                for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                    for (values, pixels) in values.iter_mut().zip(&lines) {
+                        let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                        *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                    }
+                }
+            } else {
+                // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
+                // every row of them before the next pixels. The rows of a pixel lie
+                // side by side, so a row filled across the whole width writes one
+                // value a cache line, and on a wide image the band has left the first
+                // cache level before the next row comes back to the same lines.
+                for first in (0..in_w).step_by(BAND_TILE) {
+                    let tile = first..(first + BAND_TILE).min(in_w);
+                    for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                        let (pixels, _) = src.as_chunks::<3>();
+                        let nexts = pixels.get(first + 1..).unwrap_or_default();
+                        for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                            .iter_mut()
+                            .zip(&pixels[tile.clone()])
+                            .zip(nexts)
+                        {
+                            values[row] =
+                                [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                        }
                     }
                 }
             }
-        }
-        for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-            let (pixels, _) = src.as_chunks::<3>();
-            if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
-                values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
-            }
-        }
-        for (sum, (&(start, count), weights)) in sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
-        {
-            let mut taps = weights[..count].iter().zip(&band[start..start + count]);
-            let mut acc = [[0.0_f32; 4]; BAND];
-            if let Some((&weight, values)) = taps.next() {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight * v;
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
                 }
             }
-            for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a += weight * v;
+            for (sum, (&(start, count), weights)) in
+                sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
+            {
+                let mut taps = weights[..count].iter().zip(&band[start..start + count]);
+                let mut acc = [[0.0_f32; 4]; BAND];
+                if let Some((&weight, values)) = taps.next() {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight * v;
+                    }
                 }
-            }
-            for (&weight, values) in taps {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight.mul_add(v, *a);
+                for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a += weight * v;
+                    }
                 }
+                for (&weight, values) in taps {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight.mul_add(v, *a);
+                    }
+                }
+                *sum = acc;
             }
-            *sum = acc;
-        }
-        for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
-            let (outs, _) = dst.as_chunks_mut::<3>();
-            for (out, sum) in outs.iter_mut().zip(sums.iter()) {
-                let [r, g, b, _] = sum[row];
-                *out = [r, g, b];
+            for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
+                let (outs, _) = dst.as_chunks_mut::<3>();
+                for (out, sum) in outs.iter_mut().zip(sums.iter()) {
+                    let [r, g, b, _] = sum[row];
+                    *out = [r, g, b];
+                }
             }
         }
 
+        #[cfg(test)]
+        if let Some(window) = window {
+            torch_aa_test::check_fill(&rows, window);
+        }
         // The output rows whose last tap this band holds are written now; a
         // row without taps waits for no source row.
         let row = out_w * 3;
@@ -5421,7 +5522,43 @@ fn torch_aa_passes_fma<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        return torch_aa_passes_fma_kept_width(data, in_w, x, y, sample);
+    }
+    torch_aa_passes_fma_width(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where the width changes: the passes that run the
+/// width pass, kept out of line so that they compile to the instructions of
+/// [`torch_aa_passes`] on the instruction alone.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
     torch_aa_passes(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where [`torch_aa_width_is_kept`]: the passes that
+/// leave the width pass out, out of line. A caller cannot inline the body
+/// that chooses, so the code of a caller of [`torch_aa_resize`] does not
+/// depend on the choice.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_kept_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
 }
 
 /// [`torch_aa_passes_fma`] on a processor that reports the feature, `None`
@@ -5442,6 +5579,12 @@ fn torch_aa_passes_with_fma<F: FnMut(&[f32])>(
     if !std::arch::is_x86_feature_detected!("fma") {
         return None;
     }
+    #[cfg(test)]
+    if torch_aa_test::fma_hidden() {
+        return None;
+    }
+    #[cfg(test)]
+    torch_aa_test::took_fma();
     // SAFETY: `is_x86_feature_detected!("fma")` answered true just above, the
     // only requirement of a `target_feature(enable = "fma")` function.
     Some(unsafe { torch_aa_passes_fma(data, in_w, x, y, sample) })
@@ -5840,12 +5983,623 @@ fn torch_cubic_dot(taps: [f32; 4], weights: [f32; 4]) -> f32 {
     taps[3].mul_add(weights[3], sum)
 }
 
+/// The output columns [`torch_cubic_passes`] takes at a time: the width dots
+/// of four source rows over that many columns are kept on the stack (8 KiB).
+/// A whole row of the Phi-3 global view (336 columns) is one run, so that
+/// each source row is read once from end to end; a run of fewer columns
+/// would read every source row again for each, in pieces.
+const CUBIC_COLUMNS: usize = 512;
+
+/// The longest run of a cubic axis's entries whose four taps are neighbors,
+/// whose first tap moves by one stride from each entry to the next, and whose
+/// weights are one set: the interior of an axis at a whole ratio, where every
+/// position has the same fraction. Its width dots read a row at a stride and
+/// need no entry's taps or weights.
+#[derive(Debug, Clone, PartialEq)]
+struct StridedTaps {
+    /// The entries of the run, as indices of the axis.
+    entries: Range<usize>,
+    /// The first tap of the run's first entry.
+    first_tap: usize,
+    /// How far the first tap moves from one entry to the next (at least 1).
+    /// A run of one entry has no stride and reads 1 here, which no path
+    /// takes for a stride ([`cubic_whole_stride`]).
+    stride: usize,
+    /// The weights of every entry of the run.
+    weights: [f32; 4],
+}
+
+impl StridedTaps {
+    /// The longest such run of `axis` (the first of equal length), or `None`
+    /// where no entry's taps are four neighbors. The tests hold
+    /// [`StridedTaps::leading`] to it.
+    #[cfg(test)]
+    fn of(axis: &[([usize; 4], [f32; 4])]) -> Option<Self> {
+        Self::longest_from(axis, axis.len())
+    }
+
+    /// The longest run of `axis` where it is a run [`cubic_whole_stride`] accepts,
+    /// found without scanning an axis that has none: such a run covers all
+    /// but at most four entries, so it starts within the first five, and the
+    /// search stops at the first run that starts past them. An axis whose
+    /// ratio is not whole stops a few entries in, and one of fewer than two
+    /// entries at once. Elsewhere it is some shorter run, which the path
+    /// refuses as it refuses the longest run.
+    fn leading(axis: &[([usize; 4], [f32; 4])]) -> Option<Self> {
+        if axis.len() < 2 {
+            return None;
+        }
+        Self::longest_from(axis, 5)
+    }
+
+    /// The longest run (the first of equal length) among those the search
+    /// starts before entry `starts`.
+    fn longest_from(axis: &[([usize; 4], [f32; 4])], starts: usize) -> Option<Self> {
+        let neighbors = |taps: &[usize; 4]| taps.windows(2).all(|pair| pair[1] == pair[0] + 1);
+        let mut longest: Option<Self> = None;
+        let mut start = 0;
+        while start < axis.len().min(starts) {
+            let (taps, weights) = &axis[start];
+            if !neighbors(taps) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            let mut stride = None;
+            while let Some((next, next_weights)) = axis.get(end) {
+                let step = next[0].checked_sub(axis[end - 1].0[0]);
+                let same_weights = next_weights.map(f32::to_bits) == weights.map(f32::to_bits);
+                if !neighbors(next)
+                    || !same_weights
+                    || matches!(step, None | Some(0))
+                    || stride.is_some_and(|stride| step != Some(stride))
+                {
+                    break;
+                }
+                stride = step;
+                end += 1;
+            }
+            if longest
+                .as_ref()
+                .is_none_or(|longest| end - start > longest.entries.len())
+            {
+                longest = Some(Self {
+                    entries: start..end,
+                    first_tap: taps[0],
+                    stride: stride.unwrap_or(1),
+                    weights: *weights,
+                });
+            }
+            // The last entry of a run of two or more can start the next (a
+            // change of stride shares it); a lone entry is passed over.
+            start = if end - start > 1 { end - 1 } else { end };
+        }
+        longest
+    }
+}
+
+/// A run of output columns as [`torch_cubic_width_dots`] reads a row for it,
+/// worked out once for the run rather than for each row: the columns, those
+/// of them the strided run covers, the values of a row the taps of those
+/// span, and the run's weights.
+struct CubicColumns {
+    /// The run's entries of the width axis.
+    columns: Range<usize>,
+    /// The entries of `columns` the strided run covers (empty where none).
+    fast: Range<usize>,
+    /// The values of a row from the first tap of `fast`'s first entry to the
+    /// last tap of its last entry (empty where `fast` is).
+    span: Range<usize>,
+    /// The strided run's weights.
+    weights: [f32; 4],
+}
+
+impl CubicColumns {
+    /// The run of `columns` with the width axis's strided run `strided`.
+    fn of(columns: Range<usize>, strided: Option<&StridedTaps>) -> Self {
+        let Some(strided) = strided else {
+            return Self {
+                fast: columns.start..columns.start,
+                span: 0..0,
+                weights: [0.0; 4],
+                columns,
+            };
+        };
+        let fast = strided.entries.start.clamp(columns.start, columns.end)
+            ..strided.entries.end.clamp(columns.start, columns.end);
+        let span = if fast.is_empty() {
+            0..0
+        } else {
+            let first = strided.first_tap + (fast.start - strided.entries.start) * strided.stride;
+            // The taps of the run's last entry end the span: an entry's four
+            // taps start every `stride` values of it.
+            first..first + (fast.len() - 1) * strided.stride + 4
+        };
+        Self {
+            columns,
+            fast,
+            span,
+            weights: strided.weights,
+        }
+    }
+}
+
+/// The width dots of `row` for the entries of `run`, in turn, into the front
+/// of `dots`: the entries the strided run covers read the row's span through
+/// `form`, the strided run's form at its stride, the others each through
+/// their own taps and weights. Both give each entry's [`torch_cubic_dot`] of
+/// the same values.
+#[inline(always)]
+fn torch_cubic_width_dots(
+    row: &[f32],
+    x_axis: &[([usize; 4], [f32; 4])],
+    run: &CubicColumns,
+    form: impl Fn(&[f32], [f32; 4], &mut [f32]),
+    dots: &mut [f32],
+) {
+    let (columns, fast) = (&run.columns, &run.fast);
+    let dots = &mut dots[..columns.len()];
+    let by_entry = |entries: Range<usize>, dots: &mut [f32]| {
+        for ((taps, weights), dot) in x_axis[entries].iter().zip(dots) {
+            *dot = torch_cubic_dot(taps.map(|x| row[x]), *weights);
+        }
+    };
+    let (head, rest) = dots.split_at_mut(fast.start - columns.start);
+    let (middle, tail) = rest.split_at_mut(fast.len());
+    by_entry(columns.start..fast.start, head);
+    if !middle.is_empty() {
+        form(&row[run.span.clone()], run.weights, middle);
+    }
+    by_entry(fast.end..columns.end, tail);
+}
+
+// The forms of a strided run: the width dots of `span` with `weights` into
+// `dots`, one for each entry, an entry's four taps starting every stride
+// values of the span and the last entry's taps ending it. Each walks the
+// span with no index of its own to check.
+
+/// The length every form relies on: the span of `dots.len()` entries at
+/// `stride` ends with the last entry's four taps. A shorter span would leave
+/// the last entries unwritten, holding the dots of an earlier row, and a
+/// longer one would shift their taps.
+#[inline(always)]
+fn debug_assert_strided_span(span: &[f32], stride: usize, dots: &[f32]) {
+    debug_assert!(
+        !dots.is_empty() && span.len() == (dots.len() - 1) * stride + 4,
+        "a span of {} values for {} entries at stride {stride}: an entry would read another \
+         entry's taps or be left with the dots of an earlier row",
+        span.len(),
+        dots.len()
+    );
+}
+
+/// The strided run's form at a stride of 1: an entry's taps are a window.
+#[inline(always)]
+fn torch_cubic_dots_at_one(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 1, dots);
+    for (window, dot) in span.windows(4).zip(dots) {
+        if let &[a, b, c, d] = window {
+            *dot = torch_cubic_dot([a, b, c, d], weights);
+        }
+    }
+}
+
+/// The strided run's form at a stride of 2: an entry's taps are two pairs.
+#[inline(always)]
+fn torch_cubic_dots_at_two(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 2, dots);
+    for (pairs, dot) in span.as_chunks::<2>().0.windows(2).zip(dots) {
+        if let &[[a, b], [c, d]] = pairs {
+            *dot = torch_cubic_dot([a, b, c, d], weights);
+        }
+    }
+}
+
+/// The strided run's form at a stride of 3: an entry's taps are a triple and
+/// the next value; the last entry's fourth tap ends the span, outside any
+/// triple.
+#[inline(always)]
+fn torch_cubic_dots_at_three(span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, 3, dots);
+    let Some((last, others)) = dots.split_last_mut() else {
+        return;
+    };
+    for (triples, dot) in span.as_chunks::<3>().0.windows(2).zip(others) {
+        if let &[[a, b, c], [d, ..]] = triples {
+            *dot = torch_cubic_dot([a, b, c, d], weights);
+        }
+    }
+    if let Some(&[a, b, c, d]) = span.last_chunk::<4>() {
+        *last = torch_cubic_dot([a, b, c, d], weights);
+    }
+}
+
+/// The longest stride whose strided run is read in chunks of a length known
+/// when compiling ([`torch_cubic_strided_dots`]); a longer one is read in
+/// slices of its length ([`torch_cubic_dots_at`]). It is also the longest
+/// width stride whose width dots [`torch_cubic_path`] keeps at a height
+/// stride of 2: a bound chosen by measured time on x86-64 with AVX2 and FMA,
+/// past which such a resize runs the nesting.
+const CUBIC_FIXED_STRIDE: usize = 9;
+
+/// The strided run's form at a stride of `STRIDE`, 4 to
+/// [`CUBIC_FIXED_STRIDE`]: an entry's taps are the first four values of a
+/// chunk of `STRIDE` values, and the last entry's taps end the span, short of
+/// a whole chunk where `STRIDE` is more than 4. Chunks of a length known when
+/// compiling, which the compiler vectorizes across entries.
+#[inline(always)]
+fn torch_cubic_strided_dots<const STRIDE: usize>(
+    span: &[f32],
+    weights: [f32; 4],
+    dots: &mut [f32],
+) {
+    debug_assert_strided_span(span, STRIDE, dots);
+    let Some((last, others)) = dots.split_last_mut() else {
+        return;
+    };
+    for (chunk, dot) in span.as_chunks::<STRIDE>().0.iter().zip(others) {
+        if let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() {
+            *dot = torch_cubic_dot([a, b, c, d], weights);
+        }
+    }
+    if let Some(&[a, b, c, d]) = span.last_chunk::<4>() {
+        *last = torch_cubic_dot([a, b, c, d], weights);
+    }
+}
+
+/// The strided run's form at any stride of 4 or more: an entry's taps start
+/// a slice of `stride` values.
+#[inline(always)]
+fn torch_cubic_dots_at(stride: usize, span: &[f32], weights: [f32; 4], dots: &mut [f32]) {
+    debug_assert_strided_span(span, stride, dots);
+    for (chunk, dot) in span.chunks(stride).zip(dots) {
+        if let &[a, b, c, d, ..] = chunk {
+            *dot = torch_cubic_dot([a, b, c, d], weights);
+        }
+    }
+}
+
+/// The fewest output columns of a resize whose width dots
+/// [`torch_cubic_passes`] keeps: the kept path pays a fixed cost a row (the
+/// slots, the run bookkeeping), which on a narrow row outweighs the width
+/// dots it saves, the more so the fewer output rows share a source row. A
+/// bound chosen by measured instructions on x86-64 with AVX2 and FMA, over
+/// outputs 4 to 128 columns wide and 336 to 4,096 rows tall at height strides
+/// 1 to 4: from 24 columns every kept resize read below the nesting. A
+/// resize of fewer columns runs the nesting.
+const CUBIC_KEPT_MIN_COLUMNS: usize = 24;
+
+/// The fewest output values of a resize whose width dots
+/// [`torch_cubic_passes`] keeps: the kept path zeroes its 8 KiB of slots once
+/// a resize, which weighs on a resize of few values. A bound chosen by
+/// measured time on x86-64 with AVX2 and FMA; a resize of fewer values runs
+/// the nesting.
+const CUBIC_KEPT_MIN_VALUES: usize = 4096;
+
+/// The longest width stride whose width dots are kept where neighboring
+/// output rows share no source row (a height stride of 4 or more): there the
+/// kept dots save no width dot, only the taps' lookups and bounds checks. A
+/// bound chosen by measured time on x86-64 with AVX2 and FMA; a resize with a
+/// longer width stride at such a height stride runs the nesting.
+const CUBIC_UNSHARED_MAX_STRIDE: usize = 5;
+
+/// The longest width stride whose width dots are kept at a height stride of
+/// 3, where a source row is read by one or two output rows. A bound chosen by
+/// measured time on x86-64 with AVX2 and FMA; a resize with a longer width
+/// stride at that height stride runs the nesting.
+const CUBIC_THIRD_MAX_STRIDE: usize = 8;
+
+/// How [`torch_cubic_passes`] resizes: the kernel's nesting, or the width
+/// dots kept with the width axis's strided run read at `stride`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CubicPath {
+    /// [`torch_cubic_passes_nested`]: no width dot kept.
+    Nested,
+    /// [`torch_cubic_kept_passes`], the strided run at this width stride.
+    Kept { stride: usize },
+}
+
+/// The stride of `run`, the strided run of `axis` ([`StridedTaps::leading`]),
+/// where it has two entries or more and covers every entry of the axis but
+/// at most four clamped at the edges (a whole ratio); `None` otherwise, and
+/// then [`torch_cubic_path`] takes the nesting. A run of one entry has no
+/// stride: an axis of one output, or a short axis (two to five outputs)
+/// whose ratio is not whole or whose only unclamped entry is one, gives
+/// `None`.
+fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>) -> Option<usize> {
+    run.filter(|run| run.entries.len() > 1 && run.entries.len() + 4 >= axis.len())
+        .map(|run| run.stride)
+}
+
+/// The path of a resize of a tensor in standard layout with the axes
+/// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
+/// ([`StridedTaps::leading`]). The width dots are kept only where the resize has
+/// at least [`CUBIC_KEPT_MIN_COLUMNS`] columns and [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
+/// stride ([`cubic_whole_stride`]: a strided run of two entries or more),
+/// and where the width stride is at most
+/// the bound for the height stride: any width stride at a height stride of 1
+/// (each source row read by four output rows), [`CUBIC_FIXED_STRIDE`] at 2,
+/// [`CUBIC_THIRD_MAX_STRIDE`] at 3 and [`CUBIC_UNSHARED_MAX_STRIDE`] at 4 or
+/// more. The bounds were chosen by measured time on x86-64 with AVX2 and
+/// FMA: past them the kept forms take fewer instructions than the nesting
+/// but were not faster. Every other resize takes the nesting
+/// ([`torch_cubic_passes_nested`]).
+fn torch_cubic_path(
+    x_axis: &[([usize; 4], [f32; 4])],
+    y_axis: &[([usize; 4], [f32; 4])],
+    x_run: Option<&StridedTaps>,
+    y_run: Option<&StridedTaps>,
+) -> CubicPath {
+    if x_axis.len() < CUBIC_KEPT_MIN_COLUMNS
+        || x_axis.len().saturating_mul(y_axis.len()) < CUBIC_KEPT_MIN_VALUES
+    {
+        return CubicPath::Nested;
+    }
+    match (
+        cubic_whole_stride(x_axis, x_run),
+        cubic_whole_stride(y_axis, y_run),
+    ) {
+        (Some(stride @ 1..=CUBIC_FIXED_STRIDE), Some(1 | 2))
+        | (Some(stride @ 1..=CUBIC_THIRD_MAX_STRIDE), Some(3))
+        | (Some(stride @ 1..=CUBIC_UNSHARED_MAX_STRIDE), Some(_))
+        | (Some(stride), Some(1)) => CubicPath::Kept { stride },
+        _ => CubicPath::Nested,
+    }
+}
+
+/// The runs of output columns [`torch_cubic_kept_passes`] takes for a row of
+/// `out_w` columns: [`CUBIC_COLUMNS`] at a time, the last one shorter.
+fn cubic_column_runs(out_w: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..out_w)
+        .step_by(CUBIC_COLUMNS)
+        .map(move |first| first..out_w.min(first + CUBIC_COLUMNS))
+}
+
+/// Binds `$x_run` and `$y_run` to the strided runs of `$x_axis` and
+/// `$y_axis` as [`torch_cubic_path`] reads them for [`torch_cubic_passes`].
+/// The one place they are found: the path test expands it too, not a copy.
+/// A macro, not a function, because as a function (inlined or not) it
+/// compiled the kept passes to more instructions an output row.
+macro_rules! torch_cubic_runs {
+    ($x_axis:expr, $y_axis:expr => $x_run:ident, $y_run:ident) => {
+        // The tests the path makes, cheapest first, so that a resize the path
+        // gives to the nesting stops at the first that refuses it: the fewest
+        // columns and values before either axis is scanned, the shorter axis before the
+        // longer, and each scan stopped where no run it finds could be accepted
+        // ([`StridedTaps::leading`]). A thin output (one column of thousands of
+        // rows, or a ratio that is not whole on its short side) then pays a few
+        // entries, not the long axis.
+        let enough = $x_axis.len() >= CUBIC_KEPT_MIN_COLUMNS
+            && $x_axis.len().saturating_mul($y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
+        let height_first = $y_axis.len() <= $x_axis.len();
+        let (short, long) = if height_first {
+            ($y_axis, $x_axis)
+        } else {
+            ($x_axis, $y_axis)
+        };
+        let short_run = enough.then(|| StridedTaps::leading(short)).flatten();
+        let long_run =
+            cubic_whole_stride(short, short_run.as_ref()).and_then(|_| StridedTaps::leading(long));
+        let ($x_run, $y_run) = if height_first {
+            (long_run, short_run)
+        } else {
+            (short_run, long_run)
+        };
+    };
+}
+
 /// The output of [`resize_bicubic_torch_f32`] for every channel: the width
 /// dot of each of the four source rows, then the height dot of the four
-/// results, the kernel's own nesting. Inlined into its callers so that the
-/// fused multiply-adds compile to the caller's instruction set.
+/// results, the kernel's own nesting. Where [`torch_cubic_path`] keeps them, a
+/// source row's width dots are taken once for a run of [`CUBIC_COLUMNS`]
+/// output columns and kept while the output rows that read the row are
+/// written (two in a 2x downscale), not taken again for each; inside the run
+/// [`StridedTaps`] finds, they read the row at a stride, in the form for that
+/// stride ([`torch_cubic_kept`]). A tensor not in standard layout, and every
+/// resize the path does not keep, is [`torch_cubic_passes_nested`]'s. Both
+/// give the same bits. Inlined into its callers so that the fused
+/// multiply-adds compile to the caller's instruction set.
 #[inline(always)]
 fn torch_cubic_passes(
+    tensor: &Array3<f32>,
+    x_axis: &[([usize; 4], [f32; 4])],
+    y_axis: &[([usize; 4], [f32; 4])],
+) -> Array3<f32> {
+    // The nesting stays the one early return: reached any other way it
+    // compiled to more instructions.
+    torch_cubic_runs!(x_axis, y_axis => x_run, y_run);
+    let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
+    let (Some(source), CubicPath::Kept { stride }) = (tensor.as_slice(), path) else {
+        return torch_cubic_passes_nested(tensor, x_axis, y_axis);
+    };
+    debug_assert_eq!(
+        x_run.as_ref().map(|run| run.stride),
+        Some(stride),
+        "the kept path's stride is its strided run's"
+    );
+    torch_cubic_kept(source, tensor.dim(), x_axis, y_axis, x_run.as_ref())
+}
+
+/// [`torch_cubic_kept_passes`] in the form for the stride of `strided`, the
+/// width axis's strided run (none where it has none: then no form is
+/// called), on the values of a tensor in standard layout of `dim`
+/// `(channels, height, width)`.
+#[inline(always)]
+fn torch_cubic_kept(
+    source: &[f32],
+    dim: (usize, usize, usize),
+    x_axis: &[([usize; 4], [f32; 4])],
+    y_axis: &[([usize; 4], [f32; 4])],
+    strided: Option<&StridedTaps>,
+) -> Array3<f32> {
+    match strided.map_or(0, |strided| strided.stride) {
+        1 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_dots_at_one,
+        ),
+        2 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_dots_at_two,
+        ),
+        3 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_dots_at_three,
+        ),
+        4 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<4>,
+        ),
+        5 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<5>,
+        ),
+        6 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<6>,
+        ),
+        7 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<7>,
+        ),
+        8 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<8>,
+        ),
+        9 => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            torch_cubic_strided_dots::<9>,
+        ),
+        // A longer stride (kept only at a height stride of 1), or no run.
+        stride => torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            |span, weights, dots| {
+                torch_cubic_dots_at(stride, span, weights, dots);
+            },
+        ),
+    }
+}
+
+/// [`torch_cubic_passes`] with the width dots kept, the strided run read in
+/// `form`, compiled once for each form so that no row chooses one.
+///
+/// The four taps of each `y_axis` entry are consecutive source rows clamped
+/// at the edges, as [`torch_cubic_axis`] lays them out: rows that differ then
+/// differ modulo 4, so the width dots of row `y` are kept in slot `y % 4` and
+/// a slot is taken over only by a row its entry does not read.
+#[inline(always)]
+fn torch_cubic_kept_passes(
+    source: &[f32],
+    (channels, h, w): (usize, usize, usize),
+    x_axis: &[([usize; 4], [f32; 4])],
+    y_axis: &[([usize; 4], [f32; 4])],
+    strided: Option<&StridedTaps>,
+    form: impl Fn(&[f32], [f32; 4], &mut [f32]) + Copy,
+) -> Array3<f32> {
+    let (out_h, out_w) = (y_axis.len(), x_axis.len());
+    debug_assert!(
+        h > 0 && w > 0 && out_h > 0 && out_w > 0,
+        "a {w}x{h} tensor resized to {out_w}x{out_h}: a zero side has no planes or rows to \
+         chunk by (the caller returns zeros for it)"
+    );
+    // Every value is written below: the planes and their rows are exact
+    // chunks, and the runs of columns cover each row.
+    let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
+    // A slot is read only after the row it holds was written into it in the
+    // same run of columns (`held`), so the slots are zeroed once a resize.
+    let mut dots = [[0.0_f32; CUBIC_COLUMNS]; 4];
+    for (plane, source) in out
+        .chunks_exact_mut(out_h * out_w)
+        .zip(source.chunks_exact(h * w))
+    {
+        for columns in cubic_column_runs(out_w) {
+            let run = CubicColumns::of(columns.clone(), strided);
+            let mut held = [usize::MAX; 4];
+            for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
+                debug_assert!(
+                    rows.windows(2)
+                        .all(|pair| pair[1] == pair[0] || pair[1] == pair[0] + 1),
+                    "the taps {rows:?} are not consecutive rows: two could share a slot of kept \
+                     width dots and one would be read in place of the other"
+                );
+                for &y in rows {
+                    let slot = y % 4;
+                    if held[slot] != y {
+                        torch_cubic_width_dots(
+                            &source[y * w..][..w],
+                            x_axis,
+                            &run,
+                            form,
+                            &mut dots[slot],
+                        );
+                        held[slot] = y;
+                    }
+                }
+                let [a, b, c, d] = rows.map(|y| &dots[y % 4]);
+                for ((((value, &a), &b), &c), &d) in out_row[columns.clone()]
+                    .iter_mut()
+                    .zip(a)
+                    .zip(b)
+                    .zip(c)
+                    .zip(d)
+                {
+                    *value = torch_cubic_dot([a, b, c, d], *row_weights);
+                }
+            }
+        }
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "out has exactly channels*out_h*out_w elements by construction"
+    )]
+    Array3::from_shape_vec((channels, out_h, out_w), out).expect("shape matches the buffer")
+}
+
+/// The kernel's nesting with no width dot kept: for each output value the
+/// width dots of its four source rows through each entry's taps, then their
+/// height dot; a tensor in any layout. [`torch_cubic_passes`] takes it where
+/// keeping width dots gains nothing.
+#[inline(always)]
+fn torch_cubic_passes_nested(
     tensor: &Array3<f32>,
     x_axis: &[([usize; 4], [f32; 4])],
     y_axis: &[([usize; 4], [f32; 4])],
@@ -5874,7 +6628,10 @@ fn torch_cubic_passes(
 
 /// [`torch_cubic_passes`] compiled for the fused multiply-add instruction:
 /// at the baseline x86-64 target the fused taps call the C library's
-/// software `fmaf`, the same bits several times slower.
+/// software `fmaf`, the same bits several times slower. The nesting is
+/// inlined here beside the kept forms: compiled as a function of its own it
+/// was slower by time, and reached through a helper that returned the chosen
+/// path as an `Option` it took more instructions.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 fn torch_cubic_passes_fma(
@@ -5917,6 +6674,111 @@ pub(crate) fn resize_bicubic_torch_f32(
         return unsafe { torch_cubic_passes_fma(tensor, &x_axis, &y_axis) };
     }
     torch_cubic_passes(tensor, &x_axis, &y_axis)
+}
+
+/// What the tests of the torch-style passes see of them: which body ran, a
+/// processor without fused multiply-add on one that has it, and the window
+/// around each band's fill of a kept width.
+#[cfg(test)]
+mod torch_aa_test {
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+    };
+
+    thread_local! {
+        static RAN: Cell<Option<bool>> = const { Cell::new(None) };
+        static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static TOOK_FMA: Cell<bool> = const { Cell::new(false) };
+        static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The passes ran, leaving the width pass out or not.
+    pub(super) fn ran(width_kept: bool) {
+        RAN.set(Some(width_kept));
+    }
+
+    /// Whether the last passes on this thread left the width pass out, and
+    /// none recorded after.
+    pub(super) fn take() -> Option<bool> {
+        RAN.take()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn fma_hidden() -> bool {
+        FMA_HIDDEN.get()
+    }
+
+    /// The fused multiply-add body was chosen for the passes that follow.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn took_fma() {
+        TOOK_FMA.set(true);
+    }
+
+    /// Whether the fused multiply-add body was chosen on this thread since
+    /// the last call.
+    pub(super) fn take_fma() -> bool {
+        TOOK_FMA.take()
+    }
+
+    /// `run` with the fused multiply-add body out of reach, as on a processor
+    /// without the instruction.
+    pub(super) fn without_fma<T>(run: impl FnOnce() -> T) -> T {
+        FMA_HIDDEN.set(true);
+        let out = run();
+        FMA_HIDDEN.set(false);
+        out
+    }
+
+    /// The window before a band's fill and the slot of its rows, which the
+    /// check after the fill reads.
+    pub(super) struct Window {
+        before: Vec<f32>,
+        slot: Range<usize>,
+    }
+
+    /// A NaN whose payload no test's `sample` gives, marking a value the fill
+    /// has not written.
+    const UNWRITTEN: u32 = 0x7fc0_dead;
+
+    /// The window before a band's fill, with the slot of rows the fill must
+    /// write set to [`UNWRITTEN`]; the slot is recorded on this thread
+    /// ([`slots`]).
+    pub(super) fn poison(rows: &mut [f32], slot: Range<usize>) -> Window {
+        rows[slot.clone()].fill(f32::from_bits(UNWRITTEN));
+        SLOTS.with_borrow_mut(|slots| slots.push((slot.clone(), rows.len())));
+        Window {
+            before: rows.to_vec(),
+            slot,
+        }
+    }
+
+    /// The slots [`poison`] marked on this thread since the last call, each
+    /// with the window's length, in order.
+    pub(super) fn slots() -> Vec<(Range<usize>, usize)> {
+        SLOTS.take()
+    }
+
+    /// The fill wrote every value of its slot (no [`UNWRITTEN`] is left) and
+    /// no other value of the window.
+    pub(super) fn check_fill(rows: &[f32], Window { before, slot }: Window) {
+        if let Some(i) = rows[slot.clone()]
+            .iter()
+            .position(|v| v.to_bits() == UNWRITTEN)
+        {
+            panic!(
+                "the fill left value {} of its rows unwritten",
+                slot.start + i
+            );
+        }
+        let outside = |i: &usize| !slot.contains(i);
+        if let Some(i) = (0..rows.len())
+            .filter(outside)
+            .find(|&i| rows[i].to_bits() != before[i].to_bits())
+        {
+            panic!("the fill of {slot:?} wrote value {i} of the window");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6360,6 +7222,376 @@ mod tests {
             let actual = hex(&Sha256::digest(&bytes));
             assert_eq!(actual, digest, "{w}x{h} -> {out_w}x{out_h} seed {seed}");
         }
+    }
+
+    /// The cubic resize the way torch's kernel nests it, one output value at
+    /// a time: the four width dots of the value's source rows, then their
+    /// height dot. No width dot is kept from one value to the next.
+    fn cubic_value_by_value(tensor: &Array3<f32>, out_h: usize, out_w: usize) -> Array3<f32> {
+        let (channels, h, w) = tensor.dim();
+        let (x_axis, y_axis) = (torch_cubic_axis(w, out_w), torch_cubic_axis(h, out_h));
+        Array3::from_shape_fn((channels, out_h, out_w), |(channel, oy, ox)| {
+            let ((rows, row_weights), (columns, column_weights)) = (&y_axis[oy], &x_axis[ox]);
+            let along_rows = rows.map(|y| {
+                torch_cubic_dot(columns.map(|x| tensor[[channel, y, x]]), *column_weights)
+            });
+            torch_cubic_dot(along_rows, *row_weights)
+        })
+    }
+
+    /// Each value of the resize holds the bits of the value-by-value nesting,
+    /// on three channels of generator values with signed zeros among them,
+    /// through three roads: the dispatched resize, the plain passes (both on
+    /// the path [`torch_cubic_path`] chooses) and the kept passes whatever the
+    /// path (every form, even where the path is the nesting). The cases:
+    /// every pair of a whole width ratio from 1 to 11 and a whole height ratio
+    /// from 1 to 6, onto 70 columns (a part of a run of [`CUBIC_COLUMNS`]) and
+    /// 64 rows, so every form (strides 1 to 9 and the stride read at run time)
+    /// at every height stride [`torch_cubic_path`] tells apart, on both sides
+    /// of each of its bounds; stride 16 at height strides 1 and 7; widths of
+    /// whole runs and a part of one at strides 1, 2, 4 and 5, one over a
+    /// source of six rows where the next run's first output row reads a row
+    /// the last run read (the kept road alone: its height run is one entry,
+    /// so the path takes the nesting); the 2x and 4x of the Phi-3 canvases; ratios that are
+    /// not whole, upscales and single pixels. It fails on any value whose bits
+    /// differ; which path a resize takes, which no value shows, is
+    /// [`the_cubic_path_is_chosen_by_both_strides`]'s.
+    #[test]
+    fn the_cubic_resize_writes_the_bits_of_the_value_by_value_nesting() {
+        // (w, h, out_w, out_h)
+        let mut cases: Vec<(usize, usize, usize, usize)> = (1..=11)
+            .flat_map(|x_ratio| (1..=6).map(move |y_ratio| (x_ratio * 70, y_ratio * 64, 70, 64)))
+            .collect();
+        cases.extend([
+            (16 * 70, 64, 70, 64),
+            (16 * 20, 7 * 5, 20, 5),
+            (2 * 1100, 2 * 8, 1100, 8),
+            (4 * 1030, 4 * 4, 1030, 4),
+            (5 * 1030, 3 * 5, 1030, 5),
+            (1030, 8, 1030, 8),
+            (2 * 1400, 6, 1400, 3),
+            (672, 672, 336, 336),
+            (1344, 1344, 336, 336),
+            (1344, 672, 336, 336),
+            (1008, 336, 336, 336),
+            (336, 1344, 336, 336),
+            (2016, 1680, 336, 336),
+            (130, 390, 130, 130),
+            (2 * 129, 4 * 3, 129, 3),
+            (3 * 65, 3, 65, 1),
+            (448, 448, 336, 336),
+            (640, 336, 336, 336),
+            (1000, 1344, 336, 336),
+            (13, 7, 5, 3),
+            (7, 5, 20, 13),
+            (1, 1, 1, 1),
+            (1, 1, 5, 4),
+            (4, 4, 1, 1),
+            (8, 2, 4, 1),
+            (300, 2, 77, 9),
+        ]);
+        for (w, h, out_w, out_h) in cases {
+            let values: Vec<f32> = lcg_bytes(3 * w * h, (w * 31 + h) as u32)
+                .into_iter()
+                .map(|byte| match byte {
+                    0..=7 => -0.0,
+                    8..=15 => 0.0,
+                    byte => f32::from(byte) / 37.0 - 3.5,
+                })
+                .collect();
+            let tensor = Array3::from_shape_vec((3, h, w), values).unwrap();
+            let expected = cubic_value_by_value(&tensor, out_h, out_w);
+            let (x_axis, y_axis) = (torch_cubic_axis(w, out_w), torch_cubic_axis(h, out_h));
+            for (path, out) in [
+                (
+                    "dispatched",
+                    resize_bicubic_torch_f32(&tensor, out_h, out_w),
+                ),
+                ("plain", torch_cubic_passes(&tensor, &x_axis, &y_axis)),
+                (
+                    "kept",
+                    torch_cubic_kept(
+                        tensor.as_slice().unwrap(),
+                        tensor.dim(),
+                        &x_axis,
+                        &y_axis,
+                        StridedTaps::of(&x_axis).as_ref(),
+                    ),
+                ),
+            ] {
+                assert_eq!(
+                    out.dim(),
+                    expected.dim(),
+                    "{w}x{h} -> {out_w}x{out_h} {path}"
+                );
+                let differing = out
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(
+                    differing, None,
+                    "{w}x{h} -> {out_w}x{out_h} {path}: the first value that differs"
+                );
+            }
+        }
+    }
+
+    /// The path of a resize of `w` x `h` to `out_w` x `out_h`, as
+    /// [`torch_cubic_passes`] chooses it for a tensor in standard layout.
+    fn cubic_path_of(w: usize, h: usize, out_w: usize, out_h: usize) -> CubicPath {
+        let (x_axis, y_axis) = (torch_cubic_axis(w, out_w), torch_cubic_axis(h, out_h));
+        torch_cubic_runs!(&x_axis, &y_axis => x_run, y_run);
+        torch_cubic_path(&x_axis, &y_axis, x_run.as_ref(), y_run.as_ref())
+    }
+
+    /// Which path the Phi-3 global view's canvases take (columns x rows of
+    /// 336-pixel tiles onto 336 x 336), on each side of every bound of
+    /// [`torch_cubic_path`]: the width stride against the height stride, the
+    /// widths that are not whole ratios, and the fewest values. Both paths
+    /// write the same bits, so no test of the output can see these: this one
+    /// fails where a bound moves by one or a resize takes the other path.
+    #[test]
+    fn the_cubic_path_is_chosen_by_both_strides() {
+        let canvas =
+            |columns: usize, rows: usize| cubic_path_of(columns * 336, rows * 336, 336, 336);
+        let kept = |stride| CubicPath::Kept { stride };
+        for (columns, rows, path) in [
+            (1, 1, kept(1)),
+            (2, 2, kept(2)),
+            (9, 1, kept(9)),
+            (9, 2, kept(9)),
+            (9, 3, CubicPath::Nested),
+            (8, 3, kept(8)),
+            (10, 1, kept(10)),
+            (36, 1, kept(36)),
+            (100, 1, kept(100)),
+            (10, 2, CubicPath::Nested),
+            (11, 3, CubicPath::Nested),
+            (33, 3, CubicPath::Nested),
+            (1, 100, kept(1)),
+            (5, 4, kept(5)),
+            (5, 7, kept(5)),
+            (6, 4, CubicPath::Nested),
+            (6, 3, kept(6)),
+            (9, 4, CubicPath::Nested),
+            (10, 4, CubicPath::Nested),
+        ] {
+            assert_eq!(canvas(columns, rows), path, "canvas {columns}x{rows}");
+        }
+        // Widths and heights that are not whole ratios, and resizes of fewer
+        // values than the slots' fill is worth.
+        assert_eq!(cubic_path_of(1000, 1344, 336, 336), CubicPath::Nested);
+        assert_eq!(cubic_path_of(1344, 1000, 336, 336), CubicPath::Nested);
+        assert_eq!(cubic_path_of(448, 448, 336, 336), CubicPath::Nested);
+        assert_eq!(cubic_path_of(2 * 64, 2 * 64, 64, 64), kept(2));
+        assert_eq!(cubic_path_of(2 * 64, 2 * 63, 64, 63), CubicPath::Nested);
+        assert_eq!(cubic_path_of(2 * 4096, 2, 4096, 1), CubicPath::Nested);
+        // A short axis (five outputs or fewer) whose strided run is one entry
+        // has no stride: a ratio that is not whole, an output of one, a whole
+        // ratio with one unclamped entry, the same size, an upscale. Each
+        // takes the nesting, whatever the other axis's stride.
+        for (w, h, out_w, out_h) in [
+            (4096, 1001, 2048, 4),
+            (204_800, 1001, 2048, 4),
+            (4096, 1002, 2048, 4),
+            (4096, 999, 2048, 4),
+            (2 * 1400, 6, 1400, 3),
+            (2 * 4096, 4, 4096, 4),
+            (2 * 4096, 4, 4096, 5),
+            (2 * 4096, 3000, 4096, 1),
+            (4, 2 * 4096, 1, 4096),
+            (7, 2 * 4096, 2, 4096),
+            (3, 65_536, 1, 65_536),
+            (11, 2 * 8192, 5, 8192),
+            (2 * 8192, 7, 8192, 2),
+            (65_536, 3, 65_536, 1),
+        ] {
+            assert_eq!(
+                cubic_path_of(w, h, out_w, out_h),
+                CubicPath::Nested,
+                "{w}x{h} -> {out_w}x{out_h}"
+            );
+        }
+        // A real stride on a short axis (two entries or more at a whole
+        // ratio) keeps what the bounds say.
+        assert_eq!(cubic_path_of(4096, 1000, 2048, 4), kept(2));
+        assert_eq!(cubic_path_of(2 * 2048, 8, 2048, 2), kept(2));
+        assert_eq!(cubic_path_of(3 * 1400, 9, 1400, 3), kept(3));
+        assert_eq!(cubic_path_of(4 * 1024, 16, 1024, 4), kept(4));
+        assert_eq!(cubic_path_of(6 * 1024, 16, 1024, 4), CubicPath::Nested);
+        // The fewest columns: a narrow output takes the nesting at any
+        // stride, from 24 columns the bounds of the strides.
+        assert_eq!(cubic_path_of(8, 2 * 2048, 2, 2048), CubicPath::Nested);
+        for (ws, hs) in [(1, 1), (2, 2), (3, 3), (5, 4), (16, 1)] {
+            assert_eq!(
+                cubic_path_of(23 * ws, 1024 * hs, 23, 1024),
+                CubicPath::Nested,
+                "23 columns at {ws}x{hs}"
+            );
+            assert_eq!(
+                cubic_path_of(24 * ws, 1024 * hs, 24, 1024),
+                kept(ws),
+                "24 columns at {ws}x{hs}"
+            );
+        }
+    }
+
+    /// A row of 336 columns (the Phi-3 global view's) is one run of columns,
+    /// and a longer row is cut into runs of [`CUBIC_COLUMNS`], 512, the last
+    /// shorter: it fails where a run is cut one short or one long.
+    #[test]
+    fn a_row_of_the_global_view_is_one_run_of_columns() {
+        let whole: Vec<Range<usize>> = cubic_column_runs(336).collect();
+        assert_eq!((whole.len(), whole.first()), (1, Some(&(0..336))));
+        assert_eq!(
+            cubic_column_runs(1100).collect::<Vec<_>>(),
+            [0..512, 512..1024, 1024..1100]
+        );
+        assert_eq!(cubic_column_runs(0).count(), 0);
+    }
+
+    /// A tensor not in standard layout (its rows and columns swapped in
+    /// memory) is resized to the bits of the value-by-value nesting at two
+    /// resizes whose standard-layout tensors keep the width dots (2x with
+    /// rows shared, 4x with none): it fails on any value whose bits differ,
+    /// as where the swapped values were read as rows.
+    #[test]
+    fn the_cubic_resize_of_a_tensor_not_in_standard_layout_holds_the_nesting() {
+        for (w, h, out_w, out_h) in [(2 * 70, 2 * 64, 70, 64), (4 * 70, 4 * 64, 70, 64)] {
+            assert_eq!(
+                cubic_path_of(w, h, out_w, out_h),
+                CubicPath::Kept { stride: w / out_w },
+                "{w}x{h} -> {out_w}x{out_h} keeps in standard layout"
+            );
+            let values: Vec<f32> = lcg_bytes(3 * w * h, (w * 7 + h) as u32)
+                .into_iter()
+                .map(|byte| f32::from(byte) / 37.0 - 3.5)
+                .collect();
+            let tensor = Array3::from_shape_vec((3, w, h), values)
+                .unwrap()
+                .permuted_axes([0, 2, 1]);
+            assert!(
+                tensor.as_slice().is_none(),
+                "the tensor is not in standard layout"
+            );
+            let expected = cubic_value_by_value(&tensor, out_h, out_w);
+            let out = resize_bicubic_torch_f32(&tensor, out_h, out_w);
+            let differing = out
+                .iter()
+                .zip(expected.iter())
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                differing, None,
+                "{w}x{h} -> {out_w}x{out_h}: the first value that differs"
+            );
+        }
+    }
+
+    /// The scan the path takes ([`StridedTaps::leading`]) and the whole scan
+    /// ([`StridedTaps::of`]) agree on the stride [`cubic_whole_stride`]
+    /// accepts, and on the run where one is accepted: over axes of a whole
+    /// stride from 1 to 12 with 0 to 4 entries off the run at each end and
+    /// runs of 0 to 12 entries, a change of stride inside the run, cubic axes
+    /// of ratios that are not whole, upscales, and axes of 0 to 6 entries. It
+    /// fails where the bounded scan stops before a run the path accepts or
+    /// reports another one.
+    #[test]
+    fn the_bounded_strided_scan_agrees_with_the_whole_scan() {
+        type Axis = Vec<([usize; 4], [f32; 4])>;
+        let off = |first: usize| {
+            (
+                [first, first, first + 1, first + 2],
+                [0.5, 0.25, 0.125, 0.125],
+            )
+        };
+        let mut axes: Vec<Axis> = Vec::new();
+        for stride in 1..=12 {
+            for head in 0..=4 {
+                for tail in 0..=4 {
+                    for len in 0..=12 {
+                        let mut axis: Axis = (0..head).map(off).collect();
+                        let base = head;
+                        axis.extend((0..len).map(|k| {
+                            let first = base + k * stride;
+                            ([first, first + 1, first + 2, first + 3], [0.25; 4])
+                        }));
+                        axis.extend((0..tail).map(|k| off(base + len * stride + k)));
+                        axes.push(axis.clone());
+                        if len > 3 {
+                            // The stride changes after the third entry.
+                            for (k, entry) in axis[head + 3..head + len].iter_mut().enumerate() {
+                                entry.0 = entry.0.map(|tap| tap + k + 1);
+                            }
+                            axes.push(axis);
+                        }
+                    }
+                }
+            }
+        }
+        for out in 0..=6 {
+            for input in 1..=40 {
+                axes.push(torch_cubic_axis(input, out));
+            }
+        }
+        for (input, out) in [
+            (4096, 1001),
+            (8192, 3000),
+            (1001, 4),
+            (7, 2),
+            (999, 333),
+            (5000, 4096),
+        ] {
+            axes.push(torch_cubic_axis(input, out));
+        }
+        for axis in &axes {
+            let (whole, leading) = (StridedTaps::of(axis), StridedTaps::leading(axis));
+            let accepted = cubic_whole_stride(axis, whole.as_ref());
+            assert_eq!(
+                cubic_whole_stride(axis, leading.as_ref()),
+                accepted,
+                "{axis:?}"
+            );
+            if accepted.is_some() {
+                assert_eq!(leading, whole, "{axis:?}");
+            }
+        }
+    }
+
+    /// The strided run of a whole ratio is its interior: at 2x (672 to 336)
+    /// every entry but the two whose taps are clamped at an edge, the first
+    /// tap 1 and the stride 2; at 4x, where no tap is clamped, every entry,
+    /// the first tap 0 and the stride 4. An
+    /// axis whose entries all read one pixel has none, and in a run whose
+    /// stride changes the longer part wins. It holds the run's bounds, first
+    /// tap and stride alone, and fails where the search cuts a run short or
+    /// lets it run on, admits an entry clamped at an edge, or takes the
+    /// stride from the wrong pair; how the width dots read the run is the
+    /// value-by-value test's.
+    #[test]
+    fn the_strided_run_of_a_whole_ratio_is_its_interior() {
+        let at_two = torch_cubic_axis(672, 336);
+        let run = StridedTaps::of(&at_two).expect("a run");
+        assert_eq!(
+            (run.entries.clone(), run.first_tap, run.stride),
+            (1..335, 1, 2)
+        );
+        assert_eq!(run.weights.map(f32::to_bits), at_two[1].1.map(f32::to_bits));
+        let run = StridedTaps::of(&torch_cubic_axis(1344, 336)).expect("a run");
+        assert_eq!(
+            (run.entries.clone(), run.first_tap, run.stride),
+            (0..336, 0, 4)
+        );
+        assert_eq!(StridedTaps::of(&torch_cubic_axis(1, 5)), None);
+        let weights = [0.25; 4];
+        let axis: Vec<([usize; 4], [f32; 4])> = [0, 2, 4, 7, 10, 13, 16]
+            .into_iter()
+            .map(|first| ([first, first + 1, first + 2, first + 3], weights))
+            .collect();
+        let run = StridedTaps::of(&axis).expect("a run");
+        assert_eq!(
+            (run.entries.clone(), run.first_tap, run.stride),
+            (2..7, 4, 3)
+        );
     }
 
     #[test]
@@ -8713,6 +9945,400 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The width pass is left out exactly where the width does not change:
+    /// at every width from 1 to 2048 a pixel more or less on the output takes
+    /// it, for either filter.
+    #[test]
+    fn the_torch_width_pass_is_left_out_only_at_a_kept_width() {
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for in_w in 1..=2048_usize {
+                for out_w in [in_w - 1, in_w, in_w + 1] {
+                    if out_w == 0 {
+                        continue;
+                    }
+                    let (bounds, weights) = torch_aa_weights(in_w, out_w, filter);
+                    let x = TorchAaAxis {
+                        bounds: &bounds,
+                        weights: &weights,
+                    };
+                    assert_eq!(
+                        torch_aa_width_is_kept(in_w, &x),
+                        out_w == in_w,
+                        "{in_w} -> {out_w}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Why the width pass parts from the reference past a width of 2^23: the
+    /// center of output sample 2^23 at a scale of 1 is 2^23, not 2^23 + 0.5,
+    /// so the sample's own tap sits half a pixel off (a weight other than 1)
+    /// where below it every center holds its half.
+    #[test]
+    fn a_torch_center_loses_its_half_at_two_to_the_23() {
+        let half = |i: usize| f64::from(torch_aa_center(1.0, i)) - i as f64;
+        assert_eq!(half(0), 0.5);
+        assert_eq!(half((1 << 23) - 1), 0.5, "the last center below 2^23");
+        assert_eq!(half(1 << 23), 0.0, "the center of 2^23");
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            assert_eq!(filter.weight(0.0), 1.0);
+            assert_ne!(filter.weight(0.5), 1.0, "a tap half a pixel off");
+        }
+    }
+
+    /// Where the width is kept, the passes that leave the width pass out
+    /// write the bits of the passes that run it, through the dispatching
+    /// entry point and the generic body: both filters, a byte read as itself
+    /// and through a map of its own a channel (some values negative, one of
+    /// them zero), every byte value in every channel, every width from 1 to
+    /// 48 and every sixteenth up to 2048, heights kept, grown and shrunk over
+    /// whole and short bands, and strips of one row. Every strip handed to
+    /// `full` is compared, and the strips together are the whole output of
+    /// a run in one strip.
+    #[test]
+    fn a_kept_torch_width_reads_as_its_width_pass() {
+        // Rows whose every strip goes to one collector.
+        type StripRows<'a> = TorchAaRows<'a, &'a mut dyn FnMut(&[f32])>;
+        let mapped = |channel: usize, byte: u8| match channel {
+            0 => f32::from(byte) * 0.75 - 3.0,
+            1 => 250.0 - f32::from(byte),
+            _ => f32::from(byte) * 1.5 + 0.125,
+        };
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let widths = (1..=48_usize).chain((64..=2048).step_by(16));
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for width in widths.clone() {
+                for (height, out_h, strip) in [
+                    (1, 1, 1),
+                    (9, 16, 16),
+                    (9, 16, 1),
+                    (17, 17, 1),
+                    (8, 3, 3),
+                    (8, 3, 1),
+                ] {
+                    let data: Vec<u8> = (0..width * height * 3)
+                        .map(|i| u8::try_from((i * 151 + i / 7) % 256).unwrap())
+                        .collect();
+                    let (x_bounds, x_weights) = torch_aa_weights(width, width, filter);
+                    let (y_bounds, y_weights) = torch_aa_weights(height, out_h, filter);
+                    let x = TorchAaAxis {
+                        bounds: &x_bounds,
+                        weights: &x_weights,
+                    };
+                    assert!(torch_aa_width_is_kept(width, &x));
+                    // Every strip `run` hands to `full`, one after another.
+                    let strips = |strip: usize, run: &mut dyn FnMut(StripRows<'_>) -> Vec<f32>| {
+                        let mut got = Vec::new();
+                        let mut push = |rows: &[f32]| {
+                            assert_eq!(rows.len(), strip * width * 3, "a strip of {strip} rows");
+                            got.extend_from_slice(rows);
+                        };
+                        let last = run(TorchAaRows {
+                            axis: TorchAaAxis {
+                                bounds: &y_bounds,
+                                weights: &y_weights,
+                            },
+                            strip,
+                            full: &mut push,
+                            out: Vec::new(),
+                        });
+                        // The buffer handed back is the last strip.
+                        assert_eq!(bits(&last), bits(&got[got.len() - strip * width * 3..]));
+                        bits(&got)
+                    };
+                    for (name, sample) in [
+                        (
+                            "bytes",
+                            &(|_: usize, byte: u8| f32::from(byte)) as &dyn Fn(usize, u8) -> f32,
+                        ),
+                        ("maps", &mapped as &dyn Fn(usize, u8) -> f32),
+                    ] {
+                        let whole = strips(out_h, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        assert_eq!(whole.len(), out_h * width * 3);
+                        let want = strips(strip, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        let kept = strips(strip, &mut |mut rows| {
+                            torch_aa_passes_of::<_, true>(&data, width, &x, &mut rows, sample)
+                        });
+                        let entry = strips(strip, &mut |rows| {
+                            torch_aa_resize(&data, width, &x, rows, sample)
+                        });
+                        for (body, got) in [
+                            ("the width pass in strips", want),
+                            ("the generic body", kept),
+                            ("the entry point", entry),
+                        ] {
+                            assert_eq!(
+                                got.len(),
+                                whole.len(),
+                                "{width}x{height} -> {width}x{out_h}, {name}, through {body}"
+                            );
+                            if let Some(i) = (0..whole.len()).find(|&i| got[i] != whole[i]) {
+                                panic!(
+                                    "{width}x{height} -> {width}x{out_h} in strips of {strip}, \
+                                     {name}, through {body}: value {i} is {:#010x}, the width \
+                                     pass's {:#010x}",
+                                    got[i], whole[i]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value in every channel, at a kept width of 256.
+        let data: Vec<u8> = (0..256 * 2 * 3)
+            .map(|i: usize| (i / 3 % 256) as u8)
+            .collect();
+        let weights = TorchAaBicubicWeights::new(256, 2, 256, 3).unwrap();
+        let x = TorchAaAxis {
+            bounds: &weights.x.0,
+            weights: &weights.x.1,
+        };
+        let mut rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &weights.y.0,
+                weights: &weights.y.1,
+            },
+            strip: 3,
+            full: |_: &[f32]| (),
+            out: Vec::new(),
+        };
+        let sample = |_: usize, byte: u8| f32::from(byte);
+        assert_eq!(
+            bits(&weights.resize(&data).unwrap()),
+            bits(&torch_aa_passes(&data, 256, &x, &mut rows, sample))
+        );
+    }
+
+    /// One resize of `width`x`height` bytes to `out_w`x`out_h` on bicubic
+    /// weights through `run`, and which body ran.
+    fn torch_aa_body_taken(
+        (width, height, out_w, out_h): (usize, usize, usize, usize),
+        run: impl FnOnce(&[u8], &TorchAaAxis<'_>, TorchAaRows<'_, fn(&[f32])>) -> Vec<f32>,
+    ) -> (Vec<f32>, Option<bool>) {
+        let data: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let (x_bounds, x_weights) = torch_aa_weights(width, out_w, TorchAaFilter::Bicubic);
+        let (y_bounds, y_weights) = torch_aa_weights(height, out_h, TorchAaFilter::Bicubic);
+        let x = TorchAaAxis {
+            bounds: &x_bounds,
+            weights: &x_weights,
+        };
+        let rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &y_bounds,
+                weights: &y_weights,
+            },
+            strip: out_h,
+            full: (|_: &[f32]| ()) as fn(&[f32]),
+            out: Vec::new(),
+        };
+        let _ = torch_aa_test::take();
+        let out = run(&data, &x, rows);
+        (out, torch_aa_test::take())
+    }
+
+    /// Each call site of the choice takes the passes that leave the width pass
+    /// out exactly where the width is kept: through `torch_aa_resize` on the
+    /// fused multiply-add body, and with the instruction hidden, where the
+    /// portable passes choose. A site that decides for itself fails here. The
+    /// first half needs a host with the instruction: a host without it runs
+    /// only the second half, and there no test holds the FMA site.
+    #[test]
+    fn torch_aa_resize_takes_the_kept_body_where_the_width_is_kept() {
+        #[cfg(target_arch = "x86_64")]
+        let fma = std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fma = false;
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        let resize = |shape| {
+            torch_aa_body_taken(shape, |data, x, rows| {
+                torch_aa_resize(data, shape.0, x, rows, bytes)
+            })
+        };
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            let kept = (width, height, width, height + 3);
+            let changed = (width, height, width + 1, height + 3);
+            // Which body ran, and whether the fused multiply-add body was
+            // the one chosen: a site that always took the portable passes
+            // would keep the first and lose the second.
+            let taken = |run: &dyn Fn() -> (Vec<f32>, Option<bool>)| {
+                let _ = torch_aa_test::take_fma();
+                let (_, width_kept) = run();
+                (width_kept, torch_aa_test::take_fma())
+            };
+            if fma {
+                assert_eq!(
+                    taken(&|| resize(kept)),
+                    (Some(true), true),
+                    "{kept:?} on the FMA body"
+                );
+                assert_eq!(
+                    taken(&|| resize(changed)),
+                    (Some(false), true),
+                    "{changed:?} on the FMA body"
+                );
+            }
+            assert_eq!(
+                taken(&|| torch_aa_test::without_fma(|| resize(kept))),
+                (Some(true), false),
+                "{kept:?} without FMA"
+            );
+            assert_eq!(
+                taken(&|| torch_aa_test::without_fma(|| resize(changed))),
+                (Some(false), false),
+                "{changed:?} without FMA"
+            );
+        }
+    }
+
+    /// The portable site (`torch_aa_passes_chosen`, the passes without the
+    /// fused multiply-add body) takes the kept body exactly where the width
+    /// is kept, with the width pass's bits.
+    #[test]
+    fn the_portable_passes_take_the_kept_body_where_the_width_is_kept() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            for (out_w, kept) in [(width, true), (width + 1, false)] {
+                let shape = (width, height, out_w, height + 3);
+                let (got, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes_chosen(data, width, x, &mut rows, bytes)
+                });
+                assert_eq!(ran, Some(kept), "{shape:?}");
+                let (want, _) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes(data, width, x, &mut rows, bytes)
+                });
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{shape:?}");
+            }
+        }
+    }
+
+    /// A kept width's fill writes its band's rows of the window and nothing
+    /// else, checked under test at every band of every kept resize: here over
+    /// whole and short bands, a window of several bands, and the check itself
+    /// shown to refuse a fill one pixel long, one pixel short and one row
+    /// short.
+    #[test]
+    fn a_kept_width_fill_writes_its_rows_and_no_others() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+        ] {
+            let (_, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, shape.0, x, &mut rows, bytes)
+            });
+            assert_eq!(ran, Some(true));
+        }
+        let (width, rows_in_band) = (5, 2);
+        let len = width * 3 * rows_in_band;
+        let window = |fill: Range<usize>| {
+            let mut rows = vec![1.0_f32; 4 * len];
+            let slot = len..2 * len;
+            let window = torch_aa_test::poison(&mut rows, slot);
+            rows[fill].fill(2.0);
+            std::panic::catch_unwind(|| torch_aa_test::check_fill(&rows, window)).is_ok()
+        };
+        assert!(window(len..2 * len));
+        assert!(!window(len..2 * len + 3), "one pixel long");
+        assert!(!window(len..2 * len - 3), "one pixel short");
+        assert!(!window(len..2 * len - width * 3), "one row short");
+    }
+
+    /// The slot the fill check covers is each band's rows of the source, no
+    /// more and no less: the slots of a kept resize, band after band, are as
+    /// long as the band's rows, together as long as the source, and each
+    /// starts on a row of the window and ends inside it. A slot one pixel
+    /// short would leave the check blind to a fill one pixel short.
+    #[test]
+    fn the_fill_check_covers_each_band_s_rows() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+            (5, 16, 5, 7),
+        ] {
+            let (width, height) = (shape.0, shape.1);
+            let _ = torch_aa_test::slots();
+            torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, width, x, &mut rows, bytes)
+            });
+            let slots = torch_aa_test::slots();
+            let row = width * 3;
+            let bands: Vec<usize> = (0..height)
+                .step_by(8)
+                .map(|first| (height - first).min(8))
+                .collect();
+            assert_eq!(slots.len(), bands.len(), "{shape:?}");
+            for ((slot, window), rows) in slots.iter().zip(&bands) {
+                assert_eq!(slot.len(), rows * row, "{shape:?}: {slot:?}");
+                assert_eq!(slot.start % row, 0, "{shape:?}: {slot:?}");
+                assert!(slot.end <= *window, "{shape:?}: {slot:?} of {window}");
+            }
+            assert_eq!(
+                slots.iter().map(|(slot, _)| slot.len()).sum::<usize>(),
+                height * row,
+                "{shape:?}"
+            );
+        }
+    }
+
+    /// At a kept width the kept body hands every value on as it is, as the
+    /// reference does (torch runs no width pass at an unchanged width): `-0.0`,
+    /// an infinity and a NaN and their neighbors. The width pass moves them:
+    /// `-0.0` beside a positive value comes out `+0.0`, and the neighbor of an
+    /// infinity or a NaN comes out NaN (a zero weight times it).
+    #[test]
+    fn a_kept_width_hands_on_a_negative_zero_an_infinity_and_a_nan() {
+        // One row: the height pass has one tap, of weight 1. Pixel 0's red is
+        // the odd value, every other value 1.
+        let data = [0, 9, 9, 7, 9, 9, 7, 9, 9];
+        for (value, at, width_pass) in [
+            (-0.0_f32, 0, 0.0_f32),
+            (f32::INFINITY, 3, f32::NAN),
+            (f32::NAN, 3, f32::NAN),
+        ] {
+            let sample = move |channel: usize, byte: u8| {
+                if channel == 0 && byte == 0 {
+                    value
+                } else {
+                    1.0
+                }
+            };
+            let shape = (3, 1, 3, 1);
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes(&data, 3, x, &mut rows, sample)
+            });
+            assert!(
+                out[at].to_bits() == width_pass.to_bits()
+                    || (width_pass.is_nan() && out[at].is_nan()),
+                "{value}: the width pass gives {}",
+                out[at]
+            );
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
+            });
+            let want: Vec<u32> = data
+                .iter()
+                .enumerate()
+                .map(|(i, &byte)| sample(i % 3, byte).to_bits())
+                .collect();
+            let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "{value}: the kept body");
         }
     }
 

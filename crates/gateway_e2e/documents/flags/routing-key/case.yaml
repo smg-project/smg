@@ -1,0 +1,9 @@
+kind: printed
+flags:
+  - --policy
+  - consistent_hashing
+  - --routing-key-headers
+  - x-conversation
+  - x-smg-routing-key
+  - --routing-key-override
+expected: spec.yaml

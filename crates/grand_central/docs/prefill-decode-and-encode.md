@@ -121,7 +121,7 @@ For workers whose labels report no transport, use `lenient` or `off`.
 
 The gateway honours `after-prefill` on its HTTP pair router and on its gRPC pair route, with or without a controller.
 Each route asks for that second pick when the prefill has answered.
-Under a controller it asks the controller, and waits 5 ms for the answer.
+Under a controller the gateway waits up to `--grand-central-answer-wait-ms` for each pick, 5 ms by default.
 With no controller, or where the gateway's own engine made the first decision, the gateway makes the second pick itself.
 If the second answer picks no decode, or no answer comes within the wait, the route uses the decode from the first answer.
 

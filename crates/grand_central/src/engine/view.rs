@@ -63,21 +63,23 @@ impl From<smg_worker::worker::WorkerType> for Role {
 }
 
 impl crate::engine::Demands {
-    /// What a worker of `role`'s pool is held to: the request's demands,
-    /// less its completion's bound and the way its constraint was decided
-    /// for a prefill worker. A prefill runs the input: the decode beside it
-    /// holds the budget and generates the tokens a constraint holds. The
-    /// door reads a request's demands through this where it judges rows:
-    /// the role is the door's to know.
+    /// The demands on this role. A prefill runs the input, leaving the
+    /// completion budget and constraint to the decode, and alone is held to
+    /// the prefill's vision.
     #[must_use]
     pub const fn held_by(self, role: Role) -> Self {
         match role {
             Role::Prefill => Self {
                 output_window: 0,
                 decoding: 0,
+                vision: self.vision || self.prefill_vision,
+                prefill_vision: false,
                 ..self
             },
-            Role::Single | Role::Decode | Role::Encode => self,
+            Role::Single | Role::Decode | Role::Encode => Self {
+                prefill_vision: false,
+                ..self
+            },
         }
     }
 }
