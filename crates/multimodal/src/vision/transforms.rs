@@ -5583,6 +5583,8 @@ fn torch_aa_passes_with_fma<F: FnMut(&[f32])>(
     if torch_aa_test::fma_hidden() {
         return None;
     }
+    #[cfg(test)]
+    torch_aa_test::took_fma();
     // SAFETY: `is_x86_feature_detected!("fma")` answered true just above, the
     // only requirement of a `target_feature(enable = "fma")` function.
     Some(unsafe { torch_aa_passes_fma(data, in_w, x, y, sample) })
@@ -6687,6 +6689,7 @@ mod torch_aa_test {
     thread_local! {
         static RAN: Cell<Option<bool>> = const { Cell::new(None) };
         static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static TOOK_FMA: Cell<bool> = const { Cell::new(false) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -6704,6 +6707,18 @@ mod torch_aa_test {
     #[cfg(target_arch = "x86_64")]
     pub(super) fn fma_hidden() -> bool {
         FMA_HIDDEN.get()
+    }
+
+    /// The fused multiply-add body was chosen for the passes that follow.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn took_fma() {
+        TOOK_FMA.set(true);
+    }
+
+    /// Whether the fused multiply-add body was chosen on this thread since
+    /// the last call.
+    pub(super) fn take_fma() -> bool {
+        TOOK_FMA.take()
     }
 
     /// `run` with the fused multiply-add body out of reach, as on a processor
@@ -10018,8 +10033,11 @@ mod tests {
                     // Every strip `run` hands to `full`, one after another.
                     let strips = |strip: usize, run: &mut dyn FnMut(StripRows<'_>) -> Vec<f32>| {
                         let mut got = Vec::new();
-                        let mut push = |rows: &[f32]| got.extend_from_slice(rows);
-                        run(TorchAaRows {
+                        let mut push = |rows: &[f32]| {
+                            assert_eq!(rows.len(), strip * width * 3, "a strip of {strip} rows");
+                            got.extend_from_slice(rows);
+                        };
+                        let last = run(TorchAaRows {
                             axis: TorchAaAxis {
                                 bounds: &y_bounds,
                                 weights: &y_weights,
@@ -10028,6 +10046,8 @@ mod tests {
                             full: &mut push,
                             out: Vec::new(),
                         });
+                        // The buffer handed back is the last strip.
+                        assert_eq!(bits(&last), bits(&got[got.len() - strip * width * 3..]));
                         bits(&got)
                     };
                     for (name, sample) in [
@@ -10148,22 +10168,34 @@ mod tests {
         for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
             let kept = (width, height, width, height + 3);
             let changed = (width, height, width + 1, height + 3);
+            // Which body ran, and whether the fused multiply-add body was
+            // the one chosen: a site that always took the portable passes
+            // would keep the first and lose the second.
+            let taken = |run: &dyn Fn() -> (Vec<f32>, Option<bool>)| {
+                let _ = torch_aa_test::take_fma();
+                let (_, width_kept) = run();
+                (width_kept, torch_aa_test::take_fma())
+            };
             if fma {
-                assert_eq!(resize(kept).1, Some(true), "{kept:?} on the FMA body");
                 assert_eq!(
-                    resize(changed).1,
-                    Some(false),
+                    taken(&|| resize(kept)),
+                    (Some(true), true),
+                    "{kept:?} on the FMA body"
+                );
+                assert_eq!(
+                    taken(&|| resize(changed)),
+                    (Some(false), true),
                     "{changed:?} on the FMA body"
                 );
             }
             assert_eq!(
-                torch_aa_test::without_fma(|| resize(kept)).1,
-                Some(true),
+                taken(&|| torch_aa_test::without_fma(|| resize(kept))),
+                (Some(true), false),
                 "{kept:?} without FMA"
             );
             assert_eq!(
-                torch_aa_test::without_fma(|| resize(changed)).1,
-                Some(false),
+                taken(&|| torch_aa_test::without_fma(|| resize(changed))),
+                (Some(false), false),
                 "{changed:?} without FMA"
             );
         }
