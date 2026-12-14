@@ -486,7 +486,7 @@ async fn removed_event_evicts_cached_loads() {
     let id = registry.register(Arc::clone(&worker)).unwrap();
     monitor.start_event_loop();
 
-    let report = LoadOutcome::Report(Arc::new(WorkerLoadResponse::default()));
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
     let _ = monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);
@@ -582,7 +582,7 @@ async fn status_changed_away_from_ready_evicts_worker() {
     monitor.start_event_loop();
 
     // Seed the load snapshot + DP cache as if a poll had succeeded.
-    let report = LoadOutcome::Report(Arc::new(WorkerLoadResponse::default()));
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
     let _ = monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);
@@ -664,7 +664,7 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     assert!(monitor.pushed_flush_task.lock().is_some());
 
     // What a tick leaves: a published report and a veto.
-    let report = LoadOutcome::Report(Arc::new(WorkerLoadResponse::default()));
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
     let _ = monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);

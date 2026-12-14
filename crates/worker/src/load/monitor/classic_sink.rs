@@ -326,11 +326,6 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
     }
 
     fn tick(&self, tick: &GroupTick<'_>) {
-        if self.load_consumer.overload_writer().is_none() {
-            for polled in tick.reports {
-                self.apply_overload_verdict(polled.worker, Some(polled.report), "poll", None);
-            }
-        }
         // The poll is also the reconciliation tick: each policy trims what it
         // booked on a worker to the requests the router still holds there,
         // the safety net behind the load guard's completion report. It runs
@@ -358,6 +353,18 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
             }
             self.load_consumer.reconcile_in_flight(worker.as_ref());
         }
+        self.update_rank_cache(tick);
+    }
+}
+
+impl<G: Generation> ClassicLoadSink<G> {
+    pub(super) fn judge_local_poll(&self, worker: &Arc<dyn Worker>, report: &WorkerLoadResponse) {
+        if self.load_consumer.overload_writer().is_none() {
+            self.apply_overload_verdict(worker, Some(report), "poll", None);
+        }
+    }
+
+    fn update_rank_cache(&self, tick: &GroupTick<'_>) {
         // The DP cache deliberately keeps last-known-good entries so routing
         // decisions still have a hint to fall back to when the upstream is
         // briefly unreachable.

@@ -666,7 +666,8 @@ If the worker has no report or withdrawal, the monitor starts it with an idle re
 A `load.` limit counts it as idle until the record goes stale or the engine answers.
 The starting record acknowledges no sends.
 
-Only the latest poll can withdraw a pinned rank by omitting it.
+Only the latest successful poll can withdraw a pinned rank by omitting it.
+A failed fetch for another model leaves that answer in force, even if the failure reaches the monitor first.
 A push received since that poll began keeps the rank's record.
 A registry rebuild preserves the last publication for each registration without refreshing its sample.
 A full stop clears those records, so the next start can count the same workers anew.

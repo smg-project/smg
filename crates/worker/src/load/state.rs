@@ -75,11 +75,27 @@ pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
-    Report(Arc<WorkerLoadResponse>),
+    Report(Reading),
     Empty,
     Failed,
 }
 
+impl LoadOutcome {
+    pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
+        let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
+        Self::Report(Reading::new(load, sampled_at, SampleState::Live))
+    }
+
+    /// A failure can reach the publisher ahead of a buffered report.
+    pub(super) fn retired(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.retain(Some(Instant::now()));
+        }
+        self
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SampleState {
     Starting,
@@ -88,19 +104,28 @@ enum SampleState {
     AdmissionOnly,
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
-struct Reading {
+pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
     state: SampleState,
+    busy: bool,
 }
 
 impl Reading {
-    fn new(load: Arc<WorkerLoadResponse>, published_at: Instant, state: SampleState) -> Self {
+    fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
+        // A gateway rollup can hold a whole fleet. Classify it once before publication.
+        let busy = state == SampleState::Live
+            && load
+                .loads
+                .iter()
+                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
         Self {
-            sampled_at: load.sampled_at.unwrap_or(published_at),
             load,
+            sampled_at,
             state,
+            busy,
         }
     }
 
@@ -116,9 +141,7 @@ impl Reading {
         }
         let recent = failed_at
             .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
-        let busy =
-            |row: &SchedulerLoadSnapshot| row.num_running_reqs > 0 || row.num_waiting_reqs > 0;
-        let next = if recent && self.load.loads.iter().any(busy) {
+        let next = if recent && self.busy {
             SampleState::KeptForScoring
         } else {
             SampleState::AdmissionOnly
@@ -335,7 +358,8 @@ impl LoadSnapshot {
                     Some(worker) => Arc::downgrade(&worker),
                     None => Self::no_source(),
                 };
-                let sample = Reading::new(Arc::new(load), published_at, SampleState::Live);
+                let at = load.sampled_at.unwrap_or(published_at);
+                let sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 let entry = LoadEntry {
                     source,
                     publication,
@@ -499,7 +523,7 @@ impl<G: Generation> LoadState<G> {
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
-                LoadOutcome::Report(load) => Some(Reading::new(load, now, SampleState::Live)),
+                LoadOutcome::Report(report) => Some(report),
                 LoadOutcome::Empty => {
                     if matches!(snapshot.update_for(&worker), Some(LoadUpdate::Withdrawn(_))) {
                         continue;
@@ -687,8 +711,10 @@ impl<G: Generation> LoadState<G> {
 mod tests {
     use std::sync::Barrier;
 
+    use tokio::time;
+
     use super::{
-        LoadOutcome::{Empty, Failed, Report, Start},
+        LoadOutcome::{Empty, Failed, Start},
         *,
     };
     use crate::test_support::{
@@ -705,7 +731,7 @@ mod tests {
 
     /// A load report distinguishable by its waiting-token count.
     fn load(waiting: i32) -> LoadOutcome {
-        Report(Arc::new(WorkerLoadResponse {
+        LoadOutcome::report(Arc::new(WorkerLoadResponse {
             loads: vec![SchedulerLoadSnapshot {
                 num_waiting_uncached_tokens: waiting,
                 ..Default::default()
@@ -724,6 +750,27 @@ mod tests {
         (registry, state)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn failed_polls_use_the_activity_recorded_at_ingestion() {
+        let at = time::Instant::now().into_std();
+        for (running, waiting, busy) in [(1, 0, true), (0, 1, true), (0, 0, false)] {
+            let mut load = WorkerLoadResponse::default();
+            load.loads.resize(512, SchedulerLoadSnapshot::default());
+            let last = load.loads.last_mut().expect("last downstream worker");
+            last.num_running_reqs = running;
+            last.num_waiting_reqs = waiting;
+            let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+            // Detach the rows so a rescan cannot recover the original answer.
+            sample.load = Arc::default();
+            assert!(sample.retain(Some(at)));
+            assert_eq!(sample.scored(), busy);
+            assert!(!sample.retain(Some(at)));
+            assert_eq!(sample.scored(), busy);
+            assert_eq!(sample.retain(Some(at + KEPT_REPORT_LIFE)), busy);
+            assert!(!sample.scored());
+        }
+    }
+
     #[test]
     fn a_failed_poll_keeps_idle_and_kv_samples_for_their_worker() {
         let (registry, state) = setup();
@@ -732,7 +779,7 @@ mod tests {
         for usage in [0.0, 0.8] {
             let mut report = one_rank_load_reqs_only(0, usage, 0.0);
             report.loads[0].num_running_reqs = 0;
-            let sample = Report(Arc::new(report));
+            let sample = LoadOutcome::report(Arc::new(report));
             let _ = state.publish(vec![(Arc::clone(&worker), sample)]);
             let fresh = state.snapshot();
             let at = fresh.report_for(&worker).expect("published").1;
@@ -778,7 +825,10 @@ mod tests {
             (vec![load(7)], true),
             (vec![load(7), Failed], true),
             (
-                vec![Report(Arc::new(one_rank_load(7, 0.0, 0.0))), Failed],
+                vec![
+                    LoadOutcome::report(Arc::new(one_rank_load(7, 0.0, 0.0))),
+                    Failed,
+                ],
                 true,
             ),
             (vec![Empty], false),
