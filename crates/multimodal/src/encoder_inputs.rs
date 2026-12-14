@@ -1047,9 +1047,24 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
         EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
-        EncoderDtype::BFloat16 => write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes()),
+        EncoderDtype::BFloat16 => write_bf16_words(dst, src),
         EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
         EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
+    }
+}
+
+/// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
+/// words of `dst`. The rounding is integer steps on each value alone, which
+/// the compiler runs on eight values at once where the target has 256-bit
+/// integer vectors: `multiversion` compiles the function with AVX2 and
+/// without and selects the clone at the first call.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
+    for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        *d = f32_to_bf16_bits(v).to_le_bytes();
     }
 }
 
@@ -1721,6 +1736,53 @@ mod tests {
     use ndarray::Array4;
 
     use super::*;
+
+    /// Floats on the `bfloat16` wire take, in every lane of the vector loop
+    /// and in its tail, the word `f32_to_bf16_bits` gives each one alone:
+    /// every exponent of both signs with the mantissas around the rounding
+    /// point (ties to even either way, a carry into the exponent, the
+    /// infinities and NaN payloads), then pseudo-random bit patterns, written
+    /// at every length from 0 to 40 and at every start within a vector.
+    #[test]
+    fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
+        let mut values = Vec::new();
+        for sign in [0_u32, 1 << 31] {
+            for exponent in 0_u32..=255 {
+                for mantissa in [
+                    0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x1_0000, 0x1_7fff, 0x1_8000, 0x1_8001,
+                    0x40_0000, 0x7f_7fff, 0x7f_8000, 0x7f_ffff,
+                ] {
+                    values.push(f32::from_bits(sign | exponent << 23 | mantissa));
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_u32;
+        values.extend((0..20_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from_bits(state)
+        }));
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let mut wire = vec![0_u8; 2 * values.len()];
+        write_floats(&mut wire, &values, EncoderDtype::BFloat16);
+        assert_eq!(wire, expected, "the whole run");
+        for start in 0..8 {
+            for len in 0..=40 {
+                let src = &values[start..start + len];
+                let mut wire = vec![0_u8; 2 * len];
+                write_floats(&mut wire, src, EncoderDtype::BFloat16);
+                assert_eq!(
+                    wire,
+                    expected[2 * start..2 * (start + len)],
+                    "{start}+{len}"
+                );
+            }
+        }
+    }
 
     /// A span names the rows a slice copies, with the shape and the error a
     /// slice has, and none for a value with no first dimension.
