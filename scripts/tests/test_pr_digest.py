@@ -441,6 +441,21 @@ def github_over_time(*moments):
             id="a retarget between pages",
         ),
         pytest.param(
+            [
+                {},
+                {},
+                {"headRefOid": "new", "contexts": [FINISH, OPTIONAL, DCO | {"state": "PENDING"}]},
+                {
+                    "headRefOid": "new",
+                    "contexts": [FINISH | {"status": "IN_PROGRESS"}, OPTIONAL, DCO],
+                },
+            ],
+            None,
+            False,
+            8,
+            id="a passing old head cannot confirm a rerun on a new head",
+        ),
+        pytest.param(
             [ONE_PAGE | {"changedFiles": 2}, ONE_PAGE | {"files": files("a", "crates/auth/b")}],
             READY,
             True,
@@ -466,6 +481,65 @@ def test_a_pull_request_is_classified_from_one_settled_read(
     assert (row["group"], row["critical"], len(sent)) == (group, critical, queries)
 
 
+@pytest.mark.parametrize("rename", [False, True], ids=["last page", "last rename lookup"])
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({"headRefOid": "new"}, (READY, True), id="push"),
+        pytest.param({"baseRefName": "topic"}, (READY, True), id="retarget"),
+        pytest.param({"baseRefOid": "release123"}, (None, True), id="base advances"),
+        pytest.param({"state": "MERGED"}, None, id="merged"),
+        pytest.param({"state": "CLOSED"}, None, id="closed"),
+        pytest.param({"isDraft": True}, None, id="draft"),
+    ],
+)
+def test_a_change_during_the_confirming_read_restarts_or_skips_the_pull(
+    monkeypatch, rename, change, expected
+):
+    if rename:
+        rest = Mock(return_value=b'["docs/a","docs/old"]')
+        monkeypatch.setattr(digest, "github", rest)
+
+        def graphql(query, **variables):
+            if rest.call_count < 2:
+                return details("docs/a", change_type="RENAMED")
+            return details("crates/protocols/a", reviews=[OWNER], **change)
+
+    else:
+        old = {"files": files("docs/a", "docs/b", "docs/c"), "reviews": [OWNER]}
+        new = old | change | {"files": files("crates/protocols/a", "docs/b", "docs/c")}
+        graphql, _ = github_over_time(old, old, old, new)
+    monkeypatch.setattr(digest, "graphql", graphql)
+    pr = digest.pull_details(41)
+    if expected is None:
+        assert pr is None
+    else:
+        row = entry(**pr)
+        assert (row["group"], row["critical"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("count", "base", "approvers", "group", "critical"),
+    [
+        (3000, "main123", ["slin1237"], None, False),
+        (3001, "main123", ["slin1237", "key4ng"], READY, True),
+        (3001, "main123", ["slin1237", "key4ng", "njhill"], None, True),
+        (3001, "release123", ["slin1237"], None, True),
+    ],
+)
+def test_unlisted_files_can_only_need_approval_from_an_uncovered_rule(
+    count, base, approvers, group, critical
+):
+    reviews = [OWNER | {"author": {"__typename": "User", "login": name}} for name in approvers]
+    row = entry(
+        baseRefOid=base,
+        changedFiles=count,
+        files=files(*(f"docs/{n}.md" for n in range(3000))),
+        reviews=reviews,
+    )
+    assert (row["group"], row["critical"], row["area"]) == (group, critical, "general")
+
+
 @pytest.mark.parametrize(
     ("moments", "reason"),
     [
@@ -473,7 +547,12 @@ def test_a_pull_request_is_classified_from_one_settled_read(
         pytest.param(
             [{"files": files(f"docs/{n}.md")} for n in range(20)],
             "Changed",
-            id="pushed during every read",
+            id="files change between reads",
+        ),
+        pytest.param(
+            [{"headRefOid": f"head-{n}"} for n in range(20)],
+            "Head or base changed",
+            id="pushed on every page",
         ),
     ],
 )
@@ -504,12 +583,17 @@ def test_rename_checks_both_owners_and_both_paths_for_critical_changes(monkeypat
 
 
 @pytest.mark.parametrize(
-    "renames", [b'["moved.rs","x.proto"]', b'["other.rs","x.proto"]'], ids=["listed", "missing"]
+    ("renames", "base"),
+    [
+        pytest.param(b'["moved.rs","x.proto"]', "release123", id="retargeted"),
+        pytest.param(b'["other.rs","x.proto"]', "main123", id="missing rename"),
+    ],
 )
-def test_retarget_during_rename_lookup_discards_the_old_paths(monkeypatch, renames):
+def test_a_changed_base_or_missing_rename_discards_the_old_paths(monkeypatch, renames, base):
     api = Mock(
         side_effect=[
             details("moved.rs", change_type="RENAMED"),
+            details("new.rs", baseRefOid=base),
             details("new.rs", baseRefOid="release123"),
         ]
     )

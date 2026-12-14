@@ -70,6 +70,14 @@ query($number: Int!, $files: String, $reviews: String, $contexts: String, $rules
 }
 """
 
+PULL_REFS = """
+query($number: Int!) {
+  repository(owner: "smg-project", name: "smg") {
+    pullRequest(number: $number) { state isDraft headRefOid baseRefName baseRefOid }
+  }
+}
+"""
+
 CODEOWNERS = """
 query($expression: String!) {
   repository(owner: "smg-project", name: "smg") {
@@ -106,10 +114,19 @@ class IncompleteRead(Exception):
     """GitHub's pages did not add up to the pull request it described."""
 
 
+def open_revision(pr: dict, expected: tuple | None = None) -> tuple | None:
+    if pr["isDraft"] or pr["state"] != "OPEN":
+        return None
+    revision = pr["headRefOid"], pr["baseRefName"], pr["baseRefOid"]
+    if expected is not None and revision != expected:
+        raise IncompleteRead("Head or base changed")
+    return revision
+
+
 def pull_details(number: int) -> dict | None:
-    """A read over several queries may straddle a push, a review or a rerun check, so it counts
-    only when the next read agrees on the lists read page by page. Running checks change
-    between any two reads, so checks agree by their verdict."""
+    """Every page, rename lookup and confirming read must describe the same open revision.
+    A second read confirms the lists and the check verdict, since running checks can change
+    between queries."""
     earlier, reason = None, ""
     for _ in range(READS):
         try:
@@ -119,7 +136,7 @@ def pull_details(number: int) -> dict | None:
             continue
         if pr is None or queries == 1:
             return pr
-        facts = pr["files"], pr["reviews"], pr["rules"], checks_pass(pr)
+        facts = open_revision(pr), pr["files"], pr["reviews"], pr["rules"], checks_pass(pr)
         if facts == earlier:
             return pr
         earlier, reason = facts, "Changed between reads"
@@ -133,10 +150,12 @@ def read_pull(number: int) -> tuple[dict | None, int]:
     earlier_pages: dict[str, list] = {name: [] for name in fields}
     cursors = {}
     queries = 0
+    revision = None
     while True:
         pr = graphql(PULL, number=number, **cursors)["pullRequest"]
         queries += 1
-        if pr["isDraft"] or pr["state"] != "OPEN":
+        revision = open_revision(pr, revision)
+        if revision is None:
             return None, queries
         pr["contexts"] = (pr.pop("statusCheckRollup") or {}).get("contexts")
         base = pr.pop("baseRef") or {}
@@ -175,7 +194,10 @@ def read_pull(number: int) -> tuple[dict | None, int]:
             "--jq",
             ".[] | select(.previous_filename) | [.filename, .previous_filename] | @json",
         )
-        queries += 1
+        latest = graphql(PULL_REFS, number=number)["pullRequest"]
+        queries += 2
+        if open_revision(latest, revision) is None:
+            return None, queries
         previous = dict(json.loads(line) for line in output.splitlines())
         if any(file["path"] not in previous for file in renamed):
             raise IncompleteRead("Incomplete renames")
@@ -242,7 +264,7 @@ def checks_pass(pr: dict) -> bool:
 
 
 def ownership(
-    paths: list[str], rules: list[tuple[str, set[str]]], approvals: set[str]
+    paths: list[str], rules: list[tuple[str, set[str]]], approvals: set[str], *, unlisted: bool
 ) -> tuple[str, bool]:
     areas = {}
     for path in paths:
@@ -250,23 +272,24 @@ def ownership(
             if area == "*" or path == area or path.startswith(area + "/"):
                 areas["general" if area == "*" else area] = owners
                 break
-    missing = [area for area, owners in areas.items() if not approvals & owners]
+    missing = [area for area, owners in areas.items() if approvals.isdisjoint(owners)]
     area = min(missing or areas, key=lambda name: name == "general", default="general")
     if len(areas) > 1:
         area += f" +{len(areas) - 1}"
-    return area, bool(missing)
+    return area, bool(missing) or (
+        unlisted and any(approvals.isdisjoint(owners) for _, owners in rules)
+    )
 
 
 def entry(pr: dict, rules: list[tuple[str, set[str]]], now: datetime) -> dict:
     """Only the fields in this record may reach the model."""
     paths = [file["path"] for file in pr["files"]]
     paths.extend(file["previous_filename"] for file in pr["files"] if file.get("previous_filename"))
-    # A file GitHub does not list may be critical and may need any owner.
+    # An unlisted file may be critical and can match any uncovered owner rule.
     unlisted = pr["changedFiles"] > len(pr["files"])
     humans, bots = verdicts(pr)
     approvals = {login for login, state in humans.items() if state == "APPROVED"}
-    area, missing = ownership(paths, rules, approvals)
-    missing = missing or unlisted
+    area, missing = ownership(paths, rules, approvals, unlisted=unlisted)
     passed = checks_pass(pr)
     bot_changes = "CHANGES_REQUESTED" in bots.values()
     human_changes = "CHANGES_REQUESTED" in humans.values()
