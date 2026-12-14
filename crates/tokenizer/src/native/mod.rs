@@ -1215,10 +1215,9 @@ fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> C
 }
 
 /// What a buffer for `text` normalized is made with: its length and room
-/// for a few characters that grow, saturated (a `str` is at most
-/// `isize::MAX` bytes, so the sum never reaches the bound).
+/// for a few characters that grow.
 fn normalized_capacity(text: &str) -> usize {
-    text.len().saturating_add(16)
+    text.len() + 16
 }
 
 /// GPT-2's `bytes_to_unicode`: the alphabet character for each byte.
