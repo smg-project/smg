@@ -737,8 +737,8 @@ fn every_policy() -> [TransparencyPolicy; 3] {
 }
 
 /// A 1024x768 GIF of one frame at (`left`, `top`), `width` by `height`, of 16 colours,
-/// index 0 transparent.
-fn placed_gif(left: u16, top: u16, width: u16, height: u16) -> Vec<u8> {
+/// index 0 transparent, interlaced or not.
+fn placed_gif(left: u16, top: u16, width: u16, height: u16, interlaced: bool) -> Vec<u8> {
     let palette: Vec<u8> = (0..16_u8)
         .flat_map(|index| [index * 16, !index, index ^ 0x5A])
         .collect();
@@ -751,6 +751,7 @@ fn placed_gif(left: u16, top: u16, width: u16, height: u16) -> Vec<u8> {
         width,
         height,
         transparent: Some(0),
+        interlaced,
         buffer: std::borrow::Cow::Owned((0..pixels).map(|pixel| (pixel % 16) as u8).collect()),
         ..gif::Frame::default()
     };
@@ -772,12 +773,15 @@ fn peak_large_bytes(work: impl FnOnce()) -> usize {
 }
 
 /// A GIF's decode holds, at its peak, no more bytes of large buffers than the `image`
-/// crate's decoder and the policy after it hold for the same file (an RGBA image of the
-/// screen, the frame's own RGBA buffer where it is read apart from the screen, and the
-/// flattened copy where the policy drops alpha), and no more than that decoder reserves
-/// against the allocation limit (the screen's RGBA image, held as a buffer of the pool's
-/// class, and the frame's where it is read apart): under each policy, for a whole frame, a frame of whole rows between blank
-/// rows, and a frame apart from the screen.
+/// crate's decoder and the policy after it hold for the same file, and no more than that
+/// decoder reserves against the allocation limit, under each policy, for a whole frame, a
+/// frame of whole rows between blank rows and a frame apart from the screen, each
+/// interlaced and not. The `image` crate's decoder holds the RGBA screen (a buffer of the
+/// pool's class), the frame's own RGBA buffer where it reads the frame apart, the `gif`
+/// crate's index scratch (all of a frame's indices where the frame is not interlaced: a
+/// byte a pixel beyond its reservation) and the flattened copy where the policy drops
+/// alpha; its reservation is the screen's RGBA image, as the pool holds it, and the
+/// frame's where it is read apart.
 #[test]
 fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
     let _window = window();
@@ -787,14 +791,17 @@ fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
         "the peak is the calling thread's: this test must own the process's mode"
     );
     let screen_pixels = 1024 * 768;
-    for (name, (left, top, width, height)) in [
-        ("whole", (0, 0, 1024, 768)),
-        ("rows", (0, 100, 1024, 500)),
-        ("apart", (10, 20, 800, 500)),
+    for (name, (left, top, width, height), interlaced) in [
+        ("whole", (0, 0, 1024, 768), false),
+        ("whole interlaced", (0, 0, 1024, 768), true),
+        ("rows", (0, 100, 1024, 500), false),
+        ("rows interlaced", (0, 100, 1024, 500), true),
+        ("apart", (10, 20, 800, 500), false),
+        ("apart interlaced", (10, 20, 800, 500), true),
     ] {
-        let file = placed_gif(left, top, width, height);
+        let file = placed_gif(left, top, width, height, interlaced);
         let frame_pixels = usize::from(width) * usize::from(height);
-        let apart = name == "apart";
+        let apart = name.starts_with("apart");
         // What the decoder reserves, as the pool holds the screen's share (a buffer of its
         // class).
         let reserved = buffer_pool::allocation_capacity(4 * screen_pixels)

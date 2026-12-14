@@ -737,3 +737,14 @@ fn every_policy_leaves_its_own_output_as_it_is() {
         }
     }
 }
+
+/// The image comparison sees dimensions that bytes cannot show: two images of
+/// no pixels, 10 by 0 and 0 by 0, hold the same (no) bytes and differ.
+#[test]
+#[should_panic(expected = "the dimensions")]
+fn the_image_comparison_tells_a_10x0_image_from_a_0x0_one() {
+    let wide = image::DynamicImage::ImageRgb8(image::RgbImage::new(10, 0));
+    let none = image::DynamicImage::ImageRgb8(image::RgbImage::new(0, 0));
+    assert_eq!(wide.as_bytes(), none.as_bytes(), "no bytes either way");
+    assert_same_image(&wide, &none, "10x0 against 0x0");
+}
