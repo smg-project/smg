@@ -278,9 +278,10 @@ pub struct DecoderChain<'a> {
 }
 
 impl<'a> DecoderChain<'a> {
-    /// `None` without a decoder, or when a stage after the byte stage reads
-    /// past the text its rule names: a trailing strip, or a replacement
-    /// whose pattern is not literal runs. Scores cannot follow such a chain.
+    /// `None` without a decoder, or when a stage after the byte stage is not
+    /// `Fuse`, a leading `Strip` or a `Replace` of nonempty literal runs. With
+    /// no byte stage, the stages after the leading replacements may instead be
+    /// one `WordPiece`, `CTC` or `Metaspace`. Scores cannot follow another chain.
     pub fn new(tokenizer: &'a HfTokenizer) -> Option<Self> {
         fn flatten<'a>(step: &'a DecoderWrapper, steps: &mut Vec<&'a DecoderWrapper>) {
             if let DecoderWrapper::Sequence(sequence) = step {
@@ -1299,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_stage_that_reads_past_its_own_text_is_not_followed() {
+    fn only_the_stages_the_scores_can_follow_build_a_chain() {
         use serde_json::json;
 
         let byte_level = json!({
@@ -1319,8 +1320,12 @@ mod tests {
             (json!([byte_level, regex("^a$|z")]), false),
             (json!([fallback, regex("^a$"), {"type": "Fuse"}]), false),
             (json!([fallback, metaspace]), false),
+            (json!([byte_level, fallback]), false),
+            (json!([metaspace, {"type": "Fuse"}]), false),
+            (json!([{"type": "BPEDecoder", "suffix": "</w>"}]), false),
             (json!([byte_level, regex("t+|z+")]), true),
             (json!([fallback, {"type": "Fuse"}, strip(1, 0)]), true),
+            (json!([regex("t"), metaspace]), true),
         ] {
             let definition = json!({
                 "version": "1.0", "added_tokens": [],
