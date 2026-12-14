@@ -5283,3 +5283,126 @@ fn a_skipped_special_between_a_byte_and_an_id_with_no_token_reads_by_the_table()
     text.push_str(&stream.flush().unwrap().unwrap_or_default());
     assert_eq!(text, "\u{FFFD}".repeat(7));
 }
+
+/// `[Replace(q -> Q), ByteFallback, Fuse, Strip(" ", 1, 0)]` under
+/// `Lowercase`: `<0x20> <0x80>`, an id with no token and `<0Xe2>` (spelled
+/// `<0xe2>`), special tokens skipped, stream nothing through an unseeded
+/// `Sequence`, as the decode reads them less the cut-short character. The
+/// end reads the run through the decoder: an id with no token before the
+/// held ids does not send it back to the table, which would read the run
+/// apart and send `\u{FFFD}\u{FFFD}`.
+#[test]
+fn an_end_after_an_id_with_no_token_still_reads_through_the_decoder() {
+    let definition = r###"
+        {
+         "version": "1.0",
+         "added_tokens": [
+          {
+           "id": 200000,
+           "content": "<0xa9>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 16,
+           "content": "<0x80>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 17,
+           "content": "<0Xe2>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 20,
+           "content": "<0xbF>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          }
+         ],
+         "normalizer": {
+          "type": "Lowercase"
+         },
+         "model": {
+          "type": "BPE",
+          "dropout": null,
+          "unk_token": "[UNK]",
+          "continuing_subword_prefix": null,
+          "end_of_word_suffix": null,
+          "fuse_unk": false,
+          "byte_fallback": true,
+          "vocab": {
+           "[UNK]": 0,
+           "<0xa5>": 1,
+           "x": 2,
+           "<0xa9>": 200000,
+           "é": 5,
+           "<0x9F>": 65663,
+           "<0X98>": 7,
+           "日": 8,
+           "<0XeF>": 9,
+           "<0x41>": 10,
+           " ": 11,
+           "<0XbF>": 12,
+           "q": 13,
+           "<0xf0>": 65654,
+           "<0XaC>": 65657,
+           "<0x80>": 16,
+           "<0Xe2>": 17,
+           "<0Xff>": 18,
+           "<0x20>": 19,
+           "<0xbF>": 20,
+           "<0xC3>": 21,
+           "##b": 22,
+           "N": 23,
+           "<0x82>": 24,
+           "<pad>": 26,
+           "<0xBD>": 27
+          },
+          "merges": []
+         },
+         "decoder": {
+          "type": "Sequence",
+          "decoders": [
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "q"
+            },
+            "content": "Q"
+           },
+           {
+            "type": "ByteFallback"
+           },
+           {
+            "type": "Fuse"
+           },
+           {
+            "type": "Strip",
+            "content": " ",
+            "start": 1,
+            "stop": 0
+           }
+          ]
+         }
+        }
+    "###;
+    let native = tokenizers::Tokenizer::from_bytes(definition.as_bytes()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    assert_eq!(seeded_text(&tokenizer, &[], &[19, 16, 31, 17], true), "");
+}
