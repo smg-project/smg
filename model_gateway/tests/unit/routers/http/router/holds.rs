@@ -142,7 +142,7 @@ pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
 /// What the spec's one load limit reads under `router`'s engine: what it
 /// counts, and what it takes. A load limit of sends reads sends, and a load
 /// limit of the tokens left to prefill reads tokens.
-fn line(router: &Router) -> Vec<(f64, f64)> {
+pub(super) fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
@@ -258,7 +258,7 @@ pub(super) fn streamed_chat() -> Request {
 }
 
 /// `chat` as a request whose body streams unread.
-fn streamed(chat: &ChatCompletionRequest) -> Request {
+pub(super) fn streamed(chat: &ChatCompletionRequest) -> Request {
     let body = serde_json::to_vec(chat).expect("a chat's bytes");
     let request = Request::builder()
         .method(Method::POST)
@@ -269,7 +269,7 @@ fn streamed(chat: &ChatCompletionRequest) -> Request {
 }
 
 /// The sum of the rows of `router`'s engine page that begin with `row`.
-fn engine_rows(router: &Router, row: &str) -> u64 {
+pub(super) fn engine_rows(router: &Router, row: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -481,6 +481,21 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
 /// How long a ticket waits at the longest in the cases of a second model.
 const WAIT_MS: u32 = 2_000;
 
+pub(super) fn place_ahead(router: &Router) -> placement::Placed {
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    placement::OwnPlacer(policies.engine())
+        .select_single(
+            workers,
+            policies,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("the load limit has room")
+}
+
 /// A streamed chat whose body names `model`, refused under the model `m` on
 /// `router` where its ticket's wait runs out after a worker of the model
 /// `other`, at `other_url`, has registered. `router` serves `m` alone, and
@@ -494,17 +509,7 @@ async fn handed_back_by_a_second_model(
     model: &str,
 ) -> (TenantRequestMeta, ChatCompletionRequest, placement::Placed) {
     holding_on(router, WAIT_MS).await;
-    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
-    let ahead = placement::OwnPlacer(policies.engine()).select_single(
-        workers,
-        policies,
-        "m",
-        RoutingPool::HttpRegular,
-        None,
-        PlacementInputs::default(),
-        placement::Stated::nothing,
-    );
-    let ahead = ahead.expect("the load limit has room");
+    let ahead = place_ahead(router);
     let mut chat = asking("hello", false);
     chat.model = model.to_owned();
     let mut chat = streamed(&chat);
