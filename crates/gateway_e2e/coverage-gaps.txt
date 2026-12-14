@@ -19,7 +19,6 @@ admissions.{}.scheduler.queues[].reserved_share
 admissions.{}.scheduler.size
 admissions.{}.share
 admissions.{}.share = auto
-bindings[].canary.percent
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
 bindings[].canary.profile.{prefill}
