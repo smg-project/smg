@@ -432,6 +432,8 @@ async fn a_start_runs_the_newest_stored_generation_that_validates() {
     };
     let told_once = |replica: &Replica| replica.log().lines().filter(refusal).count() == 1;
     assert!(replica.logs(told_once).await, "{}", replica.log());
+    let ready = page(&replica, "/readiness", None).await;
+    assert!(ready.contains(r#""role":"leader""#), "{ready}");
     let told = status(&replica).await.expect("the leader's status");
     assert_eq!((told.generation, told.retained), (1, vec![2]));
 

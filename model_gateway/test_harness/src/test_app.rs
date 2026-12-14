@@ -72,7 +72,7 @@ pub fn create_test_app(
 
     // Create empty OnceLock for worker job queue and workflow engines
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
 
     // Create AppContext using builder pattern
     let app_context = Arc::new(
@@ -287,7 +287,7 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
 
     // Initialize empty OnceLocks
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
 
     // Initialize MCP orchestrator with empty config
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());

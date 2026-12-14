@@ -243,6 +243,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A replace or an upsert that is taken over a draining row is the URL's next incarnation, whatever its facts.
   A drain ends with the registration it named, and only a patch or a second drain keeps it.
 
+- An incarnation packs the leader's 31-bit term above a 33-bit count.
+  Each term starts counting from the run's random base below 2^32.
+  Only new registrations and replacements spend counts.
+  Restoring a membership epoch or changing status or overload leaves the count alone.
+
+- A registration reserves a count for each new or replaced rank before writing any row.
+  The reservation and the writes use the same comparison of each rank's facts.
+  If the counts would exceed 2^33 minus one, the controller returns `RESOURCE_EXHAUSTED` and leaves every rank unchanged.
+
 ### Watches and snapshots
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches.
@@ -523,13 +532,83 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- A controller that runs alone leads the same term at each start.
-  Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
+- The clock counts whole seconds since 2026-01-01 at midnight UTC.
+  Each take reaches at least the starting second and exceeds every term the controller has seen, saved or accepted as a floor.
+  A controller cannot start past the last 31-bit term.
+
+- A lone controller rechecks its clock after locking any spec store and waits out each term's second before taking it.
+  Successive runs get distinct terms while the clock advances.
+  An initial wait of up to one second is silent.
+  Longer waits and retake waits warn once per term.
+
+- Controllers reject gateway and standby floors more than 65,536 above their term.
+  Lone and Kubernetes leaders refuse a floor above their term until its second passes.
+  They keep leading and spend no terms.
+  Each new high refused by the clock logs one warning with the first retry second.
+
+- A standby can follow a lower term.
+  Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
+
+- A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
+  It still waits for any holder to expire.
+
+- Only a lone controller waits for its clock.
+  A standby whose clock trails the last term still leads within the failover bounds above.
+
+- Two takes in one second, or a successor behind a faster clock, can put a shared term ahead of the clock.
+  A Kubernetes Lease lost then can repeat that term, so replace a Lease only as described below.
+
+- An election never publishes a stored term outside the 31-bit range.
+  A controller using a lease file checks both files and durably saves its term in `<lease-file>.term` before leading.
+  A retry saves the term before refreshing the lease so a standby can take over if the save keeps failing.
+
+- A file elector without a separate term file must confirm the directory sync before leading.
+  A retry confirms a visible take before moving its renewal time.
+
+- Keep `<lease-file>.term` when restoring the lease.
+  It records the term and the latest renewal time.
+  A holder checks the term before renewing and both files before extending its lead.
+  If the term is missing or unreadable, the holder stops renewing.
+
+- A restored lease can hide a later renewal, and a gateway floor can raise a release's term.
+  A standby checks the expired renewal or the releasing holder's original term against the saved record.
+  A mismatch or a pending take costs one renewal deadline before leading.
+
+- A standby that cannot read the saved term, or last saw a lower take held, counts as unsynced.
+  The unreadable file also fails its election step.
+  A nomination it matched before the failure still waives its wait.
+
+- Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
+  Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.
+  Each new take exceeds the saved term even if the clock lags.
+
+- Upgrade all controllers and gateways together.
+  A controller with 24 term bits cannot lead at term 16,777,216 or higher.
+  The two builds also split a worker's `incarnation` at different bits.
+
+- To roll back, drain requests and stop all gateways and controllers.
+  Remove the lease file or recreate the Kubernetes Lease empty before starting the older controllers.
+  Restart every gateway to clear its term floor, even with a lone controller.
+
+- Turning off election in Helm deletes the Lease.
+  First scale the Deployment to zero and wait for all replicas to stop.
+  Save the final term from the Lease's `smg.policy/term` annotation.
+  The `leaseTransitions` field counts acquisitions after the first, regardless of term jumps.
+
+- For a lease file, stop all replicas and save the higher `term` from the lease and its `.term` file.
+
+- When disabling election, set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on the lone controller to that saved decimal term.
+  In Helm, pass it as a string through `grandCentral.extraEnv`.
+  A lone controller refuses to start until its clock passes that term.
+
+- A lone controller without that setting cannot detect the switch.
+  Skipping the handoff can reuse an id a gateway still holds.
+
+- A controller started anew counts its lease ids from the first of its new term.
+
+- Where a controller decides on several threads, it counts its lease ids on behind the highest one it restored.
 
 - So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
-
-- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
-  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
@@ -1090,7 +1169,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 **A file lease on slow storage.**
 
-- A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
+- Each renewal syncs and renames the saved term file and the lease file.
+  Directory sync is best effort once the term is durable.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
 
 - While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.

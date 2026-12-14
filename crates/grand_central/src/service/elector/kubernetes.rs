@@ -6,17 +6,16 @@
 //! timestamps in `acquireTime` and `renewTime` (a `MicroTime`, exact to the
 //! microsecond), and the duration in `leaseDurationSeconds`. A release
 //! clears `holderIdentity` and records the acquisition in an annotation.
-//! The term lives in [`TERM_ANNOTATION`]. `leaseTransitions` records one
-//! less than the term, counting a restart under the same identity as a
-//! change of holder. The spec stores whole seconds, so an election duration
-//! with a fraction of a second is refused at the first write, and the wait
-//! a release hands on is rounded up to them.
+//! The term lives in [`TERM_ANNOTATION`]. After the first acquisition,
+//! each new `acquireTime` on a held record increments `leaseTransitions`,
+//! even for the same holder. Renewals and releases keep the count.
+//! The spec stores whole seconds. The first write rejects a fractional
+//! election duration and a release rounds its remaining wait up.
 //!
 //! A write replaces the object under the resource version of the object
 //! read last; the server refuses a replace over a version that moved. An
-//! object whose metadata alone moved (a label edit between the read and the
-//! write) is read again and the write retried a bounded number of times, so
-//! a holder loses nothing to an edit that left the record as it was.
+//! acquisition must use that version because a reset can restore the same
+//! record. A holder can retry a renewal or release after a metadata edit.
 //!
 //! The trait is synchronous and the election thread is a plain thread: each
 //! round trip blocks that thread on the runtime handle the backend was
@@ -257,9 +256,9 @@ impl LeaseBackend for KubernetesLease {
                     self.seen = Some(stored);
                     return Ok(ConditionalWriteOutcome::Done);
                 }
-                // The object moved: by its record, which the next round
-                // answers `Moved` for, or by its metadata alone, which the
-                // next round writes over.
+                None if !record.is_released() && record.term != expected.term => {
+                    return Ok(ConditionalWriteOutcome::Moved);
+                }
                 None => {
                     self.fetch()?;
                 }
@@ -297,12 +296,16 @@ fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectErro
     };
     let seconds = i32::try_from(whole)
         .map_err(|_| ElectError::Settings("the duration must fit the Lease's seconds"))?;
+    let acquire_time = micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?;
+    let transition =
+        !record.is_released() && base.acquire_time.is_some() && base.acquire_time != acquire_time;
+    let transitions = base.lease_transitions.unwrap_or_default();
     Ok(LeaseSpec {
         holder_identity: (!record.holder.is_empty()).then(|| record.holder.clone()),
         lease_duration_seconds: (seconds != 0).then_some(seconds),
-        acquire_time: micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?,
+        acquire_time,
         renew_time: micro_time(record.renewed_at_micros).map_err(ElectError::Settings)?,
-        lease_transitions: Some(i32::try_from(record.term.saturating_sub(1)).unwrap_or(i32::MAX)),
+        lease_transitions: Some(transitions.saturating_add(i32::from(transition))),
         ..base
     })
 }
