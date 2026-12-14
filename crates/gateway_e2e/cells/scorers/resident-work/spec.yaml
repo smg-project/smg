@@ -2,7 +2,7 @@
 # Its one queued request cancels the credit and leaves resident tokens to decide.
 apiVersion: smg.policy/v1
 view:
-  headers: [x-pin]
+  headers: [x-pin, x-score]
   labels: [max_model_len=65536]
 profiles:
   default:
@@ -14,9 +14,16 @@ profiles:
           weight: 2
       - resident-work: { request_tokens: 0 }
     pick: best
+  reported:
+    filter: [healthy]
+    score:
+      - resident-work: { request_tokens: 0 }
+    pick: best
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [b] } }
     labels: [max_model_len=65536]
     profile: default
+  - match: { model: "*", header: { name: x-score, values: [reported] } }
+    profile: reported
   - match: { model: "*" }
     profile: default

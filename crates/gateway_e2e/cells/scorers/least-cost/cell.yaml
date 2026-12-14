@@ -1,4 +1,4 @@
-shows: The least-cost scorer needs queue depth, total KV usage and requests in flight to pick b for every probe.
+shows: Least-cost picks b on queue depth, total KV usage and in-flight credit, then picks c when resident tokens add to the cost.
 
 workers:
   - name: a
@@ -7,14 +7,14 @@ workers:
   - name: c
 
 script:
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9, active_token_usage: 0.1 } }
-  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.05 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9, active_token_usage: 0.1, num_resident_tokens: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.05, num_resident_tokens: 0 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 0 }
   - until:
       gateway_reads: { worker: c, running: 1, waiting: 6 }
   # Set b's queue last so every snapshot that prices it also prices a and c.
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 5, token_usage: 0.2 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 5, token_usage: 0.2, num_resident_tokens: 1000 } }
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 5 }
   - send:
@@ -24,15 +24,20 @@ script:
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
   # Active KV or no KV picks a. Dropping the queue or the credit picks c.
   - send: { as: burst, count: 10 }
+  - send: { as: report-probe, headers: { x-score: reported } }
 
 expect:
   - answers:
       of: burst
       status: 200
       worker: { b: 10 }
-  - received: { a: 0, b: 11, c: 0 }
+  - answers:
+      of: report-probe
+      status: 200
+      worker: { c: 1 }
+  - received: { a: 0, b: 11, c: 1 }
   # An open request turns off retries, so the gateway streams each body.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 11
+      is: 12

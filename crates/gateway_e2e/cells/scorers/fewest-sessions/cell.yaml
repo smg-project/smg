@@ -9,18 +9,16 @@ workers:
     args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
 
 script:
-  # 6,000 passes: the session `talk-1` stays in flight on `a`, where the
-  # first binding holds this request, for the cell's whole length.
+  # Three requests under one key count as one session.
   - send:
       as: long
+      count: 3
       open: true
       headers: { x-smg-routing-key: talk-1, x-pin: a }
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
-  # No key: both go to `b`, which holds no session, and stay in flight
-  # there. So `b` holds two requests in flight, and `a` one.
   - send:
       as: side
-      count: 2
+      count: 4
       open: true
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
   # One pass each, with no key, sent one after the other: each finds one
@@ -43,10 +41,6 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
-  # Round robin would take the workers in turn. A scorer that counted
-  # requests in flight would send the first six to `a`, which holds one
-  # against two. A pick by the list's order alone would send all twelve
-  # to one worker.
   - answers:
       of: short
       status: 200
@@ -55,9 +49,9 @@ expect:
       of: later
       status: 200
       worker: { a: 6 }
-  - received: { a: 7, b: 10 }
+  - received: { a: 9, b: 12 }
   # Open requests turn the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 17
+      is: 21

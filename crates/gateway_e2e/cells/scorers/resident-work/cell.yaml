@@ -1,4 +1,4 @@
-shows: At equal queue cost, resident-work picks the worker with fewer resident tokens even though it has more requests in flight.
+shows: Resident-work picks the worker with fewer resident tokens even though it has more requests in flight.
 
 workers:
   - name: a
@@ -20,15 +20,20 @@ script:
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
   # Even eleven dispatches at 1,024 tokens each leave b below 100,000.
   - send: { as: burst, count: 10 }
+  - send: { as: report-probe, headers: { x-score: reported } }
 
 expect:
   - answers:
       of: burst
       status: 200
       worker: { b: 10 }
-  - received: { a: 0, b: 11 }
+  - answers:
+      of: report-probe
+      status: 200
+      worker: { b: 1 }
+  - received: { a: 0, b: 12 }
   # An open request turns off retries, so the gateway streams each body.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 11
+      is: 12

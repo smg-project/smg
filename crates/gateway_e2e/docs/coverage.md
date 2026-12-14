@@ -16,7 +16,7 @@ the same for each kind of script step and expected answer of `cell.yaml`.
 The last line holds the totals, where a choice counts as one path:
 
 ```text
-coverage: 115 of 304 spec paths, 189 known gaps
+coverage: 116 of 304 spec paths, 188 known gaps
 ```
 
 ## How a path is written
