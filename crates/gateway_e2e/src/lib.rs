@@ -34,3 +34,4 @@ pub mod http;
 pub mod metrics;
 pub mod script;
 pub mod suite;
+mod written;

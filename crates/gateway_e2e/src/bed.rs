@@ -7,14 +7,14 @@
 //! the gateway reads every worker as healthy, and every program ends when
 //! the bed is stopped or dropped.
 
+mod gateway;
+mod ports;
+mod run_folder;
+mod worker;
+
 use std::{
-    collections::BTreeSet,
-    fs,
-    io::ErrorKind,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -26,23 +26,17 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
+use self::ports::{Ports, HANDED};
+pub(crate) use self::run_folder::own_run_folder;
+#[cfg(test)]
+pub(crate) use self::run_folder::RUN_MARKER;
+pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
     files::{self, make_way},
     http, suite,
 };
 
-mod gateway;
-mod worker;
-
-pub use gateway::Load;
-pub use worker::Worker;
-
-/// The file that marks a run folder as one the harness made.
-pub(crate) const RUN_MARKER: &str = ".gateway-e2e-run";
-/// The one line the marker file holds.
-const RUN_MARKER_TEXT: &str =
-    "a run folder of gateway-e2e: each run removes and writes its files\n";
 /// Every program listens on loopback alone.
 const HOST: &str = "127.0.0.1";
 /// How long a bed may take to come up.
@@ -79,63 +73,6 @@ const NOT_HANDED: [&str; 15] = [
     "JWT_AUDIENCE",
     "JWT_JWKS_URI",
 ];
-
-/// The ports handed to beds and not taken back. A port is free when it is
-/// picked, and the program it is for binds it a moment later. Until then the
-/// system may offer the same port again, and a bed that took it would answer
-/// in the first one's place.
-#[derive(Debug)]
-struct Handed(Mutex<BTreeSet<u16>>);
-
-/// The ports this process has handed to its beds.
-static HANDED: Handed = Handed::new();
-
-impl Handed {
-    const fn new() -> Self {
-        Self(Mutex::new(BTreeSet::new()))
-    }
-
-    /// `count` loopback ports that are free now, each a different one and
-    /// none handed to a bed that still stands. Every port stays bound while
-    /// the others are picked, and so does a port another bed holds, so that
-    /// the system does not offer it twice.
-    fn pick(&'static self, count: usize) -> Result<Ports> {
-        // Declared first, so that a failure gives the ports back once the
-        // lock below is let go.
-        let mut ports = Ports {
-            numbers: Vec::with_capacity(count),
-            from: self,
-        };
-        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut listeners = Vec::new();
-        while ports.numbers.len() < count {
-            let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
-            let port = listener.local_addr()?.port();
-            if handed.insert(port) {
-                ports.numbers.push(port);
-            }
-            listeners.push(listener);
-        }
-        Ok(ports)
-    }
-}
-
-/// The ports handed to one bed. They go back when the bed is gone.
-#[derive(Debug)]
-struct Ports {
-    numbers: Vec<u16>,
-    /// Where they were handed, and where they go back.
-    from: &'static Handed,
-}
-
-impl Drop for Ports {
-    fn drop(&mut self) {
-        let mut handed = self.from.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for port in &self.numbers {
-            handed.remove(port);
-        }
-    }
-}
 
 /// The programs a cell runs.
 #[derive(Debug, Clone)]
@@ -184,6 +121,7 @@ impl Bed {
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
+    /// A cell that does not pass its check starts no program.
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
@@ -196,6 +134,7 @@ impl Bed {
             dir.display(),
             cell.name
         );
+        cell.cell.check()?;
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
@@ -225,7 +164,7 @@ impl Bed {
         deadline: Instant,
     ) -> Result<Self> {
         let ports = HANDED.pick(2 * cell.workers.len() + 2)?;
-        let mut numbers = ports.numbers.clone().into_iter();
+        let mut numbers = ports.numbers().to_vec().into_iter();
         let mut port = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
         let (gateway_port, metrics_port) = (port()?, port()?);
         let mut bed = Self {
@@ -378,46 +317,6 @@ impl Program {
 /// again by `deadline`: where a program found its port taken.
 fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
     tries < START_TRIES && Instant::now() < deadline && format!("{error:#}").contains(PORT_TAKEN)
-}
-
-/// Makes sure the harness owns the run folder `dir` before it removes or
-/// writes any file there. The harness owns a folder it makes here, an
-/// empty folder, and a folder that holds the marker file `RUN_MARKER` as a
-/// plain file, which an earlier run wrote. It writes the marker into a
-/// folder it made or found empty. Any other folder is refused, whatever
-/// path leads to it: a cell's folder, a folder a link leads to, or a mount
-/// of either holds files and no marker.
-pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
-    let marker = dir.join(RUN_MARKER);
-    let refused = || {
-        anyhow!(
-            "the run folder {} holds files that no run of the harness made: name an empty \
-             folder, or one that an earlier run made",
-            dir.display()
-        )
-    };
-    match fs::symlink_metadata(&marker) {
-        Ok(is) if is.is_file() && files::read_document(&marker)? == RUN_MARKER_TEXT.as_bytes() => {
-            return Ok(())
-        }
-        Ok(_) => return Err(refused()),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("reading {}", marker.display())),
-    }
-    files::own_folders()
-        .recursive(true)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
-    let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
-    if entries
-        .next()
-        .transpose()
-        .with_context(|| format!("reading {}", dir.display()))?
-        .is_some()
-    {
-        return Err(refused());
-    }
-    files::publish(&marker, RUN_MARKER_TEXT.as_bytes())
 }
 
 /// The rows of a `{"workers": [...]}` answer, which the gateway's worker
