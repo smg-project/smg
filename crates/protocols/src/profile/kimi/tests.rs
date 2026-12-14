@@ -613,7 +613,7 @@ fn a_ruled_out_empty_container_needs_one_entry() {
 }
 
 /// Every tool's requirements are read before any tool's optional work, and work
-/// a smaller tool leaves unspent passes to the larger ones.
+/// a smaller or finished tool leaves unspent passes to the others.
 #[test]
 fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
@@ -621,10 +621,18 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let fields: Map<String, Value> = (0..32).map(|i| (format!("p{i}"), json!({}))).collect();
     let alias = json!({"additionalProperties": {"$ref": "#/properties/p0"}});
     let optional = json!({"type": "object", "properties": fields, "allOf": vec![alias; 64]});
-    for (other, padding) in [(heavy, 0), (idle, 22_000), (optional, 42_500)] {
-        let cycle = json!({"type": "object", "required": ["next"],
-                           "properties": {"next": {"$ref": "#"}},
-                           "allOf": vec![json!({}); padding]});
+    let finished = json!({"type": "object", "allOf": vec![json!({}); 43_686]});
+    let cycle = |padding| {
+        json!({"type": "object", "required": ["next"], "properties": {"next": {"$ref": "#"}},
+               "allOf": vec![json!({}); padding]})
+    };
+    let contains = json!({"type": "array", "contains": {"$ref": "#"}});
+    for (other, cycle) in [
+        (heavy, cycle(0)),
+        (idle, cycle(22_000)),
+        (optional, cycle(42_500)),
+        (finished, contains),
+    ] {
         for (tools, field) in [
             ([&other, &cycle], "tools[1].function.parameters"),
             ([&cycle, &other], "tools[0].function.parameters"),
@@ -642,9 +650,9 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
                 "messages": [{"role": "user", "content": "hi"}]}))
             .unwrap();
             let Err(error) = validate_strict_tool_schemas(&request) else {
-                panic!("served beside a tool of {padding} padding branches");
+                panic!("served the cycle at {field}");
             };
-            assert_eq!(error.params["field"], field, "{padding}");
+            assert_eq!(error.params["field"], field, "{cycle}");
         }
     }
 }

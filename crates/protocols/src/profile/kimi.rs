@@ -302,32 +302,57 @@ fn validate_strict_tool_schemas(
 }
 
 /// Phase by phase, so no tool's later work spends what another's requirements
-/// need. In each phase, smallest demand first, a schema may spend what its own
-/// values buy, cut to an equal share of the work the smaller ones left unspent.
-/// Equal demands share one cut, so no verdict depends on the order of tools.
+/// need. In each phase only tools with work left share it: smallest remaining
+/// demand first, each may spend what its values still buy, cut to an equal
+/// share of what the smaller ones left. Equal demands share one cut, so no
+/// verdict depends on the order of tools. A graph lives only while funded work
+/// remains.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     let demands: Vec<_> = schemas
         .iter()
         .map(|schema| WORK_PER_VALUE * values_in(schema).count())
         .collect();
-    let mut order: Vec<_> = (0..schemas.len()).collect();
-    order.sort_by_key(|&at| demands[at]);
-    let mut graphs: Vec<_> = schemas.iter().map(|&root| SchemaGraph::new(root)).collect();
+    let mut graphs: Vec<Option<Box<SchemaGraph>>> = schemas.iter().map(|_| None).collect();
+    let mut verdicts = vec![None; schemas.len()];
     let mut spent = vec![0; schemas.len()];
     let mut left = WORK_PER_REQUEST;
     for phases in 0..=PHASES {
-        let mut waiting = schemas.len();
-        for equal in order.chunk_by(|&a, &b| demands[a] == demands[b]) {
-            let share = left / waiting;
-            for &at in equal {
-                let used = graphs[at].read(phases, (demands[at] - spent[at]).min(share));
+        let mut waiting: Vec<_> = (0..schemas.len())
+            .filter(|&at| verdicts[at].is_none())
+            .filter(|&at| {
+                graphs[at]
+                    .as_ref()
+                    .is_none_or(|graph| graph.has_work(phases))
+            })
+            .map(|at| (demands[at] - spent[at], at))
+            .collect();
+        waiting.sort_unstable();
+        let mut count = waiting.len();
+        for equal in waiting.chunk_by(|a, b| a.0 == b.0) {
+            let share = left / count;
+            for &(demand, at) in equal {
+                let budget = demand.min(share);
+                if graphs[at].is_none() && budget == 0 {
+                    verdicts[at] = Some(false);
+                    continue;
+                }
+                let graph =
+                    graphs[at].get_or_insert_with(|| Box::new(SchemaGraph::new(schemas[at])));
+                let used = graph.read(phases, budget);
                 spent[at] += used;
                 left -= used;
+                if graph.stopped || !graph.has_work(PHASES) {
+                    verdicts[at] = Some(graph.has_endless_schema());
+                    graphs[at] = None;
+                }
             }
-            waiting -= equal.len();
+            count -= equal.len();
         }
     }
-    graphs.iter().map(SchemaGraph::has_endless_schema).collect()
+    verdicts
+        .into_iter()
+        .map(|endless| endless == Some(true))
+        .collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -622,6 +647,13 @@ impl<'a> SchemaGraph<'a> {
         self.left = budget;
         self.stopped = self.read_nodes(phases).is_err();
         budget - self.left
+    }
+
+    /// The first `phases` phases hold queued work, read once funded.
+    fn has_work(&self, phases: usize) -> bool {
+        self.deferred[..phases]
+            .iter()
+            .any(|queue| !queue.is_empty())
     }
 
     /// A nested resource can change both the base URI and the dialect. Leave it
