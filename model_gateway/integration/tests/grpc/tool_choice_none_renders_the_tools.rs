@@ -1,15 +1,10 @@
-//! A request that sends tools with `tool_choice: "none"` renders exactly the
-//! prompt the same request renders under `auto`, on the chat path and on the
-//! Messages path (`/v1/messages` and its `count_tokens`), so it bills the same
-//! prompt tokens and a session that toggles the choice between turns keeps
-//! its prefix. The engine's own server renders it so: the tool definitions
-//! stay in the prompt under `none` unless an operator excludes them, and the
-//! choice reaches the template as a kwarg, where a template that reads it may
-//! write an instruction (the Kimi K3 profile's case, `kimi_k3_tool_choice_none`).
+//! The engine's server keeps tool definitions under `tool_choice: "none"` unless the operator
+//! excludes them. A template that reads the choice keyword argument may add an instruction
+//! (see `kimi_k3_tool_choice_none`).
 //!
-//! The renderer is a byte-level vocabulary (one token per UTF-8 byte of the
-//! rendered text) with a chat template that writes the tools, so the token
-//! counts are exact and the test needs no download.
+//! This template ignores the choice. For the same request with tools, switching between
+//! `auto` and `none` preserves the session prefix and the billed prompt token count across
+//! `/v1/chat/completions`, `/v1/messages` and its `count_tokens`.
 #![expect(
     clippy::expect_used,
     reason = "a test: a failed step panics with its message"
@@ -31,8 +26,6 @@ use smg::routers::grpc::utils::{
 };
 use validator::Validate;
 
-/// A template that writes the tools it is given, then the turns: what a
-/// checkpoint's own template does, reduced to the bytes that matter here.
 const TEMPLATE: &str = "\
 {%- if tools %}<|im_start|>system\n# Tools\n\
 {%- for tool in tools %}\n{{ tool.function.name }}: {{ tool.function.parameters | tojson }}\
@@ -40,9 +33,7 @@ const TEMPLATE: &str = "\
 {%- for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor %}\
 {%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}";
 
-/// The byte-level pre-tokenizer's character for each byte (GPT-2's table):
-/// the printable bytes stand for themselves, the rest take the code points
-/// from 256 up, in byte order.
+/// The ByteLevel pre-tokenizer expects GPT-2's byte-to-character mapping.
 fn byte_level_vocab() -> Map<String, Value> {
     let printable = |b: u8| {
         (b'!'..=b'~').contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b)
@@ -62,8 +53,7 @@ fn byte_level_vocab() -> Map<String, Value> {
     vocab
 }
 
-/// A tokenizer directory whose vocabulary is the 256 byte-level symbols with
-/// no merges (every byte is one token) and whose template is [`TEMPLATE`].
+/// With no merges, each UTF-8 byte costs one token. The fixture needs no download.
 fn byte_level_tokenizer() -> (tempfile::TempDir, std::sync::Arc<dyn Tokenizer>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let tokenizer = json!({
@@ -128,8 +118,7 @@ fn weather_parameters() -> Value {
     json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
 }
 
-/// A chat request as the HTTP layer hands it on, with `tool_choice` as given
-/// (`None` leaves the field out: the default is `auto`).
+/// Match HTTP request preparation. With tools, an omitted `tool_choice` defaults to `auto`.
 fn chat_request(tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest {
     let mut body = json!({
         "model": "m1",
@@ -157,8 +146,7 @@ fn chat_request(tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest
     request
 }
 
-/// The prompt as the chat preparation stage renders it: the stage's own
-/// narrowing rule, the template, the encode the renderer prescribes.
+/// The gRPC servicer and ZMQ link share chat preparation.
 fn render_chat(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     let request = request_as_rendered(request);
     let (processed, encoding) =
@@ -166,7 +154,6 @@ fn render_chat(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered
     rendered(tok, processed.text, encoding)
 }
 
-/// A Messages request with the same tool and turn, with `tool_choice` as given.
 fn messages_request(tool_choice: &str) -> CreateMessageRequest {
     serde_json::from_value(json!({
         "model": "m1",
@@ -182,8 +169,7 @@ fn messages_request(tool_choice: &str) -> CreateMessageRequest {
     .expect("the Messages request")
 }
 
-/// The prompt as the Messages preparation stage (and `count_tokens`) renders
-/// it: the tools the template renders for the choice, then the template.
+/// Messages preparation and `count_tokens` share `template_tools`.
 fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rendered {
     let chat_tools = request.chat_tools();
     let tools = template_tools(&chat_tools, request.tool_choice.as_ref());
@@ -193,9 +179,6 @@ fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rende
     rendered(tok, processed.text, encoding)
 }
 
-/// On the chat path (the gRPC servicer and the ZMQ link share its preparation
-/// stage) `none` renders the tools as `auto` does: the same bytes, the same
-/// prompt tokens, more than the request without tools.
 #[test]
 fn tool_choice_none_renders_the_same_prompt_as_auto_on_the_chat_path() {
     let (_dir, tok) = byte_level_tokenizer();
@@ -220,10 +203,6 @@ fn tool_choice_none_renders_the_same_prompt_as_auto_on_the_chat_path() {
     assert!(!without_tools.text.contains("get_weather"));
 }
 
-/// On the Messages path `{"type": "none"}` renders the tools as `{"type":
-/// "auto"}` does, and both render the chat prompt of the same request, so
-/// `/v1/messages`, its `count_tokens` and `/v1/chat/completions` bill the
-/// same prompt tokens for it.
 #[test]
 fn tool_choice_none_renders_the_same_prompt_as_auto_on_the_messages_path() {
     let (_dir, tok) = byte_level_tokenizer();
