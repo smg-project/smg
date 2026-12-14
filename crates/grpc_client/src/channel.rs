@@ -20,11 +20,14 @@
 //! reason ([`peer_refusal`]).
 //!
 //! A connection this side opened under a certificate it has since replaced
-//! is retired: the calls in flight on it finish, and the next call dials
-//! under the new certificate. An engine may not admit the new certificate
-//! yet, while it still serves the connection of before. The calls then
-//! keep to that connection, and the dial under the new certificate is
-//! tried again five seconds later (`Shared::connected`).
+//! is retired: the calls in flight on it finish, and the calls after them
+//! move to a connection dialled under the new certificate. An engine may
+//! not admit the new certificate yet, while it still serves the connection
+//! of before. So a call waits for no such dial: it keeps to that
+//! connection, and starts the dial in a task of its own
+//! (`Shared::dial_beside_the_calls`). The calls move once a dial passes.
+//! After one that fails, a later call starts the next, five seconds or
+//! more after the start of the one before.
 //!
 //! The channel is this crate's own `tower::Service` over h2's client
 //! handle rather than tonic's `Channel`. tonic's fronts hyper's HTTP/2
@@ -876,8 +879,9 @@ impl Shared {
             } else {
                 warn!(
                     "the dial of {} under this side's new certificate failed: {error}. The \
-                     connection opened under the certificate before it serves on, and the \
-                     dial is tried again in {RENEWAL_REDIAL:?}",
+                     connection opened under the certificate before it serves on. A later \
+                     call starts the dial again, {RENEWAL_REDIAL:?} or more after the start \
+                     of this one",
                     peer_of(&self.origin)
                 );
             }

@@ -742,12 +742,14 @@ async fn a_router_that_renews_its_certificate_dials_again_and_ends_no_call() {
 /// The router takes a new certificate that the engine does not admit yet:
 /// its allow list is a step behind. The engine still serves the connection
 /// opened under the certificate before, so the calls keep to it: none
-/// fails, and the dial under the new certificate is tried again five
-/// seconds later, not under every call. Once the engine admits the new
+/// fails. A call starts the dial under the new certificate in a task of
+/// its own, and not every call does: the next dial starts five seconds or
+/// more after the start of the one before. Once the engine admits the new
 /// certificate, the next dial passes and the calls move to its connection.
 #[tokio::test]
 async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_connection() {
-    /// The channel's pause between two dials under the new certificate.
+    /// The channel's pause between the starts of two dials under the new
+    /// certificate.
     const REDIAL: Duration = Duration::from_secs(5);
 
     let (pair, engine, dial) = router_and_engine().await;
@@ -770,8 +772,8 @@ async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_
         }
     );
 
-    // The next call dials under the new certificate, which the engine
-    // refuses, and is served on the connection of before.
+    // The next call starts the dial under the new certificate, which the
+    // engine refuses, and is served on the connection of before.
     let refused = tokio::time::Instant::now();
     reaches_the_worker(&channel)
         .await
