@@ -1324,7 +1324,7 @@ impl AppContextBuilder {
         config
             .supplied_shed_word()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        for warning in config.overload_warnings() {
+        for warning in config.overload_warnings(&document, &spec) {
             tracing::warn!("Grand Central: {warning}");
         }
         Ok(Some((document, spec)))

@@ -14,6 +14,7 @@ use smg_grand_central::{
     document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, SpecError},
     engine::ADMISSION_LIMIT,
 };
+use smg_worker::test_support::worker_with_model_aliases;
 
 use super::{
     hold::limited_spec,
@@ -21,12 +22,19 @@ use super::{
     *,
 };
 use crate::{
+    app_context::testing::create_test_app_context,
     config::types::{PolicyConfig, RouterConfig},
-    middleware::test_support::json_of,
-    routers::common::{
-        prefill_admission::{acquire_prefill, PrefillAdmission},
-        retry::is_retryable_response,
+    middleware::{test_support::json_of, TenantRequestMeta},
+    routers::{
+        common::{
+            prefill_admission::{acquire_prefill, PrefillAdmission},
+            retry::is_retryable_response,
+        },
+        pd_router::PDRouter,
+        router::Router,
+        RouterTrait,
     },
+    tenant::TenantKey,
 };
 
 /// The engine's shed for `reason` under `name`, with the hint `secs`.
@@ -849,6 +857,59 @@ fn an_overload_refusal_does_not_need_a_worker_flag() {
     };
     assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(refusal.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
+    let app = create_test_app_context();
+    let registry = &app.worker_registry;
+    for (url, role) in [
+        ("http://127.0.0.1:9710", WorkerType::Prefill),
+        ("http://127.0.0.1:9711", WorkerType::Regular),
+    ] {
+        let worker = worker_with_model_aliases(url, MODEL, &[], role);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        assert!(registry.set_worker_overloaded(&worker, true));
+    }
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {"p": {
+            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": true}}],
+            "pick": "round-robin"
+        }}
+    }))
+    .expect("a policy spec");
+    engine_on(
+        &app.policy_registry,
+        AppliedSpec::validate(&spec).expect("a refusing profile"),
+    );
+    let pair = PDRouter::new(&app).await.expect("the pair router");
+    let single = Router::new(&app).await.expect("the single router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let overloaded = overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
+    let routes: [(&dyn RouterTrait, &str, bool); 2] = [
+        (&pair, "no_prefill_servers", false),
+        (&single, overloaded, true),
+    ];
+    for (router, code, shed) in routes {
+        let body = serde_json::from_value(serde_json::json!({
+            "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a token count");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = router
+            .route_messages_count_tokens(None, &tenant, body, MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        assert_eq!(hint(&response).is_some(), shed);
+        let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+        let page = recorder.handle().render();
+        let count = page.lines().find_map(|line| line.strip_prefix(series));
+        assert_eq!(count.unwrap_or("0"), if shed { "1" } else { "0" }, "{code}");
+    }
 }
 
 /// A pair the engine shed as saturated is the same overload refusal, with

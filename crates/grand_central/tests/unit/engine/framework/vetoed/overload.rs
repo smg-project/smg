@@ -100,6 +100,240 @@ fn a_document_with_no_binding_takes_its_profiles_refusal() {
     );
 }
 
+fn check_overloaded(decision: &Decision, sheds: bool, binding: &str) {
+    assert_eq!(decision.pick().is_none(), sheds, "{binding}");
+    if sheds {
+        assert_eq!(shed_of(decision), (ShedReason::Saturated, "not-overloaded"));
+    } else {
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    }
+}
+
+#[test]
+fn a_shadow_uses_the_overload_rule_it_would_have_if_promoted() {
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for (binding, live_sheds, shadow_sheds) in [
+        ("profile: bare, shadow: refuse", false, true),
+        ("profile: refuse, shadow: bare", true, false),
+        ("profile: steer, shadow: refuse", false, true),
+        ("profile: refuse, shadow: steer", true, false),
+        ("profile: bare, shadow: steer", false, false),
+        (
+            "profile: bare, shadow: other, canary: { profile: refuse, percent: 5 }",
+            true,
+            true,
+        ),
+        (
+            "profile: other, shadow: bare, overload: { shed_when_all_vetoed: true }",
+            true,
+            true,
+        ),
+    ] {
+        let check = |spec: &PolicySpec, req: RequestFacts<'_>| {
+            let engine = spec.validate().expect(binding);
+            let scratch = &mut Scratch::new();
+            let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            let shadow = engine
+                .shadow(&req, &pool, &[row], &cx, scratch)
+                .expect("the shadow runs");
+            check_overloaded(&live, live_sheds, binding);
+            check_overloaded(&shadow, shadow_sheds, binding);
+        };
+        let mut spec = capacity_spec(binding);
+        check(&spec, facts(1));
+        for profile in spec.profiles.values_mut() {
+            profile.score = vec!["consistent-hash".into()];
+            profile.pick = PickSpec::Name("best".into());
+        }
+        check(&spec, keyed("k1"));
+    }
+}
+
+#[test]
+fn conflicting_explicit_refusals_fail_at_load_in_each_binding() {
+    for binding in [
+        "profile: refuse, canary: { profile: steer, percent: 5 }",
+        "plan: pd-pair, profile: { prefill: steer, decode: refuse }",
+        "plan: epd, profile: { prefill: bare, decode: refuse, encode: steer }",
+        "plan: pd-pair, profile: { prefill: bare, decode: other }, \
+         shadow: { prefill: steer, decode: refuse }",
+        "plan: pd-pair, profile: { prefill: bare, decode: refuse }, shadow: { prefill: steer }",
+        "plan: epd, profile: { prefill: bare, decode: other, encode: refuse }, \
+         shadow: { prefill: steer }",
+        "profile: bare, shadow: refuse, canary: { profile: steer, percent: 5 }",
+        "profile: other, shadow: steer, overload: { shed_when_all_vetoed: true }",
+    ] {
+        let error = capacity_spec(binding).validate().expect_err(binding);
+        assert_eq!(
+            error.field_path(),
+            "profiles.steer.filter[1].has-capacity.refuse_when_all_overloaded",
+            "{binding}"
+        );
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let spec = capacity_spec("profile: bare, override: allowed");
+    let conflict = spec
+        .validate_in(&naming, &[])
+        .expect_err("opposite settings");
+    assert_eq!(
+        conflict.field_path(),
+        "profiles.steer.filter[1].has-capacity.refuse_when_all_overloaded"
+    );
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    for (binding, count, sheds, shadow_sheds) in [
+        ("profile: bare, override: allowed", 3, true, None),
+        ("profile: refuse, override: allowed", 3, true, None),
+        (
+            "profile: bare, override: allowed, shadow: refuse",
+            2,
+            false,
+            Some(true),
+        ),
+        (
+            "profile: refuse, override: allowed, shadow: bare",
+            2,
+            true,
+            Some(false),
+        ),
+    ] {
+        let mut spec = capacity_spec(binding);
+        spec.profiles.remove("steer");
+        let mut applied = AppliedSpec::validate_in(&spec, &naming, &[]).expect("one setting");
+        let named = applied.take_named();
+        assert_eq!(named.len(), count, "{binding}");
+        for profile in named {
+            let engine = profile.spec.as_ref().unwrap_or(&applied).engine();
+            let scratch = &mut Scratch::new();
+            let decision = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            check_overloaded(&decision, sheds, binding);
+            let shadow = engine.shadow(&req, &pool, &[row], &cx, scratch);
+            assert_eq!(shadow.is_some(), shadow_sheds.is_some(), "{binding}");
+            if let Some((shadow, sheds)) = shadow.zip(shadow_sheds) {
+                check_overloaded(&shadow, sheds, binding);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding_rule() {
+    use crate::document::spec::{ProfileNames, SpecError};
+
+    for accepts in [false, true] {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&checks);
+        let catalog = StageRegistry::builtin()
+            .naming_profiles()
+            .judged_by(move |doc| {
+                let profile = &doc.bindings[0].profile;
+                if matches!(profile, Some(ProfileNames::One(name)) if name == "refuse") {
+                    let first = seen.fetch_add(1, Ordering::Relaxed) == 0;
+                    if first != accepts {
+                        return Err(SpecError::Kind("refused override".into()));
+                    }
+                }
+                Ok(())
+            });
+        let mut spec = capacity_spec("profile: bare, override: allowed");
+        spec.profiles.remove("steer");
+        let mut applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid binding");
+        let mut row = over(0, 1);
+        row.has_capacity = true;
+        let named = applied.take_named();
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert_eq!(named.len(), 2 + usize::from(accepts));
+        assert_eq!(named.iter().any(|n| n.name.as_ref() == "refuse"), accepts);
+        for name in named {
+            let engine = name.spec.as_ref().unwrap_or(&applied).engine();
+            check_overloaded(&decide(engine, &facts(1), &[row]), accepts, &name.name);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let same = ["chat", "batch"];
+    let renamed = ["new-chat", "new-batch"];
+    let still_bound = "- {match: {model: legacy}, profile: chat}\n";
+    for (live, audit, names, unchanged, [live_sheds, shadow_sheds]) in [
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            same,
+            "",
+            [true, false],
+        ),
+        (
+            ["bare", "bare"],
+            ["refuse", "other"],
+            same,
+            "",
+            [false, true],
+        ),
+        (
+            ["bare", "refuse"],
+            ["steer", "bare"],
+            same,
+            "",
+            [true, false],
+        ),
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            renamed,
+            "",
+            [true, false],
+        ),
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            renamed,
+            still_bound,
+            [true, true],
+        ),
+    ] {
+        let mut spec = capacity_spec("profile: bare");
+        let profiles = std::mem::take(&mut spec.profiles);
+        for (i, name) in ["chat", "batch"].into_iter().enumerate() {
+            spec.profiles.insert(name.into(), profiles[live[i]].clone());
+            spec.profiles
+                .insert(format!("audit/{}", names[i]), profiles[audit[i]].clone());
+        }
+        let [chat, batch] = names;
+        spec.bindings = serde_yaml::from_str(&format!(
+            "{unchanged}- {{match: {{model: chat}}, profile: chat, shadow: audit/{chat}, override: allowed}}\n\
+             - {{match: {{model: '*'}}, profile: batch, shadow: audit/{batch}, override: allowed}}"
+        ))
+        .expect("two bindings with audited profiles");
+        let engine = spec.validate_in(&catalog, &[]).expect("valid revisions");
+        for model in ["chat", "batch"] {
+            let req = RequestFacts { model, ..facts(1) };
+            let scratch = &mut Scratch::new();
+            let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            let shadow = engine
+                .shadow(&req, &pool, &[row], &cx, scratch)
+                .expect("an audit");
+            check_overloaded(&live, live_sheds, model);
+            check_overloaded(&shadow, shadow_sheds, model);
+        }
+    }
+}
+
 /// Under the binding's word the same pool is shed as saturated, by the
 /// overload filter's name.
 #[test]

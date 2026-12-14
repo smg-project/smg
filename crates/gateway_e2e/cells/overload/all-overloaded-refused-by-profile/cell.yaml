@@ -24,6 +24,10 @@ expect:
         # The load-poll interval, 100 ms under the harness, in whole seconds.
         retry-after: "1"
   - received: { a: 0, b: 0 }
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
   # No request stays open, so the gateway reads the body whole.
   - metric:
       name: smg_router_request_body_path_total

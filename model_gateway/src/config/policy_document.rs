@@ -530,10 +530,14 @@ impl RouterConfig {
     }
 
     /// Only supplied documents have paths the operator can edit.
-    pub(crate) fn overload_warnings(&self) -> Vec<String> {
-        let Some(document) = &self.policy_spec else {
+    pub(crate) fn overload_warnings(
+        &self,
+        document: &PolicySpec,
+        spec: &AppliedSpec,
+    ) -> Vec<String> {
+        if self.policy_spec.is_none() {
             return Vec::new();
-        };
+        }
         let mut warnings = Vec::new();
         let switches: Vec<_> = document
             .bindings
@@ -548,9 +552,9 @@ impl RouterConfig {
                 switches.join(", ")
             ));
         }
-        for path in document.refusals_without_load_limits() {
+        for (path, role) in spec.overload_without_load_limits(document) {
             warnings.push(format!(
-                "{path} requests overload refusal but states no load limit. Add a load limit to refuse overloaded pools"
+                "{path} requests overload handling for {role} workers but states no load limit. Set load_limits.{role} in an admission attached to the binding"
             ));
         }
         warnings

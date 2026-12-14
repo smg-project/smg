@@ -553,11 +553,11 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     lists.decodes[0].set_overloaded(true);
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     let pair = lists.under(&classes, &Open);
-    let partnered = BTreeSet::from([(0, 0), (1, 1)]);
+    let ready = BTreeSet::from([(0, 0)]);
     for number in ["0", "1", "one"] {
         let (pairs, missed) = asked(engine, &lists, pair, number, 2);
         assert_eq!(missed, 0, "{number}");
-        assert!(pairs.is_subset(&partnered) && !pairs.is_empty(), "{number}");
+        assert_eq!(pairs, ready, "{number}");
     }
 }
 

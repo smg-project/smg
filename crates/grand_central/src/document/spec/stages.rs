@@ -878,7 +878,11 @@ pub struct HasCapacityParams {
     /// and its overload block decide. False, the profile's own scorers and
     /// picker choose among them, and no other profile of the binding may
     /// say true.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "bool")]
     pub refuse_when_all_overloaded: Option<bool>,
 }

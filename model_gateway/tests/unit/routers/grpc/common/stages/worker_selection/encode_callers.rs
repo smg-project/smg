@@ -214,6 +214,69 @@ fn encoders_of(ctx: &RequestContext) -> usize {
     }
 }
 
+#[tokio::test]
+async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
+    use smg_grand_central::document::AppliedSpec;
+
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9160, WorkerType::Encode, "ECCPUConnector"),
+            (9161, WorkerType::Prefill, "ECCPUConnector"),
+            (9162, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {"p": {
+            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": true}}],
+            "pick": "round-robin"
+        }},
+        "bindings": [{"plan": "epd", "profile": {"encode": "p", "prefill": "p", "decode": "p"}}]
+    }))
+    .expect("an encode policy");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(
+        &policies,
+        AppliedSpec::validate(&spec).expect("a refusing profile"),
+    );
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    for port in [9160, 9161, 9162] {
+        let worker = registry
+            .get_by_url(&format!("grpc://127.0.0.1:{port}"))
+            .expect("registered");
+        assert!(registry.set_worker_overloaded(&worker, true));
+        let mut ctx = encode_ctx(&registry, None, None, true);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let answer = stage
+            .execute(&mut ctx)
+            .await
+            .expect_err("one overloaded role");
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&answer),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            "{port}"
+        );
+        assert!(answer.headers().contains_key(RETRY_AFTER));
+        let page = recorder.handle().render();
+        let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+        let count = page.lines().find_map(|line| line.strip_prefix(series));
+        assert_eq!(count, Some("1"), "{port}");
+        assert!(registry.set_worker_overloaded(&worker, false));
+    }
+}
+
 /// An encode request's first selection states the request's caller off its
 /// input, with an image and with none: the tenant's own profile takes the
 /// requests of its tenant and no other's, and the bands' profile another

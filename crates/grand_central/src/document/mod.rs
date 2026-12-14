@@ -22,6 +22,14 @@
 //! - Two start from a call that takes the one field a document must write:
 //!   [`ProfileSpec::of`] and [`RoutingKeySpec::of`].
 
+#[cfg(feature = "in-process")]
+use std::{collections::BTreeMap, sync::Arc};
+
+#[cfg(feature = "in-process")]
+use self::spec::HashDepths;
+#[cfg(feature = "in-process")]
+use crate::load::signals::SignalColumn;
+
 pub(crate) mod applied;
 #[cfg(feature = "operator")]
 pub mod operator;
@@ -51,3 +59,41 @@ pub use spec::{
     MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
     OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };
+
+#[cfg(feature = "in-process")]
+type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);
+
+/// An override that affects validation must be installed from that same
+/// build. A declined name stays declined even if the host changes its mind.
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+pub(crate) struct NamedBuilds<T> {
+    checked: BTreeMap<(usize, String), Option<Box<Build<T>>>>,
+}
+
+#[cfg(feature = "in-process")]
+impl<T> NamedBuilds<T> {
+    fn new() -> Self {
+        Self {
+            checked: BTreeMap::new(),
+        }
+    }
+
+    fn check(&mut self, at: usize, name: &str, result: Option<Build<T>>) -> bool {
+        let accepted = result.is_some();
+        self.checked.insert((at, name.into()), result.map(Box::new));
+        accepted
+    }
+
+    fn take(
+        &mut self,
+        at: usize,
+        name: &str,
+        build: impl FnOnce() -> Option<Build<T>>,
+    ) -> Option<Build<T>> {
+        match self.checked.remove(&(at, name.into())) {
+            Some(checked) => Some(*checked?),
+            None => build(),
+        }
+    }
+}

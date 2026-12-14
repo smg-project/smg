@@ -57,6 +57,71 @@ fn startup_names_supplied_overload_switches_in_one_warning() {
 }
 
 #[test]
+fn startup_names_overload_steering_without_a_load_limit() {
+    let explicit = PolicySpec::preset("round_robin").expect("a preset");
+    let mut implicit = explicit.clone();
+    implicit.bindings.clear();
+    for (document, path) in [
+        (explicit.clone(), "bindings[0]"),
+        (implicit, "profiles.round_robin"),
+    ] {
+        let lines = warned(&supplied(document), "states no load limit");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(path), "{lines:?}");
+    }
+    let limited = with_flag_limits(explicit);
+    assert!(warned(&supplied(limited), "states no load limit").is_empty());
+}
+
+#[test]
+fn startup_names_the_pair_role_its_admission_leaves_without_a_load_limit() {
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
+    let mut pair = with_flag_limits(pair);
+    for admission in pair.admissions.values_mut() {
+        admission.load_limits.remove("decode");
+    }
+    let lines = warned(&supplied(pair), "states no load limit");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("bindings[0]"), "{lines:?}");
+    assert!(lines[0].contains("load_limits.decode"), "{lines:?}");
+}
+
+#[test]
+fn startup_names_a_shadow_refusal_without_a_load_limit() {
+    let document = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "live": { "filter": ["healthy"], "pick": "round-robin" },
+            "shadow": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "profile": "live", "shadow": "shadow" }]
+    });
+    let document = serde_json::from_value(document).expect("a spec");
+    let lines = warned(&supplied(document), "states no load limit");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("bindings[0]"), "{lines:?}");
+}
+
+#[test]
+fn startup_names_overload_steering_in_a_profile_a_request_can_name() {
+    let document = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "live": { "filter": ["healthy"], "pick": "round-robin" },
+            "steer": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [{ "profile": "live", "override": "allowed" }]
+    });
+    let document = serde_json::from_value(document).expect("a spec");
+    let lines = warned(&supplied(document), "states no load limit");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("bindings[0]"), "{lines:?}");
+}
+
+#[test]
 fn startup_names_a_refusal_no_load_limit_can_meet() {
     let mut block = OverloadSpec::default();
     block.shed_when_all_vetoed = true;

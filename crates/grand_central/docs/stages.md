@@ -28,10 +28,16 @@ No filter takes a parameter under its bare name.
 ### When every worker is overloaded
 
 - Where `has-capacity` or `not-overloaded` refuses every usable worker on overload alone, the profile's own scorers and picker choose among those workers.
+- A pair checks each side separately.
+  Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
 - With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
-  The profiles of one binding, and that block, must not say different words.
-  A bare `has-capacity` says nothing, so one profile's `true` refuses for the whole binding.
+  A profile that writes `false` conflicts with that setting.
+- The binding's own profiles, its canary and every profile a request can name share one rule.
+  A bare `has-capacity` inherits the rule, so one `true` makes the binding refuse.
+  Conflicting explicit values fail validation.
+- A [shadow](policy-spec.md#a-shadow-profile) uses the rule it would have if promoted.
+  Its setting never changes the live decision.
 - A request a sessions rule pins or places, or under a `manual` picker, goes to the worker with the fewest requests in flight, and the pick pins no key.
 - A profile that lists neither filter does no overload steering or refusal.
 

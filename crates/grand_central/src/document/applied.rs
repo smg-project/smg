@@ -331,6 +331,7 @@ impl AppliedSpec {
         let Some(digest) = self.digest else {
             return self;
         };
+        let mut checked = self.engine.take_named_builds();
         let mut named = Vec::new();
         for (at, binding) in document.bindings.iter().enumerate() {
             let Ok(place) = u32::try_from(at) else { break };
@@ -341,11 +342,16 @@ impl AppliedSpec {
                 let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let Some((rewritten, built)) =
-                        document.named_build(at, name, catalog, denied_headers)
-                    else {
+                    let Some((rewritten, mut built)) = document.named_build(
+                        at,
+                        name,
+                        catalog,
+                        denied_headers,
+                        checked.as_deref_mut(),
+                    ) else {
                         continue;
                     };
+                    built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
                     variant.refusals = Arc::clone(&self.refusals);
                     Some(variant)
@@ -456,6 +462,26 @@ impl AppliedSpec {
     #[must_use]
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Binding or profile paths and roles that ask for overload handling
+    /// without a load limit in the document this generation was built from.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn overload_without_load_limits(
+        &self,
+        document: &PolicySpec,
+    ) -> Vec<(String, &'static str)> {
+        document.overload_without_load_limits(|at| {
+            let first = self
+                .named
+                .partition_point(|entry| (entry.binding as usize) < at);
+            self.named[first..]
+                .iter()
+                .take_while(move |entry| entry.binding as usize == at)
+                .filter(|entry| entry.spec.is_some())
+                .map(|entry| entry.name.as_ref())
+        })
     }
 
     /// The document's engine reads and writes `table` from here on

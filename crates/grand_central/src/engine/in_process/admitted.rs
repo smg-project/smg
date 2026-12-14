@@ -185,10 +185,11 @@ impl PoolMembers {
     }
 
     /// A list's first ask of its load limits in the pool `pool` ([`Self::load_limits`]): enters the
-    /// list's workers in that pool, each read its report of `loads`, so the request that asks first
-    /// is judged over the pool it reads. Where the bindings hold their workers to labels, the
-    /// workers entered are the list's own cut for the labels. Kept out of the first ask's closure,
-    /// which cost a judge 2 or 3 instructions more (Callgrind).
+    /// list's workers in that pool, each read the newer of its report of `loads` and of the latest
+    /// publication, so the request that asks first is judged over the pool it reads. Where the
+    /// bindings hold their workers to labels, the workers entered are the list's own cut for the
+    /// labels. Kept out of the first ask's closure, which cost a judge 2 or 3 instructions more
+    /// (Callgrind).
     fn load_limits_found(
         &self,
         own: Loaded<'_, '_>,
@@ -1316,7 +1317,7 @@ impl InProcess {
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the load limits as the report left them.
-    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);

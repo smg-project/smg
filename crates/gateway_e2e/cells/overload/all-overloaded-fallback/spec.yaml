@@ -12,7 +12,11 @@ profiles:
   default:
     filter: [healthy, not-overloaded]
     pick: round-robin
+  refuse:
+    filter: [healthy, { has-capacity: { refuse_when_all_overloaded: true } }]
+    pick: round-robin
 bindings:
   - match: { model: "*" }
     profile: default
     admission: worker_load
+    shadow: refuse

@@ -2456,10 +2456,10 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 - Under `pd-pair` and `epd` the field is a map of profiles by side, `prefill`, `decode` or both, as in `shadow: { decode: next-d }`.
   A side the map leaves out is not shadowed, and the encode side takes none.
 
-- Request handling runs the live profile, and only its decision serves the request.
+- Only the live decision serves the request.
+  The engine over worker lists runs the shadow on the caller's thread before committing that decision.
 
-- The engine over worker lists decides the shadow beside a live decision of that binding.
-  It does so on the caller's thread, ahead of the decision's commit.
+- The shadow uses the [overload rule](stages.md#when-every-worker-is-overloaded) it would have if promoted, keeping any side it leaves unchanged.
 
 - Beside a [canary](#a-canary-profile) on its binding, the shadow is asked for the requests the canary does not decide.
 
@@ -2723,8 +2723,7 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
   Its words are told as every lease's are, to every stage of the spec that takes them, whichever profile decided.
   A shadow's decision issues no lease and tells no stage.
 
-- The decision's trace names the profile that decided.
-  Under a kept sample, [an explain record](metrics.md#what-a-record-names) names the canary profile and its stages.
+- Under `single`, [an explain record](metrics.md#what-a-record-names) from the current generation names the canary profile and its stages for a request the canary decided.
 
 - Every request of a binding that names a canary takes the engine's whole decision.
 
@@ -2735,7 +2734,8 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
 - A shadow names a profile no live decision uses, and a canary's profile decides live.
   To compare the canary's stages on the requests it does not serve, name a copy of its profile as the shadow.
 
-- So the shadow's counts add up to the requests the canary did not decide: under a canary of 5 in a hundred the shadow sees the other 95.
+- A `percent: 5` canary leaves about 95 in a hundred routing keys and about 95 in a hundred keyless requests for the shadow.
+  The shadow is also due when an override selects another profile and the request skips the draw.
 
 - Beside a shadow a canary's `percent` stays under 100.
   A canary of every request would leave the shadow none, so the validator refuses it at `canary.percent`.
@@ -2744,8 +2744,8 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
 These two forms draw nothing.
 A request is the canary's by what it states, the same at every decision:
 
-- `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`.
-  List the id at the top level with `tenants: { acme: {} }`.
+- `tenants` lists tenant ids declared in the [top-level table](#tenants).
+  [The canary examples](try-a-change-safely.md#a-canary) show both declarations for a tenant using a tenant API key.
   The canary decides the requests of those tenants.
   An id is compared byte for byte, and an empty one is refused.
 
@@ -2981,8 +2981,7 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
 
 - A pair the canary takes asks no side's shadow, at either decision.
 
-- A pair's trace names its prefill side's profile.
-  Under a canary that names the decode side alone, that is the binding's own.
+- [Which profile decided](try-a-change-safely.md#which-profile-decided) shows how to read a pair's `trace.profile` and `profile_name` for picks and refusals.
 
 - A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`.
   Its first decision writes what the canary answered.
@@ -3064,9 +3063,9 @@ A host that hands names says so when it validates the spec.
 There a request that names `spread` takes the next worker in rotation.
 A request that names no profile is decided by `chat`.
 
-- A named request is decided as the same spec would decide it with the binding's `profile` written as that name and its `canary` left out.
+- A request that names another profile uses it and skips the canary draw.
 
-- The binding's `sessions`, `overload` and `shadow` stay, and so does the spec's routing key.
+- The binding's `sessions`, [overload rule](stages.md#when-every-worker-is-overloaded) and `shadow` stay, and so does the spec's routing key.
   A key keeps its pins under either profile.
 
 - A request may name any profile of the spec that the binding could name.
@@ -3084,13 +3083,13 @@ A request that names no profile is decided by `chat`.
 - For a binding that says the word, the engine tells its host every profile's needs.
   A named request reads what its profile reads.
 
-- Such a spec is validated once more for each other profile when it is applied.
-  A spec without the word pays nothing.
+- Applying the spec checks which profiles the binding can take.
+  A spec without `override: allowed` skips that check.
 
 **Under `pd-pair` and `epd`.**
 One name speaks for both sides of the pair.
 
-- A named request is decided as the same spec would decide it with `profile.prefill` and `profile.decode` of its binding both written as that name.
+- A named request uses the named profile for both `profile.prefill` and `profile.decode`.
 
 - A request that names the profile of one side is decided by that profile on both sides.
   No request names one side alone.

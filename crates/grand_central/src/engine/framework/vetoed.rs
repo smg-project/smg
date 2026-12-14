@@ -10,7 +10,7 @@
 //!
 //! - A pair's decode side is put to the rule over its own rows ([`Set::ruled`]),
 //!   its prefill side to none; a pair's first decision asks the rule for the overload
-//!   veto alone. A pool still vetoed on every usable worker is paired by load ([`paired`]).
+//!   veto alone. If the prefill filters leave nobody, [`paired`] tries both sides together.
 //! - Where the binding steers, a keyed request under a profile that places by session key is
 //!   decided with the veto lifted ([`Engine::keep`]; when: [`keeps_its_key`]), so the key keeps
 //!   its worker over its thresholds; under a sessions rule its pin is asked first, unlifted.
@@ -25,13 +25,14 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, leads, places, reason_of, run_single, score_survivors,
-    shed, single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide,
-    PairTable, Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
+    classed, engines::run_owned, filter, leads, places, reason_of, run_single, score_and_pick,
+    score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers, ClassBits,
+    Engine, Filter, PairSide, PairTable, Picker, Plan, Profile, Scratch, SessionRule, Set,
+    PARTNERED,
 };
 use crate::{
     engine::{
-        decision::{Decision, LiftedVeto, Pick, Placing, Targets, Trace},
+        decision::{Decision, LiftedVeto, Pick, Survivors, Targets, Trace, PARTNERS},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
     },
@@ -42,8 +43,7 @@ use crate::{
     },
 };
 
-/// What a binding does with a pool whose every usable worker the overload
-/// veto refuses: the document's `overload.shed_when_all_vetoed`.
+/// What a binding does when the overload veto refuses every usable worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AllVetoed {
     /// The profile places the request among those workers. The default: refusing a
@@ -59,19 +59,39 @@ pub(super) enum AllVetoed {
 }
 
 impl Engine {
-    /// Makes the binding at `at`, in the spec's order, shed a pool the
-    /// overload veto empties ([`AllVetoed::Shed`]). The validator calls it
-    /// for a binding whose document says so; every other binding steers.
-    /// The index is the validator's own, taken where the binding is built:
-    /// one the engine does not hold is a bug, and a debug build refuses it.
-    /// A host that builds its bindings itself has no door to the word yet:
-    /// such an engine steers.
-    pub(crate) fn shed_when_all_vetoed(&mut self, at: usize) {
+    /// Naming a profile changes the stages, but all names share the binding's rules.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn inherit_overload_rules(&mut self, source: &Self) {
+        for (variant, live) in self.bindings.iter_mut().zip(&source.bindings) {
+            variant.vetoed = live.vetoed;
+        }
+        for (variant, live) in self.shadow_rules.iter_mut().zip(&source.shadow_rules) {
+            variant.1 = live.1;
+        }
+    }
+
+    /// The validator supplies both rules in binding order. Hand-built engines steer.
+    pub(crate) fn set_overload_refusal(&mut self, at: usize, live: bool, shadow: bool) {
+        let rule = |shed| {
+            if shed {
+                AllVetoed::Shed
+            } else {
+                AllVetoed::Steer
+            }
+        };
         let entry = self.bindings.get_mut(at);
         debug_assert!(entry.is_some(), "binding {at} is not built");
         if let Some(entry) = entry {
-            entry.vetoed = AllVetoed::Shed;
+            entry.vetoed = rule(live);
         }
+        if let Some((_, vetoed)) = self.shadow_rules.get_mut(at) {
+            *vetoed = rule(shadow);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shed_when_all_vetoed(&mut self, at: usize) {
+        self.set_overload_refusal(at, true, true);
     }
 
     /// The validator marks the profile at `at` in spec order when
@@ -256,6 +276,10 @@ pub(super) fn all_vetoed(
     !buf.any_kept(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
 }
 
+fn tests_veto(stage: &str, veto: &str) -> bool {
+    stage == veto || (veto == NotOverloaded.name() && stage == HasCapacity.name())
+}
+
 /// Whether the veto of the stage `veto` stood in the pass the stage
 /// `emptied_by` ended: that filter is one of the profile's hard filters, at
 /// or before that stage. A pool emptied before a veto ran is no nearer a
@@ -263,8 +287,7 @@ pub(super) fn all_vetoed(
 fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
     let mut seen = false;
     for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        seen |= hard.name() == veto
-            || (veto == NotOverloaded.name() && hard.name() == HasCapacity.name());
+        seen |= tests_veto(hard.name(), veto);
         if hard.name() == emptied_by {
             return seen;
         }
@@ -531,18 +554,6 @@ pub(super) enum Count<'a> {
     NobodyReady(Option<&'a Candidate>),
 }
 
-/// Whether `row`, a prefill, has a decode to pair with anywhere in
-/// `decodes`, in whatever state and at whatever place. The gateway's list
-/// of the prefills that pair is the pool's own and no request's: it holds
-/// no prefill that pairs with no decode
-/// (`model_gateway/src/routers/common/pair_index.rs:158-161`, on main
-/// `56773d28d`).
-pub(super) fn pairs_in(row: &Candidate, table: &PairTable<'_>, decodes: &[Candidate]) -> bool {
-    let classes = table.of(&row.pair_class);
-    let mut decodes = decodes.iter();
-    decodes.any(|partner| classed(classes, partner.pair_class))
-}
-
 /// Whether the liveness veto alone refuses a row of these bits: the row
 /// carries the doubt and stands once it is lifted. The health stage's own
 /// test of the row with no doubt on it
@@ -592,29 +603,30 @@ pub(super) fn steered(
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
 ) -> Decision {
-    let scores = |profile: &&Profile| !profile.picker.by_assignment();
-    if let Some(profile) = profile
-        .filter(scores)
-        .filter(|_| buf.lifted == LiftedVeto::Overload)
-    {
-        let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, first);
-        if let Decision::Pick(pick) = &mut decision {
-            pick.trace.lifted = LiftedVeto::Overload;
-        }
-        return decision;
-    }
-    // Sized and not cleared: the scorer writes every score it is handed.
-    buf.size_scores();
-    let band = buf.score_by(&LeastRequests, facts, candidates);
     let mut targets = Targets::new();
-    Best.pick(
-        facts,
-        candidates,
-        &buf.kept,
-        buf.scores(),
-        band,
-        &mut targets,
-    );
+    let scored = |p: &&Profile| buf.lifted == LiftedVeto::Overload && !p.picker.by_assignment();
+    if let Some(profile) = profile.filter(scored) {
+        if !buf.turnless || first.is_some() {
+            let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, first);
+            if let Decision::Pick(pick) = &mut decision {
+                pick.trace.lifted = LiftedVeto::Overload;
+            }
+            return decision;
+        }
+        score_and_pick::<true>(profile, facts, candidates, buf, &mut targets);
+    } else {
+        // Sized and not cleared: the scorer writes every score it is handed.
+        buf.size_scores();
+        let band = buf.score_by(&LeastRequests, facts, candidates);
+        Best.pick(
+            facts,
+            candidates,
+            &buf.kept,
+            buf.scores(),
+            band,
+            &mut targets,
+        );
+    }
     let trace = Trace {
         lifted: buf.lifted,
         ..trace_of(index, facts, pool, candidates, &buf.kept, buf.traced())
@@ -636,6 +648,7 @@ pub(super) struct Half<'a> {
     facts: &'a RequestFacts<'a>,
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
+    placed: bool,
     /// Whether the admission limit is set aside where a row is judged: on a pair's prefill
     /// side, asked behind the pick, and on either side to name a shed ([`Half::refused_room`]).
     limit_aside: bool,
@@ -655,8 +668,13 @@ impl<'a> Half<'a> {
             facts,
             rows,
             cx,
+            placed: false,
             limit_aside: false,
         }
+    }
+
+    pub(super) const fn placed_by_rule(self, placed: bool) -> Self {
+        Self { placed, ..self }
     }
 
     /// Whether the side's hard filters keep `row` under `cx`, on the request's
@@ -735,18 +753,19 @@ impl<'a> Half<'a> {
     /// pass's constraints ([`lifted_cx`]), a hold of the host staying; over is the
     /// overload veto's test under the side's. The count ends at the first row with
     /// room, a doubted one too, though the decision's passes kept no such row.
-    /// Under a veto its host lifted no row is over, and no list is wholly over.
+    /// A side with no overload filter or a host lift counts every ready row as under.
     #[cold]
     #[inline(never)]
     pub(super) fn count(&self, rows: impl Iterator<Item = &'a Candidate>) -> Count<'a> {
         let lifted = lifted_cx(self.cx, false, true);
+        let veto = self.tests_overload();
         let (mut first, mut over) = (None, None);
         for row in rows {
             first = first.or(Some(row));
             if !Healthy.keep(self.facts, &with_no_doubt(row), &lifted) {
                 continue;
             }
-            if NotOverloaded.keep(self.facts, row, self.cx) {
+            if !veto || NotOverloaded.keep(self.facts, row, self.cx) {
                 return Count::Room(row);
             }
             over = over.or(Some(row));
@@ -852,6 +871,8 @@ impl<'a> Half<'a> {
     /// default call them ([`paired`]), and hold the lines they held.
     #[inline(always)]
     fn at(&self, at: u32) -> &'a Candidate {
+        #[cfg(test)]
+        tests::PAIR_ROW_READS.set(tests::PAIR_ROW_READS.get() + 1);
         &self.rows[at as usize]
     }
 
@@ -862,12 +883,20 @@ impl<'a> Half<'a> {
         self.rows.get(position as usize)
     }
 
-    /// Whether `row`, a prefill, has a decode to pair with anywhere in
-    /// this side's rows, the decode side's, in whatever state and at
-    /// whatever place ([`pairs_in`]).
-    #[inline(always)]
-    fn pairs(&self, row: &Candidate, table: &PairTable<'_>) -> bool {
-        pairs_in(row, table, self.rows)
+    /// The gateway's prefill pool excludes classes with no decode anywhere,
+    /// before a request's places or filters apply (`pair_index.rs:158-161`).
+    fn partner_classes(
+        &self,
+        table: &PairTable<'_>,
+        classes: &mut Vec<u32>,
+        marks: &mut ClassBits,
+    ) {
+        let partners = self.rows.iter().map(|row| {
+            #[cfg(test)]
+            tests::PARTNER_ROWS.set(tests::PARTNER_ROWS.get() + 1);
+            row.pair_class
+        });
+        table.partnered(partners, classes, marks);
     }
 
     /// Whether the side's hard filters keep `row` as the side's own
@@ -889,7 +918,7 @@ impl<'a> Half<'a> {
     #[inline(always)]
     fn steered(&self, pool: &PoolFacts<'_>, buf: &mut Buffers) -> Decision {
         steered(
-            Some(self.profile),
+            (!self.placed).then_some(self.profile),
             self.index,
             self.facts,
             pool,
@@ -899,144 +928,99 @@ impl<'a> Half<'a> {
         )
     }
 
-    /// The side's admission limit where it refuses `row` under the side's
-    /// own constraints: the hard filter of that name, where the profile
-    /// lists one. It is asked whether or not the limit is set aside where a
-    /// row is judged: the pair's default asks it of the one prefill it
-    /// takes, behind its pick.
+    /// The prefill's slot check still applies after pairing with the limit set aside.
     #[inline(always)]
-    fn limit_refusing(&self, row: &Candidate) -> Option<&'a dyn Filter> {
+    fn limit(&self) -> Option<&'a dyn Filter> {
         let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
-        let limit = hard.find(|f| f.name() == HasCapacity.name());
-        let refusing = limit.filter(|_| !row.has_capacity);
-        refusing.map(|limit| &**limit)
+        hard.find(|f| f.name() == HasCapacity.name())
+            .map(Box::as_ref)
+    }
+
+    fn tests_overload(&self) -> bool {
+        self.hard()
+            .any(|filter| tests_veto(filter.name(), NotOverloaded.name()))
+    }
+
+    /// A picker may reorder the partners or decline them. Each alternate
+    /// starts from the same positions, without running the filters again.
+    fn keep_partners(&self, classes: &[u32], buf: &mut Buffers, retry: bool) {
+        if !retry {
+            std::mem::swap(&mut buf.before_soft, &mut buf.kept);
+        }
+        buf.kept.clear();
+        let overload = buf.lifted == LiftedVeto::Overload;
+        let capacity = overload && self.limit().is_some();
+        let veto = overload && self.tests_overload();
+        let mut best = (false, false);
+        for &at in &buf.before_soft {
+            let row = self.at(at);
+            if !classed(classes, row.pair_class) {
+                continue;
+            }
+            let slot = !capacity || row.has_capacity;
+            let under = !veto || NotOverloaded.keep(self.facts, row, self.cx);
+            let rank = (slot, under);
+            if rank > best {
+                best = rank;
+                buf.kept.clear();
+            }
+            if rank == best {
+                buf.kept.push(at);
+            }
+        }
     }
 }
 
-/// The pair's default, where every usable worker of the pool that failed is vetoed:
-/// the steering default of the gateway's own pair selection
-/// (`model_gateway/src/routers/common/placement.rs:1084-1172`, at main `b8c15d40a`,
-/// as every line cited here). Past the overload veto the prefill profile picks among
-/// the usable prefills with a usable partner, those with a slot first, and the decode
-/// profile among that prefill's partners. Past the liveness veto each usable prefill
-/// stands with its usable partner of fewest requests, and the least pair is taken: the
-/// prefill's load first, then its partner's; equal pairs drawn by the prefill side's
-/// seed, equal partners by the decode side's. Asked where the prefill side's own run shed ([`Engine::decide_pair`]),
-/// with the prefill classes that have an open partner in `scratch.classes`. Two steps,
-/// and a side's shadow asks its own alone ([`Engine::shadow_side`]): the prefill
-/// ([`paired_prefill`], which says when `None` leaves the caller's refusal standing),
-/// then its decode ([`paired_decode`]).
+/// The pair's default keeps each side's places, holds and hard filters.
+/// It tries overload before liveness. Only a steering binding lifts overload.
+/// Overloaded prefills with a slot go first, then the profile picks. The limit
+/// still decides admission. Liveness compares prefill load then decode load,
+/// breaking ties with each side's seed. Neither pass pins a key.
 ///
-/// # Invariants
-/// - Pairs the overload veto alone refuses come first under a steering binding; liveness is lifted
-///   only where nothing else pairs, under either binding; one that sheds keeps the overload veto.
-/// - Every pass keeps the host's holds ([`lifted_cx`]), reads the request's own facts,
-///   and takes a side's workers at the places its host states (`:774-786`, `:1097-1104`).
-/// - No built-in hard filter reads the retry's tried list, so the default takes a
-///   tried worker again, as the gateway's does.
-/// - The admission limit, where the prefill profile lists it, has the last word on the prefill
-///   taken (`:1148-1153`): at it, a shed under its stage, its trace naming no lifted veto.
-///   Past the overload veto that prefill is at its limit only where every one it may take is.
-/// - The trace is the prefill's: it says the veto lifted and counts the prefills its
-///   pass kept.
-pub(super) fn paired(
-    sides: [Half<'_>; 2],
-    table: &PairTable<'_>,
-    (words, canary): ((bool, bool), bool),
-    pool: &PoolFacts<'_>,
-    scratch: &mut Scratch,
-) -> Option<Decision> {
-    let [prefill, decode] = sides;
-    let step = paired_prefill::<false>(sides, table, words, pool, scratch)?;
-    let Decision::Pick(taken) = &step else {
-        // The admission limit's shed of the prefill taken.
-        return Some(step);
-    };
-    let first = *taken.targets.first()?;
-    let class = prefill.row(first.position)?.pair_class;
-    let mut pair = paired_decode::<false>(&decode, table, class, pool, &mut scratch.decode);
-    if let Decision::Pick(pick) = &mut pair {
-        pick.targets
-            .pair_under(&first, SessionVerdict::None, Placing::Stages, canary);
-        pick.trace = taken.trace;
-    }
-    Some(pair)
-}
-
-/// The first step of the pair's default ([`paired`]): the prefill of the least
-/// pair, or the admission limit's shed of it, with the pass's mark in both buffers
-/// ([`Half::usable`]) and its decodes in `scratch.decode.kept` for [`paired_decode`].
-/// `SHADOW` is read by no line: a copy each for the default and a shadow
-/// ([`shadow_prefill`]) saves the default about 190 instructions (bench `pair_default`).
-/// `None`, the caller's refusal standing, where nothing pairs, or where either:
-/// - a prefill at the places with an open partner stands, limit aside, under its profile's run's
-///   constraints (overload veto lifted for a weighing profile, [`Engine::weighs`], under a steering
-///   binding, [`Engine::weighing_lift`], `placement.rs:1327-1346`): that run's refusal answers;
-/// - a prefill at the places pairing with a decode anywhere in the pool (`pair_index.rs:99-103`)
-///   and a decode at the places both stand unlifted (the prefill's limit aside): the prefills fail
-///   for want of a partner, the decode pool not vetoed on every worker (`placement.rs:1439-1447`).
-pub(super) fn paired_prefill<const SHADOW: bool>(
+/// A live fallback has exhausted first partners. Leave all partnered
+/// classes in their place for a shed. A shadow must preserve both lists.
+pub(super) fn paired<const SHADOW: bool>(
     [prefill, decode]: [Half<'_>; 2],
     table: &PairTable<'_>,
-    (steers, weighs): (bool, bool),
+    steers: bool,
     pool: &PoolFacts<'_>,
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let prefill = prefill.limit_aside();
-    let lift = prefill.lifted(steers && weighs, false);
-    let open = |row: &&Candidate| classed(&scratch.classes, row.pair_class);
-    let mut partnered = prefill.places().filter(open);
-    // The pools as the gateway judges them: the prefills at the places that
-    // have a decode to pair with, in whatever state and at whatever place,
-    // and every decode at the places.
-    let pairs = |row: &&Candidate| decode.pairs(row, table);
-    let mut prefills = prefill.places().filter(pairs);
-    if partnered.any(|row| prefill.stands(row, &lift))
-        || (prefills.any(|row| prefill.stands_unlifted(row))
-            && decode.places().any(|row| decode.stands_unlifted(row)))
-    {
-        return None;
+    let mut standing = prefill
+        .places()
+        .filter(|row| row.pair_class != 0 && prefill.stands_unlifted(row))
+        .peekable();
+    let both_open =
+        standing.peek().is_some() && decode.places().any(|row| decode.stands_unlifted(row));
+    if both_open {
+        let classes = if SHADOW {
+            &mut scratch.decode.before_soft
+        } else {
+            &mut scratch.firsts
+        };
+        decode.partner_classes(table, classes, &mut scratch.marks);
+        // Two open sides that cannot pair have no veto to lift.
+        if standing.any(|row| classed(classes, row.pair_class)) {
+            return None;
+        }
     }
     let tiers = [LiftedVeto::Overload, LiftedVeto::Liveness];
     for lifted in tiers.into_iter().skip(usize::from(!steers)) {
         prefill.usable(lifted, steers, &mut scratch.single);
         decode.usable(lifted, steers, &mut scratch.decode);
-        // Each usable prefill with the fewest requests among its usable
-        // partners. A pair's rows hold their own counts: they are read off
-        // the rows. Past the overload veto every prefill with a usable
-        // partner stays for the profile; past the liveness veto the
-        // prefills of the least pair stay.
-        let (prefills, decodes) = (&mut scratch.single, &scratch.decode.kept);
-        let loads = |at: u32| {
-            let row = prefill.at(at);
-            let classes = table.of(&row.pair_class);
-            let partners = decodes.iter().map(|&at| decode.at(at));
-            let partners = partners.filter(|partner| classed(classes, partner.pair_class));
-            let fewest = partners.map(|partner| partner.in_flight).min()?;
-            Some((row.in_flight, fewest))
+        let Some(usable) = scratch.keep_paired_prefills(table, &prefill, &decode) else {
+            continue;
         };
-        let usable = prefills.survivors();
-        match prefills.least_kept(loads) {
-            None => continue,
-            Some(_) if lifted == LiftedVeto::Overload => {
-                prefills.retain(|at| loads(at).is_some());
-                // The profile's slot check stands where a prefill passes it.
-                let open = |at: u32| prefill.limit_refusing(prefill.at(at)).is_none();
-                if prefills.any_kept(open) {
-                    prefills.retain(open);
-                }
-            }
-            Some(least) => prefills.retain(|at| loads(at) == Some(least)),
-        }
-        let buf = &mut scratch.single;
-        let Decision::Pick(mut taken) = prefill.steered(pool, buf) else {
-            return None;
+        let step = prefill.steered(pool, &mut scratch.single);
+        let Decision::Pick(mut taken) = step else {
+            return Some(step.of_side(PairSide::Prefill));
         };
-        // The trace counts the prefills the pass kept, not the least pair's.
+        // The trace counts every prefill the pass kept before pairing.
         taken.trace.survivors = usable;
         let first = *taken.targets.first()?;
         let row = prefill.row(first.position)?;
-        if let Some(limit) = prefill.limit_refusing(row) {
+        if let Some(limit) = prefill.limit().filter(|_| !row.has_capacity) {
             let trace = Trace {
                 lifted: LiftedVeto::None,
                 ..taken.trace
@@ -1048,7 +1032,59 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         }
         return Some(Decision::Pick(taken));
     }
+    if !SHADOW && !both_open {
+        decode.partner_classes(table, &mut scratch.firsts, &mut scratch.marks);
+    }
     None
+}
+
+impl Scratch {
+    /// Keep prefills with a usable partner. Only the liveness tier breaks
+    /// ties by decode load, after choosing the least loaded prefills.
+    fn keep_paired_prefills(
+        &mut self,
+        table: &PairTable<'_>,
+        prefill: &Half<'_>,
+        decode: &Half<'_>,
+    ) -> Option<Survivors> {
+        let prefills = &mut self.single;
+        let usable = prefills.survivors();
+        // No soft filter runs here. Its buffer leaves the live pair's classes intact for shadows.
+        let classes = &mut self.decode.before_soft;
+        let decodes = self.decode.kept.iter().map(|&at| decode.at(at));
+        table.partnered(
+            decodes.clone().map(|row| row.pair_class),
+            classes,
+            &mut self.marks,
+        );
+        if prefills.lifted == LiftedVeto::Overload {
+            prefill.keep_partners(classes, prefills, false);
+            (!prefills.is_empty()).then_some(usable)
+        } else {
+            let load = |at| {
+                let row = prefill.at(at);
+                classed(classes, row.pair_class).then_some(row.in_flight)
+            };
+            let least = prefills.least_kept(load)?;
+            prefills.retain(|at| load(at) == Some(least));
+            classes.clear();
+            classes.extend(prefills.kept.iter().map(|&at| prefill.at(at).pair_class));
+            classes.sort_unstable();
+            classes.dedup();
+            table.listed(classes, &mut self.marks);
+            let lowest = decodes
+                .clone()
+                .filter(|row| classed(classes, row.pair_class))
+                .map(|row| row.in_flight)
+                .min()?;
+            let tied = decodes
+                .filter(|row| row.in_flight == lowest)
+                .map(|row| row.pair_class);
+            table.partnered(tied, classes, &mut self.marks);
+            prefills.retain(|at| classed(classes, prefill.at(at).pair_class));
+            Some(usable)
+        }
+    }
 }
 
 /// The scratch of a pair's decision while the default's first step reads
@@ -1071,7 +1107,7 @@ impl Drop for PutBack<'_> {
     }
 }
 
-/// The default's first step ([`paired_prefill`]) for a prefill side's shadow
+/// The default's first step ([`paired`]) for a prefill side's shadow
 /// whose own run shed ([`Engine::shadow_side`]), its profile in the prefill's
 /// place. The step reads every open class; among first partners the pair's
 /// decision left those in `scratch.firsts`, so the two lists are swapped for the
@@ -1090,30 +1126,32 @@ pub(super) fn shadow_prefill(
         std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
     }
     let back = PutBack { scratch, mark };
-    paired_prefill::<true>(sides, table, words, pool, &mut *back.scratch)
+    let prefill = sides[0].limit_aside();
+    let lift = prefill.lifted(words.0 && words.1, false);
+    let mut open = prefill
+        .places()
+        .filter(|row| classed(&back.scratch.classes, row.pair_class));
+    if open.any(|row| prefill.stands(row, &lift)) {
+        return None;
+    }
+    paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
 }
 
-/// The second step of the pair's default ([`paired`]): the decode, picked
-/// among the usable partners of the prefill of class `class`. `buf.kept` holds the side's rows that stand in the pass
-/// that paired ([`Half::usable`]). The pick is the rule's ([`steered`]):
-/// its targets name decodes, and the caller pairs them with the prefill.
-///
-/// A decode side's shadow beside the default's pair asks this step alone,
-/// for the live pair's prefill and behind its own profile's usable rows.
-///
-/// No line reads `SHADOW`. It gives each caller its own copy, as the first
-/// step's does ([`paired_prefill`]), and the bench cell `pair_default`
-/// counts what that saves.
-pub(super) fn paired_decode<const SHADOW: bool>(
+/// A decode shadow uses the live prefill. Each live alternate tries
+/// its own partners among the same usable rows ([`Half::keep_partners`]).
+pub(super) fn paired_decode(
     decode: &Half<'_>,
-    table: &PairTable<'_>,
-    class: u32,
+    classes: &[u32],
     pool: &PoolFacts<'_>,
     buf: &mut Buffers,
+    retry: bool,
 ) -> Decision {
-    let classes = table.of(&class);
-    buf.retain(|at| classed(classes, decode.at(at).pair_class));
-    decode.steered(pool, buf)
+    decode.keep_partners(classes, buf, retry);
+    if buf.is_empty() {
+        let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
+        return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);
+    }
+    decode.steered(pool, buf).of_side(PairSide::Decode)
 }
 
 #[cfg(test)]
