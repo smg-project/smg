@@ -12,8 +12,9 @@ use tokio::{net::TcpListener as Listener, task::JoinSet, time};
 use tonic::Status;
 
 use super::{
-    leader_picks, lease_at, local_pick, promotion_after, receipt, received, same_fleet, Decisions,
-    Recovery, Replication, PACE,
+    leader_picks, local_pick, promotion_after, same_fleet,
+    unit::{lease_at, receipt, received},
+    Decisions, Recovery, Replication, PACE,
 };
 use crate::{load::gateway_index, net::loopback, replicas::ROOM};
 

@@ -1432,16 +1432,16 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        // The found credential, only for a row the host's own discovery
-        // made.
-        let found = matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY);
-        if let Some(credential) = self.found.as_ref().filter(|_| found) {
-            worker = worker.api_key(credential.clone());
+        let found = match &row.maker {
+            Registrant::Provider(by) if by.provider() == DISCOVERY => Some(by.key()),
+            _ => None,
+        };
+        if let (Some(original), Some(credential)) = (found, &self.found) {
+            worker = worker.discovery_api_key(original, credential);
         }
-        // The one cache the HTTP client comes from, as the two HTTP client
-        // builders say. A cache built for HTTP/2 upstreams dials by the version
-        // the row says its worker answered.
-        let found_clients = self.found_clients.as_ref().filter(|_| found);
+        // Only discovery's own rows take its credentials and cache. Both caches
+        // use HTTP/2 only where enabled and the row says the worker answered it.
+        let found_clients = self.found_clients.as_ref().filter(|_| found.is_some());
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
             let http2 = clients.upstream_http2() && answers_http2(row);

@@ -139,18 +139,19 @@ async fn on_worker_changed_writes_decodable_state() {
 }
 
 #[tokio::test]
-async fn on_worker_removed_tombstones_the_entry() {
-    let (ns, _registry, adapter) = setup();
-
-    let state = sample_state("w1", "http://worker-a:8080");
-    adapter.on_worker_changed("w1", &state);
-    assert!(ns.get("worker:w1").is_some());
-
-    adapter.on_worker_removed("w1");
-    assert!(
-        ns.get("worker:w1").is_none(),
-        "tombstone must hide the prior value from readers"
-    );
+async fn on_worker_removed_tombstones_only_our_own_record() {
+    for (owner, id, remove) in [
+        ("node-a", "w1", true),
+        ("node-b", "w1", false),
+        ("", "w1", false),
+        ("node-a", "w2", false),
+    ] {
+        let (ns, _registry, adapter) = setup();
+        adapter.on_worker_changed("w1", &owned_state(id, "http://worker-a:8080", owner));
+        assert!(ns.get("worker:w1").is_some());
+        adapter.on_worker_removed("w1");
+        assert_eq!(ns.get("worker:w1").is_none(), remove, "{owner}, {id}");
+    }
 }
 
 #[tokio::test]
@@ -359,6 +360,9 @@ async fn outbound_publishes_local_registration() {
         "spec rides along for faithful import"
     );
 }
+
+#[path = "grpc_keys.rs"]
+mod grpc_keys;
 
 #[tokio::test]
 async fn outbound_never_publishes_local_zmq_worker() {
@@ -841,10 +845,11 @@ async fn resync_publishes_local_skips_mesh_and_tombstones_stale() {
         "http://remote:8080",
     )));
     let phantom = WorkerId::from_string("gone-w9".to_string());
-    ns.put(
-        "worker:gone-w9",
-        bincode::serialize(&sample_state("gone-w9", "http://gone:8080")).unwrap(),
+    adapter.on_worker_changed(
+        "gone-w9",
+        &owned_state("gone-w9", "http://gone:8080", "node-a"),
     );
+    assert!(ns.get("worker:gone-w9").is_some());
 
     let mut published: HashMap<WorkerId, Published> = [(
         phantom,
