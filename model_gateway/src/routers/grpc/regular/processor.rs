@@ -3,7 +3,7 @@
 //! This module contains response processing functions that are shared between
 //! the regular router and PD router.
 
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 use futures::future::try_join_all;
 use llm_tokenizer::{
@@ -41,6 +41,17 @@ use crate::{
         },
     },
 };
+
+tokio::task_local! {
+    pub(in crate::routers::grpc) static SCORE_LAYOUT: Cell<RankLayout>;
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::routers::grpc) enum RankLayout {
+    #[default]
+    Ranked,
+    LegacyVllm,
+}
 
 /// Unified response processor for both routers
 #[derive(Clone)]
@@ -115,6 +126,18 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop;
         // The engine reports one logprob per generated token, including calls and reasoning.
         choice.logprobs = match complete.output_logprobs() {
+            Some(scores) if SCORE_LAYOUT.try_get().is_ok() => {
+                Self::output_text_logprobs(
+                    request_id,
+                    &events,
+                    complete.output_ids(),
+                    scores,
+                    tokenizer,
+                    stop_decoder.skip_special_tokens(),
+                    original_request,
+                )
+                .await?
+            }
             Some(proto_logprobs) => Some(
                 utils::chat_logprobs_in_chunks(
                     proto_logprobs,
@@ -246,6 +269,22 @@ impl ResponseProcessor {
     {
         let started = generation_start(&execution_result);
         let model = &dispatch.model;
+        if request_logprobs {
+            let _ = SCORE_LAYOUT.try_with(|layout| {
+                let unverified = match &execution_result {
+                    ExecutionResult::Single { stream, .. } => stream.has_unverified_vllm_ranks(),
+                    ExecutionResult::PrefillDecode { decode, .. } => {
+                        decode.has_unverified_vllm_ranks()
+                    }
+                    _ => false,
+                };
+                layout.set(if unverified {
+                    RankLayout::LegacyVllm
+                } else {
+                    RankLayout::Ranked
+                });
+            });
+        }
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
