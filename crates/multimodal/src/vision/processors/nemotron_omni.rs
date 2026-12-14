@@ -72,7 +72,8 @@ use crate::{
         },
         scratch,
         transforms::{
-            resize_bicubic_torch_aa_f32, rgb_bytes, TorchAaBicubicWeights, TransformError,
+            resize_bicubic_torch_aa_f32, rgb_bytes, torch_bicubic_source, TorchAaBicubicWeights,
+            TransformError,
         },
     },
 };
@@ -383,6 +384,33 @@ fn normalized_block<T: Copy + Into<f32>>(
     values
 }
 
+/// One strip of `PATCH_SIZE` rows of `cols` patches of a kept image's bytes
+/// handed to `emit` as normalized blocks in patch order: patches left to
+/// right, then channel, then row, each block with its place among the
+/// [`PATCH_BLOCKS`] of its patch. It is the body of the strip closure of
+/// [`NemotronOmniProcessor::patches`] on bytes; the resize keeps its own
+/// closure, so that its walk compiles apart from this one. One generic body
+/// for both cost a kept 1024x768 image on the float path 297,888 more
+/// instructions (+2.3 %) and a kept three-frame 576x448 clip 9,149 more.
+#[inline(always)]
+fn strip_blocks(strip: &[u8], cols: usize, emit: &mut impl FnMut(usize, &[f32; NORM_BLOCK])) {
+    let out_w = cols * PATCH_SIZE;
+    let scale = CLIP_STD.map(|s| s as f32);
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let (pixels, _) = strip.as_chunks::<3>();
+    for j in 0..cols {
+        for c in 0..3 {
+            // Read once a channel: inside the rows they are loaded again for
+            // every block.
+            let (mean, scale) = (mean[c], scale[c]);
+            for dy in 0..PATCH_SIZE {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                emit(c * PATCH_SIZE + dy, &normalized_block(row, c, mean, scale));
+            }
+        }
+    }
+}
+
 /// The one-pass wire's sink of normalized blocks: a patch's blocks are
 /// gathered on the stack and written to the next run of the wire as one run
 /// once its last block is in. The resize kernel inlines the walk that feeds
@@ -421,8 +449,8 @@ impl WireRuns<'_> {
         }
         if place == PATCH_BLOCKS - 1 {
             // The wire holds a run for each patch of the plan's grids, and
-            // the walk resizes each image on weights `patch_weights` sized
-            // to its grid, so it hands over no more patches than the runs.
+            // the walk takes each image to its grid as `keeps_grid` plans,
+            // so it hands over no more patches than the runs.
             let run = self.runs.next();
             debug_assert!(
                 run.is_some(),
@@ -813,6 +841,20 @@ impl NemotronOmniProcessor {
         (width, height, Cow::Owned(out))
     }
 
+    /// Whether a `width x height` image is kept on a grid of `rows x cols`
+    /// patches: the grid is its own size, which the engine's resize leaves as
+    /// it is. Torch's weights at an unchanged size are one tap of weight 1 on
+    /// the output's own pixel, so a kept image's bytes widened to `f32` are
+    /// its resized values bit for bit (the reference layout's
+    /// [`Resized::Bytes`]). Every caller asks here before it builds weights
+    /// with [`Self::patch_weights`].
+    fn keeps_grid(width: u32, height: u32, rows: usize, cols: usize) -> bool {
+        // The width first: most images that are resized differ there, so
+        // they pay one comparison.
+        let p = PATCH_SIZE;
+        width as usize == cols * p && height as usize == rows * p && width != 0 && height != 0
+    }
+
     /// The weights that resize a `width x height` image to `rows x cols`
     /// patches.
     fn patch_weights(
@@ -823,6 +865,52 @@ impl NemotronOmniProcessor {
     ) -> Result<TorchAaBicubicWeights, TransformError> {
         let p = PATCH_SIZE;
         TorchAaBicubicWeights::new(width, height, (cols * p) as u32, (rows * p) as u32)
+    }
+
+    /// Normalize and patchify one `width x height` RGB image for its `cols`
+    /// columns of patches on `weights`: `None` where [`Self::keeps_grid`]
+    /// keeps the image, which is read from its bytes
+    /// ([`Self::kept_patches`]), else the weights of
+    /// [`Self::patch_weights`], on which it is resized ([`Self::patches`]).
+    fn grid_patches(
+        raw: &[u8],
+        weights: Option<&TorchAaBicubicWeights>,
+        (width, height): (u32, u32),
+        cols: usize,
+        emit: impl FnMut(usize, &[f32; NORM_BLOCK]),
+    ) -> Result<(), TransformError> {
+        match weights {
+            Some(weights) => Self::patches(raw, weights, cols, emit),
+            None => Self::kept_patches(raw, (width as usize, height as usize), cols, emit),
+        }
+    }
+
+    /// Normalize and patchify one RGB image already `width x height`, its
+    /// grid's size, from its bytes: the values [`Self::patches`] hands over
+    /// for it, in the same order. The engine's resize leaves a size that does
+    /// not change as it is, and a byte widens to `f32` exactly. A source of
+    /// another length is refused as the resize refuses it.
+    fn kept_patches(
+        raw: &[u8],
+        (width, height): (usize, usize),
+        cols: usize,
+        mut emit: impl FnMut(usize, &[f32; NORM_BLOCK]),
+    ) -> Result<(), TransformError> {
+        debug_assert_eq!(
+            width,
+            cols * PATCH_SIZE,
+            "a kept image is its grid's width: its strips would be cut across patches"
+        );
+        debug_assert_eq!(
+            height % PATCH_SIZE,
+            0,
+            "a kept image is its grid's height: its last rows would be left out of every patch"
+        );
+        torch_bicubic_source(raw, width, height)?;
+        for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
+            strip_blocks(strip, cols, &mut emit);
+        }
+        Ok(())
     }
 
     /// Resize, normalize and patchify one RGB image on `weights`, built by
@@ -882,8 +970,13 @@ impl NemotronOmniProcessor {
         let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
         let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
         let mut encoder_input = clip_storage(frames.len(), rows * cols * patch_len, max_bytes)?;
-        // The frames share one size, so one set of weights resizes them all.
-        let weights = Self::patch_weights(first.width, first.height, rows, cols)?;
+        // The frames share one size, so one plan takes them all to the grid.
+        let resize = if Self::keeps_grid(first.width, first.height, rows, cols) {
+            None
+        } else {
+            Some(Self::patch_weights(first.width, first.height, rows, cols)?)
+        };
+        let weights = resize.as_ref();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -891,7 +984,8 @@ impl NemotronOmniProcessor {
                     first.width, first.height, frame.width, frame.height
                 )));
             }
-            Self::patches(frame.data, &weights, cols, |_, values| {
+            let size = (frame.width, frame.height);
+            Self::grid_patches(frame.data, weights, size, cols, |_, values| {
                 encoder_input.extend_from_slice(values);
             })?;
         }
@@ -1314,9 +1408,16 @@ impl NemotronOmniProcessor {
         };
         for (image, &(rows, cols)) in images.iter().zip(&grids) {
             let (width, height, raw) = Self::rgb_on_white(image);
-            let weights = Self::patch_weights(width as u32, height as u32, rows, cols)?;
+            let size = (width as u32, height as u32);
+            let resize;
+            let weights = if Self::keeps_grid(size.0, size.1, rows, cols) {
+                None
+            } else {
+                resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                Some(&resize)
+            };
             let sink = &mut sink;
-            Self::patches(&raw, &weights, cols, |place, values| {
+            Self::grid_patches(&raw, weights, size, cols, |place, values| {
                 sink.block(place, values);
             })?;
         }
@@ -1384,8 +1485,15 @@ impl VisionPreProcessor for NemotronOmniProcessor {
         let PackedPlan { grids, patches, .. } = plan;
         for (image, &(rows, cols)) in images.iter().zip(&grids) {
             let (width, height, raw) = Self::rgb_on_white(image);
-            let weights = Self::patch_weights(width as u32, height as u32, rows, cols)?;
-            Self::patches(&raw, &weights, cols, |_, values| {
+            let size = (width as u32, height as u32);
+            let resize;
+            let weights = if Self::keeps_grid(size.0, size.1, rows, cols) {
+                None
+            } else {
+                resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                Some(&resize)
+            };
+            Self::grid_patches(&raw, weights, size, cols, |_, values| {
                 encoder_input.extend_from_slice(values);
             })?;
         }
@@ -1642,18 +1750,43 @@ mod tests {
         let raw: Vec<u8> = (0..width * height * 3)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
+        assert!(!NemotronOmniProcessor::keeps_grid(
+            width, height, rows, cols
+        ));
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&packed_patches(&raw, (width, height), (rows, cols))),
+            bits(&resized_patches(&raw, (width, height), (rows, cols)))
+        );
+    }
+
+    /// The values `grid_patches` hands over for `raw` (`width x height` RGB)
+    /// taken to `rows x cols` patches as `keeps_grid` plans, in order.
+    fn packed_patches(raw: &[u8], size: (u32, u32), (rows, cols): (usize, usize)) -> Vec<f32> {
+        let weights = (!NemotronOmniProcessor::keeps_grid(size.0, size.1, rows, cols))
+            .then(|| NemotronOmniProcessor::patch_weights(size.0, size.1, rows, cols).unwrap());
         let mut patches = Vec::new();
-        let weights = NemotronOmniProcessor::patch_weights(width, height, rows, cols).unwrap();
-        NemotronOmniProcessor::patches(&raw, &weights, cols, |_, values| {
+        NemotronOmniProcessor::grid_patches(raw, weights.as_ref(), size, cols, |_, values| {
             patches.extend_from_slice(values);
         })
         .unwrap();
+        patches
+    }
 
+    /// The patches of `raw` (`width x height` RGB) resized to `rows x cols`
+    /// patches by `resize_bicubic_torch_aa_f32` and normalized value by value
+    /// in the reference's `f32` operation order: patches row-major, then
+    /// channel, row, column.
+    fn resized_patches(
+        raw: &[u8],
+        (width, height): (u32, u32),
+        (rows, cols): (usize, usize),
+    ) -> Vec<f32> {
         let p = PATCH_SIZE;
         let resized =
-            resize_bicubic_torch_aa_f32(&raw, width, height, (cols * p) as u32, (rows * p) as u32)
+            resize_bicubic_torch_aa_f32(raw, width, height, (cols * p) as u32, (rows * p) as u32)
                 .unwrap();
-        let mut expected = Vec::with_capacity(patches.len());
+        let mut expected = Vec::with_capacity(rows * cols * PATCH_VALUES);
         for i in 0..rows {
             for j in 0..cols {
                 for c in 0..3 {
@@ -1667,8 +1800,122 @@ mod tests {
                 }
             }
         }
+        expected
+    }
+
+    /// An image whose grid is its own size is planned as kept, and every
+    /// value `grid_patches` hands over for it from its bytes is the one
+    /// torch's resize of it to that size gives, normalized, bit for bit: at
+    /// one patch, a row and a column of patches, wide and tall grids, and
+    /// every byte value in every channel.
+    #[test]
+    fn a_packed_image_on_its_grid_reads_as_its_resize_to_that_grid() {
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&patches), bits(&expected));
+        for (rows, cols) in [(1, 1), (1, 7), (5, 1), (2, 2), (3, 11), (12, 2), (4, 6)] {
+            let p = PATCH_SIZE;
+            let (width, height) = ((cols * p) as u32, (rows * p) as u32);
+            let raw: Vec<u8> = (0..width * height * 3)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            assert!(
+                NemotronOmniProcessor::keeps_grid(width, height, rows, cols),
+                "{width}x{height} on its own grid is kept"
+            );
+            assert_eq!(
+                bits(&packed_patches(&raw, (width, height), (rows, cols))),
+                bits(&resized_patches(&raw, (width, height), (rows, cols))),
+                "{width}x{height}"
+            );
+        }
+        // Every byte value of every channel, in one 16x48 image.
+        let raw: Vec<u8> = (0..16 * 48 * 3).map(|i: u32| (i % 256) as u8).collect();
+        assert_eq!(
+            bits(&packed_patches(&raw, (16, 48), (3, 1))),
+            bits(&resized_patches(&raw, (16, 48), (3, 1)))
+        );
+    }
+
+    /// The plan keeps an image only where the grid is its own size: a pixel
+    /// more or less on either side, or both, takes the resize's weights, and
+    /// an empty grid is refused as the resize refuses it.
+    #[test]
+    fn the_plan_keeps_an_image_only_at_its_grid_size() {
+        let p = PATCH_SIZE as i64;
+        for (rows, cols) in [(1_usize, 1_usize), (2, 2), (2, 6), (48, 64)] {
+            for dw in -1..=1_i64 {
+                for dh in -1..=1_i64 {
+                    let width = (cols as i64 * p + dw) as u32;
+                    let height = (rows as i64 * p + dh) as u32;
+                    assert_eq!(
+                        NemotronOmniProcessor::keeps_grid(width, height, rows, cols),
+                        (dw, dh) == (0, 0),
+                        "{width}x{height} to {rows}x{cols} patches"
+                    );
+                }
+            }
+        }
+        for (width, height, rows, cols) in [(0, 0, 0, 0), (16, 0, 0, 1), (0, 16, 1, 0)] {
+            assert!(
+                !NemotronOmniProcessor::keeps_grid(width, height, rows, cols)
+                    && NemotronOmniProcessor::patch_weights(width, height, rows, cols).is_err(),
+                "{width}x{height} to {rows}x{cols} patches"
+            );
+        }
+    }
+
+    /// A kept image whose bytes are not its size is refused with the resize's
+    /// own words for such a source.
+    #[test]
+    fn a_kept_image_of_the_wrong_length_is_refused() {
+        assert!(NemotronOmniProcessor::keeps_grid(32, 16, 1, 2));
+        for len in [32 * 16 * 3 - 1, 32 * 16 * 3 + 3, 0] {
+            let result =
+                NemotronOmniProcessor::grid_patches(&vec![7; len], None, (32, 16), 2, |_, _| ());
+            let expected =
+                format!("torch bicubic RGB source has {len} bytes, expected 1536 for 32x16");
+            assert!(
+                matches!(&result, Err(TransformError::ShapeError(text)) if *text == expected),
+                "{len} bytes: {result:?}"
+            );
+        }
+    }
+
+    /// Through the processor, an image the packed plan leaves at its own size
+    /// (512x512, its 32x32 patches the minimum) holds the values of torch's
+    /// resize of it to that size, normalized, on the float path and on the
+    /// one-pass wire in `bfloat16` and `float32`. That each path builds no
+    /// weights for it is pinned by the allocation pins.
+    #[test]
+    fn an_image_at_its_planned_grid_holds_its_resized_values_on_every_path() {
+        let processor = NemotronOmniProcessor::new();
+        let side = 512_u32;
+        assert_eq!(processor.plan_grid(side, side), Some((32, 32)));
+        assert!(NemotronOmniProcessor::keeps_grid(side, side, 32, 32));
+        let raw: Vec<u8> = (0..side * side * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let image = DynamicImage::from(image::RgbImage::from_raw(side, side, raw.clone()).unwrap());
+        let expected = resized_patches(&raw, (side, side), (32, 32));
+        let floats = processor.preprocess(&[&image]).unwrap();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&floats.encoder_input.flat_f32()),
+            bits(&expected),
+            "float path"
+        );
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let wire = processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the packed layout writes this dtype in one pass")
+                .unwrap();
+            let mut words = vec![0_u8; expected.len() * dtype.element_size()];
+            write_floats(&mut words, &expected, dtype);
+            assert_eq!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap(),
+                words,
+                "{dtype}"
+            );
+        }
     }
 
     /// A window value is its resized pixel normalized in the reference's
@@ -1881,9 +2128,15 @@ mod tests {
         let mut alone = Vec::new();
         for frame in &frames {
             let weights = NemotronOmniProcessor::patch_weights(45, 37, rows, cols).unwrap();
-            NemotronOmniProcessor::patches(frame, &weights, cols, |_, values| {
-                alone.extend_from_slice(values);
-            })
+            NemotronOmniProcessor::grid_patches(
+                frame,
+                Some(&weights),
+                (45, 37),
+                cols,
+                |_, values| {
+                    alone.extend_from_slice(values);
+                },
+            )
             .unwrap();
         }
         let clip: Vec<u32> = clip
@@ -1894,6 +2147,101 @@ mod tests {
             .collect();
         let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
         assert_eq!(clip, alone);
+    }
+
+    /// The frames of a packed clip already at their planned size (576x448,
+    /// a 28x36 grid) are planned as kept, and each holds the values of
+    /// torch's resize of it to that size, normalized, bit for bit. That the
+    /// clip builds no weights for them is pinned by the allocation pins.
+    #[test]
+    fn a_packed_clip_at_its_planned_size_holds_each_frame_resized() {
+        let (width, height) = (576_u32, 448_u32);
+        let processor = NemotronOmniProcessor::new();
+        assert_eq!(processor.plan_video_size(width, height), (448, 576));
+        assert!(NemotronOmniProcessor::keeps_grid(width, height, 28, 36));
+        let frames = distinct_frames_of(width, height);
+        let clip = processor
+            .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
+            .unwrap();
+        let expected: Vec<u32> = frames
+            .iter()
+            .flat_map(|frame| resized_patches(frame, (width, height), (28, 36)))
+            .map(f32::to_bits)
+            .collect();
+        let clip: Vec<u32> = clip
+            .encoder_input
+            .flat_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(clip, expected);
+    }
+
+    /// A caller's frame whose bytes are not its stated size is refused at a
+    /// kept size with the resize's own words, as at any other size.
+    #[test]
+    fn a_kept_clip_frame_of_the_wrong_length_is_refused_as_the_resize_refuses_it() {
+        let (width, height) = (576_u32, 448_u32);
+        let mut frames = distinct_frames_of(width, height);
+        let short = frames[1].len() - 3;
+        frames[1].truncate(short);
+        let refused = NemotronOmniProcessor::new()
+            .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
+            .err();
+        let expected = format!(
+            "torch bicubic RGB source has {} bytes, expected {} for 576x448",
+            576 * 448 * 3 - 3,
+            576 * 448 * 3
+        );
+        assert!(
+            matches!(&refused, Some(TransformError::ShapeError(text)) if *text == expected),
+            "{refused:?}"
+        );
+    }
+
+    /// Through the processor, an image whose grid keeps one side only
+    /// (1920x1080 to 1920x1088, 1080x1920 to 1088x1920) is planned for the
+    /// resize, not kept, and holds torch's resize of it to the grid on the
+    /// float path and the `bfloat16` wire: a caller that kept it would hand
+    /// over the rows of its own height.
+    #[test]
+    fn an_image_that_keeps_one_side_is_resized_on_every_path() {
+        let processor = NemotronOmniProcessor::new();
+        for (width, height) in [(1920_u32, 1080_u32), (1080, 1920)] {
+            let (rows, cols) = processor.plan_grid(width, height).unwrap();
+            assert!(
+                (cols * PATCH_SIZE == width as usize) != (rows * PATCH_SIZE == height as usize),
+                "{width}x{height} keeps one side"
+            );
+            assert!(!NemotronOmniProcessor::keeps_grid(
+                width, height, rows, cols
+            ));
+            let raw: Vec<u8> = (0..width * height * 3)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            let image =
+                DynamicImage::from(image::RgbImage::from_raw(width, height, raw.clone()).unwrap());
+            let expected = resized_patches(&raw, (width, height), (rows, cols));
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let floats = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                bits(&floats.encoder_input.flat_f32()),
+                bits(&expected),
+                "{width}x{height} float path"
+            );
+            let dtype = EncoderDtype::BFloat16;
+            let wire = processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the packed layout writes this dtype in one pass")
+                .unwrap();
+            let mut words = vec![0_u8; expected.len() * dtype.element_size()];
+            write_floats(&mut words, &expected, dtype);
+            assert_eq!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap(),
+                words,
+                "{width}x{height} wire"
+            );
+        }
     }
 
     /// Reference: each frame of a clip reads as that frame sent alone.
