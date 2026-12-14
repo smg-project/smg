@@ -506,6 +506,33 @@ def test_plan_ops_leaves_unevaluated_checks_open(mod):
     assert [(o.kind, o.number) for o in ops] == [("close", 3)]
 
 
+@pytest.mark.parametrize(
+    "key,operations",
+    [
+        ("runner_failed", ["update"]),
+        ("node_cordoned", ["update"]),
+        ("gpu_xid", ["update", "comment"]),
+    ],
+)
+def test_plan_ops_reconciles_current_findings_with_partial_coverage(mod, key, operations):
+    first = NOW - timedelta(days=2)
+    nodes = dict.fromkeys(["active", "recovered", "unchecked"], first)
+    state = mod.IssueState(7, key, first, first, first, nodes)
+    active = {key: [_finding(mod, key, "active", "current finding")]}
+    ops = mod.plan_ops([state], active, NOW, "run", evaluated={(key, "recovered")})
+
+    assert [op.kind for op in ops] == operations
+    updated = mod.parse_issue({"number": 7, "body": ops[0].body})
+    assert updated.nodes == {"active": first, "unchecked": first}
+    assert ops[0].title.partition(": ")[2] == "active, unchecked"
+    assert ops[0].body.count("| active |") == 1
+    assert "| active | current finding" in ops[0].body
+    assert "| unchecked | Previously failed." in ops[0].body
+    assert "| recovered |" not in ops[0].body
+    for op in ops[1:]:
+        assert op.body.splitlines()[1:] == ["- active: current finding"]
+
+
 def test_plan_ops_does_not_recreate_event_issue_closed_within_grace(mod):
     active = mod.group_by_check([_finding(mod, "gpu_xid", "10.0.1.1")])
     just_closed = {"gpu_xid": {"10.0.1.1": NOW - timedelta(minutes=20)}}
@@ -695,25 +722,72 @@ def test_render_summary_mentions_findings_and_queue(mod):
     assert "node_cordoned" in text and "10.0.98.28" in text
 
 
-def test_main_dry_run_reports_monitor_blind_when_prometheus_is_down(mod, monkeypatch, capsys):
-    class DeadProm:
-        def __init__(self, *a, **k):
-            pass
+@pytest.mark.parametrize(
+    "failed_query,expected",
+    [
+        ("discovery", []),
+        ("check", []),
+        ("summary", [("update", "node_cordoned"), ("close", "disk_full")]),
+    ],
+)
+def test_main_keeps_completed_prometheus_coverage(mod, monkeypatch, failed_query, expected):
+    failing, recovered = sorted(H100)
+    queries = {
+        "discovery": mod.H100_NODES_QUERY,
+        "check": _promql(mod, "gpu_hot"),
+        "summary": mod.FLEET_QUERIES["ready"],
+    }
 
+    class FailingProm(FakeProm):
         def query(self, promql):
-            raise mod.PromError("down")
+            if promql == queries[failed_query]:
+                raise mod.PromError("down")
+            return super().query(promql)
 
-    monkeypatch.setattr(mod, "Prom", DeadProm)
-    monkeypatch.setattr(
-        mod,
-        "GitHub",
-        lambda *a, **k: FakeGitHub(
-            {"actions/runs": {"workflow_runs": []}, **NO_ACTIVE_RUNS, **NO_ISSUES}
-        ),
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    prom = FailingProm(
+        {
+            mod.H100_NODES_QUERY: [_sample({"node": node}, 8) for node in sorted(H100)],
+            _promql(mod, "node_cordoned"): [_sample({"node": failing}, 1)],
+        }
     )
-    rc = mod.main(["--dry-run", "--repo", "x/y"])
-    assert rc == 1
-    assert "monitor_blind" in capsys.readouterr().out
+    first = NOW - timedelta(hours=4)
+    issues = [
+        _issue(mod, 7, "node_cordoned", first, first, nodes=[failing, recovered]),
+        _issue(mod, 8, "disk_full", first, first, nodes=[recovered]),
+    ]
+    gh = FakeGitHub(
+        {
+            "actions/runs": {"workflow_runs": []},
+            **NO_ACTIVE_RUNS,
+            **NO_ISSUES,
+            "issues?state=open": issues,
+        }
+    )
+    ops = []
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    monkeypatch.setattr(mod, "datetime", FixedDatetime)
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.setattr(mod, "_write_summary", lambda text: None)
+
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
+    assert [(op.kind, op.key) for op in ops if op.key == "monitor_blind"] == [
+        ("create", "monitor_blind")
+    ]
+    node_ops = [op for op in ops if op.key != "monitor_blind"]
+    assert [(op.kind, op.key) for op in node_ops] == expected
+    if node_ops:
+        issue = node_ops[0]
+        assert issue.title.partition(": ")[2] == failing
+        assert issue.body.count(f"| {failing} |") == 1
+        assert f"| {failing} | unschedulable for over 2h" in issue.body
+        assert f"| {recovered} |" not in issue.body
 
 
 def test_npd_unknown_does_not_open_issues(mod):
@@ -817,7 +891,7 @@ def test_runner_issue_reconciles_checked_pools_and_preserves_unchecked_pools(
         assert updated.nodes == {
             pool: first_seen if pool in previous else NOW for pool in remaining
         }
-        assert ops[0].title.endswith(", ".join(sorted(remaining)))
+        assert ops[0].title.partition(": ")[2] == ", ".join(sorted(remaining))
         for pool in remaining:
             detail = "1 Failed runner" if pool in failing else "Previously failed."
             assert f"| {pool} | {detail}" in ops[0].body

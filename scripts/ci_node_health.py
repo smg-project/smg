@@ -712,8 +712,9 @@ def plan_ops(
     """Diff active findings against open issues and return the issue operations.
 
     ``evaluated`` contains a check key for a complete check or (key, scope)
-    pairs for partial coverage. Unchecked scopes stay open. Checked, clear scopes
-    drop out when a finding fires or after CLOSE_AFTER. Only findings advance last_seen.
+    pairs for partial coverage. Current findings take precedence over coverage.
+    Unchecked scopes stay open. Checked, clear scopes drop out when a finding
+    fires or after CLOSE_AFTER. Only current findings advance last_seen.
     ``recently_closed`` maps a check key to the scopes of its closed issues
     and when each was closed. An event finding for
     a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
@@ -753,7 +754,11 @@ def plan_ops(
             continue
         unchecked = set()
         if not _was_checked(evaluated, key):
-            unchecked = {scope for scope in state.nodes if not _was_checked(evaluated, key, scope)}
+            unchecked = {
+                scope
+                for scope in state.nodes.keys() - {f.scope for f in findings}
+                if not _was_checked(evaluated, key, scope)
+            }
             if not findings and unchecked == state.nodes.keys():
                 continue
         if findings:
@@ -769,11 +774,11 @@ def plan_ops(
             )
             ops.append(Op("close", state.number, key, "", body))
             continue
-        findings = findings + [
-            Finding(check, scope, "Previously failed. This snapshot did not check the pool.")
+        issue_findings = findings + [
+            Finding(check, scope, "Previously failed. Unchecked in this run.")
             for scope in unchecked
         ]
-        state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(findings)}
+        state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(issue_findings)}
         comment = check.event and (
             state.last_comment is None or now - state.last_comment >= COMMENT_EVERY
         )
@@ -784,8 +789,8 @@ def plan_ops(
                 "update",
                 state.number,
                 key,
-                render_title(check, findings),
-                render_body(check, findings, state, now, run_url, docs_url),
+                render_title(check, issue_findings),
+                render_body(check, issue_findings, state, now, run_url, docs_url),
             )
         )
         if comment:
@@ -1023,7 +1028,8 @@ def main(argv: list[str] | None = None) -> int:
 
     findings: list[Finding] = []
     rows: list[dict] = []
-    evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS
+    prom_checks = {pc.check.key for pc in PROM_CHECKS}
+    evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS - prom_checks
     runner_findings, runner_evaluated = runner_failure_findings(
         os.environ.get("RUNNER_FAILURES_JSON", ""), now
     )
@@ -1034,10 +1040,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         nodes = h100_nodes(prom)
         findings.extend(prom_findings(prom, nodes))
+        evaluated.update(prom_checks)
         rows = fleet_rows(prom, nodes)
     except PromError as exc:
         prom_ok = False
-        evaluated -= {pc.check.key for pc in PROM_CHECKS}
         print(f"::error::{exc}")
         findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
 
