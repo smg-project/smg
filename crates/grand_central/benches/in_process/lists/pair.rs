@@ -1033,12 +1033,12 @@ pub(super) fn runs(run: &Run) -> bool {
     if run.cell.caller.is_some() {
         let decodes: &'static Decodes = Box::leak(Box::new(decode_side));
         assert!(CONVERSE.set(decodes).is_ok(), "one run a process");
-        let converted = Some(|| host.conversions() + engine.conversions(decodes.list.lent()));
+        let converted = Some(|| host.conversions_with(&[&decodes.list]));
         let decide = |seed| decodes.place::<false>(&host, seed);
         measure(run, &host, || feed.publish(&loads), converted, decide);
         return true;
     }
-    let converted = Some(|| host.conversions() + engine.conversions(decode_side.list.lent()));
+    let converted = Some(|| host.conversions_with(&[&decode_side.list]));
     if place::asked_with_lists(run, true) {
         // The one call answers workers and no trace: nothing there says
         // which pairs the default made.

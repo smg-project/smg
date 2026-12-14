@@ -314,6 +314,22 @@ class InProcess(unittest.TestCase):
                 run = self.bench(*line.split())
                 self.assertEqual(run.returncode, 0, run.stderr)
 
+    def test_conversions_count_every_reused_list(self):
+        for line, expected in [
+            ("--cell least_load --lists 1", 1),
+            ("--cell least_load --lists 2", 2),
+            ("--cell round_robin --lists 2", 0),
+            ("--cell pair_least_load", 2),
+            ("--cell encode_least_load", 3),
+        ]:
+            with self.subTest(line=line):
+                run = self.bench(*line.split())
+                self.assertEqual(run.returncode, 0, run.stderr)
+                words = run.stdout.split()
+                self.assertIn("decisions=2", words)
+                self.assertIn(f"warmup_conversions={expected}", words)
+                self.assertIn("conversions=0", words)
+
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
         for limit, workers, mode, converted in [
             ("admission", 8, "enforce", 1),

@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{cell::Cell as Counter, fs, path::Path};
 
 use super::*;
 use crate::programs::Side;
@@ -592,6 +592,43 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn the_search_propagates_common_controls_and_never_branches_on_leaves() {
+    let chain: Vec<_> = (0..=30).map(|i| format!("z{i}")).collect();
+    let leaves: Vec<_> = (0..30).map(|i| format!("a{i}")).collect();
+    let moved: CellNames<'_> = chain.iter().chain(&leaves).map(String::as_str).collect();
+    // Each base path reaches a leaf through a nightly control, except the last which reaches z0.
+    for (back_to, walks_per_cell) in [(0, 4), (1, 6)] {
+        let limit = walks_per_cell * moved.len();
+        let calls = Counter::new(0);
+        let shared = required_on_head(&moved, |both, alone| {
+            let walks = calls.get() + 1;
+            assert!(
+                walks <= limit,
+                "last control z{back_to} took {walks} walks, limit {limit}"
+            );
+            calls.set(walks);
+            let mut needed = BTreeSet::new();
+            for (i, name) in chain.iter().enumerate() {
+                if both.contains(name.as_str()) {
+                    needed.insert(chain.get(i + 1).unwrap_or(&chain[back_to]).as_str());
+                }
+                if alone.contains(name.as_str()) {
+                    needed.insert(leaves.get(i).unwrap_or(&chain[0]).as_str());
+                }
+            }
+            needed
+        })
+        .expect("one plan");
+        let expected = chain[back_to..]
+            .iter()
+            .chain(&leaves[..back_to])
+            .map(String::as_str)
+            .collect::<CellNames<'_>>();
+        assert_eq!(shared, expected, "last control z{back_to}");
     }
 }
 

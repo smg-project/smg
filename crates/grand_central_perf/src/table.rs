@@ -197,7 +197,20 @@ fn required_on_head<'a>(
     moved: &CellNames<'a>,
     needed: impl Fn(&CellNames<'a>, &CellNames<'a>) -> CellNames<'a>,
 ) -> Result<CellNames<'a>> {
-    let mut choices = vec![(BTreeSet::new(), moved.clone())];
+    // Each root must take one path, so their common controls are certain before branching.
+    let none = BTreeSet::new();
+    let mut forced = BTreeSet::new();
+    let mut changes_controls = BTreeSet::new();
+    for &name in moved {
+        let one = BTreeSet::from([name]);
+        let shared = needed(&one, &none);
+        let alone = needed(&none, &one);
+        forced.extend(shared.intersection(&alone).copied());
+        if shared != alone {
+            changes_controls.insert(name);
+        }
+    }
+    let mut choices = vec![(forced, moved.clone())];
     let mut solution: Option<CellNames<'a>> = None;
     let mut conflicts = BTreeSet::new();
     while let Some((mut required, mut possible)) = choices.pop() {
@@ -207,7 +220,6 @@ fn required_on_head<'a>(
         {
             continue;
         }
-        // For an undecided cell, neither comparison is certain and both are possible.
         let before = (required.len(), possible.len());
         required.extend(needed(&required, &(moved - &possible)));
         let reachable = needed(&possible, &(moved - &required));
@@ -217,7 +229,8 @@ fn required_on_head<'a>(
             continue;
         }
         if before == (required.len(), possible.len()) {
-            let Some(&name) = possible.difference(&required).next() else {
+            let mut undecided = possible.difference(&required);
+            let Some(&name) = undecided.find(|&&name| changes_controls.contains(name)) else {
                 if let Some(other) = solution {
                     let changed: Vec<_> = required.symmetric_difference(&other).collect();
                     bail!("ambiguous controls for cells moved to nightly: {changed:?}");

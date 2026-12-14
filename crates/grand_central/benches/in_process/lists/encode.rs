@@ -538,11 +538,8 @@ pub(super) fn runs(run: &Run) -> bool {
         request,
         plain: request(0).plain(),
     };
-    // The reports are converted a list: the three lists' counts together.
-    let converted = Some(|| {
-        let (decodes, encoders) = (sides.decodes.lent(), sides.encoders.lent());
-        host.conversions() + engine.conversions(decodes) + engine.conversions(encoders)
-    });
+    let other_lists = [&sides.decodes, &sides.encoders];
+    let converted = Some(|| host.conversions_with(&other_lists));
     // A cell whose items carry their text makes its own turn, so every
     // other cell's turn is the body it was.
     if sides.texts.is_some() {

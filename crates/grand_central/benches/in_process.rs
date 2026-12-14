@@ -2966,7 +2966,12 @@ struct Host {
 impl Host {
     /// How many times the list's reports were converted so far.
     fn conversions(&self) -> u64 {
-        self.engine.conversions(self.list.lent())
+        self.conversions_with(&[])
+    }
+
+    fn conversions_with(&self, others: &[&PublishedList]) -> u64 {
+        let count = |list: &PublishedList| self.engine.conversions(list.lent());
+        count(&self.list) + others.iter().copied().map(count).sum::<u64>()
     }
 
     /// One request by the engine's one entry: the place in the list it was
@@ -3226,12 +3231,13 @@ fn main() {
     let loads = signals::stated(&document, &workers, reports(&document, &workers));
     feed.publish(&loads);
     engine.set_loads(receiver.expect("the feed's channel"));
-    let host = Host {
+    let publish_list = || Host {
         engine,
         list: published(&workers),
         request,
         plain: request(0).plain(),
     };
+    let host = publish_list();
     // Under `--admission elsewhere-asked` the other model's own list of the
     // run's workers stands to the run's end: its one ask entered the
     // workers in the admission's pool.
@@ -3399,8 +3405,6 @@ fn main() {
         });
         return;
     }
-    // The cell's workers published a second time: a list of its own, asked
-    // ahead of each turn's own decision (`--lists 2`).
     assert!(matches!(run.lists, 1 | 2), "one list or two");
     assert!(
         run.lists == 1 || run.cell.caller.is_none(),
@@ -3408,13 +3412,9 @@ fn main() {
     );
     if run.lists == 2 {
         // Chosen ahead of the run: a turn of one list holds no test of it.
-        let other = Host {
-            engine,
-            list: published(&workers),
-            request,
-            plain: request(0).plain(),
-        };
-        measure(&run, &host, publish, converted, |seed| {
+        let other = publish_list();
+        let both = Some(|| host.conversions_with(&[&other.list]));
+        measure(&run, &host, publish, both, |seed| {
             ask(beside);
             black_box(other.place(seed, None));
             host.place(seed, None)
@@ -3427,7 +3427,7 @@ fn main() {
     });
 }
 
-/// The run's decisions, each made by `decide`, and the run's one line.
+/// Sum every reused list on both reads, even when two lists have the same workers.
 /// `publish` sends a new snapshot. A conversion count belongs to one list
 /// under one document, so only runs that keep both can report a difference.
 fn measure(
