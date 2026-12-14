@@ -395,7 +395,7 @@ pub(super) fn emptied(
                 .filter(|f| !f.soft())
                 .map(|f| f.name());
             let refused_last = ended == NotOverloaded.name()
-                && hard.position(|name| name == ended).is_some()
+                && hard.any(|name| name == ended)
                 && hard.all(|name| name == ended);
             !refused_last && (lists(NotOverloaded.name()) || lists(HasCapacity.name()))
         }
