@@ -44,6 +44,7 @@ Useful switches of `run`:
 | Switch | What it does |
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
+| `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
@@ -62,7 +63,7 @@ A run has no deadline of its own: the job that calls it sets one.
 ## The cells
 
 A cell is one line of one of Grand Central's own bench programs.
-The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cell, its program and its line, and says what one turn of the line does.
+[`cells.toml`](cells.toml) names each current cell, its program and its command, and describes one turn.
 `grand-central-perf cells` prints the table.
 
 | Cell | The part of a decision's road |
@@ -73,6 +74,10 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `rate-limit-refused` | A request that a rate limit sheds. |
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
+| `has-capacity-set` | The same whole pass with a host that supplies refusal hints to draws. |
+| `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
+| `half-full`, `all-but-one-full` | That pair with half the decodes full, or all but the first. |
+| `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |
 | `all-overloaded` | A decision over a pool whose every worker is overloaded. |
 | `admitted` | A request with room under an admission in `enforce`. |
 | `ticket` | A request that finds its load limit full, takes a ticket and gives it up. |
@@ -82,12 +87,64 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
 
+The rest of the table measures individual stages, composed profiles and the work around a decision.
+Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
+Profiles that score `resident-work` get a resident token count for each worker.
+
+| Cells | What each isolates |
+|---|---|
+| `pick-...` | One picker alone, with no filter, and `least-load` where the picker needs a scorer. |
+| `filter-...`, `score-...` | One built-in filter or scorer alone, under the `best` picker, beside `pick-best`. |
+| `plugins-1`, `plugins-4`, `plugins-16` | That many host filters that keep every worker and scorers that score one: the framework's cost a stage. |
+| `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
+| `compose-...` | A profile a user writes, beside the preset it differs from. |
+| `limit-...`, `tenants-...` | Each amount of a rate limit and lookups over 1, 1,000 or 50,000 tenant counters populated before timing. |
+| `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and many bindings of other models, whose match a list keeps from its first request. |
+| `decide-at`, `list-new`, `spec-validate`, `spec-apply` | A plain decision, then the added cost of publishing a list, validating a document and applying it. |
+
+The engine takes the published worker reports before warm-up, even with `--upkeep-thread 0`.
+`--rebuild validate|apply|list` requires one caller counting decisions at `decide_at` with one list, one engine, no admission or limit, and no custom caller.
+Each rebuild uses a fresh list because a reused list would accumulate an entry per generation.
+
+In a counted run, `warmup_conversions=` counts list conversions before the callers start.
+`conversions=` counts later conversions, including those during each caller's untimed requests.
+Rebuilds omit both counts because the list changes every turn.
+
+The host registers its stages once per run.
+Only the generation changes in `spec-validate` and `spec-apply`.
+`spec-apply` reads the worker registry and reuses the unchanged profile's stages without new worker joins.
+Subtract `list-new` from `spec-validate` for validation and `spec-validate` from `spec-apply` for application.
+All three include the first decision on the new list.
+
+Tickets, `--put-out 2` and `3`, and tenant or refusing limits need a single request's cell with no custom caller.
+Every timed request must match the cell's first binding for limits there, implicit `--labels`, `--shadow twin` or `--canary`.
+Moving a limit elsewhere leaves those other requirements in force.
+`--refusal-block` requires a rate limit that refuses the request on its own binding, `enforced-issue` or `enforced-full`.
+Rate limits can refuse requests before worker selection, so those runs may finish warm-up without converting the whole list of reports.
+
+Memory growth (`rss_anon_kb_per_10k_decisions`) measures a session in `sessions-first` and `sessions-million`, and a tenant counter in `tenants-new`.
+`tenants-new` keeps its 20,000 and 60,000 decisions under any `--counts` override.
+The shorter run covers the warm-up seeds, and the next 40,000 requests each create a counter within the limit of 65,536.
+Memory per worker is the slope of `rss_anon_peak_mb` between two pool sizes.
+
+Use `--tenants` with `--admission enforced-queue` or a plain `place` request that charges a tenant limit on its own binding.
+The wait requests under `--put-out 2` and `--put-out 3` carry no tenant.
+For counted runs above 65,536 tenants, each caller must cover the warm-up seeds, at least 4,096 or eight per worker, whichever is larger.
+The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
+
+A cell's `set` is `pull-request`, the default, or `nightly`.
+A run that names no cell, or `--set pull-request`, runs the pull-request cells, and on the base alone each base pull-request cell that the head leaves out.
+`--set nightly` runs `spec-apply` and `sessions-million` with their controls, as a run of named cells does.
+No workflow runs `--set nightly`.
+
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
-`has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
+`has-capacity` beside `pair` is what the host's gate adds, `half-full` beside `pair-two` what full places add, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
-Both sides read a cell beside the control that the head's table names.
-Where the head's table drops the control of a cell it keeps, the base reads the cell beside its own still: the figure is then missing on the head, and a gate on it fails.
+
+Both sides use the head's control for a shared cell, even if the base led to that cell.
+The base keeps its original comparison when the head skips the cell or drops its control.
+The missing figure on the head fails a gate that requires it.
 
 Every cell today is a line of the `in_process` bench: the engine in process, over a host's worker objects.
 Two parts have no cell yet: a controller round trip, whose bench is another program, and the speed bar's rates at 96 callers.
@@ -97,19 +154,34 @@ Two parts have no cell yet: a controller round trip, whose bench is another prog
 The table travels with the tree.
 `build` and `base` copy it beside the programs they build, and a run reads each side's own copy.
 So a change that renames a switch of a bench edits the cell's line in the same change, and the base still runs by its old line.
-A base from before the table runs by the harness's own.
+A checkout or binary folder without `cells.toml` uses the original 17 commands frozen in [`table.rs`](src/table.rs).
+Newer cells run only on the head when the base has no table.
+
 A cell is the same cell on both sides by its name, and both sides run it by the head's two run lengths.
-The Numbers and the gate's page name each cell whose line or program differs on the two sides: the change of such a cell is its run's as well as the code's.
-A whole run reads a cell that the head's table dropped on the base alone, and the gate fails its gated ids as missing.
+The Numbers and the gate's page flag cells whose commands or programs differ between the two sides.
+Their results reflect both the benchmark change and the code change.
+
+A whole run keeps dropped pull-request cells on the base alone.
+Cells moved to nightly also stay on the base alone unless a cell running on the head needs them as controls.
+Every other selected cell present in both tables runs on both sides.
+The harness chooses the plan that adds only the moved cells every valid plan needs.
+If no such plan exists, or the search for it passes 10,000 steps, the run stops before timing and names the cells.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.
-The bench states every session once untimed. A bench from before that met its last session at its 37,894th counted request.
+The bench states every session once untimed. An older bench met its last session at its 37,894th counted request.
+
 Between the two lengths every request comes back on either bench, so the differences count one workload on both sides.
 Such a base's time still holds 1,485 first requests among the long run's 80,000: the time is reported, and judged by nothing.
 
-A unit test holds every switch of a line to an arm of the bench's reader, so a retired switch fails the crate's tests until its line is edited.
-The test holds a switch's name alone: its value, and whether the line runs, a run alone shows.
+A unit test checks switch names against the benchmark parser. It cannot tell whether the benchmark accepts their values together.
+After `grand-central-perf build`, exercise the combinations from the repository root with Python 3.11 or later.
+
+```sh
+head_dir=target/grand-central-perf/head
+IN_PROCESS="$head_dir/$(cat "$head_dir/current.build")/in_process" python3 crates/grand_central_perf/tests/test_in_process.py
+```
+
 A change that turns a word of the policy spec turns its cells' lines and sentences here too.
 The table, the bars and this page write the spec's words as they stand today.
 
@@ -142,7 +214,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 ## On pull requests
 
-[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every cell at every size on a pull request that touches Grand Central's code or its benches.
+[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `failures.md` and `summary.md` as a comment that each run updates, and writes every page to the job's summary.
 It fails where allocation calls per decision are over their gate on any cell at the head's table's pool sizes, or are a dropped cell's, and where the run fails.

@@ -115,7 +115,7 @@ The gateway wires these (`model_gateway/src/mesh/wiring.rs`):
 
 | Prefix | Kind, merge | Content | Gateway adapter |
 |---|---|---|---|
-| `worker:` | CRDT, last writer wins | `WorkerState` of every worker a member registered locally (id, model, URL, health, load, spec, owner); a tombstone when it is removed. Peers import them into their worker registry. | `adapters/worker_sync.rs` |
+| `worker:` | CRDT, last writer wins | A gateway publishes `WorkerState` for eligible local workers (id, model, URL, health, version, spec, owner). Load stays local. A tombstone marks removal. | `adapters/worker_sync.rs` |
 | `rl:` | CRDT, epoch-max-wins | One rate-limit shard per member and counter (`rl:<counter>:<node>`): a window epoch and a count; totals are the sum of the shards at the newest epoch. The engine is available to the embedding application; the gateway registers no `rl:` namespace today (its rate limits are per gateway). | — |
 | `config:` | CRDT, last writer wins | Built into every `MeshKV` for the embedding application; the gateway writes nothing there today. | — |
 | `td:` | stream, broadcast | Per-model deltas of the cache-aware prefix tree, one entry per model and round. | `adapters/tree_sync.rs` |
