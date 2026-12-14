@@ -353,6 +353,115 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
     check(&config, "ipc:///tmp/kv.sock", "", 2, vllm).unwrap();
 }
 
+/// A refusal names the addresses that work, and with several
+/// data-parallel ranks an `ipc://` path is not one: the launch after it
+/// would be refused for the path. So the refusal of an address for several
+/// ranks names what is left for them. vLLM and TokenSpeed have nothing
+/// left, and are told to serve without KV events at the first refusal.
+#[test]
+fn a_refusal_under_tls_names_what_works_for_several_ranks() {
+    const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
+    const NOTHING_LEFT: &str = "and an ipc:// path reaches the first rank alone; leave \
+                                --kv-events-config out to serve without KV events";
+    const TOLD: &str = "a loopback tcp:// address with \"bind\": true";
+    let vllm = OneAddress::Connects("vLLM");
+    let sglang = OneAddress::BindsWhenTold { told: None };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+
+    for (endpoint, replay_endpoint, ranks, one_address, said) in [
+        (
+            "tcp://*:5557",
+            "",
+            2,
+            vllm,
+            format!(
+                "kv_events_endpoint has no address left when the servicer serves under TLS \
+                 with 2 data-parallel ranks: {PLAIN_TEXT}, {NOTHING_LEFT}"
+            ),
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            "",
+            2,
+            vllm,
+            format!(
+                "kv_events_endpoint has no address left when the servicer serves under TLS \
+                 with 2 data-parallel ranks: vLLM's publisher connects to a tcp:// address \
+                 of one host, and binds nothing there, so no KV event would reach the \
+                 servicer, {NOTHING_LEFT}"
+            ),
+        ),
+        (
+            "tcp://10.0.0.5:5557",
+            "",
+            2,
+            sglang,
+            format!(
+                "kv_events_endpoint must be {TOLD} when the servicer serves under TLS with 2 \
+                 data-parallel ranks: {PLAIN_TEXT}"
+            ),
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            "",
+            2,
+            sglang,
+            format!(
+                "kv_events_endpoint must be {TOLD} when the servicer serves under TLS with 2 \
+                 data-parallel ranks: SGLang's publisher connects to a tcp:// address of one \
+                 host, unless told to bind (0.5.23 and later), and binds nothing there, so \
+                 no KV event would reach the servicer"
+            ),
+        ),
+        (
+            "tcp://10.0.0.5:5557",
+            "",
+            3,
+            OneAddress::Binds,
+            format!(
+                "kv_events_endpoint must be a loopback tcp:// address when the servicer \
+                 serves under TLS with 3 data-parallel ranks: {PLAIN_TEXT}"
+            ),
+        ),
+        (
+            "",
+            "tcp://*:5558",
+            2,
+            vllm,
+            format!(
+                "kv_events_replay_endpoint must be a loopback tcp:// address when the \
+                 servicer serves under TLS with 2 data-parallel ranks: {PLAIN_TEXT}"
+            ),
+        ),
+        // One rank is told of the path, as before.
+        (
+            "tcp://*:5557",
+            "",
+            1,
+            vllm,
+            format!(
+                "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
+                 {PLAIN_TEXT}"
+            ),
+        ),
+    ] {
+        let refused = config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks,
+            one_address,
+        });
+        match refused {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
+            other => panic!("{endpoint} with {replay_endpoint} for {ranks} ranks: {other:?}"),
+        }
+    }
+}
+
 /// SGLang 0.5.23 and later connect to their `endpoint` whatever it names
 /// when `--kv-events-config` says `"bind": false`: an `ipc://` path too,
 /// which they bind when left to themselves. The servicer's relay connects

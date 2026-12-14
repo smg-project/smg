@@ -264,31 +264,60 @@ pub(crate) enum OneAddress {
 
 impl Publisher<'_> {
     /// The check of a servicer under TLS. The refusal starts with the name
-    /// of its field.
+    /// of its field, and names the addresses that work for the ranks the
+    /// engine runs: an address that the next launch would refuse is no
+    /// answer.
     fn under_tls(&self) -> Result<(), String> {
         const ON_THIS_HOST: &str = "ipc://<path> or a loopback tcp:// address";
+        const LOOPBACK: &str = "a loopback tcp:// address";
         const UNDER_TLS: &str = "when the servicer serves under TLS";
         const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
-        // What the refusals of `endpoint` name: the addresses that work.
-        let bound = match self.one_address {
-            OneAddress::Binds => ON_THIS_HOST,
-            OneAddress::Connects(_) => "ipc://<path>",
-            OneAddress::BindsWhenTold { .. } => {
-                "ipc://<path>, or a loopback tcp:// address with \"bind\": true,"
+        const NO_EVENTS: &str = "leave --kv-events-config out to serve without KV events";
+        // What the refusals of `endpoint` name: the addresses that work for
+        // one rank, and for several, where an `ipc://` path is refused
+        // below. vLLM and TokenSpeed have none for several.
+        let (bound, bound_for_ranks) = match self.one_address {
+            OneAddress::Binds => (ON_THIS_HOST, Some(LOOPBACK)),
+            OneAddress::Connects(_) => ("ipc://<path>", None),
+            OneAddress::BindsWhenTold { .. } => (
+                "ipc://<path>, or a loopback tcp:// address with \"bind\": true,",
+                Some("a loopback tcp:// address with \"bind\": true"),
+            ),
+        };
+        let ranks = self.ranks;
+        // The refusal of an address by `reason`, with what works in its
+        // place: `one` for one rank, `several` for more.
+        let refusal = |field: &str, one: &str, several: Option<&str>, reason: &str| {
+            if ranks < 2 {
+                return format!("{field} must be {one} {UNDER_TLS}: {reason}");
+            }
+            match several {
+                Some(left) => format!(
+                    "{field} must be {left} {UNDER_TLS} with {ranks} data-parallel ranks: \
+                     {reason}"
+                ),
+                None => format!(
+                    "{field} has no address left {UNDER_TLS} with {ranks} data-parallel \
+                     ranks: {reason}, and an ipc:// path reaches the first rank alone; \
+                     {NO_EVENTS}"
+                ),
             }
         };
-        for (field, address, allowed) in [
-            ("kv_events_endpoint", self.endpoint, bound),
+        for (field, address, one, several) in [
+            ("kv_events_endpoint", self.endpoint, bound, bound_for_ranks),
             (
                 "kv_events_replay_endpoint",
                 self.replay_endpoint,
                 ON_THIS_HOST,
+                Some(LOOPBACK),
             ),
         ] {
             if !address.is_empty() && !stays_on_this_host(address) {
-                return Err(format!(
-                    "{field} must be {allowed} {UNDER_TLS}: the publisher sends the token ids \
-                     of cached prompts in plain text"
+                return Err(refusal(
+                    field,
+                    one,
+                    several,
+                    "the publisher sends the token ids of cached prompts in plain text",
                 ));
             }
         }
@@ -320,9 +349,14 @@ impl Publisher<'_> {
             _ => None,
         };
         if let Some(connects) = connects {
-            return Err(format!(
-                "kv_events_endpoint must be {bound} {UNDER_TLS}: {connects}, and binds \
-                 nothing there, so no KV event would reach the servicer"
+            return Err(refusal(
+                "kv_events_endpoint",
+                bound,
+                bound_for_ranks,
+                &format!(
+                    "{connects}, and binds nothing there, so no KV event would reach the \
+                     servicer"
+                ),
             ));
         }
         if self.ranks < 2 {
@@ -332,7 +366,7 @@ impl Publisher<'_> {
         // address of every interface serves them, as before.
         let endpoint_instead = match self.one_address {
             OneAddress::Binds => NEXT_PORT,
-            OneAddress::Connects(_) => "leave --kv-events-config out to serve without KV events",
+            OneAddress::Connects(_) => NO_EVENTS,
             OneAddress::BindsWhenTold { .. } => {
                 "use a loopback tcp:// address with \"bind\": true (SGLang 0.5.23 and later): \
                  each rank takes the next port"
