@@ -275,25 +275,67 @@ def cli(use: str, derive: str = "Options") -> str:
     return CLI.replace("use clap::Parser;", use).replace("Debug, Parser", f"Debug, {derive}")
 
 
+def read_by(name: str) -> str:
+    return f"a doc comment changed where {name} reads it (clap: the --help text)"
+
+
 FLAGS = {"src/flags.rs": "pub use clap::Parser as Options;\n"}
 RENAMED_CASES = [
-    # (id, the files, the name a doc edit in src/cli.rs is refused by, or None for comment-only)
-    ("in its own use item", {"src/cli.rs": cli("use clap::Parser as Options;")}, "Options"),
-    ("in a use tree", {"src/cli.rs": cli("use clap::{Parser as Options, ValueEnum};")}, "Options"),
-    ("in another file", {**FLAGS, "src/cli.rs": cli("use crate::flags::Options;")}, "Options"),
+    # (id, the files, why a doc edit in src/cli.rs is refused, or None for comment-only)
+    (
+        "in its own use item",
+        {"src/cli.rs": cli("use clap::Parser as Options;")},
+        read_by("Options"),
+    ),
+    (
+        "in a use tree",
+        {"src/cli.rs": cli("use clap::{Parser as Options, ValueEnum};")},
+        read_by("Options"),
+    ),
+    (
+        "in another file",
+        {**FLAGS, "src/cli.rs": cli("use crate::flags::Options;")},
+        read_by("Options"),
+    ),
     (
         "twice",
         {**FLAGS, "src/cli.rs": cli("use crate::flags::Options as Flags;", "Flags")},
-        "Flags",
+        read_by("Flags"),
     ),
-    ("a crate", {"src/cli.rs": cli("use clap as flags;", "flags::Parser")}, "Parser"),
+    ("a crate", {"src/cli.rs": cli("use clap as flags;", "flags::Parser")}, read_by("Parser")),
+    (
+        "behind a block comment",
+        {"src/cli.rs": cli("use clap::Parser /* CLI */ as Options;")},
+        read_by("Options"),
+    ),
+    (
+        "across lines and a line comment",
+        {"src/cli.rs": cli("use clap::{\n    Parser // the derive\n    as Options,\n};")},
+        read_by("Options"),
+    ),
+    (
+        "behind a left-to-right mark, which Rust reads as a space",
+        {"src/cli.rs": cli("use clap::Parser\u200eas Options;")},
+        read_by("Options"),
+    ),
+    (
+        "as a raw identifier",
+        {"src/cli.rs": cli("use clap::Parser as r#Options;", "r#Options")},
+        read_by("Options"),
+    ),
+    (
+        "as a name beyond ASCII",
+        {"src/cli.rs": cli("use clap::Parser as Флаги;", "Флаги")},
+        read_by("Флаги"),
+    ),
     (
         "in a file the lexer cannot read",
         {
             "src/script.rs": "#!/usr/bin/env run\npub use clap::Parser as Options;\n",
             "src/cli.rs": cli("use crate::script::Options;"),
         },
-        "Options",
+        "a doc comment changed, and src/script.rs, which names a doc reader, is not readable"
+        " as Rust: a shebang line, which the compiler skips whole",
     ),
     ("in a comment alone", {"src/cli.rs": cli("use other::Options; // Parser as Options")}, None),
     ("a macro that is no reader", {"src/cli.rs": cli("use other::Derive as Options;")}, None),
@@ -301,20 +343,37 @@ RENAMED_CASES = [
 
 
 @pytest.mark.parametrize(
-    "files,reader", [case[1:] for case in RENAMED_CASES], ids=[case[0] for case in RENAMED_CASES]
+    "files,reason", [case[1:] for case in RENAMED_CASES], ids=[case[0] for case in RENAMED_CASES]
 )
 def test_a_reader_renamed_by_a_use_item_reads_doc_comments_by_its_new_name(
-    mod, tree: Tree, files: dict[str, str], reader: str | None
+    mod, tree: Tree, files: dict[str, str], reason: str | None
 ) -> None:
     tree.base = tree.head(files)
     doc_edit = files["src/cli.rs"].replace("/// The port to listen on.", "/// The port.")
     done = verdict(mod, tree, tree.head({"src/cli.rs": doc_edit}))
-    if reader is None:
+    if reason is None:
         assert done.comment_only, done.reason
     else:
-        assert done.reason == (
-            f"src/cli.rs: a doc comment changed where {reader} reads it (clap: the --help text)"
-        )
+        assert done.reason == f"src/cli.rs: {reason}"
+
+
+@pytest.mark.parametrize("returncode", [-9, 2, 128], ids=["killed", "an error", "fatal"])
+def test_a_reader_scan_that_git_does_not_finish_exits_2(
+    mod, tree: Tree, monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    files = {**FLAGS, "src/cli.rs": cli("use crate::flags::Options;")}
+    tree.base = tree.head(files)
+    doc_edit = files["src/cli.rs"].replace("/// The port to listen on.", "/// The port.")
+    head = tree.head({"src/cli.rs": doc_edit})
+    real = subprocess.run
+
+    def stopped_grep(args: list[str], **kwargs):
+        if "grep" in args:
+            return subprocess.CompletedProcess(args, returncode, b"", b"")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", stopped_grep)
+    assert mod.main(["-C", str(tree.root), tree.base, head]) == 2
 
 
 def test_a_file_that_is_not_a_rust_file_modified_in_place_is_not(mod, tree: Tree) -> None:

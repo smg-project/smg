@@ -20,9 +20,10 @@ is not comment-only.
 Doc comments (`///`, `//!`, `/** */`, `/*! */`) are `#[doc]` attributes to the compiler: they
 reach every macro on their item. A doc comment counts as a comment only in a file that writes
 none of DOC_READERS as a derive or an attribute, by its own name or by one a `use … as` item of
-the head gives it (`use clap::Parser as Options;`, found on one line, as rustfmt writes it). A
-macro written by another macro's expansion is not seen (no macro of the workspace writes one).
-A `#[doc = "..."]` written as an attribute is code.
+the head gives it. Every Rust file of the head that writes a reader's name is read for that item
+with its comments removed, so a comment or a line break inside it hides no name; a file that
+cannot be read gives no comment-only verdict. A macro written by another macro's expansion is
+not seen (no macro of the workspace writes one). A `#[doc = "..."]` attribute is code.
 
 A code block in a doc comment is a doctest. Doctests run on a CPU lane, as do the lint, the unit
 tests and the docs build, and this verdict skips none of them; the GPU lanes run the built
@@ -65,11 +66,14 @@ RAW_STRING = re.compile(r'[bc]?r(#*)"')
 # A char literal from its quote: one character or one escape, then the closing quote. A lifetime
 # or a label (`'a`) has no closing quote there.
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
-ATTRIBUTE = re.compile(r"#\s*!?\s*\[")
-NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Whitespace and a name as Rust reads them, beyond ASCII too.
+SPACE = r"[\t\n\v\f\r \x85\u200e\u200f\u2028\u2029]"
+IDENTIFIER = r"[^\W\d]\w*"
+ATTRIBUTE = re.compile(rf"#{SPACE}*!?{SPACE}*\[")
+NAME = re.compile(IDENTIFIER)
 # A `use` or `extern crate` item, and a name it gives another (`Parser as Options`).
-USE_ITEM = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*")
-RENAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+USE_ITEM = re.compile(rf"\b(?:use|extern{SPACE}+crate)\b[^;]*")
+RENAME = re.compile(rf"({IDENTIFIER}){SPACE}+as{SPACE}+(?:r#)?({IDENTIFIER})")
 REGULAR_FILE = ("100644", "100755")
 STATUS = {"A": "added", "D": "removed", "T": "its type changed"}
 
@@ -213,10 +217,26 @@ def read(text: str) -> Code:
     )
 
 
-def git(repository: Path, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", "-C", str(repository), *args], check=True, capture_output=True
-    ).stdout
+def git(
+    repository: Path, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,)
+) -> bytes:
+    """A git command's output; an exit outside ``ok`` raises, a signal's included."""
+    done = subprocess.run(["git", "-C", str(repository), *args], input=stdin, capture_output=True)
+    if done.returncode not in ok:
+        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+    return done.stdout
+
+
+def blobs(repository: Path, names: list[bytes]) -> list[bytes]:
+    """The content of each named blob (`<commit>:<path>`), read by one git process."""
+    out = git(repository, "cat-file", "--batch", stdin=b"".join(name + b"\n" for name in names))
+    contents, at = [], 0
+    for _ in names:
+        end = out.index(b"\n", at)
+        size = int(out[at:end].rsplit(b" ", 1)[1])  # "<id> blob <size>"
+        contents.append(out[end + 1 : end + 1 + size])
+        at = end + 2 + size  # past the newline that closes each content
+    return contents
 
 
 def changed(repository: Path, base: str, head: str) -> list[Change]:
@@ -230,36 +250,39 @@ def changed(repository: Path, base: str, head: str) -> list[Change]:
     return changes
 
 
-def source(repository: Path, blob: str) -> Code:
+def decoded(data: bytes) -> str:
     try:
         # the compiler drops a byte order mark before it looks for a shebang line
-        return read(git(repository, "cat-file", "blob", blob).decode("utf-8-sig"))
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise Unlexed("not UTF-8") from error
 
 
+def source(repository: Path, blob: str) -> Code:
+    return read(decoded(git(repository, "cat-file", "blob", blob)))
+
+
 def doc_readers(repository: Path, head: str) -> dict[str, str]:
     """DOC_READERS with every name a `use … as` item in the Rust files of ``head`` gives one of
-    them, mapped to what that reader makes of the doc text."""
+    them, mapped to what that reader makes of the doc text. Raises Unlexed for a file that writes
+    a reader's name and cannot be read."""
     readers = dict(DOC_READERS)
     new = list(readers)
     while new:
-        pattern = f"(^|[^A-Za-z0-9_])({'|'.join(new)})[[:space:]]+as[[:space:]]"
-        listed = subprocess.run(
-            ["git", "-C", str(repository), "grep", "-l", "-z", "-E", pattern, head, "--", "*.rs"],
-            capture_output=True,
+        pattern = f"({'|'.join(new)})"
+        listed = git(  # exit 1: no file writes one
+            repository, "grep", "-l", "-z", "-w", "-E", "-e", pattern, head, "--", "*.rs", ok=(0, 1)
         )
-        if listed.returncode > 1:  # 1 is no line found
-            raise subprocess.CalledProcessError(
-                listed.returncode, listed.args, listed.stdout, listed.stderr
-            )
+        files = list(filter(None, listed.split(b"\0")))
         new = []
-        for blob in filter(None, listed.stdout.decode("utf-8", "replace").split("\0")):
-            text = git(repository, "cat-file", "blob", blob).decode("utf-8-sig", "replace")
+        for file, blob in zip(files, blobs(repository, files)):
             try:
-                pairs = read(text).renames
-            except Unlexed:
-                pairs = renames(text)  # comments and literals kept: more names, never fewer
+                pairs = read(decoded(blob)).renames
+            except Unlexed as error:
+                path = file.partition(b":")[2].decode("utf-8", "replace")
+                raise Unlexed(
+                    f"{path}, which names a doc reader, is not readable as Rust: {error}"
+                ) from error
             for name, renamed in pairs:
                 if name in readers and renamed not in readers:
                     readers[renamed] = readers[name]
@@ -287,9 +310,13 @@ def file_reason(
     if before.words != after.words:
         return "the code changed"
     if before.with_docs != after.with_docs:
-        named = sorted(after.attribute_names & readers().keys())
+        try:
+            known = readers()
+        except Unlexed as error:
+            return f"a doc comment changed, and {error}"
+        named = sorted(after.attribute_names & known.keys())
         if named:
-            return f"a doc comment changed where {named[0]} reads it ({readers()[named[0]]})"
+            return f"a doc comment changed where {named[0]} reads it ({known[named[0]]})"
     return None
 
 
