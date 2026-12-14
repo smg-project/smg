@@ -78,7 +78,7 @@ pub(super) async fn run<'a>(
             until_counted(bed, client, open, to, before + sent, sent).await?;
         }
     } else {
-        let mut answers = if send.at_once {
+        let mut answers = if send.at_once.together() {
             together(requests).await
         } else {
             in_turn(requests).await
