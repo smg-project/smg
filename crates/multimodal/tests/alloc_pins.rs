@@ -2129,8 +2129,12 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     }
 }
 
-/// The large buffers of [`a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`].
-const LLAVA_NEXT_WIRE_LARGE: usize = 11;
+/// The large buffers of [`a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`]:
+/// the torch rows off x86-64 take one buffer fewer than the banded passes there.
+const LLAVA_NEXT_WIRE_LARGE: Large = Large {
+    x86_64: 11,
+    other: 10,
+};
 
 /// LLaVA-NeXT's one-pass wire is reserved after the first patch is prepared, on the
 /// `bfloat16` road (the patch formula on x86-64 with AVX2) as on the `float32` one (the
