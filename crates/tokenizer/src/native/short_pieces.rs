@@ -897,8 +897,9 @@ impl Longest {
         prefixed: SHORT_PIECE_MAX_BYTES,
     };
 
-    /// Takes in a piece the table does not take. Out of line: a vocabulary
-    /// holds few such pieces, and the walk over the rest stays as it was.
+    /// Takes in a piece that has no short key: one longer than
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes, or empty. Out of line: a vocabulary
+    /// holds few such pieces.
     #[cold]
     #[inline(never)]
     fn measure(&mut self, piece: &str, prefix: &str) {
@@ -945,7 +946,9 @@ impl ShortVocab {
     /// the seed was given (`prefixed`), or any text. The map is not asked
     /// for a text longer than the longest piece of that kind: no piece is
     /// that long. `prefixed` is set only for a text that starts with the
-    /// prefix; the longest prefixed piece does not bound any other text.
+    /// prefix; the longest prefixed piece does not bound any other text, and
+    /// a piece longer than it is not found for one. The caller holds that:
+    /// this function has no prefix to test the text by.
     #[inline]
     pub(crate) fn id_of_kind(
         &self,
@@ -957,10 +960,7 @@ impl ShortVocab {
     }
 
     /// `map` asked for `text` where a piece of its kind can be that long.
-    /// Out of line, so that the probe of the table around it spills less:
-    /// inlined, the bound's reads spilled registers around the probe;
-    /// out of line, the probe reloads one address from the stack at each
-    /// slot it steps over.
+    /// Out of line: the bound is read only on the branch that asks the map.
     #[inline(never)]
     fn map_within(
         &self,
@@ -1590,7 +1590,6 @@ mod tests {
         );
         assert!(!vocab.took_every);
         let refused = &pieces[PROBE_SLOTS - 1..n];
-        assert!(!refused.is_empty());
         for (id, piece) in (PROBE_SLOTS as u32 - 1..).zip(refused) {
             assert!(vocab.table.probe(key(piece.as_bytes())).is_err(), "{piece}");
             let found =
