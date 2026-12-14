@@ -1,20 +1,6 @@
-//! The classic least-load rows by the policy's tally of sends: a pool of
-//! workers, the reports a router has of them, one request size and the
-//! worker each request went to. The rows hold what the requests a router
-//! sent a worker since that worker's last report weigh. Two of them give one
-//! worker more sends since its last report than a tally keeps one by one.
-//!
-//! A row's workers and reports have the power-of-two sheet's forms. Two
-//! forms are this sheet's own. A step is `{"picks": n}`, n decisions one
-//! behind another, or a report of every worker. The row's word `held` says
-//! whether a picked request is still on its worker at the next pick: where
-//! it is not, the request ended before that pick.
-//!
-//! The two rows past the bound hold thousands of picks. They stand in the
-//! sheet's file alone, which writes a row's picks on one line, and the rows
-//! copied here are the short ones. A row that parts in the replay is said by
-//! its first parting pick and the runs around it. A copied row that is not
-//! the sheet's is said by its picks whole, and every copied row is short.
+//! Replay the weight of sends since each worker's last report. Two rows exceed the
+//! per-worker tally bound. Keep those thousands of picks in the sheet alone because
+//! a mismatch in a copied row's picks prints both sequences in full.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -27,13 +13,11 @@ use smg_grand_central::{
 use super::power_of_two::{load_row, Report, WorkerState};
 use crate::Outcome;
 
-/// The classic policy these rows record, as a sheet's head names it.
 pub const POLICY: &str = "least_load";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// So many decisions, one behind another.
     Picks(u32),
     /// A new report of every worker, sampled after the picks before it.
     Report(Vec<Option<Report>>),
@@ -43,7 +27,6 @@ enum Step {
 struct Row {
     name: String,
     workers: Vec<WorkerState>,
-    /// The size of each request.
     prompt_tokens: u32,
     /// Whether a picked request is still on its worker at the next pick.
     held: bool,
@@ -56,15 +39,12 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The engine of the `least_load` preset over the row's pool in its
-/// starting state, with the host's side of a dispatch and of a request's
-/// end: the lease, the credit and the in-flight count.
+/// Model the host's leases, dispatch credit and in-flight counts for the preset.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// The host's clock, microseconds: a report is sampled and a decision
-    /// issued each at its own instant.
+    /// Host microseconds. Each report step and decision gets a distinct instant.
     clock: u64,
 }
 
@@ -99,11 +79,7 @@ impl Bed {
         }
     }
 
-    /// One decision and its dispatch, told as a host tells it. A request
-    /// that is held stays on the picked worker, which holds one more. One
-    /// that is not ends before the next pick: the worker holds what it
-    /// held, and the engine is told the end. `None` where the decision
-    /// picks nobody.
+    /// Complete an unheld request before the next pick, leaving the in-flight count unchanged.
     fn pick(&mut self, prompt_tokens: u32, held: bool, seed: u64) -> Option<usize> {
         self.clock += 1_000;
         let mut facts = RequestFacts::default();
@@ -143,8 +119,7 @@ impl Bed {
         Some(place)
     }
 
-    /// A new report of every worker: `misshapen` holds its length to the
-    /// pool's before a row is replayed.
+    /// `misshapen` checks that reports cover the pool before this zip.
     fn report(&mut self, reports: &[Option<Report>]) {
         self.clock += 1_000;
         for (candidate, report) in self.pool.iter_mut().zip(reports) {
@@ -154,10 +129,7 @@ impl Bed {
     }
 }
 
-/// What of a row's shape no replay can run. A request of no size: the
-/// gateway's tally credits it at nothing, and this crate's reads a size of
-/// zero as a size nobody stated. A report of another number of workers than
-/// the pool holds.
+/// The gateway credits zero tokens for a zero-sized request. Here zero means size unknown.
 fn misshapen(row: &Row) -> Option<String> {
     if row.prompt_tokens == 0 {
         return Some("its requests have no size".to_string());
@@ -172,9 +144,7 @@ fn misshapen(row: &Row) -> Option<String> {
     })
 }
 
-/// The worker this crate's decision picks for each request of the row. The
-/// walk ends at a decision that picks nobody, so it then holds fewer picks
-/// than the row's steps ask.
+/// Stop at the first missing pick so the length identifies the failed decision.
 fn replay(row: &Row) -> Vec<usize> {
     let mut bed = Bed::new(row);
     let mut picked = Vec::new();
@@ -195,8 +165,6 @@ fn replay(row: &Row) -> Vec<usize> {
     picked
 }
 
-/// A row's picks as runs: a worker's place in the row, and how many picks
-/// in a row chose it.
 fn runs(picked: &[usize]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for &worker in picked {
@@ -208,9 +176,8 @@ fn runs(picked: &[usize]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// The runs of `picked` around its pick `at`, counted from 0: four runs at
-/// the most, from the run that holds the pick before it, and the pick that
-/// run starts at, counted from one.
+/// `at` is zero-based. Show at most four runs from the one containing the preceding
+/// pick, or the first run at index zero. Display the starting pick one-based.
 fn around(picked: &[usize], at: usize) -> String {
     let runs = runs(picked);
     let before = at.saturating_sub(1);
@@ -225,12 +192,9 @@ fn around(picked: &[usize], at: usize) -> String {
     format!("from pick {}: {shown:?}{more}", start + 1)
 }
 
-/// `None` where the row replays pick for pick. Where it does not, the
-/// earliest thing wrong. The first pick that parts, counted from one, the
-/// worker each side chose there and the runs of both sides around it: a row
-/// past the bound is said in as few words as a short one. Behind that, a
-/// decision that picked nobody, then a row that records another number of
-/// picks than its steps ask, then a row of no pick at all.
+/// After checking row shape, report the first differing pick with bounded context and
+/// any pick count mismatch. If the shared picks agree, report a missing decision target
+/// first, then a count mismatch, then an empty sequence.
 fn parted(row: &Row) -> Option<String> {
     let Outcome::Sequence(recorded) = &row.outcome else {
         return Some("a drawn row on a sheet of sequence rows".to_string());
@@ -272,7 +236,6 @@ fn parted(row: &Row) -> Option<String> {
     count.or_else(|| recorded.is_empty().then(|| "a row of no pick".to_string()))
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -291,12 +254,11 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The sends to a worker since its last report that a tally keeps one by
-/// one.
+/// Maximum sends the tally keeps individually per worker since its last report.
 const KEPT: usize = 8_192;
 
-/// The most picks one worker had taken since its last report, in each
-/// stretch of the row between two report steps.
+/// Peak count for any one worker in each stretch between reports. A worker's count
+/// carries over if the report step omits it.
 fn most_since_a_report(row: &Row, picked: &[usize]) -> Vec<usize> {
     let mut stretches = Vec::new();
     let mut most = 0;
@@ -325,11 +287,6 @@ fn most_since_a_report(row: &Row, picked: &[usize]) -> Vec<usize> {
     stretches
 }
 
-/// The sheet whole, the two rows past the bound among its ten: every row
-/// replays pick for pick, and each of the two gives one worker more picks
-/// since its last report than a tally keeps one by one. One of the two
-/// holds its sends and takes no report. The other's sends ended, and a
-/// report with more picks stands behind them.
 #[test]
 fn the_sheet_replays_whole_and_two_of_its_rows_pass_the_bound() {
     let sheet: Sheet =
@@ -353,8 +310,6 @@ fn the_sheet_replays_whole_and_two_of_its_rows_pass_the_bound() {
     assert_eq!((sheet.rows.len(), held, ended), (10, 1, 1));
 }
 
-/// One row of the sheet alone and changed, and the one defect its replay
-/// says of it.
 fn changed(name: &str, change: &dyn Fn(&mut serde_json::Value)) -> String {
     let sheet: serde_json::Value =
         serde_json::from_str(include_str!("sheets/least_load.json")).expect("the sheet");
@@ -370,7 +325,6 @@ fn changed(name: &str, change: &dyn Fn(&mut serde_json::Value)) -> String {
     defects.remove(0)
 }
 
-/// The row's recorded picks, for a change.
 fn picks_of(row: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
     row["outcome"]["sequence"]
         .as_array_mut()
@@ -379,11 +333,6 @@ fn picks_of(row: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
 
 const SHORT: &str = "the-worker-with-no-queue-takes-the-sends-until-they-weigh-the-others-queue";
 
-/// A row that parts is said by its first parting pick, the worker each side
-/// chose there and the runs around it: a short row at a pick in its middle,
-/// at its first and at its last, and a row past the bound in as few words.
-/// A row that records another number of picks than its steps ask is a
-/// defect by both numbers, behind a pick that parts where one does.
 #[test]
 fn a_row_that_parts_says_its_first_parting_pick_and_the_runs_around_it() {
     let replayed = "replayed runs from pick 1: [(0, 21), (1, 1), (0, 1), (1, 1)] ..";
@@ -398,7 +347,6 @@ fn a_row_that_parts_says_its_first_parting_pick_and_the_runs_around_it() {
         changed(SHORT, &|row| drop(picks_of(row).pop())),
         format!("sheet: {SHORT}: recorded 39 picks, its steps make 40")
     );
-    // The first pick parts and the last is taken: the pick is said first.
     assert_eq!(
         changed(SHORT, &|row| {
             let picks = picks_of(row);
@@ -430,10 +378,6 @@ fn a_row_that_parts_says_its_first_parting_pick_and_the_runs_around_it() {
     );
 }
 
-/// A row no replay can run is a defect by its reason, and none of them
-/// ends the walk of the sheet: a row of no pick, requests of no size, a
-/// report of another number of workers than the pool's, and a decision that
-/// picks nobody.
 #[test]
 fn a_row_no_replay_can_run_is_a_defect_by_its_reason() {
     let none = || serde_json::json!([]);
