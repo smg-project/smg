@@ -250,6 +250,7 @@ fn a_row_names_the_cells_that_use_it_and_a_kind_no_cell_writes_names_none() {
     assert_eq!(coverage.cells_by_path["mode"], ["a", "b"]);
     assert_eq!(coverage.cells_by_path["mode = enforce"], ["a"]);
     assert_eq!(coverage.cells_by_kind["script[].wait"], ["a", "b"]);
+    assert_eq!(coverage.cells_by_kind["expect[].answers"], ["a", "b"]);
     assert!(coverage.cells_by_kind["expect[].metric"].is_empty());
 }
 
