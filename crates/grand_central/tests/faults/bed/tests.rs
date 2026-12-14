@@ -177,14 +177,18 @@ fn worker_churn_only_the_held_request_keeps_its_lease_during_drain() {
 fn worker_churn_every_mock_receipt_must_follow_the_start_of_registration() {
     let receipt = |id: &str, at| json!({"x_request_id": id, "arrived_unix_ns": at});
     for (first, expected) in [
-        (receipt("1", 99_999), false),
-        (receipt("1", 100_000), true),
-        (receipt("1", 100_001), true),
-        (json!({"x_request_id": "1"}), false),
-        (receipt("missing", 100_001), false),
+        (receipt("2", 99_999), None),
+        (receipt("2", 100_000), Some(100)),
+        (receipt("2", 100_999), Some(100)),
+        (json!({"x_request_id": "2"}), None),
+        (receipt("missing", 100_001), None),
     ] {
-        let records = [first, receipt("2", 101_000)];
-        assert_eq!(request_ids(&records, 100).is_ok(), expected, "{records:?}");
+        let records = [first, receipt("1", 101_000)];
+        assert_eq!(
+            dated_receipts(&records, 100).ok(),
+            expected.map(|at| vec![(2, at), (1, 101)]),
+            "{records:?}"
+        );
     }
 }
 
@@ -361,12 +365,14 @@ fn worker_churn_live_load_needs_no_event_replay() {
         }
         let replay = std::mem::take(&mut history.lock().events);
         assert_eq!(history.lock().running(), 1, "{cause:?}");
-        assert_eq!(history.lock().pending().is_err(), cause.is_some());
+        let failure = history.lock().pending().err();
+        assert_eq!(failure.is_some(), cause.is_some(), "{cause:?}");
         history.lock().events = replay;
         held.answered();
         let history = history.lock();
         assert_eq!(history.running(), 0, "{cause:?}");
-        assert_eq!(history.peaks(&HashSet::new()).is_err(), cause.is_some());
+        assert_eq!(history.pending().err(), failure, "{cause:?}");
+        assert_eq!(history.peaks(&HashSet::new()).err(), failure, "{cause:?}");
     }
 }
 

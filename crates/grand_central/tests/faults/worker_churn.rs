@@ -594,16 +594,23 @@ struct Placement {
 }
 
 impl Placement {
-    // Registration audits can lag. All targets must fit one fleet between pick and receipt or reply.
+    // Registration audits can lag. A receipt bounds every target of the pick used for dispatch.
     fn by_controller(
         &self,
         id: usize,
+        arrived_at: Option<i64>,
         served: u64,
         registrations: &Registrations<'_>,
     ) -> Result<bool, String> {
         let served = &registrations.by_id[&served];
+        let dispatched_by = arrived_at.map_or(self.observed_at, |at| at.min(self.observed_at));
         let mut named = false;
         if let Some(pick) = &self.controller {
+            let latest = if self.local_at.is_some() {
+                self.observed_at
+            } else {
+                dispatched_by
+            };
             let mut earliest = pick.at_micros;
             let mut end = i64::MAX;
             for &target in &pick.targets {
@@ -615,9 +622,9 @@ impl Placement {
                 named |= target == served.id;
                 earliest = earliest.max(row.eligible.start);
                 end = end.min(row.eligible.end);
-                if earliest > self.observed_at || earliest >= end {
+                if earliest > latest || earliest >= end {
                     return Err(format!(
-                        "ineligible controller targets {:?} for request {id} at {}",
+                        "ineligible controller targets {:?} for request {id} in {}..={latest}",
                         pick.targets, pick.at_micros
                     ));
                 }
@@ -640,10 +647,10 @@ impl Placement {
         }
         if let Some(at) = self.local_at {
             // A local id fingerprints the URL, which survives a restart.
-            if at < served.eligible.start || at > self.observed_at {
+            if at < served.eligible.start || at > dispatched_by {
                 return Err(format!(
-                    "request {id} placed locally at {at} outside registration {} ({}..={})",
-                    served.id, served.eligible.start, self.observed_at
+                    "request {id} placed locally at {at} outside registration {} ({}..={dispatched_by})",
+                    served.id, served.eligible.start
                 ));
             }
             return Ok(false);
@@ -704,11 +711,11 @@ impl Placements {
         receipt: Receipt,
     ) -> Result<usize, String> {
         worker
-            .until_placed(receipt, async |id| {
+            .until_placed(receipt, async |id, arrived| {
                 self.read(id, worker.url().to_owned())
                     .await
                     .map_err(|error| format!("request {id}: {error}"))?
-                    .by_controller(id, registration, registrations)
+                    .by_controller(id, Some(arrived), registration, registrations)
             })
             .await
     }
@@ -732,12 +739,12 @@ impl Placements {
         );
         assert_eq!(picks.len(), answered, "one placement per answer");
         for (life, worker) in lives.iter().zip(registrations.in_order()) {
-            for id in life.request_ids() {
+            for &(id, arrived) in life.receipts() {
                 assert!(!seen[id], "two receipts for request {id}");
                 seen[id] = true;
                 let pick = &picks[&id];
                 let remote = pick
-                    .by_controller(id, worker.id, registrations)
+                    .by_controller(id, Some(arrived), worker.id, registrations)
                     .expect("the controller names a live worker");
                 if !remote {
                     local.insert(id);
@@ -791,7 +798,7 @@ fn controller_counts(
             .latest_by_url
             .get(pick.url.as_str())
             .ok_or_else(|| format!("request {id} reached unknown worker {}", pick.url))?;
-        if pick.by_controller(id, *worker, registrations)? {
+        if pick.by_controller(id, None, *worker, registrations)? {
             counts[gateway_for(id, GATEWAYS)] += 1;
         }
     }
@@ -927,7 +934,7 @@ fn a_receipt_proves_a_controller_pick_only_on_the_named_registration() {
         (true, vec![7], Some(false)),
     ] {
         let pick = placement("worker", local, 1, &targets);
-        assert_eq!(pick.by_controller(1, 7, &rows).ok(), expected);
+        assert_eq!(pick.by_controller(1, Some(1), 7, &rows).ok(), expected);
     }
 }
 
@@ -983,7 +990,7 @@ fn every_controller_target_must_be_eligible_at_the_pick_even_before_a_fallback()
         let pick = placement(worker.url, local, at, &targets);
         for id in [0, 1_000] {
             assert_eq!(
-                pick.by_controller(id, served, &rows).is_ok(),
+                pick.by_controller(id, Some(at), served, &rows).is_ok(),
                 expected,
                 "{case}, request {id}"
             );
@@ -1031,9 +1038,39 @@ fn a_request_overlapping_registration_can_see_either_fleet() {
         let mut pick = placement(worker.url, local, at, &targets);
         pick.observed_at = reply;
         assert_eq!(
-            pick.by_controller(42, served, &rows).ok(),
+            pick.by_controller(42, None, served, &rows).ok(),
             expected,
             "{case}, reply at {reply}"
+        );
+    }
+}
+
+#[test]
+fn the_worker_receipt_bounds_the_pick_that_sent_the_request() {
+    let rows = registered([
+        Registration::new("staying", 8, 1),
+        Registration::new("joining", 10, 100),
+    ]);
+    for (case, arrived, local_at, targets, expected) in [
+        ("future alternate", 96, None, vec![8, 10], None),
+        ("future first choice", 96, None, vec![10, 8], None),
+        ("pick after receipt", 94, None, vec![8], None),
+        ("pick at receipt", 95, None, vec![8], Some(true)),
+        ("old fleet", 96, None, vec![8], Some(true)),
+        ("registration starts", 100, None, vec![8, 10], Some(true)),
+        ("queued across join", 105, None, vec![10, 8], Some(true)),
+        ("local after receipt", 96, Some(97), vec![], None),
+        ("local at receipt", 96, Some(96), vec![], Some(false)),
+        ("late controller", 94, Some(93), vec![10], Some(false)),
+        ("unknown before fallback", 96, Some(95), vec![11], None),
+    ] {
+        let mut pick = placement("staying", false, 95, &targets);
+        pick.local_at = local_at;
+        pick.observed_at = 110;
+        assert_eq!(
+            pick.by_controller(42, Some(arrived), 8, &rows).ok(),
+            expected,
+            "{case}, received at {arrived}"
         );
     }
 }
@@ -1053,7 +1090,11 @@ fn a_late_reply_cannot_turn_an_old_local_pick_into_a_pick_of_the_replacement() {
     ] {
         let mut picked = placement("same", true, at, &targets);
         picked.observed_at = 120;
-        assert_eq!(picked.by_controller(2, 10, &rows).ok(), expected, "{case}");
+        assert_eq!(
+            picked.by_controller(2, Some(115), 10, &rows).ok(),
+            expected,
+            "{case}"
+        );
         let counts = controller_counts(&BTreeMap::from([(2, picked)]), 2, &rows);
         assert_eq!(counts.ok(), expected.map(|_| [0, 0]), "{case}");
     }
@@ -1085,7 +1126,7 @@ fn each_gateway_stops_local_dispatch_once_it_observes_departure() {
     ] {
         let mut pick = placement("old", true, at, &[]);
         pick.observed_at = 120;
-        let result = pick.by_controller(id, 7, &rows);
+        let result = pick.by_controller(id, Some(120), 7, &rows);
         assert_eq!(result == Ok(false), expected, "{case}: {result:?}");
     }
 }

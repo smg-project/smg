@@ -282,9 +282,9 @@ impl MockWorker {
             .map_err(|error| format!("{path}: {error}"))
     }
 
-    async fn receipts(&self, started_micros: Option<i64>) -> Result<Vec<usize>, String> {
+    async fn receipts(&self, started_micros: Option<i64>) -> Result<Vec<(usize, i64)>, String> {
         let started = started_micros.ok_or("worker has no registration")?;
-        request_ids(&self.records().await?, started)
+        dated_receipts(&self.records().await?, started)
     }
 
     /// When each request reached the worker, by its receipts.
@@ -306,22 +306,24 @@ impl MockWorker {
     }
 }
 
-fn request_ids(records: &[Value], started_micros: i64) -> Result<Vec<usize>, String> {
+fn dated_receipts(records: &[Value], started_micros: i64) -> Result<Vec<(usize, i64)>, String> {
     records
         .iter()
         .map(|receipt| {
             let arrived = receipt["arrived_unix_ns"]
                 .as_i64()
-                .ok_or_else(|| format!("an undated request: {receipt}"))?;
-            if arrived / 1_000 < started_micros {
+                .ok_or_else(|| format!("an undated request: {receipt}"))?
+                / 1_000;
+            if arrived < started_micros {
                 return Err(format!(
                     "request before registration at {started_micros}: {receipt}"
                 ));
             }
-            receipt["x_request_id"]
+            let id = receipt["x_request_id"]
                 .as_str()
                 .and_then(|id| id.parse().ok())
-                .ok_or_else(|| format!("an unnumbered request: {receipt}"))
+                .ok_or_else(|| format!("an unnumbered request: {receipt}"))?;
+            Ok((id, arrived))
         })
         .collect()
 }
@@ -384,6 +386,7 @@ pub trait LoadClient {
 #[derive(Default)]
 pub struct History {
     events: Vec<Event>,
+    receipts: Vec<(usize, i64)>,
     running: usize,
     failure: Option<String>,
     paused: Option<HashMap<usize, oneshot::Sender<()>>>,
@@ -397,7 +400,11 @@ impl History {
         Ok(now())
     }
 
-    pub fn request_ids(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn receipts(&self) -> &[(usize, i64)] {
+        &self.receipts
+    }
+
+    fn request_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.events.iter().filter_map(|event| match event {
             Event::Arrive(id) => Some(*id),
             _ => None,
@@ -743,17 +750,18 @@ impl CountedWorker {
             .expect("a worker listener")
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let history = std::mem::take(&mut *self.history.lock());
+        let mut history = std::mem::take(&mut *self.history.lock());
         let mut ids: Vec<_> = history.request_ids().collect();
         let mut receipts = self.worker.receipts(self.registration_started).await?;
         receipts.sort_unstable();
         ids.sort_unstable();
-        if receipts != ids {
+        if ids.iter().ne(receipts.iter().map(|(id, _)| id)) {
             return Err(format!(
                 "{} receipts {receipts:?} differ from requests {ids:?}",
                 self.url
             ));
         }
+        history.receipts = receipts;
         let path = format!("/admin/ops/{}", self.worker.name_on_admin);
         let (status, body) = http_get(self.worker.admin, &path).await?;
         let page: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
@@ -766,7 +774,7 @@ impl CountedWorker {
     pub async fn until_placed(
         &self,
         receipt: Receipt,
-        by_controller: impl AsyncFn(usize) -> Result<bool, String>,
+        by_controller: impl AsyncFn(usize, i64) -> Result<bool, String>,
     ) -> Result<usize, String> {
         let mut needed = match receipt {
             Receipt::FirstSince(_) => 1,
@@ -780,11 +788,11 @@ impl CountedWorker {
         wait_for(&what, async || {
             self.history.lock().pending()?;
             let receipts = self.worker.receipts(self.registration_started).await?;
-            for &id in receipts[checked..].iter().rev() {
+            for &(id, arrived) in receipts[checked..].iter().rev() {
                 if !self.history.lock().accepts(id, receipt) {
                     continue;
                 }
-                if !by_controller(id).await? {
+                if !by_controller(id, arrived).await? {
                     if let Receipt::Held(_) = receipt {
                         self.history.lock().release(id)?;
                     }
