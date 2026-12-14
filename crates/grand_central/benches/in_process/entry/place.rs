@@ -47,7 +47,7 @@ use smg_grand_central::{
 
 use super::{
     admitted, by_answer, conversations, end_tokens, handed, pair, ruled, waited, worded, Host, Run,
-    MODEL, RING,
+    CALLER_WARM, MODEL, RING,
 };
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
@@ -345,41 +345,19 @@ fn turn_of<const SIZED: bool>(
     Some(worker)
 }
 
-/// The tenants the requests of a run under `--limit tenant` take turns
-/// among: a limit by tenant then holds as many counters.
-const TENANTS: u64 = 1_024;
+/// The population under `--limit tenant` without `--tenants`.
+pub(super) const TENANTS: u64 = 1_024;
 
-/// One request by the one call that states a tenant: the model, the list,
-/// a prompt of the plain request's size, and the fingerprint of the tenant
-/// `seed` names among [`TENANTS`]. A run under `--limit tenant` asks it in
-/// [`one`]'s place, so no other run's turn holds a test of a tenant.
-pub(super) fn of_tenant(host: &Host, seed: u64) -> Option<u32> {
+/// Only tenant runs make this request. Inlining lets the compiler fold
+/// the division for the default population.
+#[inline]
+pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(&PROMPT);
         request.prompt.entry = Some(&Whole);
         // Never zero, which states none, and mixed over every bit, as a
         // host's fingerprint is.
-        request.tenant_hash = (seed % TENANTS + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        request
-    };
-    let mut answer = host.engine.place(&request);
-    let placement = answer.as_mut().ok()?;
-    if placement.owes_events() {
-        said(placement);
-    }
-    Some(0)
-}
-
-/// [`of_tenant`] among as many tenants as `--tenants` states: under one
-/// tenant every request charges one counter. A run under that switch asks
-/// it in [`of_tenant`]'s place, so the turn of every other run divides by
-/// no stated number.
-pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
-    let request = {
-        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
-        request.prompt.tokens = Some(&PROMPT);
-        request.prompt.entry = Some(&Whole);
         request.tenant_hash = (seed % tenants + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         request
     };
@@ -391,9 +369,29 @@ pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
     Some(0)
 }
 
+pub(super) fn warm_tenants(run: &Run, warm: u64, decide: &impl Fn(u64) -> Option<u32>) {
+    const COUNTERS_PER_LIMIT: u64 = 65_536;
+    if run.tenants == 0 {
+        return;
+    }
+    if run.tenants > COUNTERS_PER_LIMIT {
+        // Caller zero repeats the list's warm-up seeds, so they count only once.
+        let turns = run.decisions.saturating_add(CALLER_WARM);
+        assert!(
+            turns >= warm && turns.saturating_mul(run.callers as u64) <= COUNTERS_PER_LIMIT,
+            "--tenants above {COUNTERS_PER_LIMIT} requires at least {warm} turns per caller \
+             and at most {COUNTERS_PER_LIMIT} in total, including caller warm-up"
+        );
+        return;
+    }
+    for tenant in 0..run.tenants {
+        assert!(decide(tenant).is_some(), "a worker takes it");
+    }
+}
+
 /// One request by the one call under a limit that refuses it
 /// (`--limit-mode refused`): the model, the list, a prompt of the plain
-/// request's size, and the tenant's fingerprint that [`of_tenant`] states
+/// request's size, and the tenant's fingerprint that [`of_tenants`] states
 /// where `tenant` says so. A budget's first request is placed. Every
 /// other is shed under the limits' reason, and a turn answered so counts:
 /// no other refusal does.
@@ -509,10 +507,9 @@ pub(super) mod priority {
     use std::sync::OnceLock;
 
     use smg_grand_central::{
-        document::{AppliedSpec, PolicySpec, TenantSpec},
+        document::{PolicySpec, TenantSpec},
         engine::{fingerprint, Demands, HeaderRead, PlaceRequest, WorkerLists},
         policies::consistent_hashing::LentRing,
-        stages::StageRegistry,
     };
 
     use super::super::{Host, Run, MODEL};
@@ -585,17 +582,6 @@ pub(super) mod priority {
             header: run.priority_header.unwrap_or(Header::NONE),
         };
         assert!(TABLE.set(table).is_ok(), "one priority table a run");
-    }
-
-    /// Applies the document over its cell's catalog. A host whose table names
-    /// tenants states each request's tenant.
-    pub(crate) fn applied(document: &PolicySpec, catalog: StageRegistry) -> AppliedSpec {
-        let catalog = if document.tenants.keys().any(|id| id != "*") {
-            catalog.stating_tenants()
-        } else {
-            catalog
-        };
-        AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
     }
 
     impl Table {

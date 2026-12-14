@@ -74,11 +74,11 @@ use smg_grand_central::{
         PublishedList, Request, RequestMaker, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
+    stages::StageRegistry,
     store::{EncodeHandoff, GatewayId},
     tracking::{DecisionGuard, Outcome, Placement, Side, TransportClass},
 };
 use smg_worker::{identity::basic::Worker, load::state::TestFeed, worker::WorkerType};
-use tokio::runtime::Builder;
 
 use super::{
     end_tokens, labelled, measure, mix,
@@ -432,12 +432,6 @@ pub(super) fn runs(run: &Run) -> bool {
         !elsewhere,
         "an encode cell lists a label at its first binding"
     );
-    // The cell's requests state no tenant, and none is counted for a
-    // budget that refuses.
-    assert!(
-        !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
-        "an encode cell's requests state no tenant, and each is placed"
-    );
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"
@@ -483,13 +477,12 @@ pub(super) fn runs(run: &Run) -> bool {
         pair::shadow_each_side(&mut document);
     }
     super::admitted::named(run, &mut document);
-    // A document that lists a label is applied as a host that holds a
-    // binding's labels applies it.
-    let validated: fn(&PolicySpec) -> AppliedSpec = match run.labels {
-        0 => |document: &PolicySpec| AppliedSpec::validate(document).expect("a valid document"),
-        _ => labelled::applied,
+    let catalog = match run.labels {
+        0 => StageRegistry::builtin(),
+        _ => labelled::catalog(),
     };
-    let spec = super::admitted::applied(run, validated, &document);
+    let validate = super::admitted::validator(run, catalog);
+    let spec = validate(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     super::admitted::counted(run, engine);
     behind(engine);
@@ -527,45 +520,36 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
-    let mut loads = reports(&prefills);
+    let mut loads = reports(&document, &prefills);
     for report in loads.values_mut() {
         let rank = &mut report.loads[0];
         if rank.gen_throughput > 0.0 {
             rank.prefill_throughput = Some(rank.gen_throughput);
         }
     }
-    loads.extend(reports(&decodes));
-    loads.extend(reports(&encoders));
+    loads.extend(reports(&document, &decodes));
+    loads.extend(reports(&document, &encoders));
     let loads = signals::stated(&document, &decodes, loads);
     feed.publish(&loads);
-    // What a host does once, as for one list: it hands its load monitor's
-    // channel and spawns the engine's task.
     engine.set_loads(receiver.expect("the feed's channel"));
-    let upkeep = Builder::new_current_thread().enable_time().build();
-    let upkeep = upkeep.expect("a runtime");
-    upkeep.spawn(engine.run());
     let host = Host {
         engine,
         list: published(&prefills),
         request,
         plain: request(0).plain(),
     };
-    // The reports are converted a list: the three lists' counts together.
-    let converted = || {
-        let (decodes, encoders) = (sides.decodes.lent(), sides.encoders.lent());
-        host.conversions() + engine.conversions(decodes) + engine.conversions(encoders)
-    };
+    let other_lists = [&sides.decodes, &sides.encoders];
+    let converted = Some(|| host.conversions_with(&other_lists));
     // A cell whose items carry their text makes its own turn, so every
     // other cell's turn is the body it was.
     if sides.texts.is_some() {
         let turn = |seed| sides.keyed(&host, seed, one_call, rule);
-        measure(run, &host, upkeep, || feed.publish(&loads), converted, turn);
+        measure(run, &host, || feed.publish(&loads), converted, turn);
         return true;
     }
     measure(
         run,
         &host,
-        upkeep,
         || feed.publish(&loads),
         converted,
         |seed| {
