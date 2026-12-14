@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 use smg::{
     config::{RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
-    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory},
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
     tenant::TenantKey,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 
 use crate::{common, scripted_tokenizer, scripted_worker};
 
@@ -74,15 +74,14 @@ const CHANNELS: Served = Served {
     reasoning_parser: None,
 };
 
-/// The `(token, logprob)` pairs of a chat response: a unary response's
-/// `logprobs.content`, or the logprobs of a stream's chunks, in order.
+/// A router over one in-process TokenSpeed worker that serves `served`, and
+/// that worker's task, for the caller to abort after its request.
 #[expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted after the request"
 )]
-async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
+async fn served_router(served: &Served) -> (Box<dyn RouterTrait>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(
@@ -135,7 +134,21 @@ async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
         .unwrap();
     let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
     context.worker_registry.register(worker).unwrap();
-    let router = RouterFactory::create_router(&context).await.unwrap();
+    (
+        RouterFactory::create_router(&context).await.unwrap(),
+        server,
+    )
+}
+
+/// The `(token, logprob)` pairs of a chat response: a unary response's
+/// `logprobs.content`, or the logprobs of a stream's chunks, in order.
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helper: failures should panic"
+)]
+async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
+    let (router, server) = served_router(served).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let request = serde_json::from_value(json!({
         "model": served.model, "max_tokens": 16, "stream": stream, "logprobs": true,
@@ -211,4 +224,46 @@ async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHANNEL_CHUNKS);
     assert_eq!(chat_logprobs(&CHANNELS, false).await, every_token);
     assert_eq!(chat_logprobs(&CHANNELS, true).await, every_token);
+}
+
+/// A Responses request that names `message.output_text.logprobs` gets the
+/// scores of the answer's own tokens, each with the alternatives it asked
+/// for; the reasoning and the EOS token stay out of the list.
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test: failures should panic"
+)]
+async fn a_responses_request_gets_the_scores_of_its_answer() {
+    let (router, server) = served_router(&THINK_TAGS).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = serde_json::from_value(json!({
+        "model": MODEL, "input": "Hello", "store": false, "max_output_tokens": 16,
+        "include": ["message.output_text.logprobs"], "top_logprobs": 1
+    }))
+    .unwrap();
+    let bytes = timeout(Duration::from_secs(30), async {
+        let response = router.route_responses(None, &tenant, request, MODEL).await;
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+    })
+    .await
+    .expect("responses response should finish");
+    server.abort();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let part = &body["output"][1]["content"][0];
+    assert_eq!(part["text"], "Hello my friend.", "{body}");
+    let answer = every_token(CHUNKS)
+        .into_iter()
+        .skip(5)
+        .take(4)
+        .map(|(token, logprob)| {
+            let bytes = token.as_bytes().to_vec();
+            let entry = json!({"token": token, "logprob": logprob, "bytes": bytes});
+            let mut row = entry.clone();
+            row["top_logprobs"] = json!([entry]);
+            row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(part["logprobs"], json!(answer), "{body}");
 }
