@@ -107,6 +107,8 @@ impl Candidates {
         }
         long.sort_unstable();
         long.dedup();
+        // One pair a long piece was pushed; only the distinct ones stay.
+        long.shrink_to_fit();
         Self { short, long, ends }
     }
 
@@ -146,10 +148,9 @@ impl Candidates {
         };
         let known = match text.len() {
             len @ ..=SHORT_PIECE => self.short[usize::from(first)] >> (len - 1) & 1 != 0,
-            len => self
-                .long(first)
-                .iter()
-                .any(|&(_, long)| long as usize == len),
+            len => {
+                u32::try_from(len).is_ok_and(|len| self.long.binary_search(&(first, len)).is_ok())
+            }
         };
         known && self.may_end(first, text)
     }

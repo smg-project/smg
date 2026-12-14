@@ -659,6 +659,47 @@ fn no_text_is_a_candidate_of_no_pieces() {
 }
 
 #[test]
+fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
+    let text = |first: u8, len: usize| format!("{}{}", char::from(first), "a".repeat(len - 1));
+    let pieces = [text(b'q', 33), text(b'q', 40), text(b'r', 36)];
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    assert_eq!(candidates.long, [(b'q', 33), (b'q', 40), (b'r', 36)]);
+    for piece in &pieces {
+        assert!(candidates.may_be(piece.as_bytes()), "{} bytes", piece.len());
+    }
+    // A text 256 bytes longer than a piece, with its first byte and its end,
+    // has the piece's bit: only the lengths of the long pieces turn it away.
+    for (first, len) in [(b'q', 33 + 256), (b'q', 40 + 256), (b'r', 36 + 256)] {
+        let longer = text(first, len);
+        assert!(candidates.may_end(first, longer.as_bytes()), "{len}");
+        assert!(
+            !candidates.may_be(longer.as_bytes()),
+            "{first}, {len} bytes"
+        );
+    }
+    // Lengths below, between and past those of a first byte's pieces, the
+    // other first byte's length, and a first byte with no long piece.
+    for (first, len) in [
+        (b'q', 32),
+        (b'q', 36),
+        (b'r', 33),
+        (b'q', 41),
+        (b'r', 40),
+        (b's', 33),
+    ] {
+        assert!(
+            !candidates.may_be(text(first, len).as_bytes()),
+            "{first}, {len} bytes"
+        );
+    }
+    // Sixty pieces of one length leave one pair, and no room for sixty.
+    let same: Vec<String> = (0..60).map(|i| format!("q{i:039}")).collect();
+    let candidates = super::Candidates::of(same.iter().map(String::as_str));
+    assert_eq!(candidates.long, [(b'q', 40)]);
+    assert!(candidates.long.capacity() < 60);
+}
+
+#[test]
 fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
     // The key is the first byte, the last two bytes and the length below
     // 256. A text one bit of the key away from a piece is turned away when
