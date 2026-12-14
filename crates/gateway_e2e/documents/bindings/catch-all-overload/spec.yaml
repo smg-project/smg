@@ -1,0 +1,9 @@
+apiVersion: smg.policy/v1
+profiles:
+  main: { filter: [not-overloaded], pick: round-robin }
+bindings:
+  - match: { model: "*" }
+    profile: main
+  - match: { model: chat }
+    profile: main
+    overload: { enabled: false }

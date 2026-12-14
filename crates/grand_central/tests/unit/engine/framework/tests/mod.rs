@@ -49,9 +49,10 @@ mod sheds;
 mod side_traces;
 
 impl Binding {
-    /// [`Self::matches_as`], of a binding no engine holds.
+    /// What an engine's entry answers for the binding ([`Entry::takes`]),
+    /// of a binding no engine holds.
     fn matches(&self, model: &str, phase: Phase) -> bool {
-        self.matches_as(&self.pattern().glob(), model, phase)
+        self.pattern().glob().covers(&self.model, model) && self.covers(phase)
     }
 }
 
@@ -86,7 +87,6 @@ fn engine() -> Engine {
         vec![least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -113,7 +113,6 @@ fn strict_engine() -> Engine {
         vec![strict_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -129,7 +128,6 @@ fn strict_engine() -> Engine {
 fn pair_binding() -> Binding {
     Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::PdPair,
         profile: 0,
         decode_profile: Some(0),
@@ -242,7 +240,6 @@ fn probed(
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -402,7 +399,6 @@ fn session_engine_of(profile: Profile, rule: SessionRule) -> Engine {
         vec![profile],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

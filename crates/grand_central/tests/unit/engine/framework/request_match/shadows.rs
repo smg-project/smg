@@ -147,9 +147,10 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"guarded",
-           "shadow":"open","sessions":{"sticky_header":"x-talk"}},
+           "shadow":"open","sessions":"sticky"},
           {"match":{"model":"m"},"profile":"rest"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let by_binding = StageRegistry::builtin().keying_by_binding();

@@ -113,6 +113,11 @@ thread settings are preserved.
 | `SMG_SGLANG_PD_MEDIA_REUSE` | Enabled for supported processors with a complete fingerprint; `0` disables reuse |
 | `SMG_SGLANG_MM_HASH_THREADS` | `16` for supported processors, otherwise `0`; range `0..=32`, `0` disables off-runtime hashing and reuse |
 | `SMG_SGLANG_MM_SHM_BROADCAST` | Enabled for this processor; `0` disables, `1` explicitly enables |
+| `SMG_SGLANG_MM_FETCH_TIMEOUT_MS` | `10000` (ms); positive `u64` image/audio download timeout, falls back to `SMG_MM_FETCH_TIMEOUT_MS` |
+| `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS` | `30000` (ms); positive `u64` video download timeout, falls back to `SMG_MM_VIDEO_FETCH_TIMEOUT_MS` |
+| `SMG_SGLANG_MM_FETCH_MAX_RETRIES` | `0`; non-negative `u32` transient fetch retry count (`0` disables retries), falls back to `SMG_MM_FETCH_MAX_RETRIES` |
+| `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS` | `50` (ms); positive `u64` initial retry backoff, falls back to `SMG_MM_FETCH_INITIAL_BACKOFF_MS` |
+| `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS` | `5000` (ms); positive `u64` max retry backoff (`>=` initial backoff), falls back to `SMG_MM_FETCH_MAX_BACKOFF_MS` |
 
 CPU hashing preserves SGLang's SHA256 feature identity. A nonzero/unknown
 `SGLANG_MM_BUFFER_SIZE_MB` or enabled/unknown `SGLANG_MM_SKIP_COMPUTE_HASH`

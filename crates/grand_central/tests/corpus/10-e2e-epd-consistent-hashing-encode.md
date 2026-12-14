@@ -20,7 +20,9 @@ view:
 profiles:
   encode:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
   prefill:
     filter: [healthy, not-overloaded, has-capacity, not-tried]
@@ -43,5 +45,5 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
 ```

@@ -99,7 +99,7 @@ fn manual_ruled(generation: u64, ttl_s: u32, sweep_s: u32) -> spec::AppliedSpec 
 
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = generation;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (ttl_s, sweep_s);
     AppliedSpec::validate(&document).expect("the document validates")

@@ -467,13 +467,16 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
 
 /// An encode request with items that names its worker is not asked: no
 /// frame of the encode phase states the number, and the host's engine
-/// holds the request's pair to that worker. Three lists with no item are
-/// asked as their pair, whose frame states the number.
+/// holds the request's pair to that worker. Both sides of the pair here
+/// are the plain ring, which reads the number. Three lists with no item
+/// are asked as their pair, whose frame states the number.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let mut peer = Peer::new(1);
     peer.read_hello().await;
-    let pair = PairHost::of(preset("consistent_hashing"), 2, 2, &peer);
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    let pair = PairHost::of(engine_of(&document), 2, 2, &peer);
     let host = &pair.host;
     let lists = pair.lists(&Open);
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
@@ -510,4 +513,37 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     };
     let sent = host.frame(&mut peer, &no_item);
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
+}
+
+/// An encode request with items whose number no side of its pair reads
+/// is asked, and its frame states the number as the request carries it.
+/// Under the stock rotation on every side, with the target source in the
+/// view, the header is carried for nothing under this host's document.
+/// The frame holds the request's items and the number: its controller
+/// judges the number by the document it decides the frame under.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_whose_number_no_side_reads_is_asked() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let turns = "round_robin";
+    let mut document = PolicySpec::epd_presets(turns, turns, turns).expect("the presets");
+    target::names_target(&mut document);
+    let pair = PairHost::of(engine_of(&document), 2, 2, &peer);
+    let host = &pair.host;
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let headers = [(target::TARGET, "1")];
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let with_items = PlaceRequest {
+        headers: &headers,
+        encode: Some(items),
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &with_items);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
 }

@@ -28,7 +28,7 @@ use std::{
 
 use kv_index::TokenTree;
 
-use super::{affinity::kept_document, *};
+use super::{affinity::kept_document, by_request::pairs_by_size, *};
 use crate::engine::{
     in_process::{
         lent_trees::{tests::Host as TreesHost, EngineCaches, LentTrees},
@@ -261,6 +261,41 @@ fn alone(host: &Host, maker: &Entered<'_>) -> (usize, usize) {
     host.picked(&decided.expect("a decision").0)
 }
 
+#[test]
+fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
+    let spec = pairs_by_size("cache_aware", "round_robin", "cache_aware", 64);
+    let lent = Lent::under(spec, [Some(16); 2], None);
+    let long = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&long, 1);
+    assert_eq!(pages, [16]);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&long), [vec![prefill], vec![decode]]);
+    for seed in 2..18 {
+        assert_eq!(lent.decide(&long, seed).0, first, "seed {seed}");
+    }
+
+    let short = tokens(50_000, 3);
+    let mut prefills = BTreeSet::new();
+    let mut decodes = BTreeSet::new();
+    for seed in 0..8 {
+        let ((prefill, decode), _) = lent.decide(&short, seed);
+        prefills.insert(prefill);
+        decodes.insert(decode);
+    }
+    assert_eq!(prefills.len(), 4);
+    assert_eq!(decodes.len(), 1);
+    let [prefills, decodes] = lent.holders(&short);
+    assert!(prefills.is_empty(), "the prefill tree kept {prefills:?}");
+    assert_eq!(decodes.len(), 1);
+    assert_eq!(lent.recorded(), [], "no send outside the trees");
+
+    let spec = pairs_by_size("cache_aware", "round_robin", "round_robin", 64);
+    let lent = Lent::under(spec, [Some(16), None], None);
+    let (_, pages) = lent.decide(&short, 1);
+    assert!(pages.is_empty(), "asked for a prefill key by {pages:?}");
+    assert_eq!(lent.decide(&long, 1).1, [16]);
+}
+
 /// A prompt sent to a pair whose host lends a tree a side is stored in
 /// each side's own tree for that side's worker, and in neither for the
 /// other's: the prompt's next decisions read it there and go to that pair
@@ -394,35 +429,6 @@ fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     let [(prefill, _), (decode, _)] = lent.workers(first);
     assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
     assert_eq!(lent.recorded(), []);
-}
-
-/// A side whose own profile reads no sent prefix walks no tree, though its
-/// list's table holds one: a binding of the decode phase alone under
-/// `cache_aware` is listed ahead of a pair whose sides take turns, so the
-/// decodes' table asks for the tree of a decode request asked alone. The
-/// pair's decode side is not decided inside it: the maker is asked for no
-/// entry, and the tree stores nothing.
-#[test]
-fn a_side_whose_own_profile_reads_no_sent_prefix_walks_no_tree() {
-    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = pair.expect("the pair presets");
-    let stock = PolicySpec::preset("cache_aware").expect("a preset");
-    let mut ahead = stock.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.profile = Some("ahead".into());
-    document.bindings.insert(0, ahead);
-    let aware = stock.profiles.into_values().next();
-    document
-        .profiles
-        .insert("ahead".into(), aware.expect("the preset's profile"));
-    let lent = Lent::under(document, [Some(16); 2], None);
-    let spec = lent.host.engine.spec();
-    assert!(!spec.engine().side_reads_sent(MODEL, Phase::Decode));
-    assert!(spec.engine().reads_sent_for(MODEL, Phase::Decode));
-    let sent = tokens(1_000, 4);
-    let (_, asked) = lent.decide(&sent, 1);
-    assert!(asked.is_empty(), "no entry is asked for: {asked:?}");
-    assert_eq!(lent.holders(&sent), NOBODY);
 }
 
 /// A pair's request of text reads the record of sent prefixes on both
@@ -875,9 +881,6 @@ fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
 fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = pair.expect("the pair presets");
-    for binding in &mut document.bindings {
-        binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-    }
     let single = PolicySpec::preset("cache_aware").expect("a preset");
     document.profiles.extend(single.profiles);
     document.bindings.extend(single.bindings);

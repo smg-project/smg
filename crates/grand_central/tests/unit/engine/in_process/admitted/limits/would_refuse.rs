@@ -106,7 +106,7 @@ fn a_limit_of_requests_beside_another_admissions_tokens_tells_its_amount() {
     document.admissions.insert("sized".to_owned(), sized);
     let mut other = document.bindings[0].clone();
     other.matcher.model = "other".into();
-    other.admission = Some(BindingAdmission::Named("sized".to_owned()));
+    other.admission = Some("sized".to_owned());
     document.bindings.insert(0, other);
     let applied = applied(&document);
     assert!(

@@ -465,11 +465,9 @@ pub(super) fn request_span() -> tracing::Span {
 /// access log sees, the span's recorded fields included. The sampled lines come from series of
 /// `work`'s own, as under [`rendered`].
 pub(super) fn json_lines(work: impl FnOnce()) -> Vec<Value> {
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     use crate::observability::{
         log_format::{JsonLine, SpanFields},
-        logging::test_support::Capture,
+        logging::test_support::{test_subscriber, Capture},
     };
     let _own = telemetry::own_series();
     let capture = Capture::default();
@@ -477,7 +475,9 @@ pub(super) fn json_lines(work: impl FnOnce()) -> Vec<Value> {
         .with_writer(capture.clone())
         .fmt_fields(SpanFields)
         .event_format(JsonLine::new());
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), work);
+    let subscriber = test_subscriber(layer);
+    work();
+    drop(subscriber);
     capture
         .text()
         .lines()

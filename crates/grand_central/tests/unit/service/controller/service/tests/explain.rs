@@ -228,9 +228,9 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
 /// its plain key and by its fingerprint. A frame that states no tenant, a
 /// fingerprint of zero or an empty name is of no tenant, and a frame that
 /// states no band is in band zero: each passes to the next binding that
-/// takes it. Over the stock table alone, which says neither word, the
-/// same document is refused at the first such field. A canary by tenants
-/// is refused there too, at its tenants, and taken here.
+/// takes it. Every tenant's cap is 200 so the frames keep their stated bands.
+/// The stock catalog lacks the tenant matcher and refuses the document there.
+/// It also refuses a canary by tenants, which the controller takes.
 #[tokio::test]
 async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_band() {
     use proto::identity::Form;
@@ -238,7 +238,8 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
     let document = "apiVersion: smg.policy/v1\nprofiles:\n  \
                     named: {filter: [healthy], score: [least-load], pick: best}\n  \
                     raised: {filter: [healthy], pick: round-robin}\n  \
-                    shared: {filter: [healthy], pick: random}\nbindings:\n  \
+                    shared: {filter: [healthy], pick: random}\ntenants:\n  \
+                    acme: {}\n  \"*\": {max_priority: 200}\nbindings:\n  \
                     - match: {tenant: acme}\n    profile: named\n  \
                     - match: {priority: {min: 100}}\n    profile: raised\n  \
                     - profile: shared\nexplain: {sample: 1}";
@@ -248,7 +249,7 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
         .shared
         .generations
         .apply(document.as_bytes().to_vec(), Format::Yaml)
-        .expect_err("the stock table says neither word");
+        .expect_err("the stock table states no tenant");
     assert_eq!(
         refused.to_string(),
         "bindings[0].match.tenant: the tenant matcher is not in this build"
@@ -298,7 +299,7 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
     // A canary by tenants finds the tenant's word said there too: the
     // stock table refuses it at its tenants, and a controller takes it.
     let canary = "apiVersion: smg.policy/v1\nprofiles:\n  named: {pick: random}\n  \
-                  next: {pick: random}\nbindings:\n  - profile: named\n    \
+                  next: {pick: random}\ntenants: {acme: {}}\nbindings:\n  - profile: named\n    \
                   canary: {profile: next, tenants: [acme]}";
     let refused = stock
         .shared
@@ -410,11 +411,13 @@ async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a
     use proto::identity::Form;
 
     let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk]}\nprofiles:\n  \
-                 named: {pick: random}\nbindings:\n  \
+                 named: {pick: random}\nsessions:\n  \
+                 first: {sticky_header: x-talk, inflight_cap: 65535}\n  \
+                 second: {sticky_header: x-talk, inflight_cap: 65535}\nbindings:\n  \
                  - match: {prompt_tokens: {min: 8}}\n    profile: named\n    \
-                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n  \
+                 sessions: first\n  \
                  - profile: named\n    \
-                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n\
+                 sessions: second\n\
                  explain: {sample: 1}";
 
     // The same document with another header on its first rule: two keys.

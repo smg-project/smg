@@ -1,0 +1,3 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+view: { runtimes: [vllm], engines: [vllm] }

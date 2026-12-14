@@ -1,0 +1,15 @@
+# Requests whose x-tier header is gold or silver use the profile listed;
+# every other request uses rest.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  listed:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [gold, silver] } }
+    profile: listed
+  - match: { model: "*" }
+    profile: rest
