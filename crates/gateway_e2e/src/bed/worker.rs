@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, topology::WorkerPlace, Bed, HOST};
+use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
 use crate::{cell, http};
 
 /// One mock worker of a bed that is up.
@@ -37,11 +37,12 @@ impl Bed {
             let command = mock_worker(&self.paths.mock_worker, &place.spec, place.ports);
             self.spawn(place.program(), command, &dir)?;
             let (worker_port, admin_port) = place.ports;
+            let scheme = scheme(&place.spec);
             started.push(Worker {
                 name: place.spec.name.clone(),
-                url: format!("http://{HOST}:{worker_port}"),
+                url: format!("{scheme}://{HOST}:{worker_port}"),
                 admin: format!("http://{HOST}:{admin_port}"),
-                listener: format!("http:{worker_port}"),
+                listener: format!("{scheme}:{worker_port}"),
             });
         }
         self.workers.extend(started.iter().cloned());
@@ -50,9 +51,12 @@ impl Bed {
             let ops = format!("{}/admin/ops/all", worker.admin);
             let own = |ops: &str| lists(ops, &worker.listener);
             self.until_ready(&client, &ops, deadline, own).await?;
-            let health = format!("{}/health", worker.url);
-            self.until_ready(&client, &health, deadline, |_| true)
-                .await?;
+            // A gRPC worker has no HTTP health route: its listing is its readiness.
+            if worker.url.starts_with("http:") {
+                let health = format!("{}/health", worker.url);
+                self.until_ready(&client, &health, deadline, |_| true)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -100,15 +104,38 @@ fn lists(ops: &str, listener: &str) -> bool {
         .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
 }
 
+/// The scheme of a worker's address, which also starts the name of its
+/// listener in the mock worker.
+fn scheme(worker: &cell::Worker) -> &'static str {
+    if worker.speaks_grpc() {
+        "grpc"
+    } else {
+        "http"
+    }
+}
+
 /// The command of the mock worker `program` for a worker of a cell, on
-/// loopback, a port and an admin port: the harness's own words, then the
-/// worker's.
+/// loopback, a port of its wire and an admin port: the harness's own words,
+/// then the worker's.
 fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
+    let port = ports.0.to_string();
     let mut command = Command::new(program);
+    command.args(["--host", HOST]);
+    if worker.speaks_grpc() {
+        command.args([
+            "--http-count",
+            "0",
+            "--grpc-base-port",
+            &port,
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            TOKENIZER,
+        ]);
+    } else {
+        command.args(["--http-base-port", &port, "--http-count", "1"]);
+    }
     command
-        .args(["--host", HOST])
-        .args(["--http-base-port", &ports.0.to_string()])
-        .args(["--http-count", "1"])
         .args(["--admin-port", &ports.1.to_string()])
         .args(&worker.args);
     command
