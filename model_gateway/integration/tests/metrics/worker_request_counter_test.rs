@@ -38,7 +38,10 @@ use smg::{
     server::connection_timeouts::ConnectionTimeouts,
     tenant::TenantKey,
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    metrics::series as worker_series,
+};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -230,7 +233,7 @@ async fn refused_chat_budget_counts_the_request_and_error() {
 
     let model_label = format!(r#"model="{MODEL}""#);
     let mut scrape = metrics.render();
-    smg_worker::metrics::series::render_into(&mut scrape);
+    worker_series::render_into(&mut scrape);
     for (family, label) in [
         ("smg_router_requests_total{", r#"streaming="true""#),
         (
