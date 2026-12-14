@@ -22,6 +22,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The cell file path of a supported expectation kind.
+    pub(crate) fn kind_path(&self) -> Option<&'static str> {
+        match &self.expectation {
+            Expectation::Answers(_) => Some("expect[].answers"),
+            Expectation::Received(_) => Some("expect[].received"),
+            Expectation::Metric(_) => Some("expect[].metric"),
+            Expectation::Peak(_) => None,
+        }
+    }
+
     /// The first word the entry writes, in its kind or beside it, that the
     /// harness does not run. The kind `peak` is refused by its readers.
     pub(crate) fn unsupported(&self) -> Option<&'static str> {

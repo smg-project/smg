@@ -42,6 +42,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e run --jobs 2 --out e2e-out` | Runs up to two cells at once, and keeps the run folder at `e2e-out`. |
 | `gateway-e2e run --cells my-cells` | Runs the cells of another folder. The folder may be one cell itself. |
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
+| `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
 The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
 

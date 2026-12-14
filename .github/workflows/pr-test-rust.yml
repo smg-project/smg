@@ -1088,6 +1088,9 @@ jobs:
               - 'crates/grand_central_perf/**'
               - 'crates/grand_central/benches/**'
               - 'crates/gateway_e2e/**'
+              # The harness's coverage test holds its known gaps file to Grand
+              # Central's spec schema, which it reads from that crate's folder.
+              - 'crates/grand_central/policyspec.schema.json'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'

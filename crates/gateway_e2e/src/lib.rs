@@ -27,6 +27,7 @@
 
 pub mod bed;
 pub mod cell;
+pub mod coverage;
 pub mod expect;
 mod files;
 pub mod http;
