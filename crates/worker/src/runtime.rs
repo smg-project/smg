@@ -8,15 +8,48 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+/// Observer notified immediately after a worker's live in-flight load counter
+/// rises or falls ([`WorkerRuntime::register_load_observer`]).
+///
+/// Called lock-free outside any `WorkerRuntime` mutex immediately after the
+/// atomic load counter update.
+pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
+    /// Called immediately after `load_counter` increased.
+    fn on_load_incremented(&self);
+
+    /// Called immediately after `load_counter` decreased.
+    fn on_load_decremented(&self);
+}
+
+/// RAII handle that unregisters a [`WorkerLoadObserver`] from its
+/// [`WorkerRuntime`] on drop.
+#[derive(Debug)]
+pub struct LoadObserverGuard {
+    runtime: Weak<WorkerRuntime>,
+    id: u64,
+}
+
+impl Drop for LoadObserverGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.unregister_load_observer(self.id);
+        }
+    }
+}
+
+type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
 // The trait is named only by the doc links of this module.
 #[cfg(doc)]
@@ -324,6 +357,14 @@ pub struct WorkerRuntime {
     /// rate window, moved together under one lock so a request's end and
     /// another's start cannot race the interval away (see [`PrefillBook`]).
     prefill: Mutex<PrefillBook>,
+    /// Fast-path flag: true while at least one [`WorkerLoadObserver`] is
+    /// registered, so workers without observers pay one `Acquire` load on load
+    /// changes.
+    has_load_observers: AtomicBool,
+    /// Lock-free snapshot of active load observers.
+    load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
+    /// Serializes observer registration and unregistration and mints entry ids.
+    load_observers_write: Mutex<u64>,
 }
 
 /// Prefill rate assumed for a worker that has not shown one yet: slow enough
@@ -797,6 +838,9 @@ impl WorkerRuntime {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             prefill: Mutex::new(PrefillBook::default()),
+            has_load_observers: AtomicBool::new(false),
+            load_observers: ArcSwapOption::empty(),
+            load_observers_write: Mutex::new(0),
         }
     }
 
@@ -1183,7 +1227,7 @@ impl WorkerRuntime {
     // ── Load counter ────────────────────────────────────────────────
 
     pub fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load_counter.load(Ordering::Acquire)
     }
 
     /// Enable bounded transition recording and seed an anchor if empty.
@@ -1237,24 +1281,100 @@ impl WorkerRuntime {
         if prev == 0 {
             self.note_busy_started();
         }
+        self.notify_load_observers(true);
     }
 
     pub fn try_increment_load(&self, max: usize) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
             Ok(0) => {
                 self.maybe_record_load_transition();
                 self.note_busy_started();
+                self.notify_load_observers(true);
                 true
             }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                self.notify_load_observers(true);
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// Registers an observer notified lock-free after every live load counter
+    /// increment or decrement on this runtime (preserved across same-URL
+    /// replacements that inherit this [`WorkerRuntime`]). Dropping the
+    /// returned guard unregisters the observer immediately.
+    #[must_use]
+    pub fn register_load_observer(
+        self: &Arc<Self>,
+        observer: Arc<dyn WorkerLoadObserver>,
+    ) -> LoadObserverGuard {
+        let mut next_id = self.load_observers_write.lock();
+        *next_id = next_id.wrapping_add(1);
+        let id = *next_id;
+        let current = self.load_observers.load();
+        let mut next = Vec::with_capacity(current.as_ref().map_or(1, |s| s.len() + 1));
+        if let Some(entries) = current.as_deref() {
+            next.extend(entries.iter().cloned());
+        }
+        next.push((id, observer));
+        self.load_observers
+            .store(Some(Arc::new(next.into_boxed_slice())));
+        self.has_load_observers.store(true, Ordering::Release);
+        drop(next_id);
+        LoadObserverGuard {
+            runtime: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    fn unregister_load_observer(&self, id: u64) {
+        let _write = self.load_observers_write.lock();
+        let current = self.load_observers.load();
+        let Some(entries) = current.as_deref() else {
+            self.has_load_observers.store(false, Ordering::Release);
+            return;
+        };
+        let next: Vec<_> = entries
+            .iter()
+            .filter(|(entry_id, _)| *entry_id != id)
+            .cloned()
+            .collect();
+        if next.is_empty() {
+            self.has_load_observers.store(false, Ordering::Release);
+            self.load_observers.store(None);
+        } else {
+            self.load_observers
+                .store(Some(Arc::new(next.into_boxed_slice())));
+        }
+    }
+
+    #[inline]
+    fn notify_load_observers(&self, incremented: bool) {
+        if !self.has_load_observers.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify_load_observers_slow(incremented);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_load_observers_slow(&self, incremented: bool) {
+        let snapshot = self.load_observers.load();
+        let Some(entries) = snapshot.as_deref() else {
+            return;
+        };
+        for (_, observer) in entries {
+            if incremented {
+                observer.on_load_incremented();
+            } else {
+                observer.on_load_decremented();
+            }
         }
     }
 
@@ -1322,10 +1442,12 @@ impl WorkerRuntime {
                 self.maybe_record_load_transition();
                 // Idle again: nothing in flight to wait for.
                 self.busy_since_ms.store(0, Ordering::Relaxed);
+                self.notify_load_observers(false);
                 true
             }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                self.notify_load_observers(false);
                 true
             }
             Err(_) => false,
@@ -2390,5 +2512,48 @@ mod tests {
         assert!(runtime.try_decrement_load());
         let at_one = Instant::now();
         assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
+    }
+
+    #[test]
+    fn load_observer_receives_load_changes_and_cleans_up_on_drop() {
+        #[derive(Debug, Default)]
+        struct Spy {
+            inc: AtomicUsize,
+            dec: AtomicUsize,
+        }
+
+        impl WorkerLoadObserver for Spy {
+            fn on_load_incremented(&self) {
+                self.inc.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_load_decremented(&self) {
+                self.dec.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+        assert!(!runtime.has_load_observers.load(Ordering::Acquire));
+
+        let spy = Arc::new(Spy::default());
+        let reg = runtime.register_load_observer(Arc::clone(&spy) as Arc<dyn WorkerLoadObserver>);
+        assert!(runtime.has_load_observers.load(Ordering::Acquire));
+
+        runtime.increment_load();
+        assert!(runtime.try_increment_load(2));
+        assert!(!runtime.try_increment_load(2));
+        assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 0);
+
+        assert!(runtime.try_decrement_load());
+        assert!(runtime.try_decrement_load());
+        assert!(!runtime.try_decrement_load());
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+
+        drop(reg);
+        assert!(!runtime.has_load_observers.load(Ordering::Acquire));
+        runtime.increment_load();
+        assert!(runtime.try_decrement_load());
+        assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
     }
 }

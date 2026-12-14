@@ -1131,6 +1131,14 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        if let Some(admitted) = next.spec.engine().admitted() {
+            if admitted.reads_in_flight() {
+                admitted.share_in_flight_wake(
+                    self.in_flight_wake_id(),
+                    Arc::clone(&self.in_flight_wake.0),
+                );
+            }
+        }
         Self::warn_of_start(&next.spec);
         // The stages built new hear the standing workers before a decision reads them, each as
         // joined, then the list. A count built new takes over between the two: a join told here
@@ -1198,6 +1206,14 @@ impl InProcess {
         {
             *digest = next.spec.digest();
         }
+        let reads_in_flight = next
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight());
+        if reads_in_flight {
+            self.reads_in_flight.store(true, Ordering::Release);
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
@@ -1210,6 +1226,8 @@ impl InProcess {
         if !number_first {
             self.applied.store(number, Ordering::Release);
         }
+        self.reads_in_flight
+            .store(reads_in_flight, Ordering::Release);
         // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.

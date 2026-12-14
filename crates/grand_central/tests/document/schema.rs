@@ -197,8 +197,8 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     );
     // A bare name is any string: a host adds names, and the stock ones
     // are listed as examples. A built-in with parameters has a schema of
-    // its own. A host's name with parameters is one key, no built-in's,
-    // mapped to a map.
+    // its own. A host's name with parameters is one key, no built-in's
+    // with parameters, mapped to a map.
     let filters: Vec<&str> = StageRegistry::builtin().filters().collect();
     assert_eq!(
         filters,
@@ -219,7 +219,7 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
                 "type": "object",
                 "minProperties": 1,
                 "maxProperties": 1,
-                "propertyNames": { "not": { "const": "has-room" } },
+                "propertyNames": { "not": { "enum": ["has-room", "has-capacity"] } },
                 "additionalProperties": { "type": "object" }
             }
         ])
