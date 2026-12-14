@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -317,6 +317,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Get the current load (number of active requests)
     fn load(&self) -> usize;
+
+    /// Enable bounded load-transition recording on this worker for sample-time
+    /// baseline reconciliation. No-op for implementations without a timeline.
+    fn enable_load_timeline(&self) {}
+
+    /// Reconciled local in-flight count across `[start, end]`, or `None` when
+    /// unknown (timeline inactive, `start` predates retained history, or local
+    /// load changed across `(start, end]`). Defaults to `Some(self.load())`
+    /// only when `start == end` for minimal test doubles without a timeline.
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        (start == end).then(|| self.load())
+    }
 
     /// Increment the load counter
     fn increment_load(&self);
@@ -1856,6 +1868,14 @@ impl Worker for BasicWorker {
 
     fn load(&self) -> usize {
         self.runtime.load().load()
+    }
+
+    fn enable_load_timeline(&self) {
+        self.runtime.load().enable_load_timeline();
+    }
+
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        self.runtime.load().load_at_window(start, end)
     }
 
     fn increment_load(&self) {
