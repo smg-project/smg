@@ -1,0 +1,4 @@
+apiVersion: smg.policy/v1
+profiles: { ranked: { score: [fastest], pick: power-of-two } }
+bindings:
+  - profile: ranked
