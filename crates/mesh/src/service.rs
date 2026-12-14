@@ -443,9 +443,9 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
-// The socket, not this node's own, where this node last saw the pod Ready,
-// after a byte for Ready still. A failed probe consumes the pod's report,
-// never this mark, so a later step from Ready to not ready still counts.
+// This node's watch follows the pod: a byte for Ready still, then the socket, not
+// this node's own, where it last saw the pod Ready, if any. A failed probe consumes
+// the pod's report, never this mark, so a later step from Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
 // How many pod ends at a known socket this node has seen, and the sockets of the
 // latest ones. No reply to a probe sent to a socket before its pod's end counts,
@@ -484,18 +484,21 @@ fn pod_ended_since(own: &NodeState, ends_at_dial: u64, socket: &str) -> bool {
         })
 }
 
-/// The pod `name`'s socket: where this node last saw it Ready, else its discovery's.
+/// The pod `name`'s socket: where this node's watch last saw it Ready, else, if
+/// the watch follows no such pod, its discovery's.
 fn pod_socket<'a>(
     own: Option<&'a NodeState>,
     name: &str,
     held: Option<&'a NodeState>,
 ) -> Option<&'a str> {
-    let seen = own.and_then(|own| own.metadata.get(&format!("{POD_SEEN}{name}")));
-    seen.and_then(|seen| std::str::from_utf8(seen.get(1..)?).ok())
-        .or_else(|| {
-            held.filter(|held| is_discovered(held))
-                .map(|held| held.address.as_str())
-        })
+    match own.and_then(|own| own.metadata.get(&format!("{POD_SEEN}{name}"))) {
+        Some(seen) => std::str::from_utf8(seen.get(1..)?)
+            .ok()
+            .filter(|socket| !socket.is_empty()),
+        None => held
+            .filter(|held| is_discovered(held))
+            .map(|held| held.address.as_str()),
+    }
 }
 
 // A repeated report keeps the socket valid for an answer, but earns a new try on failure.
@@ -591,9 +594,16 @@ fn note_probe_address(
     let unconfirmed = held.is_some_and(|held| !is_confirmed(held));
     let check_while_live = matches!(write, Write::Ready { address, .. }
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
-    let ended_at = matches!(write, Write::Deleted(_) | Write::Replaced(_))
-        .then(|| pod_socket(table.get(self_name), name, held).map(str::to_owned))
-        .flatten();
+    // A pod ends at its socket and at the address its member gave.
+    let mut ended_at: Vec<String> = Vec::new();
+    if matches!(write, Write::Deleted(_) | Write::Replaced(_)) {
+        let member = held.filter(|held| !is_discovered(held));
+        let sockets = pod_socket(table.get(self_name), name, held)
+            .into_iter()
+            .chain(member.map(|member| member.address.as_str()));
+        ended_at.extend(sockets.map(str::to_owned));
+        ended_at.dedup();
+    }
     let Some(own) = table
         .get_mut(self_name)
         .filter(|own| status_of(own) == NodeStatus::Alive)
@@ -632,9 +642,10 @@ fn note_probe_address(
         // the pod still not ready leaves later probes standing.
         Write::NotReady(_) => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            let seen = own.metadata.get_mut(&format!("{POD_SEEN}{name}"));
+            let seen = own.metadata.entry(format!("{POD_SEEN}{name}"));
             if let Some(ready) = seen
-                .and_then(|seen| seen.first_mut())
+                .or_insert_with(|| vec![0])
+                .first_mut()
                 .filter(|ready| **ready != 0)
             {
                 *ready = 0;
@@ -644,17 +655,17 @@ fn note_probe_address(
         // Every deletion counts: the watcher reports a pod deleted when it starts to
         // terminate and again when it is gone, and a reply sent in between proves
         // nothing. A new pod always counts. Either voids the reply to every probe of
-        // the pod's socket sent before it, and restarts the pod's peer report and
-        // every report at its socket, so an earlier probe's failure consumes none.
+        // the pod's sockets sent before it, and restarts the pod's peer report and
+        // every report at them, so an earlier probe's failure consumes none.
         Write::Deleted(_) | Write::Replaced(_) => {
-            if let Some(socket) = &ended_at {
+            for socket in &ended_at {
                 note_pod_end(own, socket);
             }
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             own.metadata.remove(&format!("{POD_SEEN}{name}"));
             let member = format!("{PEER_PROBE}{name}");
             SocketReports::restart_each(own, |key, address| {
-                key == member || ended_at.as_deref() == Some(address)
+                key == member || ended_at.iter().any(|socket| socket == address)
             });
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}

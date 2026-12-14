@@ -1380,6 +1380,54 @@ mod membership_rule {
         }
     }
 
+    /// A pod's end voids the probes sent before it to the address its member gave too.
+    #[test]
+    fn a_pods_end_voids_the_replies_of_probes_at_its_members_address() {
+        use NodeStatus::{Down, Suspected};
+
+        let mut wrong = Vec::new();
+        // A join sent while the pod terminates and answered after it is gone, or a
+        // probe of the member answered after a new pod, not yet ready, replaced it.
+        for (case, gave, join, expected) in [
+            ("join over termination", POD, true, Down),
+            ("probe over a replacement", ELSEWHERE, false, Suspected),
+        ] {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "r1", gave);
+            let member = state.read()["r1"].clone();
+            let seed = entry("init_peer", POD, Suspected, None);
+            let pending = if join {
+                members.pod_deleted("r1");
+                let pending = Probe::join(&seed, &state.read());
+                members.pod_deleted("r1");
+                pending
+            } else {
+                let pending = Probe::start(&member, &state.read(), "m");
+                members.pod_replaced("r1");
+                members.pod_not_ready("r1");
+                pending
+            };
+            let old = answer("r1", gave, NodeStatus::Alive);
+            let late = GossipController::record_in_table(&state, "m", &pending, &old);
+            if late.is_some() || state.read()["r1"].status() != expected {
+                wrong.push(case);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A pod this node's watch never saw ready claims no peer's discovery of its name.
+    #[test]
+    fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        members.pod_not_ready("r1");
+        let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        members.pod_replaced("r1");
+        assert_eq!(state.read()["r1"], discovery);
+    }
+
     /// A peer's suspicion of the old pod's member, at that version, stays a verdict.
     #[test]
     fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
