@@ -3,5 +3,5 @@ command: smg --check-policy-spec
 spec: spec.yaml
 exit: 1
 contains:
-  - "routes"
+  - "routes: unknown field"
   - "unknown field `routes`"

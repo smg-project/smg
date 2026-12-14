@@ -1,12 +1,10 @@
 apiVersion: smg.policy/v1
+view: { max_report_age_ms: 15000 }
 profiles: { main: { pick: round-robin } }
 admissions:
   batch:
     load_limits:
-      encode: [{ limit: 4, metrics: [{ name: sent.requests }] }]
-    scheduler:
-      retry_after_s: { min: 1, max: 2 }
-      queues: [{ size: 4, timeout_ms: 500 }]
+      encode: [{ limit: 4, metrics: [{ name: load.queued }] }]
 bindings:
   - plan: pd-pair
     profile: { prefill: main, decode: main }

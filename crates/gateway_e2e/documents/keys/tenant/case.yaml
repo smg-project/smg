@@ -3,6 +3,6 @@ command: smg --check-policy-spec
 spec: spec.yaml
 exit: 1
 contains:
-  - "max_prio"
+  - "tenants.*.max_prio"
   - "unknown field `max_prio`"
   - "expected `max_priority` or `priority`"
