@@ -21,6 +21,8 @@ class GitHub:
         self.issues = {}
         self.close_on_update = False
         self.comments = []
+        self.rejected = set()
+        self.writes = []
 
     def open(self, key, age, nodes):
         number = 7 + len(self.issues)
@@ -31,6 +33,8 @@ class GitHub:
         state = health.IssueState(
             number, key, first, when, first, dict.fromkeys(nodes, first), nodes
         )
+        if key == "runner_failed":
+            state.snapshot_times = dict.fromkeys(health.RUNNER_POOLS, when)
         self.issues[number] = {
             "number": number,
             "state": "open",
@@ -47,6 +51,9 @@ class GitHub:
             return {}
         if method == "GET" and path == "issues":
             return [i.copy() for i in self.issues.values() if i["state"] == params["state"]]
+        if path in self.rejected:
+            raise health.GitHubError(f"{method} {path} -> 422")
+        self.writes.append((method, path))
         if method == "POST" and path == "issues":
             assert body["labels"] == [health.ISSUE_LABEL]
             number = max(self.issues, default=6) + 1
@@ -60,6 +67,8 @@ class GitHub:
         if self.close_on_update:
             issue.update(state="closed", closed_at=(NOW + timedelta(seconds=2)).isoformat())
             self.close_on_update = False
+        if body.get("state") == "closed":
+            issue["closed_at"] = NOW.isoformat()
         issue.update(body)
         return issue.copy()
 
@@ -217,7 +226,7 @@ def test_npd_unknown_alone_is_quiet(monitor):
     assert not github.issues
 
 
-def runner_snapshot(pools, age, failed=None):
+def runner_snapshot(pools, age, failed=()):
     examples = [{"name": "runner", "reason": "error", "message": ""}]
     return json.dumps(
         {
@@ -225,13 +234,52 @@ def runner_snapshot(pools, age, failed=None):
             "pools": [
                 {
                     "name": pool,
-                    "failed": int(pool == failed),
-                    "examples": examples if pool == failed else [],
+                    "failed": int(pool in failed),
+                    "examples": examples if pool in failed and pool not in health.ORG_POOLS else [],
                 }
                 for pool in sorted(pools)
             ],
         }
     )
+
+
+LEGACY, FULL = health.LEGACY_POOLS, health.RUNNER_POOLS
+CPU, REVIEW, GPU1, GPU2 = "k8s-runner-cpu", "smg-org-review", "1-gpu-h100", "2-gpu-h100"
+
+
+@pytest.mark.parametrize(
+    "snapshots,listed",
+    [
+        ([(60, LEGACY, [CPU]), (110, FULL, [CPU, REVIEW])], {CPU: 60, REVIEW: 110}),
+        ([(110, FULL, [GPU1]), (50, FULL, [GPU2]), (110, FULL, [GPU1])], {GPU2: 50}),
+        ([(100, FULL, [GPU1]), (110, FULL, [GPU2])], {GPU1: 100}),
+        ([(100, FULL, [GPU1]), (110, FULL, [])], {GPU1: 100}),
+        ([(100, FULL, [GPU1]), (40, FULL, []), (100, FULL, [GPU1])], {}),
+        ([(110, FULL, [REVIEW]), (60, LEGACY, [])], {REVIEW: 110}),
+    ],
+    ids=[
+        "legacy-then-full",
+        "replay-after-clear",
+        "older-other-pool",
+        "older-clean",
+        "after-close",
+        "uncovered-pool",
+    ],
+)
+def test_a_snapshot_changes_only_pools_it_saw_after_their_newest_recorded_snapshot(
+    monitor, monkeypatch, snapshots, listed
+):
+    github, _ = monitor
+    for age, pools, failed in snapshots:
+        monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(pools, age, failed))
+        assert health.main(["--repo", "x/y"]) == 0
+    assert list(github.issues) == [7]
+    issue = health.parse_issue(github.issues[7])
+    assert (github.issues[7]["state"] == "open") == bool(listed)
+    if listed:
+        ages = {pool: NOW - timedelta(minutes=age) for pool, age in listed.items()}
+        assert issue.nodes == ages
+        assert issue.last_seen == max(ages.values())
 
 
 @pytest.mark.parametrize(
@@ -268,7 +316,7 @@ def test_replayed_runner_failure_cannot_replace_a_newer_report(
 ):
     github, _ = monitor
     original = github.open("runner_failed", 100, ["1-gpu-h100"])
-    monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(pools, 110, failed))
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(pools, 110, [failed]))
     assert health.main(["--repo", "x/y"]) == 0
     assert github.issues[7] == original
     summary = capsys.readouterr().out
@@ -280,7 +328,7 @@ def test_replayed_runner_failure_cannot_replace_a_newer_report(
 def test_delayed_dispatches_compare_collection_times(monitor, monkeypatch, later_age, expected):
     github, _ = monitor
     for age, pool in [(95, "1-gpu-h100"), (later_age, "2-gpu-h100")]:
-        snapshot = runner_snapshot(health.RUNNER_POOLS, age, pool)
+        snapshot = runner_snapshot(health.RUNNER_POOLS, age, [pool])
         monkeypatch.setenv("RUNNER_FAILURES_JSON", snapshot)
         assert health.main(["--repo", "x/y"]) == 0
     assert list(github.issues) == [7]
@@ -368,3 +416,45 @@ def test_manual_close_during_update_gives_no_grace_to_state_findings(monitor, re
     assert list(github.issues) == [7, 8]
     assert github.issues[7]["body"] == original["body"]
     assert health.parse_issue(github.issues[8]).nodes == dict.fromkeys(reported, NOW)
+
+
+@pytest.mark.parametrize("reported,expected", [(["A"], ["A"]), (["B"], []), (["A", "B"], ["A"])])
+def test_a_failure_outside_the_inventory_never_opens_an_issue(monitor, reported, expected):
+    github, queries = monitor
+    queries[CAPACITY] = [sample(8, node="A")]
+    original = github.open("disk_full", 15, ["B"])
+    github.close_on_update = True
+    queries[CHECKS["disk_full"].promql] = [
+        sample(0.94 if node in reported else 0.5, instance=f"{node}:9100", mountpoint=mount)
+        for node in ("A", "B")
+        for mount in ("/", "/raid")
+    ]
+    assert health.main(["--repo", "x/y"]) == 0
+    assert github.issues[7]["body"] == original["body"]
+    assert list(github.issues) == ([7, 8] if expected else [7])
+    if expected:
+        assert list(health.parse_issue(github.issues[8]).nodes) == expected
+
+
+@pytest.mark.parametrize(
+    "rejected,written",
+    [
+        ("issues", [("PATCH", "issues/7"), ("POST", "issues/7/comments"), ("PATCH", "issues/8")]),
+        ("issues/7", [("POST", "issues"), ("PATCH", "issues/8")]),
+        ("issues/8", [("POST", "issues"), ("PATCH", "issues/7"), ("POST", "issues/7/comments")]),
+    ],
+)
+def test_a_rejected_issue_write_skips_only_that_check(monitor, rejected, written):
+    github, _ = monitor
+    github.open("gpu_xid", 15, ["A"])
+    github.open("disk_full", 240, ["A"])
+    github.rejected.add(rejected)
+    ops = [
+        health.Op("create", None, "runner_starved", "starved", "body"),
+        health.Op("update", 7, "gpu_xid", "xid", "body"),
+        health.Op("comment", 7, "gpu_xid", "", "still firing"),
+        health.Op("close", 8, "disk_full", "", "resolved"),
+    ]
+    with pytest.raises(health.GitHubError, match=rejected):
+        health.apply_ops(health.GitHub("x/y", None), ops, dry_run=False)
+    assert github.writes == written

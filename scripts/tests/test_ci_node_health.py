@@ -186,7 +186,7 @@ def test_registered_prom_checks_keep_healthy_series(mod):
     for pc in mod.PROM_CHECKS:
         assert mod.CHECKS[pc.check.key] is pc.check
         assert pc.check.severity in {"CRIT", "WARN"}
-        assert not re.search(r"(?:[<>]=?|==|!=)\s*[\d.]+$", pc.promql)
+        assert not re.search(r"(?:[<>]=?|==|!=)\s*[\d.]+$", pc.signal)
     assert "or 0 * max by (Hostname, gpu) (DCGM_FI_DEV_FB_USED)" in _promql(mod, "gpu_mem_leak")
 
 
@@ -1806,7 +1806,7 @@ def test_legacy_snapshot_reports_failures_and_only_covers_its_four_pools(mod):
             {"name": "runner-old", "reason": "InvalidPod", "message": "webhook connection refused"}
         ],
     }
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
+    findings, evaluated, _ = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [], {})
     assert [(f.check.key, f.scope) for f in findings] == [("runner_failed", "1-gpu-h100")]
     assert "3 Failed runner(s)" in findings[0].detail
     assert "runner-old" in findings[0].detail and "connection refused" in findings[0].detail
@@ -1816,7 +1816,7 @@ def test_legacy_snapshot_reports_failures_and_only_covers_its_four_pools(mod):
 
 def test_clean_runner_snapshot_evaluates_both_checks_without_alerting(mod):
     pools = [{"name": name, "failed": 0, "examples": []} for name in mod.RUNNER_POOLS]
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
+    findings, evaluated, _ = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [], {})
     assert findings == []
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
 
@@ -1864,7 +1864,7 @@ def test_runner_issue_reconciles_checked_pools_and_preserves_unchecked_pools(
         for name in sorted(names)
     ]
     snapshot = "" if coverage == "missing" else _runner_snapshot(pools)
-    findings, evaluated = mod.runner_failure_findings(snapshot, NOW, [issue])
+    findings, evaluated, _ = mod.runner_failure_findings(snapshot, NOW, [issue], {})
     ops = mod.plan_ops([issue], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
     assert [op.kind for op in ops] == operation
     if remaining:
@@ -1914,18 +1914,18 @@ def test_incomplete_shared_snapshot_or_private_error_text_cannot_clear_alerts(mo
         for name in mod.RUNNER_POOLS
         if name != "smg-org-review"
     ]
-    _, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
+    _, evaluated, _ = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [], {})
     assert evaluated == {"runner_monitor_blind"}
 
     example = {"name": "shared", "reason": "InvalidPod", "message": "private error"}
     pools.append({"name": "smg-org-review", "failed": 1, "examples": [example]})
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
+    findings, evaluated, _ = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [], {})
     assert evaluated == {"runner_monitor_blind"}
     assert "private error" not in findings[0].detail
 
 
 def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
-    findings, evaluated = mod.runner_failure_findings("", NOW, [])
+    findings, evaluated, _ = mod.runner_failure_findings("", NOW, [], {})
     assert findings == [] and evaluated == set()
 
 
@@ -1956,7 +1956,7 @@ def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snaps
         None,
         {"1-gpu-h100": NOW - timedelta(hours=5)},
     )
-    findings, evaluated = mod.runner_failure_findings(snapshot, NOW, [old])
+    findings, evaluated, _ = mod.runner_failure_findings(snapshot, NOW, [old], {})
     assert [f.check.key for f in findings] == ["runner_monitor_blind"]
     assert evaluated == {"runner_monitor_blind"}
     ops = mod.plan_ops([old], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)

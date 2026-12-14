@@ -442,8 +442,9 @@ It never deletes or patches runner records. A clean snapshot can close the issue
 90 minutes after the last failure if it covers every affected pool.
 
 The trigger's `checked_at` records when it counted the runners. The monitor uses
-that time for runner failures, even when dispatch is delayed. A snapshot can update
-or clear each runner issue only if collected after that issue's last finding.
+that time for runner failures, even when dispatch is delayed. Each write of the runner
+issue records that time for every pool the snapshot covers. A later snapshot changes a
+pool only if collected after it, even once the issue is closed.
 
 During the rollout, the old trigger still reports the three repository GPU pools
 and `k8s-runner-cpu`. A clean legacy snapshot drops recovered pools after 90 minutes
@@ -476,6 +477,8 @@ its existing issues.
 - If a node check fails, the run fails and `Monitor cannot reach Prometheus` names the
   failed check. The monitor keeps findings from every successful query and leaves alerts
   for skipped checks open.
+- If an issue write fails, the monitor still writes the other checks' issues, then fails
+  the run.
 - Dry run from a laptop:
   `kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 19090:9090 &`
   then `GITHUB_TOKEN=$(gh auth token) python3 scripts/ci_node_health.py --dry-run --repo smg-project/smg --prom-url http://127.0.0.1:19090`.

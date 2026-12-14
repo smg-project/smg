@@ -90,6 +90,7 @@ class Finding:
     scope: str  # node name, runner label, or "github"
     detail: str
     checked_at: datetime | None = None
+    opens_issue: bool = True  # False when only an open alert admits the scope
 
 
 CHECKS: dict[str, Check] = {
@@ -545,7 +546,7 @@ class NodeCoverage:
                     if series
                     else "Incomplete sample. Check the metric labels."
                 )
-                self.findings.append(Finding(pc.check, node, detail))
+                self.findings.append(Finding(pc.check, node, detail, opens_issue=node in nodes))
         if not result.error:
             if pc.coverage:
                 observed &= confirmed
@@ -619,11 +620,16 @@ def _was_checked(coverage: CheckCoverage | None, key: str, scope: str | None = N
 
 
 def runner_failure_findings(
-    snapshot: str, now: datetime, open_states: Iterable[IssueState]
-) -> tuple[list[Finding], CheckCoverage]:
-    """Missing/error/stale data cannot clear a previously reported runner failure."""
+    snapshot: str,
+    now: datetime,
+    open_states: list[IssueState],
+    recently_closed: dict[str, dict[str, datetime]],
+) -> tuple[list[Finding], CheckCoverage, dict[str, datetime]]:
+    """Missing/error/stale data cannot clear a previously reported runner failure.
+    Also returns the collection time of each pool the snapshot may change.
+    """
     if not snapshot:
-        return [], set()  # manual runs without a snapshot skip this check
+        return [], set(), {}  # manual runs without a snapshot skip this check
     try:
         data = json.loads(snapshot)
         if not isinstance(data, dict):
@@ -666,19 +672,23 @@ def runner_failure_findings(
             if count:
                 detail = "; ".join([f"{count} Failed runner(s) occupy pool slots", *details])
                 findings.append(Finding(CHECKS["runner_failed"], pool["name"], detail, checked_at))
-        # A dispatch can be replayed within two hours. Only a later snapshot can
-        # replace a report or clear any of its pools.
-        checked = RUNNER_FAILURE_CHECKS - {s.key for s in open_states if s.last_seen >= checked_at}
-        if "runner_failed" not in checked:
-            return [], checked
-        if names == RUNNER_POOLS:
-            return findings, checked
-        checked.remove("runner_failed")
-        return findings, checked | {("runner_failed", name) for name in names}
+        # A dispatch can be replayed within two hours. A pool changes only on a snapshot
+        # collected after the newest one an open or recently closed issue recorded for it.
+        recorded = dict(recently_closed.get("runner_failed", {}))
+        for state in open_states:
+            if state.key == "runner_failed":
+                recorded |= state.snapshot_times
+        fresh = {name for name in names if name not in recorded or recorded[name] < checked_at}
+        checked: set[str | tuple[str, str]] = {("runner_failed", name) for name in fresh}
+        if fresh == RUNNER_POOLS:
+            checked = {"runner_failed"}
+        if all(s.last_seen < checked_at for s in open_states if s.key == "runner_monitor_blind"):
+            checked.add("runner_monitor_blind")
+        findings = [f for f in findings if f.scope in fresh]
+        return findings, checked, dict.fromkeys(fresh, checked_at)
     except (ValueError, KeyError, TypeError) as exc:
-        return [Finding(CHECKS["runner_monitor_blind"], "runner-status", str(exc)[:200])], {
-            "runner_monitor_blind"
-        }
+        blind = Finding(CHECKS["runner_monitor_blind"], "runner-status", str(exc)[:200])
+        return [blind], {"runner_monitor_blind"}, {}
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -866,9 +876,29 @@ class IssueState:
     nodes: dict[str, datetime]
     firing: list[str] = field(default_factory=list)
     unchecked_firing: dict[str, datetime] = field(default_factory=dict)
+    snapshot_times: dict[str, datetime] = field(default_factory=dict)  # newest per runner pool
     previous_report: str | None = None
     after_marker: str = "\n"
     original_text: dict[str, str] = field(default_factory=dict)
+
+    def marker(self, check: Check) -> dict[str, object]:
+        """The state a later run reads back, open or closed."""
+        marker: dict[str, object] = {
+            "key": check.key,
+            "first_seen": self.first_seen.isoformat(),
+            "last_seen": self.last_seen.isoformat(),
+            "last_comment": self.last_comment.isoformat() if self.last_comment else None,
+            "nodes": {n: t.isoformat() for n, t in self.nodes.items()},
+        }
+        if self.snapshot_times:
+            marker["snapshot_times"] = {n: t.isoformat() for n, t in self.snapshot_times.items()}
+        if check.event:
+            marker["firing"] = self.firing
+            if self.unchecked_firing:
+                marker["unchecked_firing"] = {
+                    n: t.isoformat() for n, t in self.unchecked_firing.items()
+                }
+        return marker
 
     def marked_body(self, report: str, marker: dict) -> str:
         """The monitor owns the report and marker. Operators can append notes after them."""
@@ -908,6 +938,7 @@ class IssueUpdate:
 
     previous: IssueState
     findings: list[Finding]
+    snapshot_times: dict[str, datetime]
     now: datetime
     run_url: str
     docs_url: str
@@ -948,6 +979,8 @@ def _marker(body: str | None) -> tuple[str, dict, str] | None:
     unchecked = marker.get("unchecked_firing", {})
     if not isinstance(unchecked, dict) or not unchecked.keys() <= nodes.keys() - firing:
         return None
+    if not isinstance(marker.get("snapshot_times", {}), dict):
+        return None
     return report, marker, notes
 
 
@@ -981,6 +1014,9 @@ def parse_issue(issue: dict) -> IssueState | None:
             nodes={n: _marker_time(t) for n, t in marker.get("nodes", {}).items()},
             firing=marker["firing"],
             unchecked_firing=unchecked,
+            snapshot_times={
+                n: _marker_time(t) for n, t in marker.get("snapshot_times", {}).items()
+            },
             previous_report=report,
             after_marker=notes,
             original_text={k: issue[k] for k in ("title", "body") if k in issue},
@@ -1021,21 +1057,9 @@ def render_body(
     docs_url: str = "",
 ) -> str:
     """Issue body: meaning, per-scope table, first action, links, and the marker."""
-    marker: dict[str, object] = {
-        "key": check.key,
-        "first_seen": state.first_seen.isoformat(),
-        "last_seen": state.last_seen.isoformat(),
-        "last_comment": state.last_comment.isoformat() if state.last_comment else None,
-        "nodes": {n: t.isoformat() for n, t in state.nodes.items()},
-    }
-    if check.event:
-        marker["firing"] = state.firing
-        if state.unchecked_firing:
-            marker["unchecked_firing"] = {
-                n: t.isoformat() for n, t in state.unchecked_firing.items()
-            }
-        if not state.firing and state.previous_report is not None:
-            return state.marked_body(state.previous_report, marker)
+    marker = state.marker(check)
+    if check.event and not state.firing and state.previous_report is not None:
+        return state.marked_body(state.previous_report, marker)
     rows = "\n".join(
         f"| {f.scope} | {f.detail} | {_fmt(state.nodes.get(f.scope, now))} |"
         for f in sorted(findings, key=lambda f: (f.scope, f.detail))
@@ -1068,6 +1092,7 @@ def plan_ops(
     docs_url: str = "",
     evaluated: CheckCoverage | None = None,
     recently_closed: dict[str, dict[str, datetime]] | None = None,
+    snapshot_times: dict[str, dict[str, datetime]] | None = None,
 ) -> list[Op]:
     """Diff active findings against open issues and return the issue operations.
 
@@ -1075,11 +1100,13 @@ def plan_ops(
     Current findings take precedence over coverage. State issues keep unchecked
     scopes and drop clear ones on a new finding or after CLOSE_AFTER.
     Event issues keep all scopes for human review. Only current, unacknowledged
-    findings advance last_seen or enter comments.
+    findings advance last_seen or enter comments. Each write records the
+    ``snapshot_times`` of its check.
     """
     ops: list[Op] = []
     by_key = {s.key: s for s in open_states}
     recently_closed = recently_closed or {}
+    snapshot_times = snapshot_times or {}
 
     candidates = [(by_key.get(key), key, findings) for key, findings in active.items()]
     candidates.extend((state, state.key, []) for state in open_states if state.key not in active)
@@ -1087,6 +1114,8 @@ def plan_ops(
         check = CHECKS.get(key)
         if check is None:
             continue
+        if state is None:
+            findings = [f for f in findings if f.opens_issue]
         if check.event:
             closed = recently_closed.get(key, {})
             findings = [
@@ -1095,6 +1124,7 @@ def plan_ops(
                 if f.scope not in closed or now - closed[f.scope] >= EVENT_REOPEN_GRACE
             ]
         seen = max((f.checked_at or now for f in findings), default=now)
+        times = snapshot_times.get(key, {})
         number = state.number if state else None
         update = None
         if state is None:
@@ -1102,8 +1132,9 @@ def plan_ops(
                 continue
             state = IssueState(0, key, seen, seen, now if check.event else None, {})
         else:
-            update = IssueUpdate(state, findings, now, run_url, docs_url)
+            update = IssueUpdate(state, findings, times, now, run_url, docs_url)
             state = replace(state)
+        state.snapshot_times = state.snapshot_times | times
         firing = _scopes(findings)
         carried = {
             scope
@@ -1122,12 +1153,12 @@ def plan_ops(
                 body = state.marked_body(
                     f"Last detected {_fmt(state.last_seen)}. Resolved {_fmt(now)} "
                     f"([run]({run_url})).\n\n",
-                    {"key": key, "closed": now.isoformat()},
+                    state.marker(check) | {"closed": now.isoformat()},
                 )
                 ops.append(Op("close", state.number, key, "", body))
                 continue
         if findings:
-            state.last_seen = seen
+            state.last_seen = max(state.last_seen, seen)
         state.nodes = {scope: state.nodes.get(scope, seen) for scope in (*firing, *carried)}
         detail = (
             "Previously failed. Review before closing."
@@ -1178,39 +1209,54 @@ def _reconcile_closed_update(gh: GitHub, update: IssueUpdate, closed_at: datetim
         update.run_url,
         update.docs_url,
         recently_closed={previous.key: previous.event_times(closed_at)},
+        snapshot_times={previous.key: update.snapshot_times},
     )
 
 
+def _apply(gh: GitHub, op: Op) -> list[Op] | None:
+    """Write one operation. After a concurrent closure, return the operations replacing it."""
+    if op.kind == "create":
+        gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
+    elif op.kind == "update":
+        updated = gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
+        if op.update and updated.get("state") == "closed":
+            return _reconcile_closed_update(gh, op.update, parse_ts(updated["closed_at"]))
+    elif op.kind == "comment":
+        gh.post(f"issues/{op.number}/comments", {"body": op.body})
+    elif op.kind == "close":
+        gh.patch(
+            f"issues/{op.number}",
+            {"body": op.body, "state": "closed", "state_reason": "completed"},
+        )
+    return None
+
+
 def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
-    """Perform (or, in dry-run mode, print) the planned issue operations."""
+    """Perform (or, in dry-run mode, print) the planned issue operations.
+    A failed write skips the rest of its check only. The failures are raised at the end.
+    """
     closed = set()
+    failed: dict[str, GitHubError] = {}
     pending = deque(ops)
     while pending:
         op = pending.popleft()
-        if op.number in closed:
+        if op.number in closed or op.key in failed:
             continue
         label = f"{op.kind} #{op.number}" if op.number else op.kind
         mode = "dry-run" if dry_run else "apply"
         print(f"[{mode}] {label} {op.key}: {op.title or op.body[:80]!r}")
         if dry_run:
             continue
-        if op.kind == "create":
-            gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
-        elif op.kind == "update":
-            path = f"issues/{op.number}"
-            updated = gh.patch(path, {"title": op.title, "body": op.body})
-            if op.update and updated.get("state") == "closed":
-                closed.add(op.number)
-                pending.extendleft(
-                    _reconcile_closed_update(gh, op.update, parse_ts(updated["closed_at"]))
-                )
-        elif op.kind == "comment":
-            gh.post(f"issues/{op.number}/comments", {"body": op.body})
-        elif op.kind == "close":
-            gh.patch(
-                f"issues/{op.number}",
-                {"body": op.body, "state": "closed", "state_reason": "completed"},
-            )
+        try:
+            reconciled = _apply(gh, op)
+        except GitHubError as exc:
+            failed[op.key] = exc
+            continue
+        if reconciled is not None:
+            closed.add(op.number)
+            pending.extendleft(reconciled)
+    if failed:
+        raise GitHubError("; ".join(str(exc) for exc in failed.values()))
 
 
 def ensure_label(gh: GitHub, dry_run: bool) -> None:
@@ -1232,7 +1278,9 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
 
 
 def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, datetime]]]:
-    """Read open issues and event grace times. A closure between listings wins."""
+    """Read open issues and, per closed check and scope, the XID grace start or the newest
+    runner snapshot. A closure between listings wins.
+    """
     open_by_number = {}
     for issue in gh.paginate("issues", None, {"labels": ISSUE_LABEL, "state": "open"}):
         if "pull_request" in issue:
@@ -1254,7 +1302,7 @@ def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, date
             continue
         closed_at = parse_ts(issue["closed_at"])
         per_scope = recently_closed.setdefault(state.key, {})
-        for scope, since in state.event_times(closed_at).items():
+        for scope, since in (state.event_times(closed_at) | state.snapshot_times).items():
             if scope not in per_scope or since > per_scope[scope]:
                 per_scope[scope] = since
     return list(open_by_number.values()), recently_closed
@@ -1470,8 +1518,8 @@ def main(argv: list[str] | None = None) -> int:
             open_states, recently_closed = issue_states(gh)
             alerts = _node_alerts(open_states)
 
-        runner_findings, runner_evaluated = runner_failure_findings(
-            os.environ.get("RUNNER_FAILURES_JSON", ""), now, open_states
+        runner_findings, runner_evaluated, snapshot_times = runner_failure_findings(
+            os.environ.get("RUNNER_FAILURES_JSON", ""), now, open_states, recently_closed
         )
         findings.extend(runner_findings)
         evaluated |= runner_evaluated
@@ -1495,6 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
             docs_url=_docs_url(args.repo),
             evaluated=evaluated,
             recently_closed=recently_closed,
+            snapshot_times={"runner_failed": snapshot_times},
         )
         apply_ops(gh, ops, args.dry_run)
     except GitHubError as exc:
