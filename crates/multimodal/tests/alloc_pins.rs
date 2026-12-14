@@ -1766,7 +1766,9 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
 
 /// A Nemotron-H Omni image takes its one-pass wire as the one large buffer, in `bfloat16`
 /// and in `float32`, the dtypes it writes in one pass: no float tensor of the patches is
-/// made beside it. An image too thin for a patch
+/// made beside it, for an image on its patch grid (640x480, read from its bytes) and for
+/// one a row shorter, which the resize walk feeds to the wire a strip at a time (a
+/// resize into a whole-image buffer would be a second large one). An image too thin for a patch
 /// grid is refused on the float path and on the one-pass wire path before anything large
 /// is allocated. Each call is counted with nothing idle in the pool, so the wire's take
 /// is an allocation the count sees, as a take ahead of the refusal would be; each image is
@@ -1783,9 +1785,13 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
         "the pins count the calling thread alone: this test must own the process's mode"
     );
     let processor = NemotronOmniProcessor::new();
-    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
-        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
-    }));
+    let rgb = |width: u32, height: u32| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }))
+    };
+    // On its grid, and a row shorter: the plan takes both to 30x40 patches.
+    let images = [rgb(640, 480), rgb(640, 479)];
     // Too thin for a grid: its rows round to more patches than an image may hold, its
     // columns then to none.
     let thin = DynamicImage::ImageRgb8(RgbImage::new(1, 300_000));
@@ -1794,37 +1800,42 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     assert!(result.is_err());
     assert_eq!(count.large, 0, "{count:?}");
     for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-        // Nothing idle in the byte pool or on the float shelf: a buffer another test left
-        // there would serve a take without an allocation to count.
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        // A thread of its own holds no float scratch, so a float tensor taken beside the
-        // wire is an allocation the count sees, not storage an earlier call kept.
-        let (inputs, count, sizes) = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let recording = record();
-                    let (inputs, count) = counted(|| {
-                        processor
-                            .preprocess_wire(&[&image], dtype)
-                            .expect("the dtype is written in one pass")
-                            .expect("preprocess")
-                    });
-                    drop(recording);
-                    (inputs, count, recorded())
-                })
-                .join()
-                .expect("the measured thread")
-        });
-        assert!(
-            matches!(&inputs.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
-            "{dtype}"
-        );
-        returned(inputs);
-        assert_eq!(
-            count.large, 1,
-            "{dtype}: the wire is the one large buffer, with no float tensor beside it: {count:?}, \
-             large requests {sizes:?}"
-        );
+        for image in &images {
+            // Nothing idle in the byte pool or on the float shelf: a buffer another test
+            // or the image before left there would serve a take without an allocation
+            // to count.
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            // A thread of its own holds no float scratch, so a float tensor taken beside
+            // the wire is an allocation the count sees, not storage an earlier call kept.
+            let (inputs, count, sizes) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let recording = record();
+                        let (inputs, count) = counted(|| {
+                            processor
+                                .preprocess_wire(&[image], dtype)
+                                .expect("the dtype is written in one pass")
+                                .expect("preprocess")
+                        });
+                        drop(recording);
+                        (inputs, count, recorded())
+                    })
+                    .join()
+                    .expect("the measured thread")
+            });
+            assert!(
+                matches!(&inputs.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{dtype}"
+            );
+            returned(inputs);
+            assert_eq!(
+                count.large,
+                1,
+                "{dtype}, {} rows: the wire is the one large buffer, with no float tensor or \
+                 whole-image resize beside it: {count:?}, large requests {sizes:?}",
+                image.height()
+            );
+        }
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (result, count) = counted(|| {
             processor
@@ -1837,6 +1848,124 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
         );
         assert_eq!(count.large, 0, "{dtype}: {count:?}");
     }
+}
+
+/// A Nemotron-H Omni image whose planned grid is its own size (640x480, 30x40 patches)
+/// builds no resize weights: on the float path, on the one-pass wire in `bfloat16` and
+/// `float32`, and as the frames of a clip (576x448, 28x36 patches), its call makes fewer
+/// allocations than the same call on an image one row shorter, which the plan takes to the
+/// same grid by a resize that keeps the width. A caller that resized the kept image would
+/// make at least as many (the one-pass wire makes one more). The kept call also asks for
+/// no more than the tensor or wire it hands back and `KEPT_SLACK` bytes: weights built
+/// and dropped, a row window or a strip would each be more. Both calls make one large
+/// buffer, so the resize walk still feeds the tensor or the wire a strip at a time.
+/// Each call runs on a thread of its own with nothing idle in the pool, as the pins above.
+#[test]
+fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let rgb = |width: u32, height: u32| {
+        RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        })
+    };
+    // What a kept call may ask for beside what it hands back: its shapes and sizes, a
+    // few hundred bytes; the weights of these resizes alone are several times this.
+    const KEPT_SLACK: usize = 4 * 1024;
+    // The bytes of the tensor or the wire a call hands back, as the allocator gave them.
+    let held = |inputs: &PreprocessedEncoderInputs| match &inputs.encoder_input {
+        EncoderInput::F32(patches) => size_of_val(
+            patches
+                .as_slice()
+                .expect("the patches are one contiguous run"),
+        ),
+        EncoderInput::Wire { bytes, .. } => bytes.capacity(),
+        _ => 0,
+    };
+    // A call's count and the bytes it handed back.
+    let alone = |work: &(dyn Fn() -> usize + Sync)| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| counted(work))
+                .join()
+                .expect("the call's thread")
+        })
+    };
+    let check = |what: &str, (handed, on_grid): (usize, Count), (_, resized): (usize, Count)| {
+        assert!(
+            on_grid.calls < resized.calls,
+            "{what}: on its grid {on_grid:?}, one row shorter {resized:?}"
+        );
+        assert!(
+            handed > 0 && on_grid.bytes <= handed + KEPT_SLACK,
+            "{what}: on its grid {on_grid:?}, of which {handed} bytes are handed back"
+        );
+        assert_eq!(
+            (on_grid.large, resized.large),
+            (1, 1),
+            "{what}: on its grid {on_grid:?}, one row shorter {resized:?}"
+        );
+    };
+    let (kept, shorter) = (
+        DynamicImage::ImageRgb8(rgb(640, 480)),
+        DynamicImage::ImageRgb8(rgb(640, 479)),
+    );
+    assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 300);
+    assert_eq!(processor.calculate_num_tokens(640, 479).unwrap(), 300);
+    for dtype in [
+        None,
+        Some(EncoderDtype::BFloat16),
+        Some(EncoderDtype::Float32),
+    ] {
+        let call = |image: &DynamicImage| {
+            let inputs = match dtype {
+                None => processor.preprocess(&[image]),
+                Some(dtype) => processor
+                    .preprocess_wire(&[image], dtype)
+                    .expect("the dtype is written in one pass"),
+            }
+            .expect("served");
+            assert_eq!(inputs.encoder_input.shape(), [1200, 768], "{dtype:?}");
+            let handed = held(&inputs);
+            returned(inputs);
+            handed
+        };
+        check(
+            &format!("{dtype:?}"),
+            alone(&|| call(&kept)),
+            alone(&|| call(&shorter)),
+        );
+    }
+    let frames = |height: u32| {
+        let frame = rgb(576, height);
+        vec![frame.clone(), frame]
+    };
+    let (kept, shorter) = (frames(448), frames(447));
+    assert_eq!(processor.plan_video_size(576, 448), (448, 576));
+    assert_eq!(processor.plan_video_size(576, 447), (448, 576));
+    let clip = |frames: &[RgbImage]| {
+        let refs: Vec<_> = frames
+            .iter()
+            .map(|frame| RgbFrameRef {
+                width: frame.width(),
+                height: frame.height(),
+                data: frame.as_raw(),
+            })
+            .collect();
+        let inputs = processor
+            .preprocess_video_rgb(&refs, &VideoClipOptions::sampled_at(2.0))
+            .expect("served");
+        let handed = held(&inputs);
+        returned(inputs);
+        handed
+    };
+    check("clip", alone(&|| clip(&kept)), alone(&|| clip(&shorter)));
 }
 
 /// A Nemotron-H Omni image whose float tensor (the float path) or one-pass wire (in

@@ -689,6 +689,23 @@ pub trait Decoder: Send + Sync {
         Ok(step)
     }
 
+    /// [`finish_decode`](Self::finish_decode) for a stream whose window has
+    /// held every id since it began (a [`Sequence`](crate::Sequence) made
+    /// without seed tokens): a decoder may read the last byte run of such a
+    /// window more closely than of one that holds only a stream's tail. The
+    /// default is [`finish_decode`](Self::finish_decode). A decoder that
+    /// wraps another and forwards `finish_decode` to it forwards this method
+    /// too.
+    fn finish_unseeded_decode(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        self.finish_decode(ids, prefix, prefix_index, skip_special_tokens)
+    }
+
     /// Incremental decode step — called once per generated token.
     ///
     /// Maintains mutable state (`ids`, `prefix`, `prefix_index`) across calls to
