@@ -62,9 +62,9 @@ const MODEL: &str = "counter-test-model";
 /// The series is the one carrying both of this test's labels: the binary's
 /// other tests leave the series of their own workers in the shared recorder,
 /// and an ephemeral port can come round again.
-fn requests_total(body: &str, worker_url: &str) -> Option<u64> {
+fn requests_total(body: &str, worker_url: &str, model: &str) -> Option<u64> {
     let worker = format!("worker=\"{worker_url}\"");
-    let model = format!("model=\"{MODEL}\"");
+    let model = format!("model=\"{model}\"");
     body.lines()
         .find(|line| {
             line.starts_with("smg_worker_requests_total{")
@@ -115,9 +115,9 @@ fn generate_request() -> Request {
 }
 
 /// An in-process mock gRPC engine that answers any prompt.
-async fn start_grpc_upstream() -> String {
+async fn start_grpc_upstream(model: &'static str) -> String {
     let port = serve_canned_worker(Canned {
-        model: MODEL,
+        model,
         gen_delay: Duration::ZERO,
         output_tokens: 2,
     })
@@ -126,7 +126,7 @@ async fn start_grpc_upstream() -> String {
 }
 
 /// The production gRPC router with one regular worker at `upstream`.
-async fn grpc_router(upstream: &str) -> Box<dyn RouterTrait> {
+async fn grpc_router(upstream: &str, model: &str) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .regular_mode(vec![])
         .random_policy()
@@ -136,11 +136,11 @@ async fn grpc_router(upstream: &str) -> Box<dyn RouterTrait> {
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(MODEL))
+            .model(ModelCard::new(model))
             .health_config(health_checks_off())
             .build(),
     );
-    build_grpc_router(config, MODEL, vec![worker]).await
+    build_grpc_router(config, model, vec![worker]).await
 }
 
 fn completion() -> CompletionRequest {
@@ -172,7 +172,7 @@ async fn every_dispatch_moves_the_worker_request_counter() {
     let app = http_app(&http_upstream).await;
     let body = scrape(metrics_addr).await;
     assert_eq!(
-        requests_total(&body, &http_upstream),
+        requests_total(&body, &http_upstream, MODEL),
         Some(0),
         "counter missing or non-zero after registration:\n{body}"
     );
@@ -182,14 +182,14 @@ async fn every_dispatch_moves_the_worker_request_counter() {
     }
     let body = scrape(metrics_addr).await;
     assert_eq!(
-        requests_total(&body, &http_upstream),
+        requests_total(&body, &http_upstream, MODEL),
         Some(3),
         "three HTTP dispatches:\n{body}"
     );
 
     // gRPC: the same counter, on the request-execution stage.
-    let grpc_upstream = start_grpc_upstream().await;
-    let router = grpc_router(&grpc_upstream).await;
+    let grpc_upstream = start_grpc_upstream(MODEL).await;
+    let router = grpc_router(&grpc_upstream, MODEL).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("counter-test-tenant"));
     for _ in 0..2 {
         let response = router
@@ -199,12 +199,12 @@ async fn every_dispatch_moves_the_worker_request_counter() {
     }
     let body = scrape(metrics_addr).await;
     assert_eq!(
-        requests_total(&body, &grpc_upstream),
+        requests_total(&body, &grpc_upstream, MODEL),
         Some(2),
         "two gRPC dispatches:\n{body}"
     );
     assert_eq!(
-        requests_total(&body, &http_upstream),
+        requests_total(&body, &http_upstream, MODEL),
         Some(3),
         "the HTTP worker's count is its own:\n{body}"
     );
@@ -212,17 +212,18 @@ async fn every_dispatch_moves_the_worker_request_counter() {
 
 #[tokio::test]
 async fn refused_chat_budget_counts_the_request_and_error() {
+    const REFUSED_MODEL: &str = "refused-chat-budget-model";
     let metrics = recorder();
-    let upstream = start_grpc_upstream().await;
-    let router = grpc_router(&upstream).await;
+    let upstream = start_grpc_upstream(REFUSED_MODEL).await;
+    let router = grpc_router(&upstream, REFUSED_MODEL).await;
     let request = serde_json::from_value(json!({
-        "model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "model": REFUSED_MODEL, "messages": [{"role": "user", "content": "hi"}],
         "stream": true, "thinking_token_budget": 0
     }))
     .unwrap();
     let tenant = TenantRequestMeta::new(TenantKey::new("test"));
     let response = router
-        .route_chat(None, &tenant, Arc::new(request), MODEL)
+        .route_chat(None, &tenant, Arc::new(request), REFUSED_MODEL)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
@@ -231,7 +232,7 @@ async fn refused_chat_budget_counts_the_request_and_error() {
         "unsupported_thinking_token_budget"
     );
 
-    let model_label = format!(r#"model="{MODEL}""#);
+    let model_label = format!(r#"model="{REFUSED_MODEL}""#);
     let mut scrape = metrics.render();
     worker_series::render_into(&mut scrape);
     for (family, label) in [
@@ -249,8 +250,8 @@ async fn refused_chat_budget_counts_the_request_and_error() {
                     && line.contains(label)
                     && line.ends_with(" 1")
             }),
-            "expected one sample for {family} with {label} on {MODEL}"
+            "expected one sample for {family} with {label} on {REFUSED_MODEL}"
         );
     }
-    assert_eq!(requests_total(&scrape, &upstream), Some(0));
+    assert_eq!(requests_total(&scrape, &upstream, REFUSED_MODEL), Some(0));
 }
