@@ -472,7 +472,7 @@ impl AppliedSpec {
         &self,
         document: &PolicySpec,
     ) -> Vec<(String, &'static str)> {
-        document.overload_without_load_limits(|at| {
+        document.overload_without_load_limits(&self.engine, |at| {
             let first = self
                 .named
                 .partition_point(|entry| (entry.binding as usize) < at);

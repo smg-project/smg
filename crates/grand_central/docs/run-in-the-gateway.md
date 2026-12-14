@@ -115,13 +115,26 @@ That covers:
 A supplied spec states its own load limits.
 Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
 `--print-policy-spec` shows these limits.
-They use the worker's latest load record at any age.
+
+A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
+The limits use the worker's latest load record at any age.
 The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
 
-With protection off, the generated spec writes `overload.enabled: false` on each binding and omits the limits.
-The gateway ignores this switch in supplied overload blocks, even where it defaults to true.
+On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
+Set the limits in the policy instead.
+
+With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
+This keeps a standalone controller's default thresholds off.
+The gateway ignores that switch in supplied overload blocks, even where it defaults to true.
 One startup warning names all such switches.
-If a spec asks to refuse overloaded pools without a load limit, the gateway names the binding or, for an implicit binding, its profile.
+
+The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
+The warning names the role and binding, or the profile for an implicit binding.
+A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
+Turning protection off without requesting refusal suppresses the missing-limit warning.
+
+A supplied `view.max_report_age_ms` still limits how long a load record counts.
+An expired record can leave the pool without capacity and cause HTTP 503 when shedding is on.
 
 Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.

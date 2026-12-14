@@ -29,6 +29,49 @@ pub const POLICY: &str = "sticky_override";
 /// as a fact, so the replay reads no header.
 const HEADER: &str = "x-smg-routing-key";
 
+/// The sticky rows supply worker flags and in-flight counts, without load limits.
+pub(super) fn replay_settings() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_protection: false,
+        ..RoutingSettings::default()
+    }
+}
+
+#[test]
+fn a_delegated_key_keeps_its_placement_when_the_loads_change() {
+    use std::{fs, path::Path};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    for (sheet, case) in [
+        (
+            "sticky_override",
+            "sticky-delegate-a-new-key-is-the-policy-s-pick-and-stays-past-the-load",
+        ),
+        (
+            "pair_sticky",
+            "sticky-pair-delegate-a-key-keeps-its-pair-past-the-loads",
+        ),
+        (
+            "sticky_families",
+            "sticky-families-delegate-a-key-keeps-its-worker-and-its-pair-past-the-loads",
+        ),
+        (
+            "encode_pair",
+            "sticky-a-key-keeps-its-pair-past-the-loads-with-items-and-without",
+        ),
+    ] {
+        let text = fs::read_to_string(dir.join(format!("{sheet}.json"))).expect(sheet);
+        let mut recorded: serde_json::Value = serde_json::from_str(&text).expect(sheet);
+        recorded["rows"]
+            .as_array_mut()
+            .expect(sheet)
+            .retain(|row| row["name"] == case);
+        let (count, defects) = crate::replay_sheet(&recorded.to_string(), sheet);
+        assert_eq!(count, 1, "{case}");
+        assert!(defects.is_empty(), "{case}: {defects:#?}");
+    }
+}
+
 /// One worker of a row: the requests the host holds on it and the routing
 /// keys that have a request in flight on it.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -119,7 +162,6 @@ impl Row {
             .collect()
     }
 
-    /// The replay supplies overload through worker flags, so no limit may replace their verdict.
     fn document(
         &self,
         overridden: bool,
@@ -172,8 +214,6 @@ impl Row {
         };
         let settings = RoutingSettings {
             policy,
-            worker_overload_waiting_requests: None,
-            worker_overload_token_usage: None,
             routing_key_override: RoutingKeyOverrideSettings {
                 enabled: overridden,
                 headers: vec![HEADER.into()],
@@ -181,7 +221,7 @@ impl Row {
                 max_idle_secs,
                 assignment_mode: self.assignment,
             },
-            ..RoutingSettings::default()
+            ..replay_settings()
         };
         settings.policy_document().map_err(|err| err.to_string())
     }

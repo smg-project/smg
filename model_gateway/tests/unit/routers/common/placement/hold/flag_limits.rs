@@ -3,14 +3,27 @@
 //! carries a threshold of its own here: each case's workers are built with
 //! none, so a worker passed over is passed over by its role's limits.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
+use axum::Router;
 use openai_protocol::worker::WorkerLoadResponse;
-use smg_worker::load::state::{one_rank_load_reqs_only, TestFeed};
+use smg_worker::{
+    load::{
+        monitor::poll_group_once_for_test,
+        state::{one_rank_load_reqs_only, TestFeed},
+    },
+    worker::WorkerGroupKey,
+};
 
 use super::{super::tests::registry_with, *};
-use crate::routers::common::{
-    overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, snapshot::WorkerMonitor,
+use crate::{
+    routers::common::{
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, snapshot::WorkerMonitor,
+    },
+    workflow::steps::local::test_support::serve_router,
 };
 
 /// The spec of a gateway that sets only its overload flags, round robin
@@ -95,43 +108,66 @@ async fn unserved_models_leave_no_lists_or_load_limits_behind() {
     }
 }
 
-/// The gRPC stream carries idle records without an HTTP load endpoint.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
-    use smg_grpc_client::common_proto::EngineLoad;
-
-    let urls = ["grpc://w:1", "grpc://w:2"];
+    let group = WorkerGroupKey {
+        model_id: MODEL.into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
     for runtime in [
         RuntimeType::External,
         RuntimeType::Generic,
         RuntimeType::Unspecified,
     ] {
-        let workers = urls.map(|url| (url, ConnectionMode::Grpc, runtime));
+        let probed = [
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ];
+        let routes = |seen: Arc<AtomicBool>| {
+            Router::new().fallback(move || async move {
+                seen.store(true, Relaxed);
+                StatusCode::NOT_FOUND
+            })
+        };
+        let mut urls = [
+            serve_router(routes(Arc::clone(&probed[0]))).await,
+            serve_router(routes(Arc::clone(&probed[1]))).await,
+        ];
+        let workers = urls
+            .each_ref()
+            .map(|url| (url.as_str(), ConnectionMode::Http, runtime));
         let registry = Arc::new(registry_with(&workers));
         let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-        let engine = engine_under(&registry, &flags_spec(true));
-        policies.set_engine(engine);
         let monitor = Arc::new(WorkerMonitor::new(
             Arc::clone(&registry),
             Arc::clone(&policies),
-            10,
+            1,
             false,
             false,
         ));
+        poll_group_once_for_test(&monitor, &group, Duration::from_secs(10), Instant::now()).await;
+        assert!(probed.iter().all(|seen| seen.load(Relaxed)), "{runtime:?}");
+        let engine = engine_under(&registry, &flags_spec(true));
+        policies.set_engine(engine);
         engine.set_loads(monitor.subscribe());
-        let idle = EngineLoad::default();
-        for worker in registry.get_all() {
-            monitor.apply_pushed_load(&worker, 0, &idle, Instant::now());
-        }
-        monitor.flush_pushed_for_test();
-        until("idle workers contribute capacity to both limits", || {
-            ask(&registry, &policies, None).is_ok()
-                && usage(engine) == [(2, 0.0, 16.0), (2, 0.0, 1600.0)]
-        })
-        .await;
-        let mut served = placed(&registry, &policies, 4);
+        let ask_http = || {
+            select_single(
+                &registry,
+                &policies,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                bulk,
+            )
+        };
+        let mut served: Vec<_> = (0..4)
+            .map(|_| ask_http().expect("a placement").worker().url().to_owned())
+            .collect();
         served.sort();
         served.dedup();
+        urls.sort();
         assert_eq!(served, urls, "{runtime:?}");
     }
 }
@@ -163,12 +199,23 @@ async fn each_flag_excludes_at_the_threshold_and_reopens_just_below_it() {
 
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_joins_later_is_judged_by_the_flags_limits() {
-    let (registry, policies, feed) = gateway(&["http://w:1"], &flags_spec(false));
+    let (registry, policies, feed) = gateway(&["http://w:1"], &flags_spec(true));
+    let engine = policies.engine().expect("the gateway's engine");
+    feed.publish(&reports(&[("http://w:1", 0)]));
+    until("w:1 counted", || {
+        ask(&registry, &policies, None).is_ok()
+            && usage(engine) == [(1, 0.0, 8.0), (1, 100.0, 800.0)]
+    })
+    .await;
     let joined = |url: &str| {
         let worker = pd_registry(&[(url, WorkerType::Regular, None)]).get_all()[0].clone();
         registry.register(worker).expect("the worker registers");
     };
     joined("http://w:2");
+    let mut picked = placed(&registry, &policies, 4);
+    picked.sort();
+    picked.dedup();
+    assert_eq!(picked, ["http://w:1", "http://w:2"]);
     feed.publish(&reports(&[("http://w:1", 0), ("http://w:2", 8)]));
     until("the joined w:2 left out", || {
         placed(&registry, &policies, 4) == ["http://w:1"; 4]
@@ -210,4 +257,21 @@ async fn a_flags_gateway_with_the_shed_flag_refuses_a_pool_over_everywhere() {
         .filter(|w| w.is_overloaded())
         .count();
     assert_eq!(flagged, 0, "no worker carries the old flag");
+
+    feed.publish(&reports(&[("http://w:2", 9)]));
+    until("only w:2 contributes load", || {
+        usage(engine) == [(1, 9.0, 8.0), (1, 100.0, 800.0)]
+    })
+    .await;
+    assert_eq!(placed(&registry, &policies, 4), ["http://w:1"; 4]);
+
+    feed.publish(&reports(&[]));
+    until("the monitor cleared its snapshot", || {
+        usage(engine) == [(0, 0.0, 0.0); 2]
+    })
+    .await;
+    let mut picks = placed(&registry, &policies, 4);
+    picks.sort();
+    picks.dedup();
+    assert_eq!(picks, ["http://w:1", "http://w:2"]);
 }

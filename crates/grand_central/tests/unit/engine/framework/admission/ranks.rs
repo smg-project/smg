@@ -153,14 +153,21 @@ fn a_poll_can_change_the_ranks_without_moving_either_instant() {
 
 #[test]
 fn admission_reads_each_change_at_the_last_push_instant_once() {
+    use super::super::Update;
+
     let worker = ready_worker(ADDRESS, MODEL);
     let mut held = Held::of(&worker);
     let clock = DecisionClock::new();
     let pushed = Instant::now() + Duration::from_secs(1);
+    let mut snapshot = None;
     for (step, (report, expected)) in poll_steps(pushed).enumerate() {
-        let reports = report.into_iter().map(|row| (worker.url().to_owned(), row));
-        let snapshot = LoadSnapshot::from_loads_for_test(reports.collect());
-        let new = held.read(None, Some(&snapshot), &clock, &[]);
+        if let Some(row) = report {
+            snapshot = Some(LoadSnapshot::from_loads_for_test(vec![(
+                worker.url().to_owned(),
+                row,
+            )]));
+        }
+        let new = held.read(Update::Publication, snapshot.as_deref(), &clock, &[]);
         assert_eq!(new, expected.is_some(), "publication {step}");
     }
 }

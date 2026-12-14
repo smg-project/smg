@@ -34,15 +34,18 @@ fn limit(name: &str, limit: u32) -> Value {
 /// states no report age.
 #[test]
 fn the_default_thresholds_are_two_single_load_limits() {
-    let expected = edited(preset("random"), |document| {
-        document["admissions"] = json!({
-            "worker_load_single": { "load_limits": { "single": [
-                limit("load.queued", 8),
-                limit("load.active_kv_permille", 800),
-            ] } }
-        });
-        document["bindings"][0]["admission"] = json!("worker_load_single");
-    });
+    let expected = edited(
+        PolicySpec::preset("random").expect("a preset"),
+        |document| {
+            document["admissions"] = json!({
+                "worker_load_single": { "load_limits": { "single": [
+                    limit("load.queued", 8),
+                    limit("load.active_kv_permille", 800),
+                ] } }
+            });
+            document["bindings"][0]["admission"] = json!("worker_load_single");
+        },
+    );
     let said = RoutingSettings::default().policy_document();
     assert_eq!(said, Ok(expected));
     assert_eq!(validated(&said.expect("the document")).err(), None);
@@ -125,24 +128,21 @@ fn the_pair_and_epd_limits_follow_their_roles() {
     assert_eq!(validated(&document).err(), None);
 }
 
-/// With the protection off the document is the preset with its overload
-/// block switched off, and with both thresholds at none the preset itself:
-/// neither writes a limit or a report age. One threshold at none writes the
-/// other's limit alone.
 #[test]
 fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
     let off = RoutingSettings {
         worker_overload_protection: false,
         ..protected(Some(8), Some(0.8))
     };
-    let switched_off = edited(preset("random"), |document| {
-        document["bindings"][0]["overload"] = json!({ "enabled": false });
-    });
-    assert_eq!(off.policy_document(), Ok(switched_off));
-    assert_eq!(
-        protected(None, None).policy_document(),
-        Ok(preset("random"))
+    let switched_off = edited(
+        PolicySpec::preset("random").expect("a preset"),
+        |document| {
+            document["bindings"][0]["overload"] = json!({ "enabled": false });
+        },
     );
+    for settings in [off, protected(None, None)] {
+        assert_eq!(settings.policy_document().as_ref(), Ok(&switched_off));
+    }
     for (waiting, usage, alone) in [
         (Some(8), None, limit("load.queued", 8)),
         (None, Some(0.8), limit("load.active_kv_permille", 800)),
@@ -175,26 +175,62 @@ fn a_usage_flag_reads_active_kv_in_permille() {
     }
 }
 
-/// The shed word lands on every binding beside the limits, and with the
-/// protection off beside the block's switch, off.
 #[test]
-fn the_shed_word_lands_on_every_binding() {
-    for protection in [true, false] {
-        let settings = RoutingSettings {
-            worker_overload_shed: true,
-            worker_overload_protection: protection,
-            ..many_routers(protected(Some(8), Some(0.8)))
-        };
-        let document = settings.policy_document().expect("the document");
-        assert!(document.bindings.len() > 1);
-        let block = OverloadSpec {
-            enabled: protection,
-            shed_when_all_vetoed: true,
-            ..OverloadSpec::default()
-        };
-        for binding in &document.bindings {
-            assert_eq!(binding.overload.as_ref(), Some(&block), "{protection}");
-            assert_eq!(binding.admission.is_some(), protection);
+fn every_binding_switches_off_controller_defaults_exactly_when_it_has_no_limits() {
+    for (protection, waiting, usage, enabled) in [
+        (false, Some(8), Some(0.8), false),
+        (false, None, None, false),
+        (true, None, None, false),
+        (true, Some(8), None, true),
+        (true, None, Some(0.8), true),
+        (true, Some(8), Some(0.8), true),
+    ] {
+        for shed in [false, true] {
+            let settings = RoutingSettings {
+                worker_overload_protection: protection,
+                worker_overload_shed: shed,
+                ..many_routers(protected(waiting, usage))
+            };
+            let document = settings.policy_document().expect("the document");
+            assert!(document.bindings.len() > 1);
+            let block = (!enabled || shed).then_some(OverloadSpec {
+                enabled,
+                shed_when_all_vetoed: shed,
+                ..OverloadSpec::default()
+            });
+            for binding in &document.bindings {
+                assert_eq!(binding.overload, block, "{settings:?}");
+                assert_eq!(binding.admission.is_some(), enabled);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_supplied_switch_does_not_change_whether_the_routing_settings_agree() {
+    let defaults = RoutingSettings::default();
+    for enabled in [None, Some(false), Some(true)] {
+        for shed in [false, true] {
+            let mut given = PolicySpec::preset("round_robin").expect("a preset");
+            given.bindings[0].overload = enabled.map(|enabled| OverloadSpec {
+                enabled,
+                ..OverloadSpec::default()
+            });
+            let settings = RoutingSettings {
+                policy: PolicySettings::RoundRobin,
+                policy_spec: Some(given.clone()),
+                worker_overload_shed: shed,
+                ..defaults.clone()
+            };
+            let result = settings.policy_document_in_force(&defaults);
+            if shed {
+                assert!(matches!(
+                    result,
+                    Err(RoutingSettingsError::Disagreement { .. })
+                ));
+            } else {
+                assert_eq!(result, Ok(given));
+            }
         }
     }
 }
@@ -205,7 +241,7 @@ fn the_shed_word_lands_on_every_binding() {
 /// write.
 #[test]
 fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
-    let given = preset("least_load");
+    let given = PolicySpec::preset("least_load").expect("a preset");
     let beside = |settings: RoutingSettings| RoutingSettings {
         policy_spec: Some(given.clone()),
         ..settings

@@ -588,24 +588,11 @@ pub(super) fn written_with<'a>(
     // wrote: none where no side reads a key, and none where the manual
     // policy's rules name the headers themselves.
     document.view.routing_key = key.list.filter(|_| key.in_view);
-    // A standalone controller reads the switch: with the protection off its
-    // workers take no default threshold.
-    let overload = OverloadSpec {
-        enabled: config.worker_overload_protection,
-        shed_when_all_vetoed: config.worker_overload_shed,
-        ..OverloadSpec::default()
-    };
-    let overload = unless(overload, OverloadSpec::default());
-    for binding in &mut document.bindings {
-        binding.overload.clone_from(&overload);
-    }
-    if config.worker_overload_protection {
-        let thresholds = (
-            config.worker_overload_waiting_requests,
-            config.worker_overload_token_usage,
-        );
-        write_overload_limits(thresholds, &mut document);
-    }
+    write_overload_limits(
+        &mut document,
+        config.overload_thresholds(),
+        config.worker_overload_shed,
+    );
     Ok(document)
 }
 
@@ -1800,10 +1787,11 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
     })
 }
 
-/// Bindings of the same plan share one admission with a limit per threshold on each role.
+/// Share one admission per plan or disable the standalone controller's default thresholds.
 fn write_overload_limits(
-    (waiting, usage): (Option<usize>, Option<f64>),
     document: &mut PolicySpec,
+    (waiting, usage): (Option<usize>, Option<f64>),
+    shed: bool,
 ) {
     let limits: Vec<AdmissionLoadLimit> = [
         waiting.map(|waiting| {
@@ -1818,10 +1806,17 @@ fn write_overload_limits(
     .into_iter()
     .flatten()
     .collect();
-    if limits.is_empty() {
-        return;
-    }
+    let overload = OverloadSpec {
+        enabled: !limits.is_empty(),
+        shed_when_all_vetoed: shed,
+        ..OverloadSpec::default()
+    };
+    let overload = unless(overload, OverloadSpec::default());
     for binding in &mut document.bindings {
+        binding.overload.clone_from(&overload);
+        if limits.is_empty() {
+            continue;
+        }
         let plan = binding.plan.unwrap_or_default();
         let name = format!("worker_load_{}", plan.name().replace('-', "_"));
         let roles = plan

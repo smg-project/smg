@@ -66,6 +66,10 @@ bindings:
     profile.score =
         serde_yaml::from_str("[{consistent-hash: {session_key_keeps_overloaded_owner: true}}]")
             .expect("the explicit setting");
+    saved.bindings[0].overload = Some(OverloadSpec {
+        enabled: false,
+        ..OverloadSpec::default()
+    });
     assert_eq!(
         saved,
         ring_flags().policy_document().expect("the printed policy")

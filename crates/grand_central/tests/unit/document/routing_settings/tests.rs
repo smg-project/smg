@@ -142,7 +142,17 @@ fn at_flag_defaults(name: &str) -> PolicySettings {
 }
 
 fn preset(name: &str) -> PolicySpec {
-    PolicySpec::preset(name).expect("a preset of this build")
+    without_thresholds(PolicySpec::preset(name).expect("a preset of this build"))
+}
+
+fn without_thresholds(mut document: PolicySpec) -> PolicySpec {
+    for binding in &mut document.bindings {
+        binding.overload = Some(OverloadSpec {
+            enabled: false,
+            ..OverloadSpec::default()
+        });
+    }
+    document
 }
 
 /// A document with places of its JSON form written over.
@@ -171,10 +181,10 @@ fn an_encode_side_with_no_policy_is_placed_by_consistent_hashing() {
     };
     assert_eq!(
         encode_pair.policy_document(),
-        Ok(
+        Ok(without_thresholds(
             PolicySpec::epd_presets("consistent_hashing", "round_robin", "random")
                 .expect("the encode pair's presets")
-        ),
+        )),
     );
 }
 
@@ -563,7 +573,7 @@ fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
     pairs.profiles.extend(single.profiles);
     pairs.sessions.extend(single.sessions);
     pairs.bindings.extend(single.bindings);
-    pairs
+    without_thresholds(pairs)
 }
 
 /// A gateway of one router and the encode mode plan no third side of
@@ -840,8 +850,10 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         mode: encode_mode(None, manual()),
         ..config(PolicySettings::RoundRobin)
     };
-    let mut own = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
-        .expect("the mode's presets");
+    let mut own = without_thresholds(
+        PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
+            .expect("the mode's presets"),
+    );
     own.bindings[0].sessions = Some("manual".into());
     own.set_rule(0, rule.clone());
     assert_eq!(one_router.policy_document().as_ref(), Ok(&own));
@@ -1076,10 +1088,15 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         json!([
             {
                 "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
                 "plan": "epd",
                 "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*" }, "profile": "round_robin" },
+            {
+                "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
+                "profile": "round_robin",
+            },
         ]),
     );
     let applied = validated(&document).expect("the controller takes the document");

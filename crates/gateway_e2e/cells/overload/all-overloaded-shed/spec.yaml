@@ -1,13 +1,10 @@
-# Every request goes to one of two workers in turn, among those under the
-# load limit of 8 waiting requests.
-# Where every worker is at it, the request is refused.
+# At 15 waiting requests the default 90% reopen mark would keep the worker out.
 apiVersion: smg.policy/v1
-view: { max_report_age_ms: 30000 }
 admissions:
   worker_load:
     load_limits:
       single:
-        - { limit: 8, metrics: [{ name: load.queued }] }
+        - { limit: 16, reopen_at_percent: 100, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -16,4 +13,4 @@ bindings:
   - match: { model: "*" }
     profile: default
     admission: worker_load
-    overload: { shed_when_all_vetoed: true }
+    overload: { enabled: false, shed_when_all_vetoed: true }

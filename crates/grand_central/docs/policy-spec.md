@@ -219,7 +219,7 @@ Other readers follow their own rules:
 
 - A host-registered stage that reads `row.load` itself sees the report at any age.
 
-- Overload verdicts can still reflect older reports.
+- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
 
 - Plugins interpret report age themselves.
 
@@ -1823,8 +1823,8 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 
 **Where a worker's thresholds come from.**
 
-- A gateway drops a worker's own thresholds, at its registration and at an update.
-  The spec it builds from its flags writes the two thresholds as load limits of each role.
+- A gateway warns and drops a worker's own thresholds on local registration and update.
+  With protection on, it writes each configured threshold as a load limit for every role.
 
 - At a standalone controller, a worker's registration states its thresholds.
 

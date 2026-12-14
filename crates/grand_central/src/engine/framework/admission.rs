@@ -206,7 +206,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    AllVetoed, Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -293,20 +293,21 @@ const OVER: u64 = {
     bits
 };
 
-/// The bit of a member's word that says the load limit at `rule` does not
-/// count its worker ([`WorkerLoad::over`]): the worker is not ready, or its
-/// report is missing, stale or lacks a value that the load limit names
-/// ([`LoadLimitRule::part`]). Such a worker has room for no band.
+/// Only measured capacity can back a queue reservation. Uncounted capacity
+/// alone says nothing about a worker's overload verdict.
 const fn uncounted_bit(rule: usize) -> u64 {
     1 << (put_out::RULES * BandEntries::LEVELS + rule)
 }
 
 /// Health excludes a worker from counts without changing its load verdict.
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
+/// A record that fails the spec's age or value requirements vetoes
+/// placement without setting the marks of a threshold crossing.
+const REJECTED_REPORT: u64 = NOT_READY << 1;
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
 
 /// Whether a worker whose word is `word` has room for the bands of
 /// `level`: every load limit of its pool counts it, and none reads it
@@ -1433,27 +1434,33 @@ impl Held {
 
     fn forget_report(&mut self) {
         self.report = None;
+        self.samples.clear();
         self.cells = SignalCells::default();
         self.valid_through = 0;
     }
 
-    /// Reads each new report of this worker and its named values as a
-    /// decision does. A publication that holds none changes nothing: the
-    /// report kept ages out by its sample.
+    /// Failed fetches retain samples. Keep a withdrawn sample's number to reject replays.
     fn read(
         &mut self,
-        given: Option<&LoadSnapshot>,
+        update: Update<'_>,
         published: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let newest = [given, published]
-            .into_iter()
-            .flatten()
-            .filter_map(|loads| loads.sample_for(&self.worker))
-            .max_by_key(|&(_, _, publication)| publication);
+        let (given, authoritative) = match update {
+            Update::Join(loads) => (loads, false),
+            Update::Publication => (None, true),
+            Update::Refresh | Update::Sweep => return false,
+        };
+        let snapshots = given.into_iter().chain(published);
+        let samples = snapshots.filter_map(|loads| loads.sample_for(&self.worker));
+        let newest = samples.max_by_key(|&(_, _, publication)| publication);
         let Some((report, sampled_at, publication)) = newest else {
-            return false;
+            if !authoritative || self.report.is_none() {
+                return false;
+            }
+            self.forget_report();
+            return true;
         };
         if publication <= self.publication {
             return false;
@@ -1470,15 +1477,8 @@ impl Held {
         true
     }
 
-    /// Restates the worker in every pool it stands in: under each load
-    /// limit of the pool, what the load limit holds of it and what it can
-    /// hold ([`LoadLimitRule::part`]), judged against the two marks of
-    /// each level ([`LoadLimitRule::marks`]). The worker is overloaded for
-    /// a level where its load reaches the level's mark, and where it was
-    /// overloaded and its load stands over the reopen mark. A worker that
-    /// a decision would not take ahead of its overload veto, and one whose
-    /// report a load limit cannot read, is counted by no such load limit,
-    /// and has room for no band.
+    /// Withdrawing a record clears its capacity and overload marks.
+    /// An expired or incomplete record preserves the marks for reopening.
     ///
     /// The order of a member's restate: the word is read; the sends so
     /// far leave what the host put on the worker; each load limit's part
@@ -1521,7 +1521,11 @@ impl Held {
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
-                        is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
+                        is |= uncounted_bit(at);
+                        if report.is_some() {
+                            let marks = entries.every_level() * over_bit(at, 0);
+                            is |= REJECTED_REPORT | (was & marks);
+                        }
                     }
                     continue;
                 };
@@ -1720,6 +1724,7 @@ struct Kept {
     workers: FxHashMap<Key, Held>,
 }
 
+#[derive(Clone, Copy)]
 enum Update<'a> {
     Join(Option<&'a LoadSnapshot>),
     Publication,
@@ -2401,9 +2406,13 @@ impl Admitted {
         self.restated(&mut kept, Update::Join(loads), clock, now);
     }
 
-    /// A publication updates workers with a new sample or a measurement that expired.
+    /// Upkeep can replay a snapshot after a join brought a newer sample.
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
+        let previous = kept.latest.as_ref();
+        if previous.is_some_and(|old| Arc::ptr_eq(old, loads)) {
+            return self.restated(&mut kept, Update::Refresh, clock, now);
+        }
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
         self.restated(&mut kept, Update::Publication, clock, now);
     }
@@ -2545,20 +2554,11 @@ impl Admitted {
         }
     }
 
-    /// A whole pass settles membership first. Otherwise only new reports change a sum.
+    /// A whole pass settles membership first. A publication can also withdraw a rank.
     fn restated(&self, kept: &mut Kept, update: Update<'_>, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
-        let Kept {
-            known,
-            workers,
-            latest,
-        } = kept;
-        let (whole, given, published) = match update {
-            Update::Join(loads) => (true, loads, latest.as_deref()),
-            Update::Publication => (false, None, latest.as_deref()),
-            Update::Refresh => (false, None, None),
-            Update::Sweep => (true, None, None),
-        };
+        let (known, workers) = (&mut kept.known, &mut kept.workers);
+        let whole = matches!(update, Update::Join(_) | Update::Sweep);
         if whole {
             // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
@@ -2636,21 +2636,12 @@ impl Admitted {
             // misses reads the table that names the member.
             self.senders.store(Arc::new(senders));
         }
-        let (given, published) = if self.hears_no_report.load(Relaxed) {
-            (None, None)
-        } else {
-            (given, published)
-        };
+        let reads = !self.hears_no_report.load(Relaxed);
+        let (age, columns) = (self.max_age_micros, &self.columns);
         let mut through = u64::MAX;
         for (key, held) in workers.iter_mut() {
-            let new = held.read(given, published, clock, &self.columns);
-            let until = held.refresh_until(
-                *key,
-                now_micros,
-                self.max_age_micros,
-                &self.columns,
-                new || whole,
-            );
+            let new = reads && held.read(update, kept.latest.as_deref(), clock, columns);
+            let until = held.refresh_until(*key, now_micros, age, columns, new || whole);
             through = through.min(until);
         }
         self.latched(known);
@@ -3225,6 +3216,12 @@ impl Kept {
 }
 
 impl Engine {
+    pub(crate) fn overload_refusals(&self, at: usize) -> [bool; 2] {
+        let live = self.bindings.get(at).map(|binding| binding.vetoed);
+        let shadow = self.shadow_rules.get(at).map(|(_, rule)| *rule);
+        [live, shadow].map(|rule| rule == Some(AllVetoed::Shed))
+    }
+
     /// Turns on the document's admissions as `admitted` holds them: each
     /// binding that names one takes its requests to their whole decision,
     /// a pick is leased so its send is told by its dispatch, and each
@@ -3489,8 +3486,7 @@ pub struct AdmissionLoadLimitUse<'a> {
     pub used: f64,
     /// What they can hold together: each one's capacity less the headroom.
     pub ceiling: f64,
-    /// The workers the load limit counts. Zero says its reports are stale, or
-    /// that the encoders' pool holds no list with a worker.
+    /// Workers contributing to measured capacity. A pool can serve requests at zero.
     pub workers: u32,
     /// Those of them that state no running window under a load limit that reads it: each
     /// always has capacity, and is in neither `used` nor `ceiling`.

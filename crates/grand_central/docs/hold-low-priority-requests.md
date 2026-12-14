@@ -88,10 +88,12 @@ A spec from an earlier release may write words that left this block: it is refus
 An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: -1`, as the queue above does.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
-`view.max_report_age_ms` is the longest age at which a load report still counts.
-Set it above the time between two reports, or each report goes stale before the next comes.
-A gateway that runs alone polls each worker's load every 10 seconds by default: `--load-monitor-interval` sets that in seconds, and `--load-monitor-interval-ms` in milliseconds.
-Under a [controller](#where-it-runs) the controller polls, every 10 seconds by default, and its own two flags set that.
+This example sets `view.max_report_age_ms` to 15000, so a report counts for 15 seconds.
+Omit the field to count the latest record at any age.
+
+gRPC workers push load records to the gateway or its [controller](#where-it-runs) over `SubscribeKvEvents`.
+The gateway or controller polls HTTP workers every 10 seconds by default.
+Set its HTTP interval with `--load-monitor-interval` in seconds or `--load-monitor-interval-ms` in milliseconds.
 
 The engine reads a worker again at each of its load reports, and once a second in between.
 So a held request's turn can come up to a second after the end that freed a worker for it.
@@ -534,16 +536,18 @@ Some rules of a load limit:
 - A load limit that reads a `load.` name counts a worker only under a fresh report, and one that reads a signal only under a fresh value of that signal.
 - A load limit that reads `sent.` metrics alone counts every such worker, with or without a report.
 - Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its role that carry them.
-- Where a load limit counts no worker, none has capacity: this happens under stale reports, and where no worker can be picked.
+- A queue can reserve only measured capacity.
+  A worker outside that count can still serve requests if it passes the profile's filters.
 - The exception: where no worker is registered for the load limit to count, healthy or not, no request is held.
   Each is answered at once, as any request that no worker can take: 503 `no_available_workers`, or on some routes 404 `model_not_found` where the model has no worker at all.
 - A load limit of the `encode` role differs: it learns its workers from the requests that carry media, and reads what those workers report.
   [The load limits](admission.md#the-load-limits) has its other rules.
 - Encoder limits steer selection without holding tickets.
 
-A failed poll leaves the last report in force until it expires.
-Then the worker fails any limit that needs that report.
-Only a limit that also counts sends can hold a request for a fresh report.
+A failed HTTP poll preserves the previous report, subject to any explicit age limit.
+A successful response that omits a virtual worker's rank withdraws its report, clearing both its measured capacity and its overload verdict.
+An expired report still vetoes placement under a limit that needs it.
+Only a limit that also counts sends can hold a request.
 No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
 
 ## A prefill-decode pair
@@ -748,7 +752,7 @@ It writes one warning for each worker that states no running window under `limit
 |---|---|
 | The load reports stop. | After expiry, only a mixed limit can hold requests for a report. Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
 | A gateway under a controller shows no gauge of a load limit. | It hears no load report, so a load limit that reads one counts nothing there: its page shows no gauge, its log no warning. Alert on the controller's series. |
-| Requests end sooner than reports come. | A load limit counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
+| Requests end sooner than reports come. | Sends can outlast requests when the host reports no end or the profile sets `sent_ttl_ms`. For HTTP workers, shorten `--load-monitor-interval`. |
 | A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts requests that ended since its report, beside `sent.requests` for those in flight: about twice the requests in service, more as load falls. Find the limit under `count-only`. |
 | A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands that a queue takes are checked: every other request is sent and counted. |
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |

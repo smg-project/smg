@@ -18,10 +18,15 @@ fn the_default_document_of_many_routers_binds_three_sides_ahead_of_single_worker
         json!([
             {
                 "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
                 "plan": "epd",
                 "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*" }, "profile": "random" },
+            {
+                "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
+                "profile": "random",
+            },
         ]),
     );
     assert_eq!(

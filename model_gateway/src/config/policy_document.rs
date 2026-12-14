@@ -547,10 +547,7 @@ impl RouterConfig {
             .map(|(at, _)| format!("bindings[{at}].overload.enabled"))
             .collect();
         if !switches.is_empty() {
-            warnings.push(format!(
-                "The gateway ignores {} and uses the spec's load limits",
-                switches.join(", ")
-            ));
+            warnings.push(format!("The gateway ignores {}", switches.join(", ")));
         }
         for (path, role) in spec.overload_without_load_limits(document) {
             warnings.push(format!(
@@ -972,11 +969,12 @@ mod tests {
     };
 
     use super::*;
+    use crate::config::test_support::with_flag_limits;
 
     fn config(policy: PolicyConfig) -> RouterConfig {
         RouterConfig {
             policy,
-            ..RouterConfig::default().unreported()
+            ..RouterConfig::default()
         }
     }
 
@@ -1023,11 +1021,8 @@ mod tests {
         PolicySpec::preset(name).expect("a preset of this build")
     }
 
-    /// The gateway's own defaults are the controller's presets: the default
-    /// configuration, each policy at its flags' defaults, and the map
-    /// between them.
     #[test]
-    fn each_policy_name_at_its_flags_defaults_is_its_preset() {
+    fn each_default_policy_writes_its_preset_with_the_flag_limits() {
         for name in PRESETS {
             let policy = at_flag_defaults(name);
             assert_eq!(
@@ -1037,8 +1032,8 @@ mod tests {
             );
             assert_eq!(
                 config(policy).policy_document(),
-                Ok(preset(name)),
-                "{name} at its flags' defaults is the preset, with nothing written over it"
+                Ok(with_flag_limits(preset(name))),
+                "{name}"
             );
         }
     }
@@ -1459,8 +1454,9 @@ mod tests {
             grouped_dp_sticky: GroupedDpSticky::Hash,
             ..config(PolicyConfig::RoundRobin)
         };
-        assert_eq!(pinned.policy_document(), Ok(preset("round_robin")));
-        assert_eq!(pinned.policy_document_in_force(), Ok(preset("round_robin")));
+        let printed = with_flag_limits(preset("round_robin"));
+        assert_eq!(pinned.policy_document(), Ok(printed.clone()));
+        assert_eq!(pinned.policy_document_in_force(), Ok(printed));
         // The pin reads the gateway's own key, and a supplied document names
         // its own key sources: beside one the pin is refused by its name.
         let given = RouterConfig {
@@ -2394,7 +2390,7 @@ mod tests {
         };
         assert_eq!(
             selecting(DEFAULT_SELECTION_POLICY).policy_document(),
-            Ok(preset("cache_aware"))
+            Ok(with_flag_limits(preset("cache_aware")))
         );
         assert!(matches!(
             selecting("another").policy_document(),

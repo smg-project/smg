@@ -35,9 +35,17 @@ const ROTATES: &str =
 const AT_RANDOM: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
 
-/// An edit that turns the overload switch, which no gateway reads: the
-/// spec's load limits judge overload.
-const SWITCH_OFF: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: { model: \"*\" }\n    profile: default\n    overload: { enabled: false }\n";
+/// The gateway reads load limits and warns about the controller's switch.
+const SWITCH_OFF: &str = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: random
+bindings:
+  - match: { model: "*" }
+    profile: default
+    overload: { enabled: false }
+"#;
 
 /// An edit that keeps a sample of the decisions. A gateway states a
 /// request's own id by a layer it lays at its start alone, so under a spec
@@ -110,9 +118,12 @@ fn an_edit_of_the_spec_file_is_in_force_with_no_restart() {
     assert_eq!(shown(metrics, rejected).as_deref(), Some("1"));
     assert!(runs("2"), "the spec in force stays: {:?}", number());
 
-    // An edit that turns the overload switch takes force: no gateway reads it.
     edit(&spec, SWITCH_OFF);
     within_ten_seconds("the switch edit's taking force", || runs("3"));
+    let ignored = "The gateway ignores bindings[0].overload.enabled";
+    let log = logged(&gateway, ignored);
+    assert_eq!(log.matches(ignored).count(), 1, "{log}");
+    assert!(!log.contains("states no load limit"), "{log}");
 
     // An edit that turns a word the gateway reads at its start alone is
     // refused in words that say so: one that keeps a sample under a spec in

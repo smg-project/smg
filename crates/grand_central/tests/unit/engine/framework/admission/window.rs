@@ -115,10 +115,61 @@ fn a_limit_of_sends_needs_no_report() {
     let room = room(vec![sends, reports], 1);
     let at = Instant::now();
     room.staffed(&LoadSnapshot::default(), at);
-    assert!(room.overloaded(0));
+    assert!(!room.overloaded(0));
     assert_eq!(judged(&room), Some(Judged::Passed));
     room.send(&tally, 0, 1, at);
+    assert!(room.overloaded(0));
     assert_eq!(judged(&room), Some(Judged::WouldHold));
+}
+
+#[test]
+fn placement_and_queue_capacity_follow_the_current_record() {
+    use Change::{Expire, Report, Withdraw};
+    use Judged::{Passed, WouldHold};
+
+    #[derive(Debug)]
+    enum Change {
+        Report(i32),
+        Expire,
+        Withdraw,
+    }
+
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let mut at = Instant::now();
+    room.staffed(&LoadSnapshot::default(), at);
+    assert_eq!((room.first().2, room.overloaded(0)), (0, false));
+    for (change, counted, over, queue) in [
+        (Report(0), 1, false, Passed),
+        (Withdraw, 0, false, WouldHold),
+        (Report(4), 1, true, WouldHold),
+        (Withdraw, 0, false, WouldHold),
+        (Report(3), 1, false, Passed),
+        (Expire, 0, true, WouldHold),
+        (Report(3), 1, false, Passed),
+        (Report(4), 1, true, WouldHold),
+        (Expire, 0, true, WouldHold),
+        (Report(3), 1, true, WouldHold),
+        (Report(2), 1, false, Passed),
+    ] {
+        at += Duration::from_millis(1);
+        match change {
+            Report(n) => room
+                .admitted
+                .reported(&room.loads(&[(0, n)], at), &room.clock, at),
+            Withdraw => room
+                .admitted
+                .reported(&room.loads(&[], at), &room.clock, at),
+            Expire => {
+                at += MAX_AGE;
+                room.admitted.swept(&room.clock, at);
+            }
+        }
+        assert_eq!(
+            (room.first().2, room.overloaded(0), judged(&room)),
+            (counted, over, Some(queue)),
+            "{change:?}"
+        );
+    }
 }
 
 #[test]
@@ -407,12 +458,12 @@ fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
 
 /// Its label binds nobody there, since the load to hold against it is unknown.
 #[test]
-fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
+fn a_report_metric_counts_a_worker_only_while_its_measurement_is_valid() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(4)]);
     let start = Instant::now();
     room.staffed(&LoadSnapshot::default(), start);
     assert_eq!(room.first(), (0.0, 0.0, 0), "no report yet");
-    assert!(room.overloaded(0));
+    assert!(!room.overloaded(0));
     assert_eq!(judged(&room), Some(Judged::Passed));
     let at = start + Duration::from_secs(1);
     room.admitted
@@ -421,6 +472,7 @@ fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     room.admitted
         .swept(&room.clock, at + Duration::from_secs(1) + MAX_AGE);
     assert_eq!(room.first(), (0.0, 0.0, 0), "the report grew stale");
+    assert!(room.overloaded(0));
 }
 
 #[test]

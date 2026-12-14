@@ -162,7 +162,7 @@
           "default": 256
         },
         "max_report_age_ms": {
-          "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. A host-registered stage reads a report\nunder the limit through its build context's `load_report_reader()`,\nand one that reads the row's report itself sees it at any age.\nOverload verdicts can still reflect older reports, and plugins\ninterpret report age themselves. Omit it to use reports of any age.",
+          "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. Registered stages can use their build context's\n`load_report_reader()` for the same bound or read rows at any age.\nLoad limits reject older `load.` readings. A standalone controller's\nworker thresholds can still use them. Plugins interpret report age\nthemselves. Omit this field to use reports of any age.",
           "type": [
             "integer",
             "null"
@@ -1665,7 +1665,7 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nA missing or stale required measurement closes that limit. Limits\nthat read only reports or signals steer placement without holding a request.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nAn expired record or one lacking a required value closes the limit.\nWithdrawal clears its marks and capacity. Only limits counting sends can hold requests.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
@@ -2260,7 +2260,7 @@
           "uniqueItems": true
         },
         "overload": {
-          "description": "What the binding says of the overload veto for the workers of the\npools decided under it: the pools whose model and phase it is the first\nto match. A decode pool of a model whose prefill lookup resolves to\na pair binding (`pd-pair` or `epd`) is decided under that binding,\nso its block judges the pool. Switching that block off leaves\nthe pool unjudged. Where a binding of another plan takes the\nmodel's prefill lookup first, no pair decision runs for the model\nand its decode pool is the decode phase's own.",
+          "description": "The overload settings of the first binding matching the model and phase.\nA `pd-pair` or `epd` binding that matches prefill also decides decode.\nOtherwise the decode phase has its own binding. The gateway applies\nthe admission's load limits even when `overload.enabled` is false.",
           "anyOf": [
             {
               "$ref": "#/$defs/OverloadSpec"
@@ -2490,20 +2490,20 @@
       ]
     },
     "OverloadSpec": {
-      "description": "What a binding says of the overload veto on the workers of the pools\ndecided under it, as its `overload` field: whether the default\nthresholds veto at all, and what a decision does where every worker is\nvetoed. The veto is evaluated per load report by the host and latched,\nnever per request. The block names no threshold: a worker's\nregistration states its own two, over its program's default where the\nprogram has one. A gateway that runs a supplied document in its own\nprocess reads the switch where it builds its workers' default\nthresholds, and its routes read one shed word, both from that document:\nit refuses one whose bindings differ on either word. With no document\nsupplied it reads its own two settings. A controller that judges on its\nworker objects reads the switch there too, at each document that takes\nforce: its default is off where every binding switches it off. It\nrefuses a document whose bindings differ on the switch, as a gateway\ndoes.",
+      "description": "How the binding handles an overloaded pool. The gateway uses the admission's\nrole load limits. When loading a supplied spec, it requires bindings to agree\non `shed_when_all_vetoed`. A standalone controller also reads `enabled`\nto set its workers' default thresholds.",
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Whether the host's thresholds veto at all (a worker's own block still\ndoes).",
+          "description": "Enables the standalone controller's default thresholds. Its bindings must\nagree. A worker's own thresholds still apply on that controller.\nThe gateway ignores this switch and warns once with its paths in a supplied spec.",
           "type": "boolean",
           "default": true
         },
         "waiting_requests": {
-          "description": "A number here is refused: a binding names no count of queued\nrequests. A worker's registration states the count at or above which\nit is vetoed, or its program's default does. The field stands so\nthat a document which names a number is refused by its path. Its\nschema is `null` alone, as a writer that spells an absent field\nwrites it: an editor refuses the number on shape.",
+          "description": "Only null is accepted. Set a queue threshold with a `load.queued` limit.\nThe field lets the validator name the path of a misplaced threshold.",
           "type": "null"
         },
         "token_usage": {
-          "description": "A number here is refused: a binding names no KV usage. A worker's\nregistration states the usage at or above which it is vetoed, or its\nprogram's default does. The field stands so that a document which\nnames a number is refused by its path, and its schema is `null`\nalone.",
+          "description": "Only null is accepted. Set a KV usage threshold with a\n`load.active_kv_permille` limit. The validator names this path for a number.",
           "type": "null"
         },
         "shed_when_all_vetoed": {

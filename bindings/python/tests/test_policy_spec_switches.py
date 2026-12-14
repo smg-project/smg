@@ -130,6 +130,22 @@ def test_printed_load_limits_have_no_report_age(capfd, interval_ms):
     assert "max_report_age_ms" not in document.get("view", {})
 
 
+def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_waiting_requests=None,
+        worker_overload_token_usage=None,
+    )
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    assert not document.get("admissions")
+    assert document["bindings"]
+    for binding in document["bindings"]:
+        assert binding["overload"]["enabled"] is False
+        assert "admission" not in binding
+
+
 def test_the_print_holds_the_schedulers_default_cap():
     # A start caps every tenant at the default class: the print states that cap.
     line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]

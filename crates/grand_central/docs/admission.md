@@ -446,12 +446,11 @@ The scheduler uses only those that count sends.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies without expiring.
 
 - **A worker that states no window is counted and not bound.**
-  Its ceiling is infinite, so the limit never finds it overloaded: it always has capacity under that limit.
-  The pool's other workers are judged by their own windows.
-  This worker can take a turn if it has room under the other limits that count sends.
-  The gauge `smg_policy_admission_load_limit_workers_without_window` counts such workers, and the engine logs one warning for each, by its name.
-  The limit's use ratio leaves such a worker out of both of its sums.
-  Under a metric of the load report, a worker with no fresh report is left out, as under every such limit.
+  Its infinite ceiling keeps it under this limit while other workers keep their own windows.
+  It can take a turn if the other limits that count sends have room.
+- The engine names each such worker in one warning and counts it in `smg_policy_admission_load_limit_workers_without_window`.
+  The use ratio omits them from both sums.
+  A limit using a load metric still needs a valid measurement to count the worker toward queue capacity.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
@@ -650,11 +649,12 @@ A report ends the count of the sends before it, and such a load limit reads noth
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 
-**A spec can bound the age of a measurement.**
-A `load.` limit reads the latest record at any age unless the spec sets `view.max_report_age_ms`.
-A failed HTTP poll leaves the last sample and its original time intact.
-A signal has its own `max_age_ms`.
-A limit on sends alone needs neither.
+**Placement and queue capacity.**
+A failed HTTP poll preserves the record and its sample time.
+Withdrawing a record removes its measured capacity and overload marks, so the worker can still serve if it passes the other filters.
+
+Limits reject records missing required values or exceeding the spec's optional age bound (`view.max_report_age_ms`).
+Signals use their own `max_age_ms`, while limits on sends alone need no report or signal.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.
@@ -1847,8 +1847,8 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages. |
 | `smg_policy_admission_held{admission}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
-| `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | The summed load of the counted workers over their summed ceilings, in one model's pool. No request is judged by it. A worker that states no running window is in neither sum. An encoders' load limit that closes nothing reads 0. |
-| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers the load limit counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
+| `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | Summed load over summed ceilings, excluding infinite ceilings and their load. An inactive encoder limit and a pool with only infinite ceilings read 0. |
+| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | Workers contributing measured capacity. When this count is zero, the ratio can read 1 while the pool still serves requests. Neither gauge decides placement. |
 | `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}` | The counted workers that state no running window, under a load limit of `limit: load.max_running`. Such a worker always has capacity under that load limit. |
 | `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests that an arrival put out, whether they were put back or ended: `band` is the request's own, `by_band` the arrival's. |
 | `smg_policy_tenant_priority_cut_total` | Every spec that states or reads priority shows this [unlabelled count](metrics.md#a-tenants-highest-band) of requests the engine lowered to their tenant's cap at their first decision. |

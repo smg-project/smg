@@ -159,8 +159,8 @@ pub struct RoutingSettings {
     /// The sticky override, and the headers a request's routing key is read
     /// from.
     pub routing_key_override: RoutingKeyOverrideSettings,
-    /// The overload thresholds become load limits. Off, every binding's
-    /// overload block is switched off.
+    /// Writes each threshold as a load limit. With protection off or both
+    /// thresholds unset, every binding disables the controller's defaults.
     pub worker_overload_protection: bool,
     /// The waiting requests at which a worker counts as overloaded. None
     /// writes no limit of them.
@@ -1074,25 +1074,17 @@ impl RoutingSettings {
         named.filter(|(_, model)| !model.is_empty())
     }
 
-    /// The document a gateway of these settings runs. Without a supplied
-    /// document, it is the one the routing settings mean. A supplied
-    /// document takes effect if the settings describe the same document or
-    /// the document of `defaults` for this mode. `defaults` are the
-    /// settings of a gateway that sets none: [`RoutingSettings::default`],
-    /// or the gateway's own where its configuration defaults a setting to
-    /// another value. A conflict names the first difference and the two
-    /// values.
+    /// Runs the settings' document unless the gateway supplies one.
+    /// Both launchers reject routing flags beside a supplied document. A hand-built
+    /// configuration must match that document or the gateway's `defaults` for
+    /// this mode. A conflict names the first difference and both values.
     ///
-    /// The overload switch and thresholds off their defaults are refused
-    /// by the name of the first that differs. At their defaults the limits
-    /// they write are left out, as a document states its own.
+    /// A nondefault protection switch or threshold is refused by name.
+    /// A supplied document can omit the generated limits and set the controller
+    /// switch independently. Its shed setting still counts in the comparison.
     ///
-    /// Both launchers refuse a routing setting beside a document before
-    /// this runs, so the comparison judges a configuration built by hand.
-    /// The generation is no part of it: it numbers the document, and no
-    /// routing setting says it. A document that names none is this
-    /// gateway's first and takes number 1, since a store applies only a
-    /// number above the one it holds.
+    /// No flag sets the generation. An unnumbered document takes number 1
+    /// because a store applies only a number above the one it holds.
     pub fn policy_document_in_force(
         &self,
         defaults: &Self,
@@ -1145,33 +1137,16 @@ impl RoutingSettings {
         if overload(self) != overload(&plain) {
             return Err(self.overload_off_default(&plain));
         }
-        // The thresholds at their defaults write limits a supplied document
-        // states for itself: the rest of the two documents is compared.
-        let unlimited = |settings: &Self| Self {
-            worker_overload_waiting_requests: None,
-            worker_overload_token_usage: None,
-            ..settings.clone()
-        };
-        let mut said = unlimited(self).policy_document_in(stages)?;
-        let plain = unlimited(&plain).policy_document_in(stages)?;
-        if said == plain {
+        let mut said = self.policy_document_in(stages)?;
+        if said == plain.policy_document_in(stages)? {
             return Ok(given);
         }
-        // A document may state the limits the thresholds write, as one this
-        // gateway printed does, or none.
-        let mut limited = self.policy_document_in(stages)?;
-        for flags in [&mut said, &mut limited] {
-            flags.generation = given.generation;
-            flags.match_saved_ring_defaults(&given);
-            if *flags == given {
-                return Ok(given);
-            }
+        said.generation = given.generation;
+        said.match_saved_ring_defaults(&given);
+        said.match_overload_defaults(&given);
+        if said == given {
+            return Ok(given);
         }
-        let said = if limited.admissions == given.admissions {
-            limited
-        } else {
-            said
-        };
         if let Some(difference) = Self::differences(&said, &given)? {
             return Err(difference);
         }
@@ -1185,6 +1160,17 @@ impl RoutingSettings {
             flags: flags.to_string(),
             document: document.to_string(),
         })
+    }
+
+    fn overload_thresholds(&self) -> (Option<usize>, Option<f64>) {
+        if self.worker_overload_protection {
+            (
+                self.worker_overload_waiting_requests,
+                self.worker_overload_token_usage,
+            )
+        } else {
+            (None, None)
+        }
     }
 
     /// The refusal of an overload setting off the default beside a supplied

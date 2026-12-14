@@ -263,7 +263,8 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
     );
     assert!(!room.overloaded(0) && room.overloaded(1));
     let later = start + Duration::from_secs(1);
-    let next = stating(&room, &[(0, vec![stated("room", none)])], later);
+    let both = [(0, vec![stated("room", none)]), first[1].clone()];
+    let next = stating(&room, &both, later);
     room.admitted.reported(&next, &room.clock, later);
     assert_eq!(
         told(&room),
@@ -271,6 +272,9 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
         "{none}: nobody states a positive limit"
     );
     assert!(room.overloaded(0) && room.overloaded(1));
+    let withdrawn = stating(&room, &both[..1], later);
+    room.admitted.reported(&withdrawn, &room.clock, later);
+    assert!(room.overloaded(0) && !room.overloaded(1));
 }
 
 #[test]
@@ -383,16 +387,16 @@ fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
             (1, vec![stated("room", second)]),
         ]
     };
-    room.staffed(
-        &stating(&room, &limits(2f64.powi(39), 2f64.powi(-15)), start),
-        start,
-    );
-    let at = start + Duration::from_secs(1);
-    let next = stating(&room, &[(0, vec![stated("room", 3.0 * u)])], at);
-    room.admitted.reported(&next, &room.clock, at);
-    let next = stating(&room, &[(1, vec![stated("room", u)])], at);
-    room.admitted.reported(&next, &room.clock, at);
-    assert_eq!(told(&room), [(0.0, 4.0 * u, 2)]);
+    let small = 2f64.powi(-15);
+    let initial = limits(2f64.powi(39), small);
+    room.staffed(&stating(&room, &initial, start), start);
+    let mut at = start;
+    for (second, total) in [(small, small + 3.0 * u), (u, 4.0 * u)] {
+        at += Duration::from_secs(1);
+        let next = stating(&room, &limits(3.0 * u, second), at);
+        room.admitted.reported(&next, &room.clock, at);
+        assert_eq!(told(&room), [(0.0, total, 2)]);
+    }
     let judged = || judge(&room.load_limits, &request(-100));
     for _ in 0..3 {
         room.send(&tally, 0, 1, at);

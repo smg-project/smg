@@ -111,8 +111,8 @@ impl WorkerVerdict for Verdicts<'_> {
         if member.memberships(key) == 0 {
             return None;
         }
-        let word = member.load.over.load(SeqCst) & !NOT_READY;
-        Some(!has_room(word, self.level))
+        let word = member.load.over.load(SeqCst);
+        Some(word & (super::REJECTED_REPORT | super::OVER << self.level) != 0)
     }
 }
 

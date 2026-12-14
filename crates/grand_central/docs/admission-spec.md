@@ -49,8 +49,9 @@ With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
 Set `view.max_report_age_ms` to bound the age of the report.
-If the next poll fails, the last sample counts until it exceeds that age.
-A worker with no fresh sample fails the limit.
+A failed HTTP poll keeps the last sample.
+If that sample exceeds the age bound, the worker fails the limit.
+Withdrawing the sample clears its overload marks and removes its contribution to queue capacity.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.

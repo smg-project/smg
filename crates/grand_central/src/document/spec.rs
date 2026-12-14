@@ -504,11 +504,11 @@ pub struct ViewSpec {
     /// With this limit in milliseconds set, `least-load`, `resident-work`,
     /// `least-cost` and the KV-pressure gates of `prefix-affinity` and
     /// `warmup-slice` treat older reports as missing. A report exactly at
-    /// the limit still counts. A host-registered stage reads a report
-    /// under the limit through its build context's `load_report_reader()`,
-    /// and one that reads the row's report itself sees it at any age.
-    /// Overload verdicts can still reflect older reports, and plugins
-    /// interpret report age themselves. Omit it to use reports of any age.
+    /// the limit still counts. Registered stages can use their build context's
+    /// `load_report_reader()` for the same bound or read rows at any age.
+    /// Load limits reject older `load.` readings. A standalone controller's
+    /// worker thresholds can still use them. Plugins interpret report age
+    /// themselves. Omit this field to use reports of any age.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = MAX_LOAD_REPORT_AGE_MS))]
     pub max_report_age_ms: Option<u64>,
@@ -1126,48 +1126,28 @@ impl Match {
     }
 }
 
-/// The queued requests, summed over an engine's ranks, at or above which
-/// a binding whose overload block is on vetoes the engine's rows, where
-/// the worker's registration states no count: the crate's default. No
-/// binding states one.
+/// The default queued-request threshold, summed over an engine's ranks.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
 
-/// What a binding says of the overload veto on the workers of the pools
-/// decided under it, as its `overload` field: whether the default
-/// thresholds veto at all, and what a decision does where every worker is
-/// vetoed. The veto is evaluated per load report by the host and latched,
-/// never per request. The block names no threshold: a worker's
-/// registration states its own two, over its program's default where the
-/// program has one. A gateway that runs a supplied document in its own
-/// process reads the switch where it builds its workers' default
-/// thresholds, and its routes read one shed word, both from that document:
-/// it refuses one whose bindings differ on either word. With no document
-/// supplied it reads its own two settings. A controller that judges on its
-/// worker objects reads the switch there too, at each document that takes
-/// force: its default is off where every binding switches it off. It
-/// refuses a document whose bindings differ on the switch, as a gateway
-/// does.
+/// How the binding handles an overloaded pool. The gateway uses the admission's
+/// role load limits. When loading a supplied spec, it requires bindings to agree
+/// on `shed_when_all_vetoed`. A standalone controller also reads `enabled`
+/// to set its workers' default thresholds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct OverloadSpec {
-    /// Whether the host's thresholds veto at all (a worker's own block still
-    /// does).
+    /// Enables the standalone controller's default thresholds. Its bindings must
+    /// agree. A worker's own thresholds still apply on that controller.
+    /// The gateway ignores this switch and warns once with its paths in a supplied spec.
     pub enabled: bool,
-    /// A number here is refused: a binding names no count of queued
-    /// requests. A worker's registration states the count at or above which
-    /// it is vetoed, or its program's default does. The field stands so
-    /// that a document which names a number is refused by its path. Its
-    /// schema is `null` alone, as a writer that spells an absent field
-    /// writes it: an editor refuses the number on shape.
+    /// Only null is accepted. Set a queue threshold with a `load.queued` limit.
+    /// The field lets the validator name the path of a misplaced threshold.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub waiting_requests: Option<u32>,
-    /// A number here is refused: a binding names no KV usage. A worker's
-    /// registration states the usage at or above which it is vetoed, or its
-    /// program's default does. The field stands so that a document which
-    /// names a number is refused by its path, and its schema is `null`
-    /// alone.
+    /// Only null is accepted. Set a KV usage threshold with a
+    /// `load.active_kv_permille` limit. The validator names this path for a number.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
@@ -1197,11 +1177,8 @@ impl Default for OverloadSpec {
     }
 }
 
-/// What a document's bindings say of the overload switch, taken together
-/// ([`OverloadSpec::enabled`]). A host builds its workers with one default
-/// set of thresholds, so it reads the bindings' words as one
-/// ([`AppliedSpec::overload_switch`]). A binding with no block says the
-/// block's default, which is on.
+/// The standalone controller reads one switch for its default thresholds
+/// ([`AppliedSpec::overload_switch`]). A binding with no block says on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadSwitch {
@@ -2331,8 +2308,8 @@ pub struct Admission {
     /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
     /// Each role listed has at least one limit. The schema bounds each list
     /// separately. A worker is overloaded if any limit of its role closes.
-    /// A missing or stale required measurement closes that limit. Limits
-    /// that read only reports or signals steer placement without holding a request.
+    /// An expired record or one lacking a required value closes the limit.
+    /// Withdrawal clears its marks and capacity. Only limits counting sends can hold requests.
     #[serde(
         default,
         deserialize_with = "by_role",
@@ -2766,14 +2743,10 @@ pub struct BindingSpec {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("uniqueItems" = true))]
     pub labels: Vec<String>,
-    /// What the binding says of the overload veto for the workers of the
-    /// pools decided under it: the pools whose model and phase it is the first
-    /// to match. A decode pool of a model whose prefill lookup resolves to
-    /// a pair binding (`pd-pair` or `epd`) is decided under that binding,
-    /// so its block judges the pool. Switching that block off leaves
-    /// the pool unjudged. Where a binding of another plan takes the
-    /// model's prefill lookup first, no pair decision runs for the model
-    /// and its decode pool is the decode phase's own.
+    /// The overload settings of the first binding matching the model and phase.
+    /// A `pd-pair` or `epd` binding that matches prefill also decides decode.
+    /// Otherwise the decode phase has its own binding. The gateway applies
+    /// the admission's load limits even when `overload.enabled` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overload: Option<OverloadSpec>,
     /// The sticky rule the binding's requests follow: the name of a rule

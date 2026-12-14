@@ -278,7 +278,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             };
             let (overrides, defaults) = app_context
                 .registration_settings
-                .overload_for(worker.metadata().spec.overload);
+                .overload_for(&worker.metadata().spec);
             let mut builder = BasicWorkerBuilder::carrying(worker)
                 .labels(updated_labels)
                 .models(models)

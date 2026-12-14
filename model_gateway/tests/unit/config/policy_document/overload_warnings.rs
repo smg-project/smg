@@ -2,7 +2,7 @@
 
 use smg_grand_central::document::{BindingSpec, OverloadSpec, PolicySpec};
 
-use super::RouterConfig;
+use super::{PolicyConfig, RouterConfig};
 use crate::{
     app_context::AppContextBuilder,
     config::test_support::with_flag_limits,
@@ -87,6 +87,67 @@ fn startup_names_the_pair_role_its_admission_leaves_without_a_load_limit() {
 }
 
 #[test]
+fn a_bare_filter_inherits_only_its_own_live_or_shadow_refusal() {
+    use serde_json::json;
+
+    for (prefill, decode, mut binding, missing) in [
+        ("refuse", "bare", json!({}), true),
+        ("bare", "bare", json!({}), false),
+        ("refuse", "healthy", json!({}), false),
+        ("bare", "bare", json!({"override": "allowed"}), true),
+        (
+            "bare",
+            "bare",
+            json!({"canary": {"profile": {"prefill": "refuse", "decode": "healthy"}, "percent": 5}}),
+            true,
+        ),
+        (
+            "bare",
+            "bare",
+            json!({"shadow": {"prefill": "refuse"}}),
+            true,
+        ),
+        (
+            "refuse",
+            "healthy",
+            json!({"shadow": {"decode": "bare"}}),
+            true,
+        ),
+        (
+            "bare",
+            "bare",
+            json!({"shadow": {"prefill": "refuse", "decode": "healthy"}}),
+            false,
+        ),
+    ] {
+        binding["plan"] = json!("pd-pair");
+        binding["profile"] = json!({ "prefill": prefill, "decode": decode });
+        binding["admission"] = json!("partial");
+        let document = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "healthy": { "filter": ["healthy"], "pick": "round-robin" },
+                "bare": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" },
+                "refuse": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": { "partial": { "load_limits": {
+                "prefill": [{ "limit": 8, "metrics": [{ "name": "load.queued" }] }]
+            } } },
+            "bindings": [binding]
+        });
+        let spec = serde_json::from_value(document).expect("a pair");
+        let lines = warned(&supplied(spec), "states no load limit");
+        assert_eq!(lines.len(), usize::from(missing), "{binding}: {lines:?}");
+        for line in lines {
+            assert!(line.contains("load_limits.decode"), "{binding}: {line}");
+        }
+    }
+}
+
+#[test]
 fn startup_names_a_shadow_refusal_without_a_load_limit() {
     let document = serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -136,6 +197,16 @@ fn startup_names_a_refusal_no_load_limit_can_meet() {
         "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
     });
     let by_profile: PolicySpec = serde_json::from_value(by_profile).expect("a spec");
+    let mut shed_only = by_block.clone();
+    shed_only.bindings[0]
+        .overload
+        .as_mut()
+        .expect("a block")
+        .enabled = false;
+    let mut refuse_only = by_profile.clone();
+    let mut off = OverloadSpec::default();
+    off.enabled = false;
+    refuse_only.bindings[0].overload = Some(off);
     let mut implicit = by_profile.clone();
     implicit.bindings.clear();
     let mut steering = implicit.clone();
@@ -147,6 +218,8 @@ fn startup_names_a_refusal_no_load_limit_can_meet() {
     for (document, expected) in [
         (implicit, Some("profiles.default")),
         (steering, None),
+        (shed_only, Some("bindings[0]")),
+        (refuse_only, Some("bindings[0]")),
         (with_flag_limits(by_block.clone()), None),
         (by_block, Some("bindings[0]")),
         (with_flag_limits(by_profile.clone()), None),
@@ -161,19 +234,33 @@ fn startup_names_a_refusal_no_load_limit_can_meet() {
 }
 
 #[test]
-fn startup_names_no_switch_of_the_spec_its_flags_build() {
+fn printing_with_protection_off_and_loading_the_print_warns_only_about_the_switch() {
     let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
         grand_central: true,
-        worker_overload_protection: false,
         ..RouterConfig::default()
     };
-    let document = config.policy_document_in_force().expect("the flags' spec");
+    let disabled = RouterConfig {
+        worker_overload_protection: false,
+        ..config.clone()
+    };
     let off = |binding: &BindingSpec| {
         binding
             .overload
             .as_ref()
             .is_some_and(|block| !block.enabled)
     };
-    assert!(document.bindings.iter().all(off), "{:?}", document.bindings);
-    assert!(warned(&config, "overload.").is_empty());
+    for settings in [disabled, config.unreported()] {
+        let document = settings
+            .policy_document_in_force()
+            .expect("the flags' spec");
+        assert!(document.bindings.iter().all(off), "{:?}", document.bindings);
+        assert!(warned(&settings, "Grand Central:").is_empty());
+        let lines = warned(&supplied(document), "Grand Central:");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with("gateway ignores bindings[0].overload.enabled"),
+            "{lines:?}"
+        );
+    }
 }

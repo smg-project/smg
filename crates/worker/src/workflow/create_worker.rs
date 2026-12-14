@@ -211,7 +211,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
-        let (overrides, defaults) = settings.overload_for(spec.overload);
+        let (overrides, defaults) = settings.overload_for(&spec);
 
         // The engines of a ZMQ group dial one socket set, whichever worker
         // binds it: the group's rank workers share one connection.

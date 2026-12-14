@@ -941,9 +941,9 @@ const HEADER: &str = "x-smg-routing-key";
 
 /// The document a gateway's routing settings give for a row under the
 /// sticky routing-key override: the encode mode with the row's three
-/// policies, the override on under the row's assignment, and every other
-/// setting at its default. The main policy is the recorder's, which no
-/// request of a row reads. Or the settings' refusal, in its own words.
+/// policies, the override on under the row's assignment and no load limits.
+/// The main policy is the recorder's, which no request of a row reads.
+/// Or the settings' refusal, in its own words.
 fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> {
     let side = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -966,7 +966,7 @@ fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> 
             max_idle_secs: 14_400,
             assignment_mode: assignment,
         },
-        ..RoutingSettings::default()
+        ..super::sticky_override::replay_settings()
     };
     settings.policy_document().map_err(|err| err.to_string())
 }
