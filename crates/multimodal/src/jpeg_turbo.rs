@@ -1098,13 +1098,12 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                 TJPF_GRAY,
                 TJFLAG_LIMITSCANS,
             );
-            let failed = rc != 0;
-            match after_levels(
-                rc,
-                failed && tj.warned(handle),
-                failed && end_is_served(bytes),
-                failed && holds_levels_sentinel(&buf[last_levels..]),
-            ) {
+            // Each fact is read only where the decision needs it, in the RGB
+            // call's order: the warning, then the file's end, then the row.
+            let warned = rc != 0 && tj.warned(handle);
+            let served = warned && end_is_served(bytes);
+            let holds = served && holds_levels_sentinel(&buf[last_levels..]);
+            match after_levels(rc, warned, served, holds) {
                 AfterLevels::Keep => {
                     (tj.destroy)(handle);
                     return levels_to_rgb(w, h, buf);
@@ -1114,6 +1113,9 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                     buffer_pool::recycle(buf);
                     return None;
                 }
+                // The second call keeps the answer `main` gives for a real
+                // row that equals the sentinel; what it costs falls on a file
+                // that is refused either way.
                 AfterLevels::DecodeRgb => {}
             }
         }
@@ -1174,7 +1176,10 @@ enum AfterLevels {
 /// `rc` the call's return, `warned` the library's reading of warning,
 /// `end_served` whether the file ends where the reference decoder serves it,
 /// and `holds_sentinel` whether the last row of levels still holds the
-/// sentinel written before the call (the three are false when `rc` is 0).
+/// sentinel written before the call. A fact the answer does not need may be
+/// passed unread, as false: all three when `rc` is 0, `end_served` and
+/// `holds_sentinel` when `warned` is false, and `holds_sentinel` when the end
+/// is not served; the answer is the same whatever they would have read.
 /// A row still holding it after a warning cannot tell a write that a fatal
 /// error stopped short (which the RGB call refuses) from a written row that
 /// equals the sentinel (which it keeps), so that frame alone is decoded
