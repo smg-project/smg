@@ -283,20 +283,32 @@ fn slim_record(output: TokenSpeedOutput, requested_ranks: usize) -> SglangOutput
             .collect(),
         ..SglangOutput::default()
     };
-    // Remove scheduler padding before a chunk and its cumulative completion share the row.
-    for values in record
-        .output_top_logprobs_val
-        .iter_mut()
-        .chain(&mut record.input_top_logprobs_val)
-    {
-        values.truncate(requested_ranks);
-    }
-    for ids in record
+    // Remove scheduler padding before a chunk and its cumulative completion
+    // share the row. Padding hides no width mismatch: such a row pairs nothing.
+    let outputs = record
         .output_top_logprobs_idx
         .iter_mut()
-        .chain(&mut record.input_top_logprobs_idx)
-    {
-        ids.truncate(requested_ranks);
+        .zip(&mut record.output_top_logprobs_val);
+    let inputs = record
+        .input_top_logprobs_idx
+        .iter_mut()
+        .zip(&mut record.input_top_logprobs_val);
+    let mut unpaired = 0;
+    for (ids, values) in outputs.chain(inputs) {
+        let width = if ids.len() == values.len() {
+            requested_ranks
+        } else {
+            unpaired += 1;
+            0
+        };
+        ids.truncate(width);
+        values.truncate(width);
+    }
+    if unpaired > 0 {
+        warn!(
+            request_id = %record.request_id,
+            unpaired, "Dropped ranked logprob rows whose ids and values differ in width"
+        );
     }
     record
 }
@@ -557,15 +569,15 @@ pub(crate) fn translate_request_tokenspeed_for(
     // the output budget, so the window is judged here as on every wire. An
     // unset `max_new_tokens` stays unset: the scheduler caps it at the
     // remaining context itself.
-    admit_prompt(input_ids.len(), max_model_len)?;
+    let room = admit_prompt(input_ids.len(), max_model_len)?;
     // The smallest ranked row has two entries. Declared columns can be
     // prefill-only, so asking for that row on a decode step can abort generation.
-    let prefill_only = !ranks.is_decode()
-        && req
-            .sampling_params
-            .as_ref()
-            .and_then(|sp| sp.max_new_tokens)
-            == Some(1);
+    let budget = req
+        .sampling_params
+        .as_ref()
+        .and_then(|sp| sp.max_new_tokens)
+        .map_or(room, |limit| limit.min(room));
+    let prefill_only = !ranks.is_decode() && budget == 1;
     let top_logprobs_num = match req.top_logprobs_num {
         1 if req.return_logprob && !req.stream && logprobs.top && prefill_only => 2,
         ..=1 => 0,

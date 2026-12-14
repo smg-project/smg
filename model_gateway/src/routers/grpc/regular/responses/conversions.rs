@@ -1446,13 +1446,9 @@ impl ScoreDecoder<'_> {
             {
                 return Some(RawSplit::CutToken);
             }
-            let kept = self
-                .window(start)
-                .iter()
-                .chain(ids)
-                .copied()
-                .filter(|id| !self.windows.skipped.contains(id));
-            chain.preserved_start(kept, &[], &raw)?
+            let kept = |id: &u32| !self.windows.skipped.contains(id);
+            let window = self.window(start).iter().copied().filter(kept);
+            chain.preserved_start(window, ids.iter().copied().filter(kept), &[], &raw)?
         };
         if &raw[removed..] != release.as_bytes() {
             return None;
@@ -1475,11 +1471,11 @@ impl ScoreDecoder<'_> {
         pending: &[u8],
         mut raw: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        let replay = self.window(index).iter().copied().chain([id]);
+        let window = self.window(index).iter().copied();
         let start = self
             .chain
             .as_ref()?
-            .preserved_start(replay, pending, &raw)?;
+            .preserved_start(window, [id], pending, &raw)?;
         raw.drain(..start);
         Some(raw)
     }

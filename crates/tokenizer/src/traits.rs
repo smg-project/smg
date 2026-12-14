@@ -272,6 +272,8 @@ pub struct DecoderChain<'a> {
     after: Vec<&'a DecoderWrapper>,
     /// A character outside this set cannot join a later replacement.
     pattern_chars: Option<String>,
+    /// Replacement characters, where one leading strip comes ahead of them all.
+    lone_strip_patterns: Option<String>,
 }
 
 impl<'a> DecoderChain<'a> {
@@ -329,13 +331,41 @@ impl<'a> DecoderChain<'a> {
                 Some(patterns)
             }),
         };
+        let lone_strip_patterns = Self::lone_strip_patterns(bytes, &after);
         Some(Self {
             tokenizer,
             before,
             bytes,
             after,
             pattern_chars,
+            lone_strip_patterns,
         })
+    }
+
+    /// One ASCII strip of the first character takes it from any window that spells one.
+    fn lone_strip_patterns(
+        bytes: Option<&DecoderWrapper>,
+        after: &[&DecoderWrapper],
+    ) -> Option<String> {
+        let mut joined = matches!(bytes, Some(DecoderWrapper::ByteLevel(_)));
+        let mut strips = 0;
+        let mut patterns = String::new();
+        for step in after {
+            match step {
+                DecoderWrapper::Fuse(_) => joined = true,
+                DecoderWrapper::Strip(rule)
+                    if joined
+                        && patterns.is_empty()
+                        && (rule.start, rule.stop) == (1, 0)
+                        && rule.content.is_ascii() =>
+                {
+                    strips += 1;
+                }
+                DecoderWrapper::Replace(_) => patterns.push_str(&Self::replacement_chars(step)?),
+                _ => return None,
+            }
+        }
+        (strips == 1).then_some(patterns)
     }
 
     /// Literal runs, their positive repetitions and nonempty alternatives
@@ -432,18 +462,18 @@ impl<'a> DecoderChain<'a> {
         }
     }
 
-    /// The offset past a leading strip, if every other rewrite leaves the
-    /// scored pieces intact. Check the pieces each stage sees, in order.
+    /// The offset past a leading strip at which the raw bytes of `ids` survive
+    /// every later stage. Each stage must keep them intact at the end and render
+    /// what precedes them as it renders that part alone; a leading strip may
+    /// take them only when nothing precedes them.
     pub fn preserved_start(
         &self,
-        ids: impl Iterator<Item = TokenIdType>,
+        window: impl Iterator<Item = TokenIdType> + Clone,
+        ids: impl IntoIterator<Item = TokenIdType>,
         pending: &[u8],
         raw: &[u8],
     ) -> Option<usize> {
         let bytes = self.bytes?;
-        if self.pattern_chars.as_deref() == Some("") {
-            return Some(0);
-        }
         let joined;
         let text = String::from_utf8_lossy(if pending.is_empty() {
             raw
@@ -451,14 +481,27 @@ impl<'a> DecoderChain<'a> {
             joined = [pending, raw].concat();
             &joined
         });
+        let matches = |patterns: &str| text.chars().any(|ch| patterns.contains(ch));
         if self
             .pattern_chars
             .as_deref()
-            .is_some_and(|patterns| !text.chars().any(|ch| patterns.contains(ch)))
+            .is_some_and(|patterns| !matches(patterns))
         {
             return Some(0);
         }
-        let spellings = ids
+        if self
+            .lone_strip_patterns
+            .as_deref()
+            .is_some_and(|patterns| !matches(patterns))
+            && window
+                .clone()
+                .enumerate()
+                .any(|(i, id)| self.spelling(id, i == 0).is_some_and(|s| !s.is_empty()))
+        {
+            return Some(0);
+        }
+        let spellings = window
+            .chain(ids)
             .enumerate()
             .map(|(i, id)| self.spelling(id, i == 0))
             .collect::<Option<Vec<_>>>()?;
@@ -467,16 +510,12 @@ impl<'a> DecoderChain<'a> {
         for step in &self.after {
             match step {
                 DecoderWrapper::Fuse(_) => pieces = vec![pieces.concat()],
-                DecoderWrapper::Strip(rule) if rule.stop > 0 => return None,
                 DecoderWrapper::Strip(_) | DecoderWrapper::Replace(_) => {
                     let next = step.decode_chain(pieces.clone()).ok()?;
-                    if next == pieces {
-                        continue;
-                    }
                     let suffix = &text[start..];
                     match (step, pieces.as_slice()) {
                         (DecoderWrapper::Strip(_), [whole])
-                            if pending.is_empty() && whole == suffix =>
+                            if next != pieces && pending.is_empty() && whole == suffix =>
                         {
                             let removed = whole.strip_suffix(next.first()?.as_str())?;
                             raw[start..].strip_prefix(removed.as_bytes())?;
@@ -493,8 +532,8 @@ impl<'a> DecoderChain<'a> {
         Some(start)
     }
 
-    /// A change in the preceding window is harmless only if decoding that
-    /// prefix alone accounts for the entire change, piece by piece.
+    /// Whether `step` keeps `suffix` intact at the end, piece by piece, and
+    /// renders the part before it as it renders that part alone.
     fn preserves_suffix(
         step: &DecoderWrapper,
         pieces: &[String],

@@ -16,12 +16,12 @@ use crate::test_support::connected_pair_declaring;
 fn one_rank_needs_a_prefill_only_request_even_with_top_columns() {
     let prefill = RankIndices::new(vec![0]);
     let decode = RankIndices::decode(vec![0]);
-    let translate = |req, ranks| {
+    let translate = |req, ranks, max_model_len| {
         translate_request_tokenspeed_for(
             req,
             &TokenSpeedConnection {
                 grid_tensors: GridTensors::Positions,
-                max_model_len: default_ready_response().max_model_len,
+                max_model_len,
                 ranks,
                 logprobs: LogprobColumns {
                     prompt: true,
@@ -31,15 +31,21 @@ fn one_rank_needs_a_prefill_only_request_even_with_top_columns() {
             },
         )
     };
-    for (ranks, max_new_tokens, stream, score, requested, expected) in [
-        (&prefill, Some(1), false, true, 1, 2),
-        (&prefill, Some(2), false, true, 1, 0),
-        (&prefill, None, false, true, 1, 0),
-        (&decode, Some(1), false, true, 1, 0),
-        (&prefill, Some(1), true, true, 1, 0),
-        (&prefill, Some(1), false, false, 1, 0),
-        (&prefill, Some(1), false, true, 0, 0),
-        (&prefill, Some(2), false, true, 5, 5),
+    let wide = default_ready_response().max_model_len;
+    // The prompt holds three tokens, so a window of four leaves room for one.
+    for (ranks, max_new_tokens, window, stream, score, requested, expected) in [
+        (&prefill, Some(1), wide, false, true, 1, 2),
+        (&prefill, Some(2), wide, false, true, 1, 0),
+        (&prefill, None, wide, false, true, 1, 0),
+        (&prefill, None, 4, false, true, 1, 2),
+        (&prefill, Some(8), 4, false, true, 1, 2),
+        (&prefill, None, 5, false, true, 1, 0),
+        (&decode, None, 4, false, true, 1, 0),
+        (&decode, Some(1), wide, false, true, 1, 0),
+        (&prefill, Some(1), wide, true, true, 1, 0),
+        (&prefill, Some(1), wide, false, false, 1, 0),
+        (&prefill, Some(1), wide, false, true, 0, 0),
+        (&prefill, Some(2), wide, false, true, 5, 5),
     ] {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams {
             max_new_tokens,
@@ -48,24 +54,24 @@ fn one_rank_needs_a_prefill_only_request_even_with_top_columns() {
         req.stream = stream;
         req.return_logprob = score;
         req.top_logprobs_num = requested;
-        let wire = translate(req, ranks).expect("declared columns");
+        let wire = translate(req, ranks, window).expect("declared columns");
         assert_eq!(wire.return_logprob, score);
         assert_eq!(wire.logprob_start_len, -1);
         assert_eq!(
             wire.top_logprobs_num, expected,
-            "{max_new_tokens:?} {requested}"
+            "{max_new_tokens:?} in {window} for {requested}"
         );
     }
     let mut req = ts_tokenized_req(Default::default());
     req.return_logprob = true;
     req.top_logprobs_num = 5;
     req.logprob_start_len = Some(0);
-    let wire = translate(req, &prefill).expect("both columns declared");
+    let wire = translate(req, &prefill, wide).expect("both columns declared");
     assert_eq!((wire.top_logprobs_num, wire.logprob_start_len), (5, 0));
 
     let mut req = ts_tokenized_req(Default::default());
     req.token_ids_logprob = vec![1, 2];
-    assert!(translate(req, &prefill).is_err());
+    assert!(translate(req, &prefill, wide).is_err());
 }
 
 #[test]
@@ -87,6 +93,29 @@ fn padding_never_adds_a_rank_to_a_prompt_or_an_output_position() {
         assert_eq!(record.output_top_logprobs_val[0], [-0.5, -1.5][..ranks]);
         assert_eq!(record.output_top_logprobs_idx[1], [12][..ranks.min(1)]);
         assert_eq!(record.output_top_logprobs_val[1], [-0.75][..ranks.min(1)]);
+    }
+}
+
+#[test]
+fn a_row_whose_columns_differ_in_width_pairs_nothing() {
+    let tick = TokenSpeedOutput {
+        input_top_logprobs_idx: vec![None, Some(vec![7])],
+        input_top_logprobs_val: vec![None, Some(vec![-0.25, -1.25])],
+        output_top_logprobs_idx: vec![vec![10, 11], vec![12, 13]],
+        output_top_logprobs_val: vec![vec![-1.5], vec![-0.75, -1.75]],
+        ..Default::default()
+    };
+    for requested in [1, 2] {
+        let record = slim_record(tick.clone(), requested);
+        assert!(record.input_top_logprobs_idx[1].is_empty());
+        assert!(record.input_top_logprobs_val[1].is_empty());
+        assert!(record.output_top_logprobs_idx[0].is_empty());
+        assert!(record.output_top_logprobs_val[0].is_empty());
+        assert_eq!(record.output_top_logprobs_idx[1], [12, 13][..requested]);
+        assert_eq!(
+            record.output_top_logprobs_val[1],
+            [-0.75, -1.75][..requested]
+        );
     }
 }
 

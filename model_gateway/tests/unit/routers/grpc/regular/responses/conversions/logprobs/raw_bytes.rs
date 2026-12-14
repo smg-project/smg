@@ -274,6 +274,42 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             Some(unchanged_split.clone()),
         ),
         (
+            "a trailing strip leaves the bytes of a split character it does not match",
+            byte_level_then(json!({"type": "Strip", "content": "!", "start": 0, "stop": 1})),
+            json!({"Ã": 0, "©": 1, "¨": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "é",
+            Some(unchanged_split.clone()),
+        ),
+        (
+            "a match the next token cancels",
+            fallback_then(regex("a$", "X")),
+            json!({"a": 0, "b": 1, "c": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "Xab",
+            Some(vec![
+                (-1.0, b"X".as_slice(), b"c".as_slice()),
+                (-2.0, b"ab", b"ac"),
+            ]),
+        ),
+        (
+            "a leading strip past a held byte run",
+            fallback_then(strip.clone()),
+            json!({"p": 0, "<0xEF>": 1, "<0xBF>": 2, "<0xBD>": 3, "t": 4, " there": 5, "[UNK]": 6}),
+            vec![0, 1, 2, 3, 4],
+            5,
+            "p�t",
+            Some(vec![
+                (-1.0, b"p".as_slice(), b"there".as_slice()),
+                (-2.0, b"\xef", b" there"),
+                (-3.0, b"\xbf", b" there"),
+                (-4.0, b"\xbd", b" there"),
+                (-5.0, b"t", b" there"),
+            ]),
+        ),
+        (
             "a regex rewrites only the prefix before a split character",
             byte_level_then(regex("t+", "X")),
             json!({"t": 0, "Ã": 1, "©": 2, "¨": 3, "[UNK]": 4}),
@@ -478,16 +514,16 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
             Some(2)
         );
         let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
-        let mut reads = 0;
+        let reads = std::cell::Cell::new(0);
         assert_eq!(windows.ranges.len(), ids.len());
         for window in &windows.ranges[1..] {
-            let replay = windows.context[window.clone()]
+            let window = windows.context[window.clone()]
                 .iter()
                 .copied()
-                .chain([4])
-                .inspect(|_| reads += 1);
-            assert_eq!(chain.preserved_start(replay, b"\xc3", b"t"), None);
+                .inspect(|_| reads.set(reads.get() + 1));
+            assert_eq!(chain.preserved_start(window, [4], b"\xc3", b"t"), None);
         }
+        let reads = reads.get();
         assert!(reads <= 3 * ids.len(), "{reads} pieces for {pattern}");
     }
     let inner = tokenizer(json!({"String": "t"}));
@@ -517,5 +553,58 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
                 "{candidate} at {position}"
             );
         }
+    }
+}
+
+/// The stream holds the whole run of `EF BF BD` bytes, so every window starts at `p`.
+#[tokio::test]
+async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
+    let tokenizer = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+        ]}),
+        json!({"p": 0, "<0xEF>": 1, "<0xBF>": 2, "<0xBD>": 3, "t": 4, " there": 5, "[UNK]": 6}),
+    );
+    let mut ids = vec![0];
+    ids.extend([1, 2, 3].repeat(1365));
+    ids.push(4);
+    let source = format!("p{}t", "�".repeat(1365));
+    let (text, _, windows) = token_boundaries(&ids, &tokenizer, true, &source, source.len())
+        .await
+        .expect("boundaries");
+    assert_eq!(text, source);
+    assert_eq!(windows.ranges.len(), ids.len());
+    let chain = decoder_chain(tokenizer.as_ref()).expect("a decoder chain");
+    let reads = std::cell::Cell::new(0);
+    // Every token here adds one byte, so position `index` starts at byte `index`.
+    for (index, window) in windows.ranges.iter().enumerate().skip(1) {
+        let window = windows.context[window.clone()]
+            .iter()
+            .copied()
+            .inspect(|_| reads.set(reads.get() + 1));
+        let start = chain.preserved_start(window, [5], pending_at(&text, index), b" there");
+        assert_eq!(start, Some(0), "{index}");
+    }
+    let reads = reads.get();
+    assert!(reads <= 3 * ids.len(), "{reads} pieces");
+
+    let (request, spec) = scoring_request(1);
+    let counted = Arc::new(Counted {
+        inner: tokenizer,
+        decoded: AtomicUsize::new(0),
+        panic_outside: None,
+    });
+    let choice = counted_choice(&spec, &counted, ids.clone(), 5).await;
+    let decoded = counted.decoded.load(Ordering::Relaxed);
+    assert!(decoded <= 16 * ids.len(), "{decoded} IDs decoded");
+    let output = scored_output(choice, &request);
+    let rows = output[0]["content"][0]["logprobs"]
+        .as_array()
+        .expect("every token scored");
+    assert_eq!(rows.len(), ids.len());
+    for position in [1, 2, 3, ids.len() - 1] {
+        let candidate = &rows[position]["top_logprobs"][0]["bytes"];
+        assert_eq!(candidate, &json!(b" there"), "{position}");
     }
 }
