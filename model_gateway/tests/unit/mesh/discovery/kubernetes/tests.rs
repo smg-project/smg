@@ -1084,49 +1084,54 @@ fn table_with_this_gateway_at(address: &str) -> ClusterState {
     state
 }
 
-/// A holder whose socket turns into this gateway's own ends there, so its namesake takes the name.
+/// A holder whose socket turns into this gateway's own is followed there as anywhere:
+/// moving ends nothing, termination ends its member, deletion hands its name on.
 #[test]
-fn a_holder_seen_at_this_gateways_own_socket_hands_its_name_on() {
+fn a_holder_seen_at_this_gateways_own_socket_ends_only_as_it_would_anywhere() {
     use Event::{Apply, Delete};
+    use NodeStatus::{Alive, Down};
 
     let (config, blue, green) = router_namesakes();
-    let mut blue_at_own = blue.clone();
-    blue_at_own.metadata.annotations = None;
-    for last in [Apply(blue_at_own.clone()), Delete(blue_at_own)] {
+    let mut at_own = blue.clone();
+    at_own.metadata.annotations = None;
+    let rows = [
+        (
+            "moved",
+            vec![Apply(at_own.clone())],
+            (Alive, "10.1.0.1:7100"),
+        ),
+        (
+            "terminating",
+            vec![Apply(terminating(at_own.clone()))],
+            (Down, "10.1.0.1:7100"),
+        ),
+        (
+            "terminating, then deleted",
+            vec![Apply(terminating(at_own.clone())), Delete(at_own.clone())],
+            (Alive, "10.1.0.2:7100"),
+        ),
+        ("deleted", vec![Delete(at_own)], (Alive, "10.1.0.2:7100")),
+    ];
+    for (case, events, expected) in rows {
         let state = table_with_this_gateway_at("10.1.0.1:7000");
         let table = members(&state);
         let mut routers = RouterPods::default();
-        for event in [Apply(blue.clone()), Apply(green.clone()), last] {
+        routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+        let member = NodeState {
+            name: "r1".into(),
+            address: "10.1.0.1:7100".into(),
+            status: Alive as i32,
+            version: 9,
+            ..NodeState::default()
+        };
+        state.write().insert(member.name.clone(), member);
+        for event in [Apply(green.clone())].into_iter().chain(events) {
             routers.apply_router_event(&event, &config, &table, 7000);
         }
         let held = state.read()["r1"].clone();
-        assert_eq!(
-            (status_of(&held), held.address.as_str()),
-            (NodeStatus::Alive, "10.1.0.2:7100")
-        );
+        let held = (status_of(&held), held.address.as_str());
+        assert_eq!(held, expected, "{case}");
     }
-}
-
-/// A pod that only moves onto this gateway's socket is not deleted, so its confirmed member stands.
-#[test]
-fn a_holder_seen_at_this_gateways_own_socket_leaves_its_confirmed_member_alive() {
-    let (config, blue, _) = router_namesakes();
-    let mut blue_at_own = blue.clone();
-    blue_at_own.metadata.annotations = None;
-    let state = table_with_this_gateway_at("10.1.0.1:7000");
-    let table = members(&state);
-    let mut routers = RouterPods::default();
-    routers.apply_router_event(&Event::Apply(blue), &config, &table, 7000);
-    let member = NodeState {
-        name: "r1".into(),
-        address: "10.1.0.1:7100".into(),
-        status: NodeStatus::Alive as i32,
-        version: 9,
-        ..NodeState::default()
-    };
-    state.write().insert(member.name.clone(), member);
-    routers.apply_router_event(&Event::Apply(blue_at_own), &config, &table, 7000);
-    assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Alive);
 }
 
 /// An alias bound at a waiting namesake's socket names an earlier pod, so it ends when the namesake takes the name.

@@ -211,7 +211,7 @@ impl RouterPods {
                     .map(|(name, _)| name.clone())
                     .collect();
                 for name in gone {
-                    self.withdraw(&name, true, config, members, default_mesh_port);
+                    self.withdraw(&name, config, members, default_mesh_port);
                 }
                 return;
             }
@@ -228,14 +228,11 @@ impl RouterPods {
             return;
         };
         let socket = pod_socket(pod, name, config, default_mesh_port);
-        // This gateway's own pod is never written, so it holds no name. A pod
-        // whose socket turns into this gateway's own gives its name up; only a
-        // deletion ends its member.
-        if socket.is_some_and(|socket| members.is_own_address(&socket.to_string())) {
-            if self.by_name.get(name).is_some_and(|held| held.uid == *uid) {
-                let deleted = matches!(event, Event::Delete(_));
-                self.withdraw(name, deleted, config, members, default_mesh_port);
-            } else if let Some(holder) = self.by_name.get_mut(name) {
+        let holds_name = self.by_name.get(name).is_some_and(|held| held.uid == *uid);
+        // A pod at this gateway's own socket, such as this gateway's own, takes no
+        // name and waits for none. The pod holding the name is followed there as anywhere.
+        if !holds_name && socket.is_some_and(|socket| members.is_own_address(&socket.to_string())) {
+            if let Some(holder) = self.by_name.get_mut(name) {
                 holder
                     .namesakes
                     .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
@@ -273,7 +270,7 @@ impl RouterPods {
         // of the same terminating pod is not reported again.
         if matches!(event, Event::Delete(_)) {
             if !replaced {
-                self.withdraw(name, true, config, members, default_mesh_port);
+                self.withdraw(name, config, members, default_mesh_port);
             }
             return;
         }
@@ -312,12 +309,11 @@ impl RouterPods {
         log_pod_change(name, written);
     }
 
-    /// Ends the pod that holds `name`, as deleted or as replaced. Its namesakes
-    /// are seen again in order, so the first takes the name as a new pod of that name.
+    /// Ends the deleted pod that holds `name`. Its namesakes are seen again in
+    /// order, so the first takes the name as a new pod of that name.
     fn withdraw(
         &mut self,
         name: &str,
-        deleted: bool,
         config: &MeshDiscoveryConfig,
         members: &MemberTable,
         default_mesh_port: u16,
@@ -327,10 +323,8 @@ impl RouterPods {
             .remove(name)
             .map(|pod| pod.namesakes)
             .unwrap_or_default();
-        if deleted {
-            log_pod_change(name, members.pod_deleted(name));
-        }
-        if !deleted || !namesakes.is_empty() {
+        log_pod_change(name, members.pod_deleted(name));
+        if !namesakes.is_empty() {
             members.pod_replaced(name);
         }
         for pod in namesakes {
