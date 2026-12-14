@@ -6581,13 +6581,14 @@ fn gif_by_palette_indices(
     let table = colors.as_bytes();
     if in_place {
         // The frame's rows are whole rows of the screen: its indices are read
-        // into the front of the bytes those rows take in the image and spread
-        // from the back, so no buffer beside the image is taken.
+        // into the back of the bytes those rows take in the image and spread
+        // from the front, so no buffer beside the image is taken.
         let row = width as usize * channels;
         let (above, rest) = pixels.split_at_mut(row * place.top);
         let (frame_rows, below) = rest.split_at_mut(row * place.rows);
         let pixel_count = place.width * place.rows;
-        if let Err(error) = decoder.read_into_buffer(&mut frame_rows[..pixel_count]) {
+        let tail = frame_rows.len() - pixel_count;
+        if let Err(error) = decoder.read_into_buffer(&mut frame_rows[tail..]) {
             buffer_pool::recycle(pixels);
             return Err(gif_error(error).into());
         }
@@ -6689,28 +6690,49 @@ impl std::error::Error for SharedGifError {
     }
 }
 
-/// Spreads the indices at the front of `frame_rows` (one a pixel) into the
-/// colour `table` gives each (257 colours of `N` bytes), in place, from the
-/// last pixel to the first: pixel `i` writes bytes `N * i` to `N * i + N`,
-/// all at or past index `i`, so it overwrites only indices already spread.
+/// Spreads the indices at the back of `frame_rows` (one a pixel, its last
+/// `len / N` bytes) into the colour `table` gives each (257 colours of `N`
+/// bytes), in place, from the first pixel on. Pixel `i` writes bytes `N * i`
+/// to `N * i + N`, and index `i` sits at byte `tail + i`: a run of pixels is
+/// written while its bytes end at or before the first index not yet read,
+/// and the last few indices, which a run would reach, are copied out first.
 /// Each of `outside` takes the colour behind the 256 of the indices.
 fn spread_indices_in_place<const N: usize>(
     table: &[u8],
     frame_rows: &mut [u8],
     outside: [&mut [u8]; 2],
 ) {
+    /// Indices copied out at the end, more than the last runs could reach.
+    const LAST: usize = 128;
     #[expect(
         clippy::expect_used,
         reason = "the table holds a colour for each of the 256 indices and one behind them"
     )]
     let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
-    let (pixels, rest) = frame_rows.as_chunks_mut::<N>();
-    debug_assert!(rest.is_empty(), "whole pixels of N bytes");
-    for i in (0..pixels.len()).rev() {
-        // Index `i` sits in the bytes of pixel `i / N`, which is pixel `i`
-        // itself or one before it: not yet written.
-        let index = pixels[i / N][i % N];
-        pixels[i] = colors[usize::from(index)];
+    let count = frame_rows.len() / N;
+    let tail = frame_rows.len() - count;
+    debug_assert_eq!(frame_rows.len(), N * count, "whole pixels of N bytes");
+    let mut next = 0;
+    // A run from pixel `next` of `run` pixels ends at byte `N * (next + run)`,
+    // at or before index `next`'s byte `tail + next`.
+    while count - next > LAST {
+        let run = (tail + next - N * next) / N;
+        if run < LAST {
+            break;
+        }
+        let (written, unread) = frame_rows.split_at_mut(tail + next);
+        let pixels = written[N * next..N * (next + run)].as_chunks_mut::<N>().0;
+        for (pixel, &index) in pixels.iter_mut().zip(&unread[..run]) {
+            *pixel = colors[usize::from(index)];
+        }
+        next += run;
+    }
+    let mut last = [0_u8; 2 * LAST];
+    let left = count - next;
+    last[..left].copy_from_slice(&frame_rows[tail + next..]);
+    let pixels = frame_rows[N * next..].as_chunks_mut::<N>().0;
+    for (pixel, &index) in pixels.iter_mut().zip(&last[..left]) {
+        *pixel = colors[usize::from(index)];
     }
     for part in outside {
         part.as_chunks_mut::<N>().0.fill(colors[256]);
