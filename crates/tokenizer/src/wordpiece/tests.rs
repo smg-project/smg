@@ -1094,6 +1094,68 @@ fn a_word_is_cut_longest_piece_first_and_framed_on_request() {
     );
 }
 
+/// Words longer than every piece, around pieces of 16 to 21 bytes that
+/// start and continue a word (the longest of each kind is the bound past
+/// which the model's map is not asked), are cut as the library cuts them,
+/// with the characters beyond ASCII that a cut may fall beside.
+#[test]
+fn words_past_the_longest_piece_of_each_kind_are_cut_as_the_library_cuts_them() {
+    const LONG: [&str; 5] = [
+        "abcdefghijklmnop",
+        "abcdefghijklmnopq",
+        "abcdefghijklmnopqrstu",
+        "##qrstuvwxyzabcdefg",
+        "##\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}",
+    ];
+    let mut definition = definition(UNCASED);
+    let vocab = definition["model"]["vocab"]
+        .as_object_mut()
+        .expect("the vocabulary is a map");
+    for piece in LONG.iter().copied().chain(["\u{3b1}", "##\u{3b1}"]) {
+        let id = vocab.len();
+        vocab.insert(piece.to_owned(), json!(id));
+    }
+    let (library, ours) = pair(&definition);
+    let mut words = Vec::new();
+    for start in [
+        "",
+        "abcdefghijklmnop",
+        "abcdefghijklmnopq",
+        "abcdefghijklmnopqrstu",
+        "x",
+    ] {
+        for rest in [
+            "",
+            "qrstuvwxyzabcdefg",
+            "qrstuvwxyzabcdefgh",
+            "rstuvwxyzabcdefghij",
+            "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}",
+            "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            words.push(format!("{start}{rest}"));
+        }
+    }
+    for len in 1..=40 {
+        words.push("abcdefghijklmnopqrstuvwxyz0123456789abcd"[..len].to_owned());
+    }
+    let text = words.join(" ");
+    let ids = library_ids(&library, &text, false);
+    assert!(
+        LONG.iter()
+            .all(|piece| ids.contains(&library.token_to_id(piece).expect("a piece"))),
+        "every long piece is met"
+    );
+    assert_eq!(direct_ids(&ours, &text, false), ids);
+    for word in &words {
+        assert_eq!(
+            direct_ids(&ours, word, false),
+            library_ids(&library, word, false),
+            "{word:?}"
+        );
+    }
+}
+
 #[test]
 fn a_word_at_the_bound_is_cut_and_one_past_it_is_unknown() {
     let (library, ours) = pair(&definition(UNCASED));

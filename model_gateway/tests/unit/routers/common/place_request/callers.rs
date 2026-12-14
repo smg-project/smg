@@ -712,7 +712,7 @@ async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
             .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
             .worker_monitor(None)
             .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .expect("an app context"),
