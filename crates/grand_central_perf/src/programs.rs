@@ -296,15 +296,15 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The table of a tree: its own, or the harness's where the tree has none (a base from
-/// before the harness). The text is what the side's folder keeps.
+/// The table of a tree: its own, or the frozen original where the tree has none (a base
+/// from before the table). The text is what the side's folder keeps.
 fn tree_table(tree: &Path) -> Result<(Table, String)> {
     let own = tree.join(table::IN_TREE);
     let text = if own.exists() {
         fs::read_to_string(&own).with_context(|| format!("reading {}", own.display()))?
     } else {
         println!(
-            "{} has no cell table: its programs are built and run by this harness's own",
+            "{} has no cell table: its programs are built and run by the original table",
             tree.display()
         );
         table::BUILTIN.to_string()
