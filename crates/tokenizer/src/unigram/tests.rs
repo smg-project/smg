@@ -678,7 +678,8 @@ fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
         );
     }
     // Lengths below, between and past those of a first byte's pieces, the
-    // other first byte's length, and a first byte with no long piece.
+    // other first byte's lengths, and a first byte with no long piece: the
+    // end test or the list turns each away.
     for (first, len) in [
         (b'q', 32),
         (b'q', 36),
@@ -692,6 +693,14 @@ fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
             "{first}, {len} bytes"
         );
     }
+    // A text whose end bit a piece of its first byte set (36 + 256 bytes),
+    // at a length only the other first byte's long piece has: only the
+    // first byte in the list turns it away.
+    let pieces = [text(b'q', 36 + 256), text(b'r', 36)];
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    let other = text(b'q', 36);
+    assert!(candidates.may_end(b'q', other.as_bytes()));
+    assert!(!candidates.may_be(other.as_bytes()));
     // Sixty pieces of one length leave one pair, and no room for sixty.
     let same: Vec<String> = (0..60).map(|i| format!("q{i:039}")).collect();
     let candidates = super::Candidates::of(same.iter().map(String::as_str));
