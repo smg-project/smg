@@ -311,9 +311,9 @@
 //! writes no block: a refusal hands the place's own answer, made where
 //! the document was applied. Under `written` each place of the run's
 //! admission that refuses writes a block of a status and two headers: the
-//! rate limits, and the scheduler. A run that a limit refuses takes the
-//! switch (`--limit-mode refused`; not under `--limit no-tenant`, whose
-//! limit passes each request), and so does a run of `enforced-issue`,
+//! rate limits, and the scheduler. Under `--limit-mode refused`, the limit
+//! must apply to the request's binding and budget. A `no-tenant` limit
+//! passes every request. The switch also applies to `enforced-issue`,
 //! whose held request reads the scheduler's block with its ticket, and a
 //! run of `enforced-full`. The count beside the same run without the
 //! switch is what the hand-over costs a refusal, and the line's
@@ -445,36 +445,18 @@ fn standing(run: &Run) -> usize {
     }
 }
 
-/// Stops a run that times a ticket anywhere but in a single request's
-/// cell, by one caller at the one call: the load limit holds one request, so a
-/// second caller's turn would find it full. And one that names its
-/// admission at another model's binding anywhere but in an encode
-/// request's cell, and one that lists a queue of one band where it times
-/// no ticket of one caller, and one that reserves room where its admission
-/// does not hold the requests' band. A run of `enforced-mix` takes any
-/// number of callers, at the one call of a single request's cell and by
-/// the clock (`--seconds`): its load limit holds a request a caller. It
-/// takes no `--limit`: its requests state no tenant, so a limit by tenant
-/// would count none of them, and a refused request is none of its kinds.
-/// A run of `enforced-queue` takes none either, whatever tenant its
-/// requests state (`--tenants`): a refused request is none of its kinds.
-/// Its load limit holds fewer requests than the run has callers, or the
-/// one caller's one: with room for every caller the order would empty, and
-/// a request would pass. A run names its order (`--order`) where it times
-/// one caller's ticket or every caller's (`enforced-queue`), and beside no
-/// `--bands`: the order's entry is the one entry of the requests' band. A
-/// run of `enforced-reach` names one: that entry holds the tickets that
-/// stand. A run of `enforced-queue` alone states sizes for its prompts
-/// (`--sizes`): no more of them than the plain prompt has tokens. Its room
-/// then counts the largest prompt, and a caller holds the mean one: the
-/// room stays under what the callers hold. And it reserves no room
-/// (`--reserve`): a band's share of room for one would not hold the
-/// largest prompt.
+/// When timing one ticket, a second caller would find the one-request
+/// limit full. The order needs the requests' band to have a single entry.
+/// In `enforced-reach` that entry holds the tickets that stay queued.
+///
+/// The clock runs differ. `enforced-mix` holds one request per caller.
+/// `enforced-queue` holds fewer, or one for a lone caller. With room
+/// for every caller the queue could empty. Neither handles refusals
+/// and only the queue states tenants. With varied sizes the room counts
+/// the largest prompt, while a caller holds the mean one. Reserving part
+/// of one place for another band could exclude the largest prompt.
 pub(super) fn fits(run: &Run) {
-    let by_its_file = ["pair_", "encode_"]
-        .iter()
-        .any(|kind| run.cell.name.starts_with(kind));
-    let single = !by_its_file && run.entry == "place";
+    let single = run.cell.single_request() && run.entry == "place";
     let fits = match run.ticketed {
         Ticketed::No => true,
         Ticketed::Mix | Ticketed::Queue => single && run.seconds != 0,
@@ -485,15 +467,6 @@ pub(super) fn fits(run: &Run) {
     assert!(
         fits,
         "--admission enforced-issue, -turn, -stopped, -reach and -full: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
-    );
-    // A turn that reads a block: a limit's refusal, a held request's
-    // ticket, or a full queue's refusal. A tenant's limit over requests
-    // that state no tenant passes each of them: it refuses none.
-    let refused = refuses(run) && !matches!(run.limit, Some(Limit::NoTenant));
-    let read = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
-    assert!(
-        run.block == Block::No || read,
-        "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
     );
     assert!(
         run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),
@@ -528,7 +501,8 @@ pub(super) fn fits(run: &Run) {
         "--line: a run that times a ticket names no metric: its load limit counts requests, \
          or tokens under --sizes"
     );
-    let windowed = !by_its_file && run.admission.is_some() && run.ticketed == Ticketed::No;
+    let windowed =
+        run.cell.single_request() && run.admission.is_some() && run.ticketed == Ticketed::No;
     assert!(
         !run.window || (windowed && run.line == Term::Requests && run.labels == 0),
         "--window: a single request's cell under an admission that times no ticket, with \
@@ -576,6 +550,47 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.reserve == 0 || run.admission == Some(true),
         "--reserve: an admission that holds the requests' band"
+    );
+}
+
+/// Each timed request must take the loop and binding its switches need.
+/// Moving one feature to another binding exempts only that feature.
+pub(super) fn met(run: &Run) {
+    let put_out = super::waited::stated(run).is_some();
+    let limits_turn = states_tenants(run) || refuses(run);
+    let makes_turn = run.ticketed != Ticketed::No || put_out || limits_turn;
+    assert!(
+        !makes_turn || run.cell.uses_standard_loop(),
+        "--admission enforced-*, --put-out 2 and 3, --limit tenant, --limit both and \
+         --limit-mode refused: a single request's cell whose callers ask the run's turn"
+    );
+    // Only the plain place turn states a tenant for a limit and counts refusals.
+    let own_turn = run.entry == "place" && run.ticketed == Ticketed::No && !put_out;
+    assert!(
+        own_turn || !limits_turn,
+        "--limit tenant, --limit both and --limit-mode refused: --entry place, with no ticket \
+         and no --put-out 2 or 3"
+    );
+    let canary = run.canary != 0;
+    assert!(
+        !canary || (!run.cell.name.starts_with("encode_") && run.shadow != Shadowed::Other),
+        "--canary requires a single request or pair without --shadow other"
+    );
+    let needs_first = charges_own_binding(run)
+        || (run.labels != 0 && run.labels_at.is_none())
+        || run.shadow == Shadowed::Twin
+        || canary;
+    assert!(
+        !needs_first || run.cell.first_binding_takes_every_turn(),
+        "--admission, --limit, --labels, --shadow twin and --canary on the cell's first binding \
+         require it to take every timed turn"
+    );
+    let reads_block =
+        refuses_before_pick(run) || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
+    assert!(
+        run.block == Block::No || reads_block,
+        "--refusal-block requires --limit-mode refused on the request's binding (excluding \
+         --limit no-tenant), --admission enforced-issue or --admission enforced-full"
     );
 }
 
@@ -711,10 +726,23 @@ pub(super) fn states_tenants(run: &Run) -> bool {
     matches!(run.limit, Some(Limit::Tenant | Limit::Both))
 }
 
-/// Whether a limit refuses the run's requests: under `--limit-mode
-/// refused`, where the run states a limit.
+/// A load limit can stay on the request's binding while a rate limit moves.
+fn charges_own_binding(run: &Run) -> bool {
+    (run.admission.is_some() && !run.elsewhere) || own_rate_limit(run).is_some()
+}
+
+pub(super) fn own_rate_limit(run: &Run) -> Option<Limit> {
+    run.limit.filter(|_| !run.elsewhere && !run.limit_elsewhere)
+}
+
+/// Refusal mode sets the budget even when another binding holds the limit.
 pub(super) fn refuses(run: &Run) -> bool {
     run.limit.is_some() && run.limit_mode == Mode::Refused
+}
+
+/// A budget can run out before the list converts. Tenant limits pass requests with no tenant.
+pub(super) fn refuses_before_pick(run: &Run) -> bool {
+    refuses(run) && own_rate_limit(run).is_some_and(|limit| limit != Limit::NoTenant)
 }
 
 /// The scheduler's queues of a run, from the lowest, each by its priority and
@@ -983,10 +1011,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
         let limits = format!(r#""rate_limits":[{}]"#, limits.join(","));
-        if run.limit_elsewhere && !run.elsewhere {
-            apart = Some(limits);
-        } else {
+        if run.elsewhere || own_rate_limit(run).is_some() {
             written.push(limits);
+        } else {
+            apart = Some(limits);
         }
     }
     // Each admission of the run leaves `share` out but under `shared`,
@@ -998,7 +1026,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // limits where they stand at the cell's own binding. A run that names
     // its rate limits elsewhere and no load limit writes none.
     let batch = run.admission.is_some() || apart.is_none();
-    if batch && !run.elsewhere {
+    if charges_own_binding(run) {
         document.bindings[own].admission = named("batch");
     }
     let elsewhere = match (&apart, run.elsewhere) {
@@ -1055,39 +1083,32 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     }
 }
 
-/// `document` as the run's host applies it: by the cell's own validator,
-/// and under a run that names an admission by the stock catalog of a host
-/// that states each request's tenant, as a rate limit by tenant asks. Under
-/// `--refusal-block` the host says that it answers by a refusal's block
-/// too, as a written block asks.
-pub(super) fn applied(
+/// Load limits can read priority bands and rate limits can count tenants.
+/// Reuse the host's stage table so an apply can keep unchanged profiles.
+pub(super) fn validator(
     run: &Run,
-    validated: fn(&PolicySpec) -> AppliedSpec,
-    document: &PolicySpec,
-) -> AppliedSpec {
-    if run.admission.is_none() && run.limit.is_none() {
-        return validated(document);
+    mut catalog: StageRegistry,
+) -> impl Fn(&PolicySpec) -> AppliedSpec {
+    // A priority table that names tenants has the host state each request's.
+    if run.priority_tenants.is_some_and(|tenants| tenants != 0) {
+        catalog = catalog.stating_tenants();
     }
-    let catalog = StageRegistry::builtin().holding_labels();
-    let catalog = catalog.following_first_decisions();
-    let catalog = if run.enforced {
-        catalog.holding_requests()
-    } else {
-        catalog
-    };
-    let catalog = if run.block == Block::No {
-        catalog
-    } else {
-        catalog.answering_refusal_blocks()
-    };
-    let catalog = catalog.stating_tenants();
-    let catalog = if run.hosts == 0 {
-        catalog
-    } else {
-        catalog.stating_hosts()
-    };
-    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
-    applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
+    if run.admission.is_some() || run.limit.is_some() {
+        catalog = catalog
+            .holding_labels()
+            .following_first_decisions()
+            .stating_tenants();
+        if run.enforced {
+            catalog = catalog.holding_requests();
+        }
+        if run.block != Block::No {
+            catalog = catalog.answering_refusal_blocks();
+        }
+        if run.hosts != 0 {
+            catalog = catalog.stating_hosts();
+        }
+    }
+    move |document| AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
 /// Under `--hosts`: states the run's count of hosts to `engine`, as a host
@@ -1419,7 +1440,8 @@ pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     }
 }
 
-/// The words a run that names an admission adds to its result line.
+/// The words a run's admission and limits, its tenants among them, add to
+/// its result line.
 pub(super) fn word(run: &Run) -> String {
     let admission = match run.admission {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
@@ -1508,7 +1530,11 @@ pub(super) fn word(run: &Run) -> String {
         0 => String::new(),
         queues => format!(" queues={queues}"),
     };
+    let tenants = match run.tenants {
+        0 => String::new(),
+        tenants => format!(" tenants={tenants}"),
+    };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
+        "{tenants}{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
     )
 }
