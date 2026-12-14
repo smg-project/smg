@@ -15,10 +15,13 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
+pub use crate::files::RunFolder;
 use crate::{
     bed::{self, Bed, Programs},
     cell::{self, Loaded, CELL_FILE},
-    expect, files, http,
+    expect,
+    files::{self, new_folder},
+    http,
     script::{self, Seen},
 };
 
@@ -278,14 +281,13 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
     Ok(whole)
 }
 
-/// A new run folder under the system's temporary folder, made for this run
-/// alone and open to its owner alone. Its name holds the time and the
-/// process, and it is made where nothing stands yet.
-pub fn new_run_folder() -> Result<PathBuf> {
+/// A new private temporary folder and the handle to keep for [`close_run_folder`].
+pub fn new_run_folder() -> Result<(PathBuf, RunFolder)> {
     use std::{
         env, process,
         time::{SystemTime, UNIX_EPOCH},
     };
+
     let names = (0..NEW_FOLDER_TRIES).map(|_| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -296,34 +298,19 @@ pub fn new_run_folder() -> Result<PathBuf> {
     new_folder(&env::temp_dir(), names)
 }
 
-/// The first of `names` that a folder could be made at under `under`, made
-/// there, open to its owner alone. A name where anything stands already is
-/// passed over: the folder is made by this call, and no folder that stood
-/// before it, of another user or another run, is taken for it.
-fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<PathBuf> {
-    use std::io::ErrorKind::AlreadyExists;
-    let maker = files::own_folders();
-    for name in names {
-        let dir = under.join(name);
-        match maker.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == AlreadyExists => {}
-            Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
-        }
-    }
-    bail!("no new run folder could be made under {}", under.display())
-}
-
-/// Ends the run folder `out` after a run with these outcomes, and gives the
-/// line that tells where it stands, if one is due. A folder the harness made
-/// for this run (`made`) is removed once every cell passed. Neither a folder
-/// the user named nor one where a cell failed is removed.
-pub fn close_run_folder(out: &Path, made: bool, outcomes: &[Outcome]) -> Result<Option<String>> {
+/// Reports a failed run's path. A pass removes `out` only if it still names the [`RunFolder`].
+pub fn close_run_folder(
+    out: &Path,
+    made: Option<RunFolder>,
+    outcomes: &[Outcome],
+) -> Result<Option<String>> {
     if !outcomes.iter().all(Outcome::passed) {
         return Ok(Some(format!("the run folder is kept: {}", out.display())));
     }
-    if made {
-        fs::remove_dir_all(out).with_context(|| format!("removing {}", out.display()))?;
+    if let Some(folder) = made {
+        folder
+            .remove(out)
+            .with_context(|| format!("removing {}", out.display()))?;
     }
     Ok(None)
 }
