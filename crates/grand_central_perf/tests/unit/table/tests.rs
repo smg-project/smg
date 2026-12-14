@@ -244,10 +244,18 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
     let plain = || cell("plain", LINE, "");
     let beside = |name: &str, control: &str| cell(name, LINE, &format!("control = \"{control}\""));
     let nightly = |name: &str, more: &str| cell(name, LINE, &format!("{more}\nset = \"nightly\""));
-    let competing = || {
+    let replacement = || {
         vec![
             plain(),
-            cell("a", LINE, ""),
+            nightly("turn", "control = \"new\""),
+            nightly("old", "control = \"turn\""),
+            nightly("new", ""),
+        ]
+    };
+    let competing = |first| {
+        vec![
+            plain(),
+            first,
             beside("b", "x"),
             beside("c", "y"),
             nightly("x", ""),
@@ -384,8 +392,46 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             vec![],
         ),
         (
+            "a moved cell drops its control but the base still needs that comparison",
+            vec![plain(), beside("turn", "old"), nightly("old", "")],
+            vec![
+                plain(),
+                nightly("turn", ""),
+                nightly("old", "control = \"turn\""),
+            ],
+            vec![],
+            vec!["plain", "turn", "old"],
+            vec![],
+        ),
+        (
+            "the replacement control still reaches the original comparison",
+            vec![
+                plain(),
+                beside("turn", "old"),
+                nightly("old", ""),
+                nightly("new", "control = \"old\""),
+            ],
+            replacement(),
+            vec![],
+            vec!["plain", "turn", "old", "new"],
+            vec![],
+        ),
+        (
+            "a cycle with no consumer keeps the moved cell on the base",
+            vec![
+                plain(),
+                cell("turn", LINE, ""),
+                nightly("old", ""),
+                nightly("new", "control = \"old\""),
+            ],
+            replacement(),
+            vec![],
+            vec!["plain"],
+            vec!["turn"],
+        ),
+        (
             "only the surviving comparison through y needs a moved cell",
-            competing(),
+            competing(cell("a", LINE, "")),
             vec![
                 plain(),
                 nightly("a", "control = \"b\""),
@@ -400,7 +446,7 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
         ),
         (
             "a chain through x rules out the competing chain through y",
-            competing(),
+            competing(cell("a", LINE, "")),
             vec![
                 plain(),
                 nightly("a", "control = \"c\""),
@@ -412,6 +458,45 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             vec![],
             vec!["plain", "a", "c", "x"],
             vec!["b"],
+        ),
+        (
+            "only b still needs x after x brings c and a onto the head",
+            competing(beside("a", "x")),
+            vec![
+                plain(),
+                nightly("a", "control = \"plain\""),
+                nightly("b", "control = \"plain\""),
+                nightly("c", "control = \"a\""),
+                nightly("x", "control = \"c\""),
+                nightly("y", "control = \"b\""),
+            ],
+            vec![],
+            vec!["plain", "a", "c", "x"],
+            vec!["b"],
+        ),
+        (
+            "the chain from d replaces both comparisons that need y",
+            vec![
+                plain(),
+                beside("a", "y"),
+                beside("b", "x"),
+                beside("c", "y"),
+                beside("d", "x"),
+                nightly("x", ""),
+                nightly("y", ""),
+            ],
+            vec![
+                plain(),
+                nightly("a", "control = \"b\""),
+                nightly("b", "control = \"c\""),
+                nightly("c", "control = \"plain\""),
+                nightly("d", "control = \"plain\""),
+                nightly("x", "control = \"a\""),
+                nightly("y", "control = \"d\""),
+            ],
+            vec![],
+            vec!["plain", "a", "b", "c", "x"],
+            vec!["d"],
         ),
         (
             "deleted the control of a named cell, whose own control the head keeps",
@@ -513,20 +598,53 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
 #[test]
 fn a_moved_cell_cannot_be_required_only_by_the_control_it_would_replace() {
     let plain = cell("plain", LINE, "");
-    let quiet = cell("quiet", LINE, "");
+    let quiet = cell("quiet", LINE, "control = \"kept\"");
+    let kept = cell("kept", LINE, "set = \"nightly\"");
     let moved = cell("slow", LINE, "control = \"old\"");
     let old = cell("old", LINE, "set = \"nightly\"");
-    let base = Table::parse(&table(&format!("{plain}{quiet}{moved}{old}"))).unwrap();
+    let base =
+        Table::parse(&table(&format!("{plain}{quiet}{kept}{moved}{old}"))).expect("the base table");
     let quiet = cell("quiet", LINE, "set = \"nightly\"");
+    let kept = cell("kept", LINE, "set = \"nightly\"\ncontrol = \"quiet\"");
     let moved = cell("slow", LINE, "set = \"nightly\"\ncontrol = \"plain\"");
     let old = cell("old", LINE, "set = \"nightly\"\ncontrol = \"slow\"");
-    let head = Table::parse(&table(&format!("{plain}{quiet}{moved}{old}"))).unwrap();
-    let error = head.plan(&base, &[]).unwrap_err().to_string();
+    let head =
+        Table::parse(&table(&format!("{plain}{quiet}{kept}{moved}{old}"))).expect("the head table");
+    let error = head
+        .plan(&base, &[])
+        .expect_err("conflicting controls")
+        .to_string();
     assert!(
         error.contains("slow") && error.contains("control"),
         "{error}"
     );
     assert!(!error.contains("quiet"), "{error}");
+}
+
+#[test]
+fn ambiguous_controls_cannot_hide_a_missing_result() {
+    let plain = cell("plain", LINE, "");
+    let base = [
+        plain.clone(),
+        cell("a", LINE, "control = \"x\""),
+        cell("b", LINE, "control = \"y\""),
+        cell("x", LINE, "set = \"nightly\""),
+        cell("y", LINE, "set = \"nightly\""),
+    ];
+    let head = [
+        plain,
+        cell("a", LINE, "set = \"nightly\"\ncontrol = \"plain\""),
+        cell("b", LINE, "set = \"nightly\"\ncontrol = \"plain\""),
+        cell("x", LINE, "set = \"nightly\"\ncontrol = \"b\""),
+        cell("y", LINE, "set = \"nightly\"\ncontrol = \"a\""),
+    ];
+    let base = Table::parse(&table(&base.concat())).expect("the base table");
+    let head = Table::parse(&table(&head.concat())).expect("the head table");
+    let error = head
+        .plan(&base, &[])
+        .expect_err("ambiguous controls")
+        .to_string();
+    assert!(error.contains("ambiguous controls"), "{error}");
 }
 
 #[test]

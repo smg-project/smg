@@ -101,7 +101,10 @@ Profiles that score `resident-work` get a resident token count for each worker.
 The engine takes the published worker reports before warm-up, even with `--upkeep-thread 0`.
 `--rebuild validate|apply|list` requires one caller counting decisions at `decide_at` with one list, one engine, no admission or limit, and no custom caller.
 Each rebuild uses a fresh list because a reused list would accumulate an entry per generation.
-The conversion count belongs to a list, so rebuilds omit `conversions=`.
+
+In a counted run, `warmup_conversions=` counts list conversions before the callers start.
+`conversions=` counts later conversions, including those during each caller's untimed requests.
+Rebuilds omit both counts because the list changes every turn.
 
 The host registers its stages once per run.
 Only the generation changes in `spec-validate` and `spec-apply`.
@@ -157,7 +160,8 @@ Their results reflect both the benchmark change and the code change.
 A whole run keeps dropped pull-request cells on the base alone.
 Cells moved to nightly also stay on the base alone unless a cell running on the head needs them as controls.
 Every other selected cell present in both tables runs on both sides.
-If the required controls keep changing between the same plans, the run stops before timing.
+The harness chooses the plan that adds only the moved cells every valid plan needs.
+If no such plan exists, the run stops before timing and names the conflicting cells.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.

@@ -3555,8 +3555,8 @@ fn measure(
         run.publish_ms,
         publications.into_inner(),
     );
-    if let Some((before, read)) = conversions {
-        print!(" conversions={}", read() - before);
+    if let Some((prior, read)) = conversions {
+        print!(" conversions={} warmup_conversions={prior}", read() - prior);
     }
     print!(
         " allocations_per_decision={:.4} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

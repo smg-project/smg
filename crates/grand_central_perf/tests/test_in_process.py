@@ -173,7 +173,9 @@ class InProcess(unittest.TestCase):
                     run = self.bench(*line.replace("{count}", str(count)).split())
                     self.assertEqual(run.returncode, 0, run.stderr)
                     self.assertRegex(
-                        run.stdout, r"publications=\d+ conversions=\d+ allocations_per_decision="
+                        run.stdout,
+                        r"publications=\d+ conversions=\d+ "
+                        r"warmup_conversions=\d+ allocations_per_decision=",
                     )
                     self.assertIn(f"tenants={flags['--tenants']}", run.stdout.split())
                     self.assertIn(f"decisions={count}", run.stdout.split())
@@ -313,14 +315,21 @@ class InProcess(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
-        for limit, workers in [("admission", 8), ("both", 512), ("tenant", 4096)]:
-            with self.subTest(limit=limit, workers=workers):
+        for limit, workers, mode, converted in [
+            ("admission", 8, "enforce", 1),
+            ("admission", 8, "refused", 0),
+            ("both", 512, "refused", 0),
+            ("tenant", 4096, "refused", 0),
+        ]:
+            with self.subTest(limit=limit, workers=workers, mode=mode):
                 args = f"--cell power_of_two --entry place --workers {workers}"
-                run = self.bench(*args.split(), "--limit", limit, "--limit-mode", "refused")
+                run = self.bench(*args.split(), "--limit", limit, "--limit-mode", mode)
                 self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn("decisions=2", run.stdout.split())
-                self.assertIn("conversions=0", run.stdout.split())
-                self.assertIn("limit_mode=refused", run.stdout.split())
+                words = run.stdout.split()
+                self.assertIn("decisions=2", words)
+                self.assertIn(f"warmup_conversions={converted}", words)
+                self.assertIn("conversions=0", words)
+                self.assertIn(f"limit_mode={mode}", words)
 
     def test_only_turns_that_read_a_refusal_block_can_request_one(self):
         refused = "--limit admission --limit-mode refused"

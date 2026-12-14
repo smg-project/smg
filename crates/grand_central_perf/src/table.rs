@@ -164,6 +164,78 @@ fn ordered(what: &str, counts: [u64; 2]) -> Result<()> {
     Ok(())
 }
 
+type CellNames<'a> = BTreeSet<&'a str>;
+
+/// Independent control chains cannot explain each other's conflicts.
+fn control_groups<'a>(
+    moved: &CellNames<'a>,
+    reached: impl Fn(&CellNames<'a>) -> CellNames<'a>,
+) -> Vec<CellNames<'a>> {
+    let mut groups: Vec<CellNames<'a>> = Vec::new();
+    if moved.is_empty() {
+        return groups;
+    }
+    // Controls reached from fixed roots are required whichever comparisons survive.
+    let fixed = reached(&BTreeSet::new());
+    for &name in moved {
+        let mut group = &reached(&BTreeSet::from([name])) - &fixed;
+        group.insert(name);
+        groups.retain(|other| {
+            if group.is_disjoint(other) {
+                return true;
+            }
+            group.extend(other);
+            false
+        });
+        groups.push(group);
+    }
+    groups
+}
+
+/// Visit base-only choices first so each valid plan comes before its supersets.
+fn required_on_head<'a>(
+    moved: &CellNames<'a>,
+    needed: impl Fn(&CellNames<'a>, &CellNames<'a>) -> CellNames<'a>,
+) -> Result<CellNames<'a>> {
+    let mut choices = vec![(BTreeSet::new(), moved.clone())];
+    let mut solution: Option<CellNames<'a>> = None;
+    let mut conflicts = BTreeSet::new();
+    while let Some((mut required, mut possible)) = choices.pop() {
+        if solution
+            .as_ref()
+            .is_some_and(|set| set.is_subset(&required))
+        {
+            continue;
+        }
+        // For an undecided cell, neither comparison is certain and both are possible.
+        let before = (required.len(), possible.len());
+        required.extend(needed(&required, &(moved - &possible)));
+        let reachable = needed(&possible, &(moved - &required));
+        possible.retain(|name| reachable.contains(*name));
+        if !required.is_subset(&possible) {
+            conflicts.extend(required.difference(&possible).copied());
+            continue;
+        }
+        if before == (required.len(), possible.len()) {
+            let Some(&name) = possible.difference(&required).next() else {
+                if let Some(other) = solution {
+                    let changed: Vec<_> = required.symmetric_difference(&other).collect();
+                    bail!("ambiguous controls for cells moved to nightly: {changed:?}");
+                }
+                solution = Some(required);
+                continue;
+            };
+            let mut on_head = required.clone();
+            on_head.insert(name);
+            choices.push((on_head, possible.clone()));
+            possible.remove(name);
+        }
+        choices.push((required, possible));
+    }
+    solution
+        .ok_or_else(|| anyhow!("conflicting controls for cells moved to nightly: {conflicts:?}"))
+}
+
 impl Table {
     /// The table of a text, checked: an unknown key, a pool size that stands twice, a
     /// cell of an unknown program, a line that names a place holder otherwise than once
@@ -226,40 +298,34 @@ impl Table {
     }
 
     /// A whole run keeps skipped comparisons on the base so gates can flag missing results.
-    /// A cell moved to nightly runs on the head only if a final head cell needs it
-    /// as a control, even when the base led to that consumer.
+    /// A moved cell runs on the head only if every valid plan needs it as a control,
+    /// even when the base led to the comparison that needs it.
     pub fn plan<'a>(&'a self, base: &'a Self, names: &[String]) -> Result<Plan<'a>> {
         let mut roots = self.selected(names)?;
-        let mut demoted = BTreeSet::new();
+        let mut moved = BTreeSet::new();
         if names.is_empty() {
             for name in base.selected(names)? {
                 if roots.insert(name) && self.cell(name).is_some() {
-                    demoted.insert(name);
+                    moved.insert(name);
                 }
             }
         }
-        let mut base_only = demoted.clone();
-        let mut tried = BTreeSet::new();
-        // Start each pass at the roots because a newly shared cell can replace its base control.
-        let (read, head_controls, base_controls) = loop {
+        // Switching a root to its head control can remove its entire base chain.
+        let follow = |shared: &CellNames<'a>, alone: &CellNames<'a>| {
             let mut read = roots.clone();
             let mut pending: Vec<_> = roots
-                .iter()
-                .map(|&name| (name, !base_only.contains(name)))
+                .difference(&moved)
+                .chain(shared)
+                .map(|&name| (name, true))
                 .collect();
+            pending.extend(alone.iter().map(|&name| (name, false)));
             let mut head_controls = BTreeMap::new();
             let mut base_controls = BTreeMap::new();
-            let mut next = demoted.clone();
             while let Some((name, use_head)) = pending.pop() {
                 let head = self.cell(name).filter(|_| use_head);
                 let own = head.and_then(|cell| cell.control.as_deref());
                 if let Some(control) = own {
                     head_controls.insert(name, control);
-                    // Follow the whole head chain now. Replacing a base control
-                    // can remove the only reason the chain was needed.
-                    if next.remove(control) && base_only.contains(control) {
-                        pending.push((control, true));
-                    }
                 }
                 if let Some(control) = own.or_else(|| base.cell(name)?.control.as_deref()) {
                     base_controls.insert(name, control);
@@ -268,16 +334,23 @@ impl Table {
                     }
                 }
             }
-            if next == base_only {
-                break (read, head_controls, base_controls);
-            }
-            if tried.contains(&next) {
-                let changed: Vec<_> = base_only.symmetric_difference(&next).collect();
-                bail!("conflicting controls for cells moved to nightly: {changed:?}");
-            }
-            tried.insert(base_only);
-            base_only = next;
+            (read, head_controls, base_controls)
         };
+        let needed = |shared: &CellNames<'a>, alone: &CellNames<'a>, group: &CellNames<'a>| {
+            let (_, controls, _) = follow(shared, alone);
+            controls
+                .into_values()
+                .filter(|&name| group.contains(name))
+                .collect::<CellNames<'a>>()
+        };
+        let mut shared = BTreeSet::new();
+        for group in control_groups(&moved, |cells| needed(cells, cells, &moved)) {
+            shared.extend(required_on_head(&group, |both, alone| {
+                needed(both, alone, &group)
+            })?);
+        }
+        let base_only = &moved - &shared;
+        let (read, head_controls, base_controls) = follow(&shared, &base_only);
         let selected = |cell: &&Cell| read.contains(cell.name.as_str());
         let on_head = |name: &str| !base_only.contains(name) && self.cell(name).is_some();
         Ok(Plan {
