@@ -244,7 +244,7 @@ mod pd_routing_unit_tests {
 
                 // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
                 let worker_job_queue = Arc::new(OnceLock::new());
-                let workflow_engines = Arc::new(OnceLock::new());
+                let workflow_engines = Arc::default();
                 let mcp_orchestrator = Arc::new(OnceLock::new());
 
                 let app_context = Arc::new(
