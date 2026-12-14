@@ -356,9 +356,11 @@ fn run(row: &Row) -> Result<Vec<Here>, String> {
 /// Whether an answer of this crate is the recorded one: the pair, or no
 /// pair for the recorded reason and for the recorded role, which is the
 /// side the answer names.
-fn same(recorded: &Answer, here: &Here, apart: bool) -> bool {
+fn same(recorded: &Answer, here: &Here, eligible: Option<&[[usize; 2]]>) -> bool {
     match (recorded, here) {
-        (Answer::Pair(pair), Here::Pair(ours)) => apart || pair == ours,
+        (Answer::Pair(pair), Here::Pair(ours)) => {
+            eligible.map_or(pair == ours, |pairs| pairs.contains(ours))
+        }
         (Answer::None { role, why }, Here::None(ours, side)) => {
             why == ours && side.is_some_and(|side| side.as_str() == role)
         }
@@ -366,10 +368,26 @@ fn same(recorded: &Answer, here: &Here, apart: bool) -> bool {
     }
 }
 
+#[test]
+fn a_named_overload_replay_keeps_the_unaffected_prefill() {
+    for (name, prefill) in [
+        ("named-both-every-decode-over-goes-by-load", 0),
+        ("named-decode-every-decode-over-goes-by-load", 1),
+    ] {
+        let recorded = Answer::Pair([prefill, 1]);
+        let eligible = crate::overload_pairs(name);
+        for decode in 0..2 {
+            let switched = Here::Pair([1 - prefill, decode]);
+            assert!(same(&recorded, &Here::Pair([prefill, decode]), eligible));
+            assert!(!same(&recorded, &switched, eligible));
+        }
+    }
+}
+
 /// What of one row's outcome this crate does not replay: nothing when its
 /// answers are the recorded ones.
 fn replay(row: &Row) -> Vec<String> {
-    let apart = crate::overload_apart(&row.name);
+    let eligible = crate::overload_pairs(&row.name);
     let here = match run(row) {
         Ok(here) => here,
         Err(refused) => return vec![format!("refused here: {refused}")],
@@ -379,7 +397,7 @@ fn replay(row: &Row) -> Vec<String> {
         return vec![format!("recorded {recorded:?}, replayed {here:?}")];
     }
     (recorded.iter().zip(&here).enumerate())
-        .filter(|(_, (recorded, here))| !same(recorded, here, apart))
+        .filter(|(_, (recorded, here))| !same(recorded, here, eligible))
         .map(|(at, (recorded, here))| {
             format!("request {at}: recorded {recorded:?}, replayed {here:?}")
         })

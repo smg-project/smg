@@ -397,7 +397,7 @@ fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
         store::MemoryStore,
     };
 
-    let revision = |profile: &str, spare: bool| {
+    let revision = |profile: &str, spare: bool, legacy: Option<&str>| {
         let mut spec = capacity_spec("profile: chat, override: allowed");
         spec.generation = 0;
         let examples = std::mem::take(&mut spec.profiles);
@@ -406,6 +406,11 @@ fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
         if spare {
             spec.profiles
                 .insert("spare".into(), examples["refuse"].clone());
+        }
+        if let Some(name) = legacy {
+            let binding = format!("{{ match: {{ model: legacy }}, profile: {name} }}");
+            spec.bindings
+                .insert(0, serde_yaml::from_str(&binding).expect("a second binding"));
         }
         serde_yaml::to_string(&spec)
             .expect("a revision")
@@ -419,19 +424,16 @@ fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
     manager
         .bind_store(files, || false)
         .expect("the store binds");
-    manager
-        .enforce("", revision("bare", true), Format::Yaml)
-        .expect("no guard")
-        .ran
-        .expect("standing revision");
-    for (profile, spare) in [
-        ("steer", false),
-        ("other", true),
-        ("other", false),
-        ("steer", true),
-    ] {
+    let enforce = |live| {
+        manager
+            .enforce("", live, Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect("standing revision");
+    };
+    let check = |profile: &str, spare, legacy: Option<&str>, expected: &[&str]| {
         let audit = manager
-            .audit("", revision(profile, spare), Format::Yaml)
+            .audit("", revision(profile, spare, legacy), Format::Yaml)
             .expect("no guard")
             .ran;
         if profile == "steer" && spare {
@@ -439,7 +441,7 @@ fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
                 audit.expect_err("conflicting overrides").field_path(),
                 "profiles.spare.filter[1].has-capacity.refuse_when_all_overloaded"
             );
-            continue;
+            return;
         }
         audit.expect("the two revisions validate independently");
         check_promotion(store.snapshot().spec().engine(), spare, profile);
@@ -449,7 +451,20 @@ fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
         check_promotion(applied.engine(), spare, profile);
         let named = applied.take_named();
         let live: Vec<_> = named.iter().map(|entry| entry.name.as_ref()).collect();
-        assert_eq!(live, ["chat", "spare"], "only standing names are public");
+        assert_eq!(live, expected, "only standing names are public");
+    };
+    let both = &["chat", "spare"];
+    enforce(revision("bare", true, None));
+    for profile in ["steer", "other"] {
+        for spare in [false, true] {
+            check(profile, spare, None, both);
+        }
+    }
+    for had_spare in [false, true] {
+        let expected: &[&str] = if had_spare { both } else { &["chat"] };
+        enforce(revision("refuse", had_spare, Some("chat")));
+        check("bare", true, Some("spare"), expected);
+        check("bare", false, Some("chat"), expected);
     }
 }
 

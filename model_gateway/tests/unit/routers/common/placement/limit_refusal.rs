@@ -962,27 +962,45 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
     }
 }
 
-/// A pair the engine shed as saturated is the same overload refusal, with
-/// no worker flagged and the shed flag off; the encode route asks the same.
 #[test]
-fn a_pair_shed_as_saturated_is_the_overload_refusal() {
+fn a_saturated_pair_keeps_its_side_without_reading_the_pools_again() {
     let registry = one_pair();
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let pairs = pairs_of(&registry, &policies);
-    let inputs = PlacementInputs::default();
-    let saturated = shed(ShedReason::Saturated, "not-overloaded", 1);
-    assert!(refuses_overloaded(&saturated));
+    let reads = AtomicUsize::new(0);
+    let count = |worker: &dyn Worker| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        worker.worker_type() == &WorkerType::Decode
+    };
+    let inputs = PlacementInputs {
+        candidate_filter: Some(&count),
+        ..PlacementInputs::default()
+    };
     assert!(!refuses_overloaded(&shed(
         ShedReason::NoEndpoints,
         "healthy",
         1
     )));
-    let PairFailure { verdict, .. } = *pair_unplaced(
-        &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
-    );
-    let refusal = match verdict {
-        PlacementFailure::AllOverloaded(refusal) => refusal,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for (side, expected) in [
+        (Some(PairSide::Prefill), WorkerRole::Prefill),
+        (Some(PairSide::Decode), WorkerRole::Decode),
+        (None, WorkerRole::Decode),
+    ] {
+        let saturated = Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            emptied_by: "not-overloaded",
+            retry_after_secs: 1,
+            side,
+        };
+        let PairFailure { role, verdict } = *pair_unplaced(
+            &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(role, expected);
+        let PlacementFailure::AllOverloaded(refusal) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(hint(&refusal).is_some());
+    }
 }

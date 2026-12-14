@@ -4337,8 +4337,7 @@ fn pair_unplaced(
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
-            let verdict = PlacementFailure::NoPlanBound(refusal);
-            return fail(WorkerRole::Single, verdict);
+            return fail(WorkerRole::Single, PlacementFailure::NoPlanBound(refusal));
         }
         // A name its binding cannot take is the request's own fault: no
         // side's, and no pool is judged for it.
@@ -4350,6 +4349,12 @@ fn pair_unplaced(
             let role = named.unwrap_or(WorkerRole::Single);
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
+        }
+        _ if refuses_overloaded(unplaced) => {
+            let role = named.unwrap_or(WorkerRole::Decode);
+            row(role);
+            let refusal = overload::refuse_all_overloaded(model_id);
+            return fail(role, PlacementFailure::AllOverloaded(refusal));
         }
         _ => {}
     }
@@ -4394,11 +4399,6 @@ fn pair_unplaced(
     let judged = admitted_pool(pool, wire, inputs);
     let shedding = registry.overload_shed_enabled();
     let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
-        // The engine's word, for the line of a role whose side is neither
-        // empty nor shed whole for overload.
-        (PlacementFailure::Unavailable, _) if refuses_overloaded(unplaced) => {
-            PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
-        }
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }

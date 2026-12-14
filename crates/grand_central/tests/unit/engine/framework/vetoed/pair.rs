@@ -1038,39 +1038,50 @@ fn a_decode_asked_for_a_held_prefill_is_put_to_the_rule() {
     }
 }
 
-/// A strict decode asked for a held prefill names overload when
-/// `has-capacity` refuses partners with a free slot, and keeps the slot's
-/// refusal when no partner has one.
 #[test]
 fn a_held_prefills_partners_over_their_limits_are_saturated() {
     let prefills = [classed(free(0, 0), 1)];
-    let capacity: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(HasCapacity)];
-    let engine = pair_engine_of(true, [vetoes(), capacity]);
-    let asked = |decodes: &[Candidate]| {
-        let pools = PairPools {
-            prefills: &prefills,
-            decodes,
-            ..PairPools::default()
-        };
-        let (pool, cx) = (PoolFacts::default(), Constraints::default());
-        let scratch = &mut Scratch::new();
-        engine.decide_decode(&facts(1), &pool, pools, prefills[0].id, None, &cx, scratch)
-    };
-    let mut busy = [over(0, 2), over(1, 1)].map(|worker| classed(worker, 1));
-    for decode in &mut busy {
-        decode.has_capacity = true;
+    let saturated = (ShedReason::Saturated, "not-overloaded");
+    let full = (ShedReason::NoEndpoints, "has-capacity");
+    let healthy = vec![Box::new(Healthy) as Box<dyn Filter>];
+    for mut filters in [healthy, vetoes()] {
+        filters.push(Box::new(HasCapacity));
+        let engine = pair_engine_of(true, [vetoes(), filters]);
+        for (slots, class, stalled, masked, expected) in [
+            ([true, true], 1, false, false, saturated),
+            ([false, false], 1, false, false, full),
+            ([true, false], 1, true, false, saturated),
+            ([false, true], 1, true, false, saturated),
+            ([false, true], 1, false, true, saturated),
+            ([false, false], 1, true, false, full),
+            ([false, true], 2, true, false, full),
+            ([true, false], 2, true, false, saturated),
+        ] {
+            let mut decodes = [classed(over(0, 2), 1), classed(over(1, 1), class)];
+            decodes[0].has_capacity = slots[0];
+            decodes[1].has_capacity = slots[1];
+            decodes[1].health.stalled = stalled;
+            let cx = Constraints {
+                stalled: if masked { &[1] } else { &[] },
+                ..Constraints::default()
+            };
+            let pools = PairPools::of(&prefills, &decodes);
+            let decision = engine.decide_decode(
+                &facts(1),
+                &PoolFacts::default(),
+                pools,
+                prefills[0].id,
+                None,
+                &cx,
+                &mut Scratch::new(),
+            );
+            assert_eq!(
+                sided(&decision),
+                (expected, Some(PairSide::Decode)),
+                "{slots:?} {class} {stalled} {masked}"
+            );
+        }
     }
-    assert_eq!(
-        shed_of(&asked(&busy)),
-        (ShedReason::Saturated, "not-overloaded")
-    );
-    for decode in &mut busy {
-        decode.has_capacity = false;
-    }
-    assert_eq!(
-        shed_of(&asked(&busy)),
-        (ShedReason::NoEndpoints, "has-capacity")
-    );
 }
 
 /// Past the overload veto the prefill profile's own scores choose the

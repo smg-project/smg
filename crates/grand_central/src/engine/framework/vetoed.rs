@@ -298,7 +298,6 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 /// The rule, asked where a hard filter left a pass nobody: `emptied_by` with
 /// the rows the rule kept in `buf.kept` for the plan's pick ([`steered`]) and the
 /// lifted veto in `buf.lifted`, or the stage whose shed stands, `buf.kept` empty.
-/// A set put to no rule ([`AllVetoed::Unasked`]), as the rule's passes are, sheds where it emptied.
 ///
 /// Two soft vetoes are lifted in order, each by one more pass of the profile's
 /// filters, each tier's test reading the rows the request may take ([`places::rows`]): the
@@ -328,22 +327,20 @@ pub(super) fn emptied(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> &'static str {
-    if set.vetoed == AllVetoed::Unasked && (set.class.is_some() || set.partnered.is_some()) {
+    if let Some(classes) = set.partnered {
         // A slot counts only if its worker reached the capacity check.
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
             let earlier = profile
                 .filters
                 .iter()
                 .take_while(|f| f.name() != emptied_by);
-            let refused_by_load = |classes: &[u32]| {
-                places::rows(set.candidates, cx).any(|row| {
-                    row.has_capacity
-                        && row.health.overloaded
-                        && classed(classes, row.pair_class)
-                        && earlier.clone().all(|f| f.soft() || f.keep(facts, row, cx))
-                })
+            let refused_by_load = |row: &Candidate| {
+                row.has_capacity
+                    && row.health.overloaded
+                    && classed(classes, row.pair_class)
+                    && earlier.clone().all(|f| f.soft() || f.keep(facts, row, cx))
             };
-            if set.partnered.is_some_and(refused_by_load) {
+            if places::rows(set.candidates, cx).any(refused_by_load) {
                 return NotOverloaded.name();
             }
         }

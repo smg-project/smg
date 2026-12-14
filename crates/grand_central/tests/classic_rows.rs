@@ -201,15 +201,23 @@ const OVERLOAD_APART: &[&str] = &[
     "round-robin-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
     "round-robin-a-tried-worker-is-taken-again-when-it-holds-the-fewest",
     "round-robin-equal-loads-over-on-every-worker-are-drawn",
-    "named-both-every-decode-over-goes-by-load",
-    "named-both-every-prefill-over-pairs-by-load",
-    "named-decode-every-decode-over-goes-by-load",
-    "pair-every-decode-over-takes-the-least-loaded-partner",
-    "pair-every-prefill-over-pairs-by-load",
-    "pair-one-prefill-over-and-one-stalled",
-    "pair-the-default-reads-no-room",
-    "pair-the-default-weighs-the-partners-load-between-tied-prefills",
 ];
+
+/// The profile's eligible pairs. Each takes an equal share on a drawn row.
+fn overload_pairs(name: &str) -> Option<&'static [[usize; 2]]> {
+    Some(match name {
+        "named-both-every-decode-over-goes-by-load" => &[[0, 0], [0, 1]],
+        "named-both-every-prefill-over-pairs-by-load" => &[[0, 0], [0, 1], [1, 0], [1, 1]],
+        "named-decode-every-decode-over-goes-by-load" => &[[1, 0], [1, 1]],
+        "pair-every-decode-over-takes-the-least-loaded-partner"
+        | "pair-one-prefill-over-and-one-stalled" => &[[0, 0], [0, 2]],
+        "pair-every-prefill-over-pairs-by-load" | "pair-the-default-reads-no-room" => {
+            &[[1, 1], [1, 2]]
+        }
+        "pair-the-default-weighs-the-partners-load-between-tied-prefills" => &[[0, 0], [1, 1]],
+        _ => return None,
+    })
+}
 
 /// Whether [`OVERLOAD_APART`] names the row `name`: its picks may differ
 /// from the recorded ones, but a row recorded as placed must still place,
