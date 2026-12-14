@@ -1,25 +1,11 @@
-//! The types that grow, written as a crate outside this one writes them:
-//! each enum the crate marks non-exhaustive is matched with every case it
-//! has today and an arm for the rest, and the marked records are made by
-//! their calls, started from their constants or defaults, or read from text.
+//! This integration test compiles as an external crate. Where a match names every variant,
+//! removing `#[non_exhaustive]` makes the wildcard unreachable and fails the lint. One enum
+//! and one `oneof` cover the shared `service::proto` attribute in `build.rs`.
 //!
-//! A test target is a program outside the library. The arm for the rest is
-//! what a mark asks of such a program, and the arm holds the mark in turn:
-//! with a mark taken off an enum, its arm can match nothing, and this file
-//! refuses a pattern that can match nothing. A case that makes a marked
-//! record by its call holds the call and no mark: a record's mark is held
-//! where the record is declared, by the crate's lint, by an example in its
-//! own doc where a literal of it must fail to build, or by review alone
-//! where its module still expects the lint.
-//!
-//! The wire's generated types (`service::proto`) bear one mark for all of
-//! them, a row of the crate's build script. One enum and one oneof of them
-//! are matched here, and their arms hold that row.
-//!
-//! The records a policy document states have a file of their own,
-//! `growing_types_cases/document.rs`. Ten of them have no start: their
-//! cases read one from a document's text, a road a crate outside this one
-//! has to it.
+//! External callers use `..` for open patterns and build records from constructors,
+//! constants, defaults or parsed text. Construction tests protect those entry points.
+//! Checking a record's attribute takes a lint, a compile-fail example or review where
+//! the lint is suppressed. Policy record tests live in `growing_types_cases/document.rs`.
 
 #![deny(unreachable_patterns)]
 
@@ -52,12 +38,8 @@ use smg_grand_central::{
 #[path = "growing_types_cases/document.rs"]
 mod document;
 
-/// What a match outside the crate answers for a case the crate adds later.
 const ANOTHER: &str = "another";
 
-/// Each of the five events a stage hears is matched with the cases it has
-/// today and an arm for the rest, and a case with named fields with `..`.
-/// The cases with named fields are made by their calls.
 #[test]
 fn a_match_on_an_event_names_todays_cases_and_keeps_an_arm_for_the_rest() {
     let class = |class: TransportClass| match class {
@@ -92,8 +74,7 @@ fn a_match_on_an_event_names_todays_cases_and_keeps_an_arm_for_the_rest() {
         EventKind::Signal => "signal",
         _ => ANOTHER,
     };
-    // The list of every kind is a slice, so a further kind changes no type
-    // this file names.
+    // A slice keeps the type independent of the number of event kinds.
     let kinds: &[EventKind] = EventKind::ALL;
     let named = kinds.iter().all(|each| kind(*each) != ANOTHER);
     assert!(named, "a kind this file does not name");
@@ -133,8 +114,6 @@ fn a_match_on_an_event_names_todays_cases_and_keeps_an_arm_for_the_rest() {
     );
 }
 
-/// The three answers a stage gives as an enum: a stage names the case it
-/// gives, and a match outside the crate keeps an arm for the rest.
 #[test]
 fn a_match_on_a_stages_answer_keeps_an_arm_for_the_rest() {
     let spread = |spread: ScoreSpread| match spread {
@@ -162,9 +141,6 @@ fn a_match_on_a_stages_answer_keeps_an_arm_for_the_rest() {
     assert_eq!(unit(DrawUnit::default()), "row");
 }
 
-/// The word a placing call says of a controller's answer it gave up is
-/// matched with the cases it has today and an arm for the rest, on every
-/// build of the engine in process.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_match_on_the_word_of_an_answer_given_up_keeps_an_arm_for_the_rest() {
@@ -176,9 +152,7 @@ fn a_match_on_the_word_of_an_answer_given_up_keeps_an_arm_for_the_rest() {
     assert_eq!(word(GivenUp::NoTargetHeld), "no-target-held");
 }
 
-/// What a placing call says of a refusal is matched with the case it has
-/// today and an arm for the rest: an admission's hold adds its cases to the
-/// same read. On every build of the engine in process.
+/// The wildcard also covers admission holds, so this match cannot enforce `#[non_exhaustive]`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
@@ -193,9 +167,6 @@ fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
     assert_eq!(word(none), "limit, no retry helps");
 }
 
-/// What the engine declined a request by name for is matched with the
-/// three answers it has today and an arm for the rest, on every build of
-/// the engine in process.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_match_on_a_decline_by_name_keeps_an_arm_for_the_rest() {
@@ -210,8 +181,6 @@ fn a_match_on_a_decline_by_name_keeps_an_arm_for_the_rest() {
     assert_eq!(word(Declined::By("a-picker")), "a-picker");
 }
 
-/// The two records a stage answers with are made by their calls, and a
-/// pattern of each ends with `..`.
 #[test]
 fn an_answer_record_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let Shortlist {
@@ -231,9 +200,7 @@ fn an_answer_record_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert_eq!((depth, cut), (256, &boundaries[..]));
 }
 
-/// A stage writes its needs as one chain from none, a call a flag. Each
-/// call declares its own flag and no other, and the sample's call states
-/// its number. None is the record's default.
+/// Each flag setter must change only its flag. The chain starts at the default, `Needs::NONE`.
 #[test]
 fn needs_are_written_as_one_chain_a_call_a_flag() {
     assert_eq!(Needs::NONE, Needs::default());
@@ -276,9 +243,6 @@ fn needs_are_written_as_one_chain_a_call_a_flag() {
     assert_eq!(every.with_sample(8), sampled);
 }
 
-/// A host makes an outcome by the end's status and class, states the side
-/// and the worker by one call, and sets what it measured a field each. A
-/// pattern of the record ends with `..`.
 #[test]
 fn an_outcome_is_made_by_its_calls_and_read_by_a_pattern_that_ends_open() {
     let reported = Outcome::reported(503, TransportClass::ServerError);
@@ -308,8 +272,6 @@ fn an_outcome_is_made_by_its_calls_and_read_by_a_pattern_that_ends_open() {
     );
 }
 
-/// A plain request's facts are made by their call, which takes every field
-/// the record has today, and read by a pattern that ends open.
 #[test]
 fn a_plain_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let Plain {
@@ -324,8 +286,6 @@ fn a_plain_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     );
 }
 
-/// A member of the encode derivation is made by its call and read by a
-/// pattern that ends open.
 #[test]
 fn an_encode_member_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let offer = EncodeOffer::default();
@@ -338,8 +298,7 @@ fn an_encode_member_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert!(std::ptr::eq(read, &offer));
 }
 
-/// A worker's encode offer starts from its default, which states nothing,
-/// and takes a field by assignment. It is read by a pattern that ends open.
+/// The default offer states no handoff.
 #[test]
 fn an_encode_offer_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut offer = EncodeOffer::default();
@@ -366,9 +325,7 @@ fn an_encode_offer_starts_from_its_default_and_takes_a_field_by_assignment() {
     );
 }
 
-/// A worker's pairing descriptor starts from its default, which reports
-/// nothing, and takes a field by assignment. It is read by a pattern that
-/// ends open.
+/// The default descriptor reports no pairing information.
 #[test]
 fn a_pairing_descriptor_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut descriptor = PairingDescriptor::default();
@@ -387,9 +344,7 @@ fn a_pairing_descriptor_starts_from_its_default_and_takes_a_field_by_assignment(
     assert!(kv_layout.iter().all(Option::is_none));
 }
 
-/// A place in a store's history starts from its default, the place before
-/// every write, and takes a field by assignment. It is read by a pattern
-/// that ends open.
+/// The default position precedes every write.
 #[test]
 fn a_position_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut position = Position::default();
@@ -399,8 +354,6 @@ fn a_position_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert_eq!((seq, term), (9, 2));
 }
 
-/// A signal's cell is made by its call, which takes both of its fields, and
-/// read by a pattern that ends open. The cell of no value is its constant.
 #[test]
 fn a_signal_cell_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let SignalCell {
@@ -415,8 +368,6 @@ fn a_signal_cell_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert!(SignalCell::NONE.is_none());
 }
 
-/// A pool's word is made by its call, as a program that implements a
-/// picker makes one to call it, and read by a pattern that ends open.
 #[test]
 fn a_pools_word_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let word = AtomicU64::new(3);
@@ -426,15 +377,12 @@ fn a_pools_word_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert_eq!((rows, read.load(Ordering::Relaxed)), (8, 3));
 }
 
-/// A prompt's entry in a host's token tree is made by its call and read by
-/// a pattern that ends open. The unit of its pages is zero from the call,
-/// and a host whose ids are no token ids states one by assignment.
+/// `page_tokens` defaults to zero for token IDs. Hosts using other IDs set the page size.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_token_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let mut key = TokenKey::of(Cow::Borrowed(&[5, 6, 7]), 1);
     assert_eq!(key.page_tokens, 0, "an id is a token");
-    // A later field joins by assignment.
     key.page_tokens = 16;
     let TokenKey {
         tokens,
@@ -445,8 +393,6 @@ fn a_token_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert_eq!((&tokens[..], marker, page_tokens), (&[5, 6, 7][..], 1, 16));
 }
 
-/// A prompt's entry in a host's string tree is made by its call and read
-/// by a pattern that ends open.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_text_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
@@ -454,16 +400,12 @@ fn a_text_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert_eq!((&*text, marker), ("a prompt", 2));
 }
 
-/// A weighted scorer is made by its call with the weight it is given, and
-/// read by a pattern that ends open.
 #[test]
 fn a_weighted_scorer_reads_back_the_weight_it_was_started_with() {
     let WeightedScorer { weight, .. } = WeightedScorer::of(Box::new(LeastRequests), 2.5);
     assert_eq!(weight.to_bits(), 2.5_f32.to_bits());
 }
 
-/// A profile is made by its call under the name it is given, with no filter
-/// and no scorer, and read by a pattern that ends open.
 #[test]
 fn a_profile_reads_back_the_name_it_was_started_with() {
     let Profile {
@@ -476,8 +418,6 @@ fn a_profile_reads_back_the_name_it_was_started_with() {
     assert!(filters.is_empty() && scorers.is_empty());
 }
 
-/// An election's timing starts from its default, the design's, and takes a
-/// field by assignment. It is read by a pattern that ends open.
 #[test]
 fn an_elections_timing_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut timing = ElectionSettings::default();
@@ -498,9 +438,7 @@ fn an_elections_timing_starts_from_its_default_and_takes_a_field_by_assignment()
     );
 }
 
-/// A lease's record as its backend stores it starts from its default, no
-/// holder under term zero, and takes a field by assignment. It is read by a
-/// pattern that ends open.
+/// The default lease has no holder and term zero.
 #[test]
 fn a_leases_record_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut record = LeaseRecord::default();
@@ -526,14 +464,11 @@ fn a_leases_record_starts_from_its_default_and_takes_a_field_by_assignment() {
     );
 }
 
-/// What a host starts a plugin with: the records of a plugin's row.
 #[cfg(any(feature = "wasm", feature = "controller"))]
 mod a_plugins_row {
     use smg_grand_central::plugins::shared::{BreakerSpec, Exposure, HeaderSet, Reveal};
 
-    /// A plugin's exposure starts from its default, the fingerprints and no
-    /// header, and takes a field by assignment. It is read by a pattern
-    /// that ends open.
+    /// By default a plugin sees tenant and session key fingerprints and no headers.
     #[test]
     fn an_exposure_starts_from_its_default_and_takes_a_field_by_assignment() {
         let mut view = Exposure::default();
@@ -550,8 +485,6 @@ mod a_plugins_row {
         );
     }
 
-    /// A plugin's breaker starts from its default and takes a field by
-    /// assignment. It is read by a pattern that ends open.
     #[test]
     fn a_breaker_starts_from_its_default_and_takes_a_field_by_assignment() {
         let mut breaker = BreakerSpec::default();
@@ -568,9 +501,6 @@ mod a_plugins_row {
         );
     }
 
-    /// The version of a module's interface is made by its call, which takes
-    /// both numbers and builds in a constant, and read by a pattern that
-    /// ends open. A version the crate names is its constant.
     #[cfg(feature = "wasm")]
     #[test]
     fn an_interface_version_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
@@ -583,8 +513,6 @@ mod a_plugins_row {
         assert_eq!(PINNED, Abi::V1_3);
     }
 
-    /// The TLS of a dial to a gRPC plugin is made by its call, which takes
-    /// all four fields, and read by a pattern that ends open.
     #[cfg(feature = "controller")]
     #[test]
     fn a_plugin_dials_tls_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
@@ -619,7 +547,6 @@ mod a_plugins_row {
     }
 }
 
-/// What a host starts the controller with.
 #[cfg(feature = "controller")]
 mod a_controllers_start {
     use std::{net::SocketAddr, path::PathBuf};
@@ -633,8 +560,6 @@ mod a_controllers_start {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    /// A listener's TLS is made by its call, which takes all three fields,
-    /// and read by a pattern that ends open.
     #[test]
     fn a_listeners_tls_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let Tls {
@@ -657,8 +582,6 @@ mod a_controllers_start {
         );
     }
 
-    /// A listener is made by its call, which takes all four fields, its TLS
-    /// among them, and read by a pattern that ends open.
     #[test]
     fn a_listener_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let served = || Tls::of("a chain".into(), "a key".into(), None);
@@ -685,9 +608,7 @@ mod a_controllers_start {
         );
     }
 
-    /// A configuration is made by its call, which takes the three fields
-    /// a host must state. Each of the seven others reads the
-    /// value the crate states once, and takes another by assignment.
+    /// Hosts supply the controller ID, listeners and admin address. The rest have defaults.
     #[test]
     fn a_configuration_is_made_by_its_call_and_reads_the_crates_values_for_the_rest() {
         let listener = Listener::of(
@@ -733,9 +654,7 @@ mod a_controllers_start {
         assert!(discovery.is_none());
     }
 
-    /// An election's configuration starts from its default, one replica
-    /// that leads itself, and takes a field by assignment. It is read by a
-    /// pattern that ends open.
+    /// The default election has one replica leading itself.
     #[test]
     fn an_elections_configuration_starts_from_its_default_and_takes_a_field_by_assignment() {
         let mut election = ElectionConfig::default();
@@ -757,8 +676,6 @@ mod a_controllers_start {
     }
 }
 
-/// What a gateway starts its link keeper with, and what the keeper hands
-/// it.
 #[cfg(feature = "follower")]
 mod a_keepers_start {
     use std::{
@@ -776,8 +693,6 @@ mod a_keepers_start {
     use smg_worker::registry::WorkerRegistry;
     use tokio::net::TcpSocket;
 
-    /// A PEM file is made by its call, which takes both fields, and read
-    /// by a pattern that ends open.
     #[test]
     fn a_pem_file_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let PemFile { setting, path, .. } =
@@ -788,8 +703,6 @@ mod a_keepers_start {
         );
     }
 
-    /// A gateway's own identity is made by its call, which takes the
-    /// certificate and its key, and read by a pattern that ends open.
     #[test]
     fn a_gateways_identity_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let ClientIdentity { cert, key, .. } = ClientIdentity::of(
@@ -802,8 +715,6 @@ mod a_keepers_start {
         );
     }
 
-    /// The TLS of a keeper's dial is made by its call, which takes the
-    /// root and the identity, and read by a pattern that ends open.
     #[test]
     fn a_keepers_tls_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let root = PemFile::of("--controller-ca", "an authority".to_owned());
@@ -819,8 +730,6 @@ mod a_keepers_start {
         assert_eq!(sent.as_deref(), Some("a chain"));
     }
 
-    /// A keeper's settings are made by their call, which takes all three
-    /// fields, and read by a pattern that ends open.
     #[test]
     fn a_keepers_settings_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let WorkerFollowerSettings {
@@ -846,8 +755,6 @@ mod a_keepers_start {
         );
     }
 
-    /// What a host asks its controller through is taken from a keeper's
-    /// cell, and read by a pattern that ends open.
     #[tokio::test]
     async fn what_a_host_asks_through_is_taken_from_a_cell_and_read_by_a_pattern_that_ends_open() {
         // An address nobody listens at: the keeper's link has no session.
@@ -871,8 +778,7 @@ mod a_keepers_start {
     }
 }
 
-/// A host's request is made by its call, under the constraints' default, and
-/// read by a pattern that ends open.
+/// `Request::of` uses the default constraints.
 #[test]
 fn a_hosts_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let mut facts = RequestFacts::default();
@@ -887,8 +793,6 @@ fn a_hosts_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert!(constraints.excluded.is_empty() && constraints.places.is_none());
 }
 
-/// A request's demands start from their default, which demands nothing, and
-/// take a demand by assignment.
 #[test]
 fn demands_start_from_their_default_and_take_a_field_by_assignment() {
     let mut demands = Demands::default();
@@ -901,8 +805,7 @@ fn demands_start_from_their_default_and_take_a_field_by_assignment() {
     assert!(!demands.is_none());
 }
 
-/// A prompt's seeds start from the constant of a request with no partition
-/// and take a partition's seed by assignment.
+/// `HashSeeds::PLAIN` is for requests without a cache partition.
 #[test]
 fn hash_seeds_start_from_their_constant_and_take_a_field_by_assignment() {
     let mut seeds = HashSeeds::PLAIN;
@@ -913,8 +816,6 @@ fn hash_seeds_start_from_their_constant_and_take_a_field_by_assignment() {
     assert_eq!((event, partition), (HashSeeds::PLAIN.event, 9));
 }
 
-/// The cases of the records a program lends its engine, each built by its
-/// start as a program builds it.
 #[cfg(feature = "in-process")]
 mod lent {
     use std::sync::Arc;
@@ -935,7 +836,6 @@ mod lent {
         Arc::from(Vec::new())
     }
 
-    /// A host's reads of its admission that hold nobody back.
     #[derive(Debug)]
     struct NoLimit;
 
@@ -949,7 +849,6 @@ mod lent {
         }
     }
 
-    /// A registry's generation that keeps its members and nothing else.
     #[derive(Debug)]
     struct Listed(Arc<[Arc<dyn Worker>]>);
 
@@ -963,7 +862,6 @@ mod lent {
         }
     }
 
-    /// A program's indexes of cache events that hold no index.
     #[derive(Debug)]
     struct NoIndexes;
 
@@ -977,8 +875,7 @@ mod lent {
         }
     }
 
-    /// A lent list is made by its call, with no facts of its workers, and
-    /// read by a pattern that ends open.
+    /// `LentList::of` supplies no worker facts.
     #[test]
     fn a_lent_list_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let (workers, cell) = (nobody(), ListCell::default());
@@ -992,9 +889,7 @@ mod lent {
         assert!(facts.is_none());
     }
 
-    /// A pair's lists are made by their call, each list on its own side,
-    /// with every place of each list open and none masked, and read by a
-    /// pattern that ends open.
+    /// `PairLists::of` opens both sides. `EncodeLists::of` opens the encoders. Neither adds masks.
     #[test]
     fn a_pairs_lists_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));
@@ -1019,9 +914,6 @@ mod lent {
         assert!(masked.iter().all(|places| places.is_empty()));
     }
 
-    /// An encode request's lists are made by their call, which takes the
-    /// two tables, with every place of the encoder list open and none
-    /// masked, and read by a pattern that ends open.
     #[test]
     fn an_encode_requests_lists_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));
@@ -1046,8 +938,6 @@ mod lent {
         assert_eq!((facts.len(), read), (1, &prefill_classes[..]));
     }
 
-    /// A program's data is made by its call, which takes every field the
-    /// record has today, and read by a pattern that ends open.
     #[test]
     fn a_programs_data_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let registry: Arc<WorkerRegistry<Listed>> = Arc::new(WorkerRegistry::new());
@@ -1067,9 +957,7 @@ mod lent {
         assert_eq!(Arc::strong_count(&registry), 1);
     }
 
-    /// A caller's request is made by its call, which states nothing but its
-    /// model and its lists, takes a field by assignment, and is read by a
-    /// pattern that ends open.
+    /// Only the model and lists are required at construction.
     #[test]
     fn a_callers_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let mut request = PlaceRequest::of("a model", WorkerLists::None);
@@ -1085,8 +973,6 @@ mod lent {
         assert!(matches!(lists, WorkerLists::None));
     }
 
-    /// A prompt starts from the constant of a request that states none and
-    /// takes its text by assignment.
     #[test]
     fn a_prompt_starts_from_its_constant_and_takes_a_field_by_assignment() {
         let mut prompt = Prompt::NONE;
@@ -1106,10 +992,6 @@ mod lent {
     }
 }
 
-/// The wire's generated types bear one mark, a row of the crate's build
-/// script, so one enum and one oneof of them stand here for that row: each
-/// is matched with the cases it has today and an arm for the rest. A wire
-/// message starts from its default and takes its fields by assignment.
 #[cfg(feature = "protocol")]
 #[test]
 fn a_match_on_a_wire_enum_or_oneof_keeps_an_arm_for_the_rest() {
