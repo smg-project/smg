@@ -1868,7 +1868,9 @@ answered `UNAVAILABLE`: the client dials again, with a certificate in date.
 
 The first four variables go together. A set that lacks one is refused before
 the port is bound: a servicer meant for TLS does not come up plain. With none
-set the listener is plain, as before.
+set the listener is plain, as before. A file that does not read ends the
+launch the same way, before the engine starts: one error line that leads
+with the file's variable and names its path, and exit code 2.
 
 Only the Rust request path reads the variables. A launch through this package
 that sets one and serves by anything else is refused before its engine starts,

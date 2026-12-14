@@ -641,6 +641,36 @@ def named_as_the_operator_set_it(message: str) -> str:
     return message
 
 
+# How the Rust server's start error names the TLS files of its listener
+# that do not read.
+TLS_FILES_DO_NOT_READ = "the TLS files of the gRPC listener: "
+
+
+def tls_files_refused(message: str, tls: Mapping[str, Any] | None) -> ServicerConfigError | None:
+    """The configuration error for ``message``, the Rust server's start
+    error, when it is the one of TLS files that do not read; ``None`` for any
+    other start error, and for a launch that asked for no TLS.
+
+    The server reads the files as it starts, and names the one it could not
+    read by its path. The line leads with the variable that path was set
+    with, as :func:`named_as_the_operator_set_it` does for a field: with the
+    longest path the message holds, as one path can start another. A message
+    that holds none leads with the certificate's variable, the first of the
+    set."""
+    if tls is None or TLS_FILES_DO_NOT_READ not in message:
+        return None
+    set_with = [
+        (tls["cert_path"], TLS_CERT_PATH_ENV),
+        (tls["key_path"], TLS_KEY_PATH_ENV),
+        *((root, TLS_CA_CERT_PATHS_ENV) for root in tls["ca_cert_paths"]),
+        (tls.get("deny_list_path"), TLS_DENY_LIST_PATH_ENV),
+        (tls.get("allow_list_path"), TLS_ALLOW_LIST_PATH_ENV),
+    ]
+    named = [(len(path), name) for path, name in set_with if path and path in message]
+    lead = max(named, key=lambda found: found[0])[1] if named else TLS_CERT_PATH_ENV
+    return ServicerConfigError(f"{lead}: {message}")
+
+
 def configuration_exit(error: ServicerConfigError, log: logging.Logger = logger) -> SystemExit:
     """The ``SystemExit`` an entry point raises for a configuration error: one
     ERROR line naming the knob and exit code :data:`CONFIG_ERROR_EXIT_CODE`,
@@ -2182,6 +2212,15 @@ class RustLauncher:
             # configuration error like any other, with its one line and its
             # exit code, not the traceback of an engine that died.
             raise ServicerConfigError(named_as_the_operator_set_it(str(error))) from error
+        except RuntimeError as error:
+            # The Rust server reads the TLS files as it starts, after the
+            # settings it refuses as it is built. Files that do not read are
+            # the operator's to mend: the same line and exit code, not a
+            # traceback. Any other start error stays what it is.
+            refused = tls_files_refused(str(error), tls)
+            if refused is None:
+                raise
+            raise refused from error
         supervision: dict[str, Any] = {}
         if plan is not None:
             # Readiness is held from the first probe: the health flips to
