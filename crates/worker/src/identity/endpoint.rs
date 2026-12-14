@@ -607,9 +607,12 @@ pub fn strip_protocol(url: &str) -> String {
 }
 
 /// Ensure URL has a gRPC scheme — handles bare `host:port` and HTTP(S) inputs.
+/// An `https://` address becomes `grpcs://`, never a plaintext dial.
 pub fn grpc_base_url(url: &str) -> String {
     if strip_scheme(url, "grpc://").is_some() || strip_scheme(url, "grpcs://").is_some() {
         url.trim_end_matches('/').to_string()
+    } else if let Some(address) = strip_scheme(url, "https://") {
+        format!("grpcs://{}", address.trim_end_matches('/'))
     } else {
         format!("grpc://{}", strip_protocol(url).trim_end_matches('/'))
     }
@@ -1159,13 +1162,16 @@ mod tests {
     }
 
     /// The gRPC base keeps a gRPC scheme as the address has it, the secure
-    /// one too, names any other address `grpc://`, and ends without a slash.
+    /// one too, names an `https://` address `grpcs://` and any other
+    /// `grpc://`, and ends without a slash.
     #[test]
     fn the_grpc_base_keeps_a_secure_scheme_and_ends_without_a_slash() {
         for (url, base) in [
             ("grpc://p:1", "grpc://p:1"),
             ("grpcs://p:1", "grpcs://p:1"),
             ("grpcs://p:1/", "grpcs://p:1"),
+            ("https://p:1/", "grpcs://p:1"),
+            ("HTTPS://p:1", "grpcs://p:1"),
             ("http://p:1/", "grpc://p:1"),
             ("p:1", "grpc://p:1"),
         ] {

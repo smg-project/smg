@@ -28,7 +28,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
-    worker::{ProfileOptions, RuntimeType, WorkerLoadResponse},
+    worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
 use tonic::{Status, Streaming};
 
@@ -37,8 +37,8 @@ use crate::{
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
-    trtllm_service, MlxEngineClient, SglangSchedulerClient, TokenSpeedSchedulerClient,
-    TrtllmServiceClient, VllmEngineClient,
+    trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
+    TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
 
 /// The sections a load read asks for, as the call takes them.
@@ -93,6 +93,16 @@ pub async fn connect(
     base_url: &str,
     runtime: RuntimeType,
 ) -> Result<Arc<dyn EngineConnection>, String> {
+    connect_with(base_url, runtime, &EngineDial::default()).await
+}
+
+/// [`connect`] over a channel that sends the worker's API key of `dial` on
+/// every call.
+pub async fn connect_with(
+    base_url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+) -> Result<Arc<dyn EngineConnection>, String> {
     fn port<C: EngineConnection>(
         connected: Result<C, Box<dyn std::error::Error + Send + Sync>>,
     ) -> Result<Arc<dyn EngineConnection>, String> {
@@ -101,12 +111,19 @@ pub async fn connect(
             Err(e) => Err(e.to_string()),
         }
     }
+    let traces = || -> crate::BoxedTraceInjector { Arc::new(NoopTraceInjector) };
     match runtime {
-        RuntimeType::Sglang => port(SglangSchedulerClient::connect(base_url).await),
-        RuntimeType::Vllm => port(VllmEngineClient::connect(base_url).await),
-        RuntimeType::Trtllm => port(TrtllmServiceClient::connect(base_url).await),
-        RuntimeType::Mlx => port(MlxEngineClient::connect(base_url).await),
-        RuntimeType::TokenSpeed => port(TokenSpeedSchedulerClient::connect(base_url).await),
+        RuntimeType::Sglang => {
+            port(SglangSchedulerClient::connect_with(base_url, traces(), dial).await)
+        }
+        RuntimeType::Vllm => port(VllmEngineClient::connect_with(base_url, traces(), dial).await),
+        RuntimeType::Trtllm => {
+            port(TrtllmServiceClient::connect_with(base_url, traces(), dial).await)
+        }
+        RuntimeType::Mlx => port(MlxEngineClient::connect_with(base_url, traces(), dial).await),
+        RuntimeType::TokenSpeed => {
+            port(TokenSpeedSchedulerClient::connect_with(base_url, traces(), dial).await)
+        }
         RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
             Err(format!("Unknown runtime type: {runtime}"))
         }
@@ -132,6 +149,15 @@ impl EngineConnector for GrpcConnector {
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
         connect(base_url, runtime).await
+    }
+
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        connect_with(base_url, runtime, dial).await
     }
 
     async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
