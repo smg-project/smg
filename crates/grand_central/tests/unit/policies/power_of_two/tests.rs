@@ -32,6 +32,40 @@ fn a_picker_uses_live_positions_when_its_open_count_is_zero() {
 }
 
 #[test]
+fn a_partial_hint_uses_one_full_refusal_budget_even_in_a_small_pool() {
+    let rows = DRAW_FROM as u32 - 1;
+    let pool: Vec<_> = (0..rows).map(|at| candidate(at, 0)).collect();
+    for (open, expected) in [
+        (None, SMALL_POOL_BOUND),
+        (Some(0), SMALL_POOL_BOUND),
+        (Some(1), DRAW_BOUND),
+        (Some(pool.len() - 1), DRAW_BOUND),
+        (Some(pool.len()), SMALL_POOL_BOUND),
+    ] {
+        let view = RefusedSet::new(pool.len());
+        for at in open.unwrap_or(pool.len())..pool.len() {
+            assert!(view.refuse(at));
+        }
+        let mut asked = Vec::new();
+        let retried = draw_two_kept(
+            &mut Draw::new(1),
+            &pool,
+            &mut |row| {
+                asked.push(row.position);
+                false
+            },
+            &mut Vec::new(),
+            open.map(|open| (&view as &dyn RefusedPlaces, open)),
+        );
+        assert_eq!(retried, None, "{open:?}");
+        assert_eq!(asked.len(), expected as usize, "{open:?}");
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), expected as usize, "{open:?}");
+    }
+}
+
+#[test]
 fn rejected_positions_do_not_exhaust_a_shrinking_hint() {
     let pool: Vec<_> = (0..512).map(|at| candidate(at, 0)).collect();
     for (seed, expected, checked, retries) in [

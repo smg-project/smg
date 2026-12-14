@@ -1122,6 +1122,26 @@ pub(super) fn runs(run: &Run) -> bool {
         kept: ruled::kept(run),
         ring,
     };
+    if run.refused_set {
+        let (prefill, decode) = decode_side.admission.refused_places();
+        let no_room = run.no_room.of(decodes.len());
+        for (side, view, size, refused) in [
+            ("prefill", prefill, prefills.len(), 0),
+            ("decode", decode, decodes.len(), no_room),
+        ] {
+            let view = view.unwrap_or_else(|| panic!("--refused-set needs a {side} refusal view"));
+            assert_eq!(
+                (view.list_size(), view.refused_count()),
+                (size, refused),
+                "the {side} refusal view must match the benchmark's gates"
+            );
+        }
+        assert_eq!(
+            decode_side.admission.open_sides(),
+            (false, false),
+            "the whole pass must check the live gates"
+        );
+    }
     assert!(
         !run.flips || (flip.is_some() && run.callers == 1 && run.cell.caller.is_none()),
         "--flips needs a refused set and one caller making individual decisions"

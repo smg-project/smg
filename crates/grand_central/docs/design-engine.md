@@ -856,7 +856,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The trace counts every prefill unless the prefill draw excludes a place or retries.
 
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
-   Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
+   The first refusal ends a `random` or `passthrough` draw, or a two-draw side under 16 places that starts by position.
 
    Only an eligible power-of-two pair borrows refusal views from the worker snapshot (`PairAdmission::refused_places`).
    Each view must match its list in size and order.
@@ -870,7 +870,8 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
 
    Prefills draw from the request seed and decodes from a stream seeded by its first value.
    A lost rank shrinks the next draw's range.
-   With a view, a place that fails a filter spends the refusal budget once across hinted and live draws.
+   A partial view gets eight refusals at any list size.
+   Each rejected place spends that budget once across hinted and live draws.
    Live draws use the remaining budget when the view reports zero open ranks or eight draws hit missing ranks or previously refused places.
    A live draw that repeats a refused place draws a fresh rank among the untried places.
    After a retry, ties use the side's stream past the draws.

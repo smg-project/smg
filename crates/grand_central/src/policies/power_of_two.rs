@@ -75,11 +75,7 @@ impl PolicySpec {
     }
 }
 
-/// The refused rows at which the two draws give a pool under [`DRAW_FROM`]
-/// rows to the whole pass: the first one. The pass draws among the rows it
-/// keeps and the draws among all of them, so behind a refused row a draw is
-/// no longer the pass's pick of the seed. The host of such a pool asks the
-/// draw only where it expects every row kept, so a refused row is rare.
+/// A pool under [`DRAW_FROM`] that starts by position expects every row kept.
 const SMALL_POOL_BOUND: u32 = 1;
 
 // The small pool's bound is counted against the pickers' own.
@@ -97,17 +93,16 @@ fn draw_two_kept(
     kept: &mut Vec<u32>,
     held: Option<(&dyn RefusedPlaces, usize)>,
 ) -> Option<u32> {
-    // A small pool's count starts as far over zero as its bound stands
-    // under the one `draw_kept` counts against: its first refused row ends
-    // the draw.
+    let open = held.and_then(|(_, open)| (1..candidates.len()).contains(&open).then_some(open));
+    // A partial view gets one full budget for rank and live draws at any size.
     let mut own = *draw;
-    let (stream, start) = if candidates.len() < DRAW_FROM {
+    let (stream, start) = if candidates.len() < DRAW_FROM && open.is_none() {
         (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
     } else {
         (&mut *draw, 0)
     };
     let mut refused = start;
-    let misses = if let Some((held, open)) = held {
+    let misses = if let Some((held, _)) = held {
         draw_two_open(stream, candidates, keep, kept, &mut refused, held, open)?
     } else {
         let first = draw_kept(stream, candidates, None, keep, &mut refused)?;
@@ -115,9 +110,6 @@ fn draw_two_kept(
         kept.extend([first as u32, second as u32]);
         0
     };
-    if misses != 0 && start != 0 {
-        *draw = own;
-    }
     Some(refused - start + misses)
 }
 
@@ -132,10 +124,9 @@ fn draw_two_open(
     kept: &mut Vec<u32>,
     refused: &mut u32,
     held: &dyn RefusedPlaces,
-    open: usize,
+    mut open: Option<usize>,
 ) -> Option<u32> {
     let mut misses = 0;
-    let mut open = (1..candidates.len()).contains(&open).then_some(open);
     let mut rejected = [0; DRAW_BOUND as usize];
     let mut rejected_len = 0;
     let mut next = |except, open: &mut Option<usize>| {

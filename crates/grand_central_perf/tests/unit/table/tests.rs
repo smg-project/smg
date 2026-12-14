@@ -271,23 +271,26 @@ fn gate_flip_times_both_updates_below_the_draw_floor_and_with_block_counts() {
 }
 
 #[test]
-fn the_refused_set_bench_leaves_whole_passes_to_live_gates() {
-    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
-    let (_, kept) = bench
-        .split_once("impl PairAdmission for KeptGates {")
-        .expect("the host with sets");
-    let (kept, _) = kept.split_once("\n}\n").expect("end of the implementation");
-    assert!(kept.contains("fn refused_places("));
-    assert!(!kept.contains("fn open_sides("), "sets are draw hints");
-}
-
-#[test]
-fn the_refused_set_bench_rejects_a_host_without_sets() {
-    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
-    assert!(
-        bench.contains("!run.refused_set || (run.live_gates && run.refused != Refused::Limit)"),
-        "every accepted --refused-set run must use the host with sets"
-    );
+fn the_refused_set_cells_request_their_live_gate_workloads() {
+    let table = Table::builtin().expect("the built-in table");
+    for (name, policy, no_room) in [
+        ("has-capacity-set", "pair_round_robin", None),
+        ("pair-two", "pair_power_of_two", None),
+        ("half-full", "pair_power_of_two", Some("half")),
+        ("all-but-one-full", "pair_power_of_two", Some("all-but-one")),
+        ("gate-flip", "pair_power_of_two", None),
+    ] {
+        let line = table.cell(name).expect("the refusal cell").line(8, 100);
+        let value = |key: &str| {
+            line.windows(2)
+                .find(|pair| pair[0] == key)
+                .map(|pair| pair[1].as_str())
+        };
+        assert_eq!(value("--cell"), Some(policy), "{name}");
+        assert_eq!(value("--live-gates"), Some("1"), "{name}");
+        assert_eq!(value("--refused-set"), Some("1"), "{name}");
+        assert_eq!(value("--no-room"), no_room, "{name}");
+    }
 }
 
 /// The bench's mix of a turn's number into its seed, letter for letter.

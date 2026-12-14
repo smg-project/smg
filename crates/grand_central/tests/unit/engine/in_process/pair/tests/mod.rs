@@ -953,12 +953,16 @@ mod refused_places {
         host
     }
 
-    /// The draw, its records written, and the whole pass under the stated seeds.
+    /// The draw, its writes and the whole pass, starting beyond the previous refusal pause.
     fn both_roads(
         host: &Host,
         kept: &Kept,
         [seed, whole_seed]: [u64; 2],
     ) -> (Decision, u32, Decision) {
+        {
+            let mut stamped = host.stamped.lock();
+            *stamped = Some(stamped.unwrap_or_else(Instant::now) + Duration::from_secs(1));
+        }
         let every_prefill: Vec<u32> = (0..host.prefills.len() as u32).collect();
         let decide = |seed, places| {
             let cx = Constraints::default();
@@ -975,11 +979,6 @@ mod refused_places {
     }
 
     fn check_exact(host: &Host, kept: &Kept, open: [usize; 2], seed: u64, case: &str) {
-        // Start each case beyond the previous draw's refusal window.
-        {
-            let mut stamped = host.stamped.lock();
-            *stamped = Some(stamped.unwrap_or_else(Instant::now) + Duration::from_secs(1));
-        }
         let fallback = open.contains(&0);
         let whole_seed = if fallback {
             seed ^ REFUSED_DRAW_STREAM
@@ -1199,15 +1198,15 @@ mod refused_places {
     }
 
     #[test]
-    fn a_lost_rank_resizes_the_draw_and_a_live_refusal_keeps_its_bound() {
+    fn a_lost_rank_or_live_refusal_can_retry_on_either_side() {
         // The first prefill check closes place 2 before the second prefill or the first decode.
-        for (side, size, seed, refusals, fallback, leads) in [
-            (Side::Prefill, 16, 40, 1, false, [1, 1]),
-            (Side::Prefill, 16, 11, 1, false, [0, 0]),
-            (Side::Prefill, 8, 11, 1, true, [0, 0]),
-            (Side::Prefill, 16, 1436, 1, false, [1, 1]),
-            (Side::Decode, 16, 3, 1, false, [1, 1]),
-            (Side::Decode, 8, 14, 1, true, [1, 1]),
+        for (side, size, seed, leads) in [
+            (Side::Prefill, 16, 40, [1, 1]),
+            (Side::Prefill, 16, 11, [0, 0]),
+            (Side::Prefill, 8, 11, [0, 0]),
+            (Side::Prefill, 16, 1436, [1, 1]),
+            (Side::Decode, 16, 3, [1, 1]),
+            (Side::Decode, 8, 14, [0, 1]),
         ] {
             // A closed prefill gate that no filter reads must not suspend the next draw.
             let prefill = side == Side::Prefill;
@@ -1230,13 +1229,7 @@ mod refused_places {
                     let case = format!(
                         "{name}, {side:?}, size {size}, seed {seed}, update set {update_set}"
                     );
-                    let written = if update_set {
-                        4
-                    } else if fallback {
-                        (if prefill { 1 } else { 2 }) + 2 * size + refusals
-                    } else {
-                        4 + refusals
-                    };
+                    let written = if update_set { 4 } else { 5 };
                     assert_eq!(RECORDS_WRITTEN.with(Cell::get) as usize, written, "{case}");
                     let (prefill, decode) = host.picked(&drawn);
                     let chosen = if side == Side::Prefill {
@@ -1248,8 +1241,7 @@ mod refused_places {
                     assert_eq!(drawn.trace().seed, seed, "{case}");
                     RECORDS_WRITTEN.with(|written| written.set(0));
                     assert!(host.decide(&OPEN, seed, None).pick().is_some());
-                    let next = if fallback && !update_set { 2 * size } else { 4 };
-                    assert_eq!(RECORDS_WRITTEN.with(Cell::get) as usize, next, "{case}");
+                    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4, "{case}");
                 }
             }
         }
@@ -1533,6 +1525,33 @@ mod refused_places {
     }
 
     #[test]
+    fn a_stale_partial_hint_on_either_small_side_leaves_pair_draws_enabled() {
+        for (name, spec) in both_pickers([true; 2]) {
+            for (side, sizes, seed) in [(0, [8, 512], 1), (1, [512, 8], 25)] {
+                let host = host_of(spec.clone(), sizes[0], sizes[1]);
+                *host.stamped.lock() = Some(Instant::now());
+                let open = |_: usize| false;
+                let mut full: [Pattern<'_>; 2] = [&open; 2];
+                let mut held = full;
+                full[side] = &|at| at == 2;
+                held[side] = &|at| at == 7;
+                let admission = Kept::new(sizes, full, held);
+                let case = format!("{name}, side {side}");
+
+                RECORDS_WRITTEN.with(|count| count.set(0));
+                let drawn = host.decide(&admission, seed, None);
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), 5, "{case}");
+                let (prefill, decode) = host.picked(&drawn);
+                assert_ne!([prefill, decode][side], 2, "{case}");
+
+                RECORDS_WRITTEN.with(|count| count.set(0));
+                assert!(host.decide(&OPEN, seed, None).pick().is_some(), "{case}");
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4, "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn exhausted_hints_and_live_draws_share_one_refusal_budget() {
         for (name, spec) in both_pickers([true; 2]) {
             for (size, side, seed, hinted, refused, drawn_rows, paused) in [
@@ -1634,7 +1653,7 @@ mod refused_places {
     }
 
     #[test]
-    fn a_fully_refused_hint_with_one_live_place_can_use_the_whole_pass() {
+    fn a_fully_refused_hint_with_one_live_decode_draws_before_the_whole_pass() {
         const PLACES: usize = 64;
         let host = drawing(PLACES, PLACES, false);
         let kept = Kept::new(
@@ -1644,7 +1663,10 @@ mod refused_places {
         );
         for seed in 0..64 {
             let (drawn, written, whole) = both_roads(&host, &kept, [seed; 2]);
-            assert!(written >= 2 * PLACES as u32, "seed {seed}");
+            assert!(
+                written > 2 * PLACES as u32,
+                "seed {seed}, wrote {written} rows"
+            );
             assert_eq!(host.picked(&drawn).1, 5, "seed {seed}");
             assert_eq!(host.picked(&whole).1, 5, "seed {seed}");
             assert_eq!(drawn.trace().seed, seed);
