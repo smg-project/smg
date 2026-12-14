@@ -256,7 +256,7 @@ CPU, REVIEW, GPU1, GPU2 = "k8s-runner-cpu", "smg-org-review", "1-gpu-h100", "2-g
         ([], [(110, FULL, [GPU1]), (50, FULL, [GPU2]), (110, FULL, [GPU1])], {7: {GPU2: 50}}),
         ([], [(100, FULL, [GPU1]), (110, FULL, [GPU2])], {7: {GPU1: 100}}),
         ([], [(100, FULL, [GPU1]), (110, FULL, [])], {7: {GPU1: 100}}),
-        ([], [(100, FULL, [GPU1]), (40, FULL, []), (100, FULL, [GPU1])], {7: None}),
+        ([], [(100, FULL, [GPU1]), (40, FULL, []), (70, FULL, [GPU1])], {7: None}),
         ([], [(110, FULL, [REVIEW]), (60, LEGACY, [])], {7: {REVIEW: 110}}),
         (
             [],
@@ -327,6 +327,17 @@ def test_a_replan_after_a_close_during_update_records_the_snapshot(monitor, monk
         assert health.main(["--repo", "x/y"]) == 0
     assert list(github.issues) == [7, 8]
     assert health.parse_issue(github.issues[8]).nodes == {GPU1: NOW - timedelta(minutes=50)}
+
+
+def test_a_close_during_a_snapshot_time_update_keeps_the_newer_times(monitor, monkeypatch):
+    github, _ = monitor
+    github.open("runner_failed", 120, [REVIEW])
+    github.close_on_update = True
+    for age, failed in [(0, []), (60, [CPU])]:
+        monkeypatch.setenv("RUNNER_FAILURES_JSON", runner_snapshot(LEGACY, age, failed))
+        assert health.main(["--repo", "x/y"]) == 0
+    assert list(github.issues) == [7] and github.issues[7]["state"] == "closed"
+    assert health.parse_issue(github.issues[7]).snapshot_times[CPU] == NOW
 
 
 @pytest.mark.parametrize(

@@ -26,6 +26,7 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import math
@@ -230,17 +231,26 @@ CHECKS: dict[str, Check] = {
 
 
 def _read_json(
-    request: urllib.request.Request, timeout: float, error: type[RuntimeError], what: str
+    request: urllib.request.Request,
+    timeout: float,
+    error: type[RuntimeError],
+    what: str,
+    *,
+    quote_error_body: bool,
 ) -> object:
-    """Raise ``error`` for every transport failure, a truncated body or error reply included."""
+    """Raise ``error``, chained to its cause, for every transport failure, a truncated body or
+    error reply included. An error reply is quoted by its reason phrase, or by at most 200 bytes
+    of its body when asked, and then closed.
+    """
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        try:
-            reason = exc.read()[:200]
-        except (OSError, http.client.HTTPException):
+        with contextlib.closing(exc):
             reason = exc.reason
+            if quote_error_body:
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    reason = exc.read(200)
         raise error(f"{what} -> {exc.code}: {reason!r}") from exc
     except (OSError, ValueError, http.client.HTTPException) as exc:
         raise error(f"{what} failed: {exc}") from exc
@@ -277,7 +287,10 @@ class Prom:
         previous = signal.signal(signal.SIGALRM, _prom_timeout)
         try:
             signal.setitimer(signal.ITIMER_REAL, timeout)
-            payload = _read_json(req, timeout, PromError, "prometheus query")
+            # Every check shares the budget, so an error body is not waited for.
+            payload = _read_json(
+                req, timeout, PromError, "prometheus query", quote_error_body=False
+            )
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -747,7 +760,7 @@ class GitHub:
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        return _read_json(req, self.timeout, GitHubError, f"{method} {path}")
+        return _read_json(req, self.timeout, GitHubError, f"{method} {path}", quote_error_body=True)
 
     def get(self, path: str, params: dict | None = None):
         """GET a repository-relative path."""
@@ -1175,10 +1188,11 @@ def plan_ops(
                 not _was_checked(evaluated, key) and carried == state.nodes.keys()
             ):
                 if state.snapshot_times != recorded:
-                    # The report stays. Later snapshots compare against the times it records.
+                    # The report stays, so an issue closed meanwhile keeps these times with no
+                    # replan. Later snapshots compare against them.
                     body = state.marked_body(state.previous_report, state.marker(check))
                     title = state.original_text["title"]
-                    ops.append(Op("update", number, key, title, body, update))
+                    ops.append(Op("update", number, key, title, body))
                 continue
             if not carried:
                 body = state.marked_body(
@@ -1304,7 +1318,8 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
             },
         )
     except GitHubError as exc:
-        if "422" not in str(exc):
+        reply = exc.__cause__
+        if not isinstance(reply, urllib.error.HTTPError) or reply.code != 422:
             raise
 
 

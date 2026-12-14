@@ -206,22 +206,39 @@ def _rejected(length: int | None = None):
     return urllib.error.HTTPError("https://api", 422, "Unprocessable Entity", {}, body)
 
 
+class StalledBody(BytesIO):
+    """The server sent 240 bytes of the body and stalled."""
+
+    def __init__(self) -> None:
+        super().__init__(b"x" * 240)
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0 or size > len(self.getvalue()) - self.tell():
+            raise AssertionError("waited for bytes the server never sent")
+        return super().read(size)
+
+
+# Each failure with the HTTP status of its error reply.
 TRANSPORT_FAILURES = {
-    "refused": lambda: ConnectionRefusedError("connection refused"),
-    "timeout": lambda: TimeoutError("timed out"),
-    "bad status line": lambda: http.client.BadStatusLine("bad"),
-    "disconnected": lambda: http.client.RemoteDisconnected("closed"),
-    "truncated body": lambda: _http_response(200, b'{"items": []}', length=50),
-    "invalid JSON": lambda: _http_response(200, b"<html>"),
-    "rejected": _rejected,
-    "rejected, truncated reason": lambda: _rejected(length=100),
+    "refused": (lambda: ConnectionRefusedError("connection refused"), None),
+    "timeout": (lambda: TimeoutError("timed out"), None),
+    "bad status line": (lambda: http.client.BadStatusLine("bad"), None),
+    "disconnected": (lambda: http.client.RemoteDisconnected("closed"), None),
+    "truncated body": (lambda: _http_response(200, b'{"items": []}', length=50), None),
+    "truncated by 422 bytes": (lambda: _http_response(201, b"{}", length=424), None),
+    "invalid JSON": (lambda: _http_response(200, b"<html>"), None),
+    "rejected": (_rejected, 422),
+    "rejected, truncated reason": (lambda: _rejected(length=100), 422),
+    "unavailable, body stalls": (
+        lambda: urllib.error.HTTPError("https://api", 503, "Unavailable", {}, StalledBody()),
+        503,
+    ),
 }
 
 
-@pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
-@pytest.mark.parametrize("client", ["prometheus", "github"])
-def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, client, failure):
-    outcome = TRANSPORT_FAILURES[failure]()
+def _serve(mod, monkeypatch, failure: str) -> int | None:
+    make, status = TRANSPORT_FAILURES[failure]
+    outcome = make()
 
     def urlopen(request, timeout):
         if isinstance(outcome, Exception):
@@ -229,14 +246,36 @@ def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, clien
         return outcome
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
+    return status
+
+
+@pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
+@pytest.mark.parametrize("client", ["prometheus", "github"])
+def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, client, failure):
+    status = _serve(mod, monkeypatch, failure)
     error, request = {
         "prometheus": (mod.PromError, lambda: mod.Prom("http://prometheus").query("up")),
         "github": (mod.GitHubError, lambda: mod.GitHub("x/y", None).get("issues")),
     }[client]
     with pytest.raises(error) as raised:
         request()
-    assert raised.value.__cause__ is not None
-    assert ("422" in str(raised.value)) == failure.startswith("rejected")
+    reply = raised.value.__cause__
+    assert reply is not None
+    assert (reply.code if isinstance(reply, urllib.error.HTTPError) else None) == status
+    if status:
+        # GitHub quotes the body's bytes. Prometheus, which shares a budget, quotes the reason.
+        assert (f"-> {status}: b'" in str(raised.value)) == (client == "github")
+
+
+@pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
+def test_only_a_422_reply_means_the_label_exists(mod, monkeypatch, failure):
+    status = _serve(mod, monkeypatch, failure)
+    gh = mod.GitHub("x/y", "token")
+    if status == 422:
+        mod.ensure_label(gh, dry_run=False)
+    else:
+        with pytest.raises(mod.GitHubError):
+            mod.ensure_label(gh, dry_run=False)
 
 
 def test_prom_query_can_interrupt_a_body_that_keeps_the_socket_alive(mod, monkeypatch):
