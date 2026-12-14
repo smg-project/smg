@@ -1,17 +1,9 @@
-//! The membership door end to end (design 10.1): the control scope's
-//! three registration calls against this package's binary as a process, two
-//! replicas over one lease file, and against the same serve in the case's
-//! own process, where the store's handle is read back.
+//! The generated client exercises membership calls against two controller processes
+//! sharing a lease file and an in-process controller for direct store comparisons.
 //!
-//! No stub server: the client is the generated one and the server is the
-//! binary. The one engine that answers is the mock worker's, in the case's
-//! process: the leader is given its address through the door and nothing
-//! else, and its own load monitor's counter says it reads the engine's load
-//! from the engine's stream.
-//!
-//! The door opens to a caller with a principal: the control listener is one
-//! its operator named, and every call states the caller's name. The
-//! listener's word for the service's name says where the door is open.
+//! These tests use stated identities. Registration requires a principal and a
+//! control listener configured to accept it. The service's health status indicates
+//! whether the listener serves it.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -59,9 +51,8 @@ use tonic_health::pb::{
     health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
 };
 
-/// Long against a loaded host: the leader of the case's start leads to its
-/// end. The renew deadline stays well under the kit's room for an agreement,
-/// so a leader whose lead opens one deadline after its take is seen in time.
+/// Allow for a busy host without losing the initial leader. Agreement must still have
+/// time to observe leadership if it starts one renew deadline after acquisition.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_secs(60);
@@ -79,7 +70,6 @@ async fn client(addr: SocketAddr) -> GrandCentralClient<Channel> {
     GrandCentralClient::new(channel)
 }
 
-/// `message` as a call that states the operator's name.
 fn stated<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
     request.metadata_mut().insert(
@@ -89,7 +79,6 @@ fn stated<T>(message: T) -> Request<T> {
     request
 }
 
-/// The listener's word for the service's name.
 async fn word(addr: SocketAddr) -> ServingStatus {
     let channel = Channel::from_shared(format!("http://{addr}"))
         .expect("a uri")
@@ -106,8 +95,7 @@ async fn word(addr: SocketAddr) -> ServingStatus {
         .status()
 }
 
-/// The listener's word once it is `wanted`, or its last word when `bound`
-/// ran out: the word is told after the election's steps.
+/// Health publication can lag the election. On timeout, return the last status.
 async fn word_within(addr: SocketAddr, wanted: ServingStatus, bound: Duration) -> ServingStatus {
     let started = Instant::now();
     loop {
@@ -147,7 +135,7 @@ async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
     (addr, stop)
 }
 
-/// A checked worker nobody dials: it stays pending.
+/// The phantom workers stay pending without a successful health check.
 fn spec(url: &str) -> proto::WorkerSpec {
     let mut worker_spec = proto::WorkerSpec::default();
     url.clone_into(&mut worker_spec.url);
@@ -179,7 +167,6 @@ fn ask(spec: proto::WorkerSpec, mode: Mode) -> proto::RegisterWorkerRequest {
     register_worker_request
 }
 
-/// The row of an answer that carries one.
 fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     match event.event.clone() {
         Some(Event::Registered(row) | Event::Relabelled(row)) => Some(row),
@@ -189,8 +176,7 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     .expect("an answer that carries a row")
 }
 
-/// The value of a counter in a scrape, by its series as the page writes
-/// it: its name, and its label where it has one.
+/// Include any labels in `name` exactly as they appear in the scrape.
 fn counter(scrape: &str, name: &str) -> Option<u64> {
     scrape
         .lines()
@@ -214,9 +200,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     let (engine, _engine_stop) = mock_engine().await;
     let phantom = |n: u8| format!("http://127.0.0.1:9/engine-{n}");
 
-    // Each listener's word for the service's name: the leader's control
-    // listener serves, the follower's does not, and no other listener
-    // serves a call of its scopes yet.
     assert_eq!(
         word_within(
             replicas[leader].control,
@@ -236,7 +219,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         }
     }
 
-    // A follower takes no write and names the leader, as `Leader` does.
     let mut at_follower = client(replicas[follower].control).await;
     let refused = at_follower
         .register_worker(stated(ask(spec(&phantom(1)), Mode::Add)))
@@ -246,15 +228,11 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         (refused.code(), refused.message()),
         (Code::FailedPrecondition, "this replica does not lead")
     );
-    // The details are a `google.rpc.Status`, the form every gRPC client
-    // decodes them as; the address is the leader's gateway listener.
+    // Even on the control listener, the `google.rpc.Status` details name the leader's gateway.
     let named = replicas::not_leader(&refused);
     assert_eq!(named.leader_address, replicas[leader].gateway.to_string());
 
-    // The leader takes three checked workers: each answer is the row as
-    // stated, pending, at its own epoch, under the leader's term.
     let mut operator = client(replicas[leader].control).await;
-    // A call that states no name never reaches the door.
     let unnamed = operator
         .register_worker(ask(spec(&phantom(1)), Mode::Add))
         .await
@@ -271,8 +249,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         assert!(matches!(told.event, Some(Event::Registered(_))), "{told:?}");
         assert_eq!((told.membership_epoch, told.term), (u64::from(n), term));
         let row = row_of(&told);
-        // The count starts at the process's draw: the first answer says
-        // where, under the leader's term.
+        // The first reply reveals the process's random starting count under this term.
         let first = *counted_from.get_or_insert(row.incarnation);
         assert_eq!(first >> (u64::BITS - LeaseId::TERM_BITS), term);
         assert_eq!(
@@ -287,10 +264,8 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         rows.push(row);
     }
 
-    // The engine, its checks off and waited for: ready at once, at the
-    // revision its registration made (a status change moves none).
+    // A status change advances the membership epoch but leaves the row revision intact.
     let engine_url = format!("http://{engine}");
-    // It states its bootstrap port, and the answer's row tells it back.
     let mut with_port = unchecked(&engine_url);
     with_port.pairing = Some({
         let mut pairing_descriptor = proto::PairingDescriptor::default();
@@ -314,8 +289,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         Some(8_998)
     );
 
-    // A second add is refused; an equal upsert writes nothing; a label is a
-    // change in place; a replace is the next incarnation.
+    // An equal upsert writes no row. Relabelling keeps the incarnation. Replacement takes the next.
     let again = operator
         .register_worker(stated(ask(spec(&phantom(1)), Mode::Add)))
         .await
@@ -362,8 +336,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     );
     assert_ne!(new.id, rows[1].id);
 
-    // A patch merges under the revision its caller read; a stale one is
-    // refused.
+    // A patch must carry the revision its caller read.
     let mut patch = proto::PatchWorkerRequest::default();
     patch.worker_id = rows[2].id;
     patch.labels = [("lane".to_owned(), "b".to_owned())].into();
@@ -400,8 +373,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         refused.message()
     );
 
-    // A URL that would make a row past a frame is refused by its field: no
-    // call is taken and then answered in a frame its client cannot read.
+    // Reject the URL up front if the resulting row would exceed the client's frame limit.
     let long = spec(&format!("grpc://{}", "u".repeat(1_400_000)));
     let refused = operator
         .register_worker(stated(ask(long, Mode::Add)))
@@ -414,7 +386,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         refused.message()
     );
 
-    // A drain answers the status change, a removal the row as it last stood.
     let drain = {
         let mut deregister_worker_request = proto::DeregisterWorkerRequest::default();
         deregister_worker_request.worker_id = rows[2].id;
@@ -438,8 +409,6 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
             status_changed
         }))
     );
-    // The removal names the revision the drain was sent under: the drain
-    // moved the status, not the stated facts.
     let mut removal = drain;
     removal.drain = false;
     let removed = operator
@@ -459,9 +428,8 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         }))
     );
 
-    // A removal that arrives twice (its first answer lost) with the URL's
-    // next registration between names a registration that left: the new
-    // one stands.
+    // Simulate a lost removal reply. Retrying after the URL is reused must spare the
+    // new registration even when the revisions match.
     let first = row_of(
         &operator
             .register_worker(stated(ask(spec(&phantom(4)), Mode::Add)))
@@ -492,11 +460,8 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .expect_err("the retry names a registration that left");
     assert_eq!(retried.code(), Code::NotFound);
 
-    // The leader's own load monitor reads the one ready engine it was given
-    // from the engine's stream of load records: within two of its poll
-    // periods one of its ticks leaves the engine to that stream, whose
-    // records are fresh. The follower was given nothing: it polls nothing,
-    // and its monitor has no tick to leave to a stream.
+    // The one ready engine streams fresh load records, so the leader skips a poll.
+    // The follower has no registrations here and thus no polls to suppress.
     let left = "smg_grand_central_load_polls_total{mode=\"suppressed\"}";
     let requests = ["running", "waiting"].map(|state| {
         format!(
@@ -584,8 +549,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
         );
         let control = addresses.of(Scope::Control).expect("the control listener");
         let gateways = addresses.of(Scope::Gateway).expect("the gateway listener");
-        // The door's word is the control listener's: the gateways' listener
-        // takes a principal too and serves no call of its scopes yet.
         assert_eq!(
             word_within(control, ServingStatus::Serving, Duration::from_secs(10)).await,
             ServingStatus::Serving
@@ -593,8 +556,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
         assert_eq!(word(gateways).await, ServingStatus::NotServing);
         let mut operator = client(control).await;
 
-        // The registration calls are the control scope's: the gateways'
-        // listener denies them.
         let mut gateway = client(gateways).await;
         let denied = gateway
             .register_worker(stated(ask(spec("http://127.0.0.1:9/a"), Mode::Add)))
@@ -608,8 +569,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
             .await
             .expect("registered")
             .into_inner();
-        // The second registration states what its worker states for a
-        // request's hard demands.
         let mut stating = unchecked("http://127.0.0.1:9/b");
         stating.demand_facts = Some({
             let mut demand_facts = proto::DemandFacts::default();
@@ -620,9 +579,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
             demand_facts.decoding = 3;
             demand_facts
         });
-        // It states that its worker takes no image too.
         stating.vision = Some(false);
-        // And its worker's end of the encode handoff.
         stating.encode = Some({
             let mut encode_offer = proto::EncodeOffer::default();
             encode_offer.handoff = proto::EncodeHandoff::Push as i32;
@@ -633,7 +590,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
             encode_offer.contract = String::new();
             encode_offer
         });
-        // And a priority and a drain window of its own.
         stating.priority = Some(-5);
         stating.drain_settle_secs = Some(45);
         let block = stating.demand_facts;
@@ -646,8 +602,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
             .expect("registered")
             .into_inner();
 
-        // The rows of the holder's cut are the rows the answers told, in the
-        // snapshot's order (by key).
+        // The zip relies on snapshot order by registration key.
         let cut = workers.checkpoint(&store);
         let (epoch, rows) = (cut.epoch, cut.rows);
         assert_eq!(epoch, unchecked.membership_epoch);
@@ -670,7 +625,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
                     !told.health_policy.is_some_and(|policy| policy.disabled)
                 )
             );
-            // The holder's read by the row's id states those facts.
             let facts = Some(&stored.facts);
             let read = workers.read_row(stored.id);
             assert_eq!(read.as_ref().map(|row| &row.facts), facts, "by id");
@@ -679,9 +633,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
             rows.iter().map(|row| row.status).collect::<Vec<_>>(),
             [WorkerStatus::Pending, WorkerStatus::Ready]
         );
-        // What a registration states for a request's hard demands crosses
-        // the call: the answer's row tells the block, and the store's row
-        // holds it. A registration that states none is told no block.
+        // For a new row, omitted demand facts are absent on the wire and zeroed in the store.
         assert_eq!(told.each_ref().map(|told| told.demand_facts), [None, block]);
         let held = |row: &WorkerRow| {
             let held = row.facts.demand_facts;
@@ -690,13 +642,10 @@ async fn the_store_holds_the_rows_the_door_answered() {
         };
         assert_eq!(held(&rows[0]), (0, (false, false), 0, 0));
         assert_eq!(held(&rows[1]), (7, (true, false), 32_768, 3));
-        // So does whether the worker takes images. A new row whose
-        // registration states none is told as taking them: no
-        // `supports_vision` label of its own says otherwise.
+        // If a new row omits vision, its `supports_vision` label can override the default of true.
         assert_eq!(told.each_ref().map(|told| told.vision), [true, false]);
         assert_eq!([rows[0].facts.vision, rows[1].facts.vision], [true, false]);
-        // So does the worker's end of the encode handoff. A new worker's
-        // registration that states no block is told none.
+        // For this worker, omitting the encode offer leaves it absent in the reply.
         assert_eq!(
             told.each_ref().map(|told| told.encode.clone()),
             [None, offer]
@@ -707,8 +656,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
         };
         assert_eq!(end(&rows[0]), (false, None));
         assert_eq!(end(&rows[1]), (true, Some("connector-a".to_owned())));
-        // So do the worker's priority and its drain window. A registration
-        // that states neither is told zero and no window.
+        // New registrations default to priority zero and no drain window.
         let numbers = told
             .each_ref()
             .map(|told| (told.priority, told.drain_settle_secs));
@@ -716,7 +664,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
         let kept = |row: &WorkerRow| (row.facts.priority, row.facts.drain_settle_secs);
         assert_eq!([kept(&rows[0]), kept(&rows[1])], numbers);
 
-        // A registration that states two ranks is answered a row a rank.
         let mut ranked = spec("http://127.0.0.1:9/c");
         ranked.dp_size = 2;
         let ranks = operator
@@ -728,7 +675,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
             panic!("no ranks in {ranks:?}");
         };
         assert_eq!(answer.rows.len(), 2);
-        // The holder's cut: the rows the holder and the store both hold.
         let cut = workers.checkpoint(&store).rows;
         for rank in 0..2 {
             let url = format!("http://127.0.0.1:9/c@{rank}");
@@ -738,8 +684,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
             assert!(told, "{url}: the store tells the row");
         }
 
-        // A removal through the door leaves the holder without the row, and
-        // the store at the epoch the answer names.
         let mut removal = proto::DeregisterWorkerRequest::default();
         removal.worker_id = told[0].id;
         removal.revision = told[0].revision;
@@ -762,10 +706,6 @@ async fn the_store_holds_the_rows_the_door_answered() {
     served.expect("a clean drain");
 }
 
-/// A door that takes nothing serves nothing. On a control listener its
-/// operator did not name, a leader refuses a registration whatever it
-/// states, writes nothing, and keeps the listener's word for the service's
-/// name at `NOT_SERVING`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
     let controller = Controller::bind(config()).await.expect("bind");
@@ -790,7 +730,6 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
             .expect_err("the listener takes no identity as told");
         assert_eq!(refused.code(), Code::Unauthenticated);
         assert_eq!(store.epoch(), 0);
-        // The replica leads and the word does not follow it.
         assert_eq!(
             word_within(control, ServingStatus::Serving, Duration::from_secs(1)).await,
             ServingStatus::NotServing
