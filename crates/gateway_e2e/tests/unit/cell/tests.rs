@@ -558,7 +558,8 @@ expect:
         let refused = refusal(&with(words));
         assert!(
             refused.contains(
-                "`gateway.args` names `--retry-max-retries`, which the harness sets for this cell"
+                "`gateway.args` names `--retry-max-retries`: the harness sets one attempt a \
+                 request for a cell with open requests to the gateway"
             ),
             "{words}: {refused}"
         );
@@ -570,15 +571,13 @@ expect:
 }
 
 /// The harness sets one attempt for a cell that opens requests to the
-/// gateway and its tokenizer for a cell of gRPC workers; the cell names
-/// neither in its own words.
+/// gateway and its tokenizer for a cell of gRPC workers.
 #[test]
-fn the_gateway_flags_the_harness_sets_follow_the_cell_and_are_not_its_own() {
-    let text = |wire: &str, steps: &str, args: &str| {
+fn the_gateway_flags_the_harness_sets_follow_the_cell() {
+    let text = |wire: &str, steps: &str| {
         format!(
             "
 shows: A cell.
-gateway: {{ args: [{args}] }}
 workers: [{{ name: only{wire} }}, {{ name: other{wire} }}]
 script: [{steps}{{ send: {{ as: read, body: {{}} }} }}]
 expect: [{{ answers: {{ of: read, status: 200 }} }}]
@@ -598,15 +597,74 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
         ),
     ];
     for (wire, steps, flags) in rows {
-        let cell = parse(&text(wire, steps, "")).unwrap();
-        let set: Vec<_> = cell.harness_flags().collect();
+        let set: Vec<_> = parse(&text(wire, steps)).unwrap().harness_flags().collect();
         assert_eq!(set, flags, "{wire} {steps}");
-        for flag in flags {
-            let word = flag.word();
-            let refused = refusal(&text(wire, steps, &format!("\"{word}=x\"")));
-            let named =
-                format!("`gateway.args` names `{word}`, which the harness sets for this cell");
-            assert!(refused.contains(&named), "{refused}");
+    }
+}
+
+/// What the harness sets for a cell is its alone: a word of the cell's own
+/// that sets it too is refused, on the gateway or on a worker.
+#[test]
+fn a_cell_names_nothing_that_sets_what_the_harness_sets_for_it() {
+    let text = |wire: &str, gateway: &str, worker: &str| {
+        format!(
+            "
+shows: A cell.
+gateway: {{ args: [{gateway}] }}
+workers: [{{ name: only{wire}, args: [{worker}] }}]
+script: [{{ send: {{ as: held, count: 2, open: true }} }}, {{ send: {{ as: read }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        )
+    };
+    let attempts = "one attempt a request for a cell with open requests to the gateway";
+    let tokenizer = "the tokenizer for a cell with a gRPC worker";
+    let gateway =
+        |word: &str, sets: &str| format!("`gateway.args` names `{word}`: the harness sets {sets}");
+    let grpc = ", wire: grpc";
+    let rows = [
+        (
+            "",
+            "--retry-max-retries=1",
+            "",
+            Some(gateway("--retry-max-retries", attempts)),
+        ),
+        (
+            grpc,
+            "--retry-max-retries, \"3\"",
+            "",
+            Some(gateway("--retry-max-retries", attempts)),
+        ),
+        (
+            grpc,
+            "--tokenizer-path, /t",
+            "",
+            Some(gateway("--tokenizer-path", tokenizer)),
+        ),
+        (
+            grpc,
+            "--model-path=/t",
+            "",
+            Some(gateway("--model-path", tokenizer)),
+        ),
+        (grpc, "--model, /t", "", Some(gateway("--model", tokenizer))),
+        (
+            grpc,
+            "",
+            "--tokenizer, /t",
+            Some(format!(
+                "the worker `only` names in its `args` `--tokenizer`: the harness sets {tokenizer}"
+            )),
+        ),
+        // A flag that only begins like one, and an HTTP cell's own tokenizer.
+        (grpc, "--model-alias, x", "", None),
+        ("", "--model-path, /t", "--tokenizer, /t", None),
+    ];
+    for (wire, gateway, worker, refused) in rows {
+        let cell = text(wire, gateway, worker);
+        match refused {
+            Some(refused) => assert!(refusal(&cell).contains(&refused), "{cell}: {refused}"),
+            None => assert!(parse(&cell).is_ok(), "{cell}"),
         }
     }
 }

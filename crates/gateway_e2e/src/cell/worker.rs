@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use super::{expectations::COUNT_WORDS, first_written, not_supported_yet, Step, REQUEST_NUMBER};
+use super::{
+    expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
+    REQUEST_NUMBER,
+};
 use crate::written::{key_written, Written};
 
 /// One mock worker: a process of its own that speaks HTTP or gRPC to the
@@ -37,9 +40,13 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Checks the worker's name and words, and adds its name to `workers`,
-    /// the names of the workers checked before it.
-    pub(super) fn check<'a>(&'a self, workers: &mut BTreeSet<&'a str>) -> Result<()> {
+    /// Checks the worker's name and words, these against the flags `harness`
+    /// sets, and adds its name to `workers`, the names checked before it.
+    pub(super) fn check<'a>(
+        &'a self,
+        workers: &mut BTreeSet<&'a str>,
+        harness: impl Iterator<Item = HarnessFlag>,
+    ) -> Result<()> {
         let name = self.name.as_str();
         ensure!(
             is_plain_name(name),
@@ -71,6 +78,15 @@ impl Worker {
         };
         if let Some(word) = self.args.iter().find(listener) {
             bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
+        }
+        for flag in harness {
+            let words = flag.worker_words().iter().copied();
+            if let Some(word) = first_named(&self.args, words) {
+                bail!(
+                    "the worker `{name}` names in its `args` `{word}`: the harness sets {}",
+                    flag.sets()
+                );
+            }
         }
         Ok(())
     }

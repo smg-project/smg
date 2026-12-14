@@ -31,6 +31,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::ErrorKind,
+    iter,
     path::{Component, Path, PathBuf},
 };
 
@@ -67,16 +68,17 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
-/// A gateway flag the harness sets itself for a cell. The gateway refuses a
-/// command line that holds a flag twice, so the cell's own words name none
-/// of those the harness sets for it.
+/// A gateway flag the harness sets itself for a cell. What it sets is the
+/// harness's alone: the cell's own words, to the gateway or to a worker,
+/// name nothing that sets it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessFlag {
     /// One attempt a request, for a cell that leaves requests to the
     /// gateway open: each then reaches one worker, once.
     OneAttempt,
-    /// The harness's tokenizer, for a cell with a gRPC worker: the gateway
-    /// loads it for a worker whose model info names no tokenizer.
+    /// The harness's tokenizer, for a cell with a gRPC worker: the bed hands
+    /// it to every worker and to the gateway, which loads it for a worker
+    /// whose model info names no tokenizer.
     Tokenizer,
 }
 
@@ -88,6 +90,43 @@ impl HarnessFlag {
             Self::Tokenizer => "--tokenizer-path",
         }
     }
+
+    /// What the flag sets, and for which cells.
+    fn sets(self) -> &'static str {
+        match self {
+            Self::OneAttempt => {
+                "one attempt a request for a cell with open requests to the gateway"
+            }
+            Self::Tokenizer => "the tokenizer for a cell with a gRPC worker",
+        }
+    }
+
+    /// The gateway's other words that set what the flag sets: the gateway
+    /// reads its model path as a tokenizer where no tokenizer path is named.
+    fn gateway_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--model-path", "--model"],
+        }
+    }
+
+    /// A worker's words that set what the flag sets.
+    fn worker_words(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--tokenizer"],
+        }
+    }
+}
+
+/// The first of `words` that `args` names, alone or as `word=value`.
+fn first_named<'a>(args: &[String], words: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    words.into_iter().find(|word| {
+        args.iter().any(|own| {
+            own.strip_prefix(word)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
 }
 
 /// One cell, as its file states it.
@@ -346,20 +385,19 @@ impl Cell {
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
-        let named = |flag: &HarnessFlag| {
-            let word = flag.word();
-            self.gateway.args.iter().any(|own| own.starts_with(word))
-        };
-        if let Some(flag) = self.harness_flags().find(named) {
-            bail!(
-                "`gateway.args` names `{}`, which the harness sets for this cell",
-                flag.word()
-            );
+        for flag in self.harness_flags() {
+            let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                bail!(
+                    "`gateway.args` names `{word}`: the harness sets {}",
+                    flag.sets()
+                );
+            }
         }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
-            worker.check(&mut workers)?;
+            worker.check(&mut workers, self.harness_flags())?;
         }
         if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
             return Err(not_supported_yet(word));
