@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import http.server
+import itertools
 import json
 import os
 import re
@@ -121,18 +122,26 @@ def test_scale_load_passes_a_run_with_a_success():
     assert "err=0" in result.stdout, result.stdout
 
 
+STREAM = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+SUCCEEDS = b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s" % (len(STREAM), STREAM)
+FAILS = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"
+# urllib raises on this status line, so the request's task raises.
+RAISES = b"NOT HTTP\r\n\r\n"
+
+
 @pytest.mark.parametrize(
-    "answer",
-    [
-        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
-        # urllib raises on this status line, so the request's task raises.
-        b"NOT HTTP\r\n\r\n",
-    ],
+    "answers",
+    [(SUCCEEDS,), (FAILS,), (RAISES,), (SUCCEEDS, FAILS, RAISES)],
+    ids=["succeeds", "fails", "raises", "each in turn"],
 )
-def test_sim_load_counts_every_request_sent_without_success_as_an_error(tmp_path, answer):
+def test_sim_load_counts_every_request_sent_without_success_as_an_error(tmp_path, answers):
+    turn, served = itertools.cycle(answers), []
+
     class Answer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["content-length"]))
+            answer = next(turn)
+            served.append(answer)
             self.wfile.write(answer)
             self.close_connection = True
 
@@ -150,8 +159,9 @@ def test_sim_load_counts_every_request_sent_without_success_as_an_error(tmp_path
     finally:
         server.shutdown()
     summary = json.loads(summary_path.read_text())
-    assert summary["sent"] > 0, result
-    assert summary["err"] == summary["sent"] - summary["ok"], summary
+    sent, ok = len(served), served.count(SUCCEEDS)
+    assert set(served) == set(answers), result
+    assert (summary["sent"], summary["ok"], summary["err"]) == (sent, ok, sent - ok), summary
     assert f"err={summary['err']} " in result.stdout, result.stdout
 
 
@@ -198,9 +208,7 @@ def run_with_stubs(tmp_path, script, load_name, load_stub, args, env=None):
         (("--http", "1", "--grpc", "1"), False),
     ],
 )
-def test_scale_test_expects_failures_only_when_no_worker_can_answer(
-    tmp_path, workers, expected
-):
+def test_scale_test_expects_failures_only_when_no_worker_can_answer(tmp_path, workers, expected):
     args = (*workers, "--rps", "1", "--duration", "1")
     result = run_with_stubs(tmp_path, "scale_test.sh", "scale_load.py", STUB_SCALE_LOAD, args)
     assert result.returncode == 0, result.stderr
