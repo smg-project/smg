@@ -1562,9 +1562,15 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 proto.token_ids.append(token_id)
 
                 if num_top_logprobs:
-                    proto.top_logprobs.append(
-                        VllmEngineServicer._build_top_logprobs(logprob_entry, num_top_logprobs + 1)
+                    top = VllmEngineServicer._build_top_logprobs(
+                        logprob_entry, num_top_logprobs + 1
                     )
+                    # A ranked sample is repeated last: every row holds the
+                    # sample and all ranks, longer than an older servicer's.
+                    if len(top.token_ids) == num_top_logprobs:
+                        top.token_ids.append(token_id)
+                        top.values.append(logprob.logprob)
+                    proto.top_logprobs.append(top)
 
         return proto if proto.token_ids else None
 

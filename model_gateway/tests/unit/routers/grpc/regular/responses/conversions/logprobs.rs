@@ -11,6 +11,8 @@ use self::scripted_tokenizer::ScriptedTokenizer;
 use super::*;
 use crate::routers::grpc::{proto_wrapper::ProtoGenerateComplete, utils::create_stop_decoder};
 
+mod raw_bytes;
+mod vllm_rows;
 #[expect(dead_code, reason = "this shared fixture also serves other suites")]
 mod scripted_tokenizer {
     include!(concat!(
@@ -649,56 +651,6 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                 &json!({"token": char::from(byte), "logprob": score, "bytes": [byte]})
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn the_sample_takes_only_its_rank_in_the_alternatives() {
-    use smg_grpc_client::vllm_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
-
-    let tokenizer = letter_tokenizer();
-    for (limit, wire, sample, expected) in [
-        (0, 1, -0.5, ""),
-        (1, 2, -0.5, "a"),
-        (1, 2, -1.0, "b"),
-        (1, 2, -1.5, "b"),
-        (2, 2, -1.5, "ba"),
-        (2, 3, -1.5, "ba"),
-        (2, 3, -3.0, "bc"),
-        (19, 20, -25.0, "bcdefghijklmnopqrst"),
-        (20, 20, -1.5, "bacdefghijklmnopqrst"),
-        (20, 20, -20.0, "bcdefghijklmnopqrsta"),
-        (20, 21, -25.0, "bcdefghijklmnopqrstu"),
-    ] {
-        let (request, spec) = scoring_request(limit);
-        let complete = ProtoGenerateComplete::Vllm(Box::new(GenerateComplete {
-            output_ids: vec![100],
-            finish_reason: "length".to_string(),
-            output_logprobs: Some(OutputLogProbs {
-                token_logprobs: vec![sample],
-                token_ids: vec![100],
-                top_logprobs: vec![TopLogProbs {
-                    values: std::iter::once(sample)
-                        .chain((1..wire).map(|i| -(i as f32)))
-                        .collect(),
-                    token_ids: (100..100 + wire).collect(),
-                }],
-            }),
-            ..Default::default()
-        }));
-        let choice = read_choice(&spec, &tokenizer, &complete)
-            .await
-            .expect("answer");
-        let output = scored_output(choice, &request);
-        let row = &output[0]["content"][0]["logprobs"][0];
-        assert_eq!(row["logprob"], sample);
-        let tokens = row["top_logprobs"]
-            .as_array()
-            .expect("alternatives")
-            .iter()
-            .map(|entry| entry["token"].as_str().expect("token"))
-            .collect::<String>();
-        assert_eq!(tokens, expected, "{row}");
     }
 }
 

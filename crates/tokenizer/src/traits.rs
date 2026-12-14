@@ -241,15 +241,6 @@ pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
     }
 }
 
-fn after_common_prefix<'a>(decoded: &'a str, prefix: &str) -> &'a str {
-    let common = decoded
-        .char_indices()
-        .zip(prefix.chars())
-        .find(|((_, a), b)| a != b)
-        .map_or_else(|| decoded.len().min(prefix.len()), |((index, _), _)| index);
-    &decoded[common..]
-}
-
 /// What a window's end releases: `decoded`, the window's text, past the
 /// emitted `prefix`; or, when the decode no longer starts with the emitted
 /// text, what follows their common prefix, reported as a rewritten prefix
@@ -258,8 +249,13 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
     let (text, prefix_mismatch) = match decoded.strip_prefix(prefix) {
         Some(rest) => (rest.to_string(), false),
         None => {
+            let common = decoded
+                .char_indices()
+                .zip(prefix.chars())
+                .find(|((_, a), b)| a != b)
+                .map_or_else(|| decoded.len().min(prefix.len()), |((index, _), _)| index);
             note_prefix_mismatch(false);
-            (after_common_prefix(decoded, prefix).to_string(), true)
+            (decoded[common..].to_string(), true)
         }
     };
     DecodeStep {
@@ -268,12 +264,19 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
     }
 }
 
-/// How a vocabulary piece contributes to the text of a decoder chain.
+/// What a decoder chain does to a vocabulary piece: the bytes it carries
+/// into the byte stage, and which characters a later stage can rewrite.
 pub struct DecoderChain<'a> {
     tokenizer: &'a HfTokenizer,
     before: Vec<&'a DecoderWrapper>,
     bytes: Option<&'a DecoderWrapper>,
-    after: Vec<&'a DecoderWrapper>,
+    /// Every stage before the byte stage spells a piece the same wherever
+    /// it stands.
+    position_free: bool,
+    /// The character a leading strip removes at the start of the output.
+    strip: Option<char>,
+    /// The characters of the literal patterns after the byte stage; `None`
+    /// when a later stage can join pieces in any other way.
     pattern_chars: Option<String>,
 }
 
@@ -291,29 +294,37 @@ impl<'a> DecoderChain<'a> {
 
         let mut before = Vec::new();
         flatten(tokenizer.get_decoder()?, &mut before);
-        let index = before
-            .iter()
-            .take_while(|step| matches!(step, DecoderWrapper::Replace(_)))
-            .count();
-        let mut after = before.split_off(index);
-        let bytes = match after.first() {
-            Some(DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)) => {
-                Some(after.remove(0))
-            }
-            _ => None,
+        let is_bytes = |step: &DecoderWrapper| {
+            matches!(
+                step,
+                DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)
+            )
         };
+        let replaces = |step: &DecoderWrapper| matches!(step, DecoderWrapper::Replace(_));
+        // The first byte stage splits the chain; without one, the leading
+        // replacements spell each piece on its own.
+        let index = match before.iter().position(|step| is_bytes(step)) {
+            Some(index) => index,
+            None => before.iter().take_while(|step| replaces(step)).count(),
+        };
+        let mut after = before.split_off(index);
+        let bytes = after
+            .first()
+            .is_some_and(|step| is_bytes(step))
+            .then(|| after.remove(0));
+        let mut strip = None;
         let pattern_chars = match after.as_slice() {
-            [DecoderWrapper::WordPiece(_)
-            | DecoderWrapper::Metaspace(_)
-            | DecoderWrapper::CTC(_)]
-                if bytes.is_none() =>
-            {
+            [DecoderWrapper::WordPiece(words)] if bytes.is_none() && !words.cleanup => {
                 Some(String::new())
             }
+            [DecoderWrapper::CTC(ctc)] if bytes.is_none() && !ctc.cleanup => Some(String::new()),
+            [DecoderWrapper::Metaspace(_)] if bytes.is_none() => Some(String::new()),
             _ => after.iter().try_fold(String::new(), |mut patterns, step| {
                 match step {
                     DecoderWrapper::Fuse(_) => {}
-                    DecoderWrapper::Strip(strip) if strip.start == 1 && strip.stop == 0 => {}
+                    DecoderWrapper::Strip(rule) if rule.start == 1 && rule.stop == 0 => {
+                        strip = Some(rule.content);
+                    }
                     DecoderWrapper::Replace(_) => {
                         let rule = serde_json::to_value(step).ok()?;
                         patterns.push_str(rule["pattern"]["String"].as_str()?);
@@ -323,107 +334,117 @@ impl<'a> DecoderChain<'a> {
                 Some(patterns)
             }),
         };
-        if after
-            .iter()
-            .all(|step| matches!(step, DecoderWrapper::Fuse(_)))
-        {
-            after.clear();
-        }
         Some(Self {
             tokenizer,
+            position_free: before.iter().all(|step| replaces(step)),
             before,
             bytes,
-            after,
+            strip,
             pattern_chars,
         })
     }
 
-    /// Earlier pieces cannot participate in a later match across a character
-    /// absent from every literal pattern. Keep the last piece for position.
-    pub fn can_restart_at(&self, id: TokenIdType) -> bool {
-        let Some(patterns) = &self.pattern_chars else {
-            return false;
-        };
-        if patterns.is_empty() {
-            return true;
-        }
-        let Some(piece) = self.spelling(id) else {
-            return false;
-        };
-        let last = match self.bytes {
-            Some(DecoderWrapper::ByteLevel(_)) => {
-                let mut bytes = Vec::new();
-                push_token_bytes(&piece, &mut bytes);
-                std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| text.chars().next_back())
-            }
-            Some(DecoderWrapper::ByteFallback(_)) if byte_token(&piece).is_some() => None,
-            _ => piece.chars().next_back(),
-        };
-        last.is_some_and(|ch| !patterns.contains(ch))
-    }
-
-    fn apply(steps: &[&DecoderWrapper], mut pieces: Vec<String>) -> Option<Vec<String>> {
-        for step in steps {
+    /// The piece of `id` as it enters the byte stage, read on its own.
+    fn spelling(&self, id: TokenIdType) -> Option<String> {
+        let mut pieces = vec![self.tokenizer.id_to_token(id)?];
+        for step in &self.before {
             pieces = step.decode_chain(pieces).ok()?;
         }
-        Some(pieces)
+        pieces.pop()
     }
 
-    fn spelling(&self, id: TokenIdType) -> Option<String> {
-        let piece = self.tokenizer.id_to_token(id)?;
-        if self.before.is_empty() {
-            return Some(piece);
-        }
-        Self::apply(&self.before, vec![piece])?.pop()
-    }
-
-    /// Use the spelling entering the byte stage. A fragment of a character
-    /// can match the emitted bytes even when a later stage rewrites its
-    /// temporary U+FFFD. Alternatives have no emitted bytes to compare.
-    pub fn token_bytes(
-        &self,
-        context: &[TokenIdType],
-        id: TokenIdType,
-        emitted: &[u8],
-    ) -> Option<Vec<u8>> {
+    /// The bytes the piece of `id`, read on its own, carries into the byte
+    /// stage; `None` without a byte stage.
+    pub fn raw_bytes(&self, id: TokenIdType) -> Option<Vec<u8>> {
         let stage = self.bytes?;
         let piece = self.spelling(id)?;
-        let raw = match stage {
+        Some(match stage {
             DecoderWrapper::ByteFallback(_) => match byte_token(&piece) {
                 Some(byte) => vec![byte],
-                None => piece.as_bytes().to_vec(),
+                None => piece.into_bytes(),
             },
-            DecoderWrapper::ByteLevel(_) => {
+            _ => {
                 let mut bytes = Vec::new();
                 push_token_bytes(&piece, &mut bytes);
                 bytes
             }
-            _ => return None,
+        })
+    }
+
+    /// The character a leading strip removes at the start of the output.
+    pub fn leading_strip(&self) -> Option<char> {
+        self.strip
+    }
+
+    /// Whether the decoder writes `raw`, a piece's bytes past the start of
+    /// the output, as they are after `pending`, the unfinished character
+    /// before them: no later stage holds a character they form.
+    pub fn writes_unchanged(&self, pending: &[u8], raw: &[u8]) -> bool {
+        let Some(patterns) = self.pattern_chars.as_deref() else {
+            return false;
         };
-        if self.after.is_empty()
-            || (emitted.starts_with(&raw) && std::str::from_utf8(&raw).is_err())
-        {
-            return Some(raw);
+        if !self.position_free || self.bytes.is_none() {
+            return false;
         }
-        let prefix = context
-            .iter()
-            .map(|&id| self.spelling(id))
-            .collect::<Option<Vec<_>>>()?;
-        let mut full = prefix.clone();
-        full.push(piece);
-        let joined = stage.decode_chain(full).ok()?;
-        let original = joined.concat();
-        let rewritten = Self::apply(&self.after, joined)?.concat();
-        if context.is_empty() {
-            return (original == rewritten).then_some(raw);
+        let written = [pending, raw].concat();
+        !String::from_utf8_lossy(&written)
+            .chars()
+            .any(|ch| patterns.contains(ch))
+    }
+
+    /// Where a decode window may begin for each of `ids`, one stretch of the
+    /// stream: at the first piece of the latest character up to it that no
+    /// later stage can join with what follows, and that a window from there
+    /// decodes as the stream does. A byte run's characters do not count: a
+    /// later byte can still turn the run into replacement characters.
+    pub fn window_starts(&self, ids: &[TokenIdType]) -> Vec<Option<usize>> {
+        let Some(patterns) = self.pattern_chars.as_deref() else {
+            return vec![None; ids.len()];
+        };
+        let joins = |ch: char| patterns.contains(ch);
+        let mut starts = Vec::with_capacity(ids.len());
+        let mut latest = None;
+        // The bytes of the unfinished character a byte-level window ends in,
+        // and the piece its first byte came from.
+        let mut unfinished = Vec::new();
+        let mut from = 0;
+        for (index, &id) in ids.iter().enumerate() {
+            let piece = self.spelling(id).unwrap_or_default();
+            match self.bytes {
+                Some(DecoderWrapper::ByteLevel(_)) => {
+                    let carried = unfinished.len();
+                    let mut bytes = std::mem::take(&mut unfinished);
+                    push_token_bytes(&piece, &mut bytes);
+                    let mut offset = 0;
+                    for chunk in bytes.utf8_chunks() {
+                        for (at, ch) in chunk.valid().char_indices() {
+                            if !joins(ch) {
+                                latest = Some(if offset + at < carried { from } else { index });
+                            }
+                        }
+                        offset += chunk.valid().len();
+                        let invalid = chunk.invalid();
+                        let open = offset + invalid.len() == bytes.len()
+                            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none());
+                        if open {
+                            if offset >= carried {
+                                from = index;
+                            }
+                            unfinished = invalid.to_vec();
+                        }
+                        offset += invalid.len();
+                    }
+                }
+                Some(DecoderWrapper::ByteFallback(_)) if byte_token(&piece).is_some() => {}
+                _ => {
+                    if piece.chars().any(|ch| !joins(ch)) {
+                        latest = Some(index);
+                    }
+                }
+            }
+            starts.push(latest);
         }
-        let prefix = stage.decode_chain(prefix).ok()?;
-        let previous = prefix.concat();
-        let updated = Self::apply(&self.after, prefix)?.concat();
-        (after_common_prefix(&original, &previous) == after_common_prefix(&rewritten, &updated))
-            .then_some(raw)
+        starts
     }
 }
 
@@ -953,7 +974,63 @@ mod tests {
             .expect("decoder");
             tokenizer.with_decoder(Some(decoder));
             let chain = DecoderChain::new(&tokenizer).expect("a decoder");
-            assert_eq!(chain.token_bytes(&[], id, &[]).as_deref(), Some(expected));
+            assert_eq!(chain.raw_bytes(id).as_deref(), Some(expected));
+        }
+    }
+
+    /// A window keeps the whole of the latest character no later stage can
+    /// join with what follows, even when every piece boundary splits one.
+    #[test]
+    fn a_window_starts_where_the_latest_unjoinable_character_begins() {
+        use serde_json::json;
+
+        let vocab = [
+            "Ã", "©Ã", "©", "Hello", "x", " world", "<0xC3>", "<0xA9>", "p", "[UNK]",
+        ];
+        let vocab: serde_json::Map<_, _> = vocab
+            .iter()
+            .enumerate()
+            .map(|(id, piece)| (piece.to_string(), json!(id)))
+            .collect();
+        let replace = |pattern, content| json!({"type": "Replace", "pattern": {"String": pattern}, "content": content});
+        let byte_level = json!({
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true
+        });
+        let fallback = json!({"type": "ByteFallback"});
+        let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+        let metaspace =
+            json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"});
+        for (decoders, ids, expected) in [
+            (
+                json!([byte_level, replace("t", "�")]),
+                vec![0, 1, 1, 1, 2],
+                vec![None, Some(0), Some(1), Some(2), Some(3)],
+            ),
+            (
+                json!([byte_level, replace("é", "e")]),
+                vec![0, 1, 2],
+                vec![None, None, None],
+            ),
+            (
+                json!([replace("x", ""), {"type": "Fuse"}, strip]),
+                vec![3, 4, 5],
+                vec![Some(0), Some(0), Some(2)],
+            ),
+            (
+                json!([fallback, {"type": "Fuse"}]),
+                vec![6, 7, 8, 6],
+                vec![None, None, Some(2), Some(2)],
+            ),
+            (json!([fallback, metaspace]), vec![8, 8], vec![None, None]),
+        ] {
+            let definition = json!({
+                "version": "1.0", "added_tokens": [],
+                "decoder": {"type": "Sequence", "decoders": decoders},
+                "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab}
+            });
+            let tokenizer: HfTokenizer = definition.to_string().parse().expect("a tokenizer");
+            let chain = DecoderChain::new(&tokenizer).expect("a decoder");
+            assert_eq!(chain.window_starts(&ids), expected, "{decoders}");
         }
     }
 

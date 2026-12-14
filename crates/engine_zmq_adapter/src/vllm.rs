@@ -56,8 +56,9 @@ pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
 }
 
 /// Shape one position's wire entries (sampled first, then the engine's ranked
-/// candidates) into `top_logprobs`. Keep the sample first, skipping its
-/// duplicate in the engine's ranked columns so it costs only one slot.
+/// candidates) into `top_logprobs`, as the gRPC servicer does: the sample,
+/// then the other ranked candidates, then the sample again if it ranked, so
+/// the first `top_k` entries stay distinct.
 pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
     let mut top = vllm::TopLogProbs::default();
     let Some((sampled, ranked)) = entries.split_first() else {
@@ -68,12 +69,18 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     }
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
+    let mut sample_ranked = false;
     for entry in ranked.iter().take(top_k) {
         if entry.token_id == sampled.token_id {
+            sample_ranked = true;
             continue;
         }
         top.values.push(entry.logprob);
         top.token_ids.push(entry.token_id);
+    }
+    if sample_ranked {
+        top.values.push(sampled.logprob);
+        top.token_ids.push(sampled.token_id);
     }
     top
 }

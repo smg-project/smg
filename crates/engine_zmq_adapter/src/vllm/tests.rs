@@ -112,46 +112,8 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
     engine_task.await.unwrap();
 }
 
-/// The sampled token also ranks first — the common case under greedy or
-/// low-temperature decoding. The engine repeats it in the ranked columns,
-/// so the shaped list must carry it once and still return `k` candidates.
 #[test]
-fn shape_top_logprobs_dedups_sampled_token_at_rank_one() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.1, -0.3],
-            token_ids: vec![10, 20],
-        }
-    );
-    assert_eq!(
-        shape_top_logprobs(&entries, 1),
-        vllm::TopLogProbs {
-            values: vec![-0.1],
-            token_ids: vec![10],
-        }
-    );
-}
-
-#[test]
-fn shape_top_logprobs_keeps_the_sample_and_each_requested_rank_once() {
+fn shape_top_logprobs_keeps_the_sample_then_every_requested_rank() {
     for (count, sample_rank) in [(0, 1), (1, 1), (1, 5), (5, 3), (5, 5), (5, 6), (20, 21)] {
         let entries: Vec<_> = std::iter::once(sample_rank)
             .chain(1..=count)
@@ -162,9 +124,11 @@ fn shape_top_logprobs_keeps_the_sample_and_each_requested_rank_once() {
             })
             .collect();
         let row = shape_top_logprobs(&entries, count as usize);
+        let ranked = sample_rank <= count;
         let ranks: Vec<_> = std::iter::once(sample_rank)
             .filter(|_| count > 0)
             .chain((1..=count).filter(|&rank| rank != sample_rank))
+            .chain(std::iter::once(sample_rank).filter(|_| ranked))
             .collect();
         assert_eq!(
             row.token_ids,

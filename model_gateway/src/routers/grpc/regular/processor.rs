@@ -66,7 +66,7 @@ impl RankLayout {
     }
 
     // Limit ranks before deduplicating the sample. Only a separate sample gets another column.
-    pub(super) fn columns(self, requested: usize) -> usize {
+    fn columns(self, requested: usize) -> usize {
         requested.saturating_add(usize::from(requested > 0 && self == Self::SampleFirst))
     }
 }

@@ -30,7 +30,7 @@ def output_scores():
 
 
 @pytest.mark.parametrize("count,rank", [(0, 1), (1, 1), (1, 5), (5, 5), (5, 6), (20, 21)])
-def test_output_logprobs_keep_the_sample_and_all_requested_ranks(output_scores, count, rank):
+def test_output_logprobs_keep_the_sample_then_all_requested_ranks(output_scores, count, rank):
     entries = {rank: SimpleNamespace(logprob=-rank)}
     entries.update((i, SimpleNamespace(logprob=-i)) for i in range(1, count + 1))
     scores = output_scores([entries], [rank], count)
@@ -38,7 +38,8 @@ def test_output_logprobs_keep_the_sample_and_all_requested_ranks(output_scores, 
     assert list(scores.token_logprobs) == [-rank]
     if count:
         (row,) = scores.top_logprobs
-        assert list(row.token_ids) == list(entries)
-        assert list(row.values) == [-i for i in entries]
+        expected = list(entries) + [rank] * (rank <= count)
+        assert list(row.token_ids) == expected
+        assert list(row.values) == [-i for i in expected]
     else:
         assert not scores.top_logprobs
