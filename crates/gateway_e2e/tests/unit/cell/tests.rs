@@ -1193,7 +1193,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
         ),
-        (worker("wire: grpc"), "the worker `idle`: `workers[].wire`"),
         (
             worker("role: prefill"),
             "the worker `idle`: `workers[].role`",
@@ -1358,7 +1357,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (top("controller:"), "`controller`"),
         (top("gateways: ~"), "`gateways`"),
         (top("not_under: null"), "`not_under`"),
-        (worker("wire: ~"), "the worker `idle`: `workers[].wire`"),
         (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (

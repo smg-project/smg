@@ -8,7 +8,8 @@ use serde::Deserialize;
 use super::{expectations::COUNT_WORDS, first_written, not_supported_yet, REQUEST_NUMBER};
 use crate::written::{key_written, Written};
 
-/// One mock worker: a process of its own that speaks HTTP to the gateway.
+/// One mock worker: a process of its own that speaks HTTP or gRPC to the
+/// gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
@@ -18,7 +19,7 @@ pub struct Worker {
     /// own: how this worker behaves.
     #[serde(default)]
     pub args: Vec<String>,
-    /// The wire the worker speaks.
+    /// The wire the worker speaks. Unwritten, HTTP.
     #[serde(default, deserialize_with = "key_written")]
     pub wire: Written<Wire>,
     /// The part of a request the worker serves. Unwritten, the whole.
@@ -53,7 +54,6 @@ impl Worker {
             "the worker name `{name}` is a word of the format"
         );
         let unsupported = first_written([
-            (self.wire.is_some(), "`workers[].wire`"),
             (self.role.is_some(), "`workers[].role`"),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
@@ -73,6 +73,11 @@ impl Worker {
             bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
         }
         Ok(())
+    }
+
+    /// Whether the worker speaks gRPC to the gateway.
+    pub(crate) fn speaks_grpc(&self) -> bool {
+        self.wire == Some(Some(Wire::Grpc))
     }
 }
 
