@@ -4851,8 +4851,9 @@ impl NativeEncoder {
     /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
     /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
     /// cased block and sentencepiece walks keep the key read by
-    /// `ShortPieceKey::at` (in the chain's loop, `in_window`) and the masked
-    /// compare, the forms their loops were laid out around. It and
+    /// `ShortPieceKey::at` (in the loops of the chain and of a long
+    /// sentencepiece unit, `in_window`) and the masked compare, the forms
+    /// their loops were laid out around. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
     /// a token on short warm texts (counted).
