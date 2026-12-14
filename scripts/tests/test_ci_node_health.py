@@ -75,13 +75,15 @@ def _readings(mod, key, node, value):
         return [
             _sample({"instance": f"{node}:9100", "mountpoint": m}, value) for m in ("/", "/raid")
         ]
+    metrics = [{"node": node}]
     if key == "npd_condition":
-        return [
-            _sample({"node": node, "condition": c}, value) for c in mod.NPD_CONDITIONS.split("|")
-        ]
-    if key.startswith("gpu_"):
-        return [_sample({"Hostname": node, "gpu": str(i)}, value) for i in range(8)]
-    return [_sample({"node": node}, value)]
+        metrics = [{"node": node, "condition": c} for c in mod.NPD_CONDITIONS.split("|")]
+    elif key.startswith("gpu_"):
+        metrics = [{"Hostname": node, "gpu": str(i)} for i in range(8)]
+    counts_by_key = {"gpu_xid": 60, "gpu_hot": 15, "gpu_mem_leak": 30, "node_cordoned": 120}
+    count = 1 - value if key == "npd_condition" else counts_by_key.get(key)
+    counts = [_sample(dict(m, sample="coverage"), count) for m in metrics if count is not None]
+    return counts + [_sample(m, value) for m in metrics]
 
 
 def _healthy_prom(mod) -> FakeProm:
@@ -108,15 +110,7 @@ def test_node_of_prefers_node_then_hostname_then_instance(mod):
 
 
 def test_h100_nodes_uses_gpu_capacity(mod):
-    prom = FakeProm(
-        {
-            mod.H100_NODES_QUERY: [
-                _sample({"node": "10.0.121.183"}, 8),
-                _sample({"node": "10.0.98.28"}, 8),
-            ]
-        }
-    )
-    assert mod.h100_nodes(prom) == H100
+    assert mod.h100_nodes(FakeProm({mod.H100_NODES_QUERY: _discovered(H100)})) == (H100, set())
 
 
 def test_h100_nodes_raises_when_none_report_eight_gpus(mod):
@@ -124,12 +118,21 @@ def test_h100_nodes_raises_when_none_report_eight_gpus(mod):
         mod.h100_nodes(FakeProm({}))
 
 
-def test_h100_nodes_ignores_a_sample_that_names_no_node(mod):
-    unlabeled = _sample({}, 8)
-    prom = FakeProm({mod.H100_NODES_QUERY: [unlabeled, *_discovered(sorted(H100))]})
-    assert mod.h100_nodes(prom) == H100
+@pytest.mark.parametrize(
+    "invalid,named",
+    [
+        (None, set()),
+        (_sample({}, 8), set()),
+        ({"metric": {"node": "B"}}, {"B"}),
+        (_sample({"node": "B"}, 7), {"B"}),
+        (_sample({"node": "B"}, "NaN"), {"B"}),
+    ],
+)
+def test_discovery_requires_a_named_eight_gpu_reading(mod, invalid, named):
+    prom = FakeProm({mod.H100_NODES_QUERY: [invalid, *_discovered(sorted(H100))]})
+    assert mod.h100_nodes(prom) == (H100, named)
     with pytest.raises(mod.PromError, match="no H100 nodes"):
-        mod.h100_nodes(FakeProm({mod.H100_NODES_QUERY: [unlabeled]}))
+        mod.h100_nodes(FakeProm({mod.H100_NODES_QUERY: [invalid]}))
 
 
 def test_blind_first_action_covers_an_answered_but_empty_discovery(mod):
@@ -143,15 +146,9 @@ def test_blind_first_action_covers_an_answered_but_empty_discovery(mod):
 
 
 def test_prom_findings_filters_to_h100_nodes(mod):
-    q = _promql(mod, "node_cordoned")
-    prom = FakeProm(
-        {
-            q: [
-                _sample({"node": "10.0.98.28"}, 1),
-                _sample({"node": "10.0.108.220"}, 1),  # an A10 node: ignored
-            ]
-        }
-    )
+    samples = _readings(mod, "node_cordoned", "10.0.98.28", 1)
+    samples.extend(_readings(mod, "node_cordoned", "10.0.108.220", 1))  # an A10 node: ignored
+    prom = FakeProm({_promql(mod, "node_cordoned"): samples})
     results = mod.query_node_checks(prom)
     coverage = mod.node_coverage(H100, results, set(), listed=set(), fleet_nodes=set())
     assert coverage.checked == {("node_cordoned", "10.0.98.28")}
@@ -1334,6 +1331,7 @@ def test_github_reads_do_not_spend_the_prometheus_budget(
         ("discovery", "down", []),
         ("empty discovery", "no H100 nodes", []),
         ("unlabeled discovery", "no H100 nodes", []),
+        ("invalid capacity", "no H100 nodes", []),
         (
             "summary",
             None,
@@ -1351,16 +1349,18 @@ def test_main_keeps_completed_prometheus_coverage(
         "summary": mod.FLEET_QUERIES["cordoned"],
         "node list": NODE_INFO_QUERY,
     }
-    discovered = {"empty discovery": [], "unlabeled discovery": [_sample({}, 8)]}.get(
-        failed_query, _discovered(sorted(H100))
-    )
+    discovered = {
+        "empty discovery": [],
+        "unlabeled discovery": [_sample({}, 8)],
+        "invalid capacity": [{"metric": {"node": recovered}}],
+    }.get(failed_query, _discovered(sorted(H100)))
     prom = FakeProm(
         {
             mod.H100_NODES_QUERY: discovered,
             NODE_INFO_QUERY: [_sample({"node": node}, 1) for node in H100],
             _promql(mod, "node_cordoned"): [
                 _sample({"node": failing}, 1),
-                _sample({"node": recovered}, 0),
+                *_readings(mod, "node_cordoned", recovered, 0),
             ],
             _promql(mod, "disk_full"): _readings(mod, "disk_full", recovered, 0.5),
         }
@@ -1806,7 +1806,7 @@ def test_legacy_snapshot_reports_failures_and_only_covers_its_four_pools(mod):
             {"name": "runner-old", "reason": "InvalidPod", "message": "webhook connection refused"}
         ],
     }
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
     assert [(f.check.key, f.scope) for f in findings] == [("runner_failed", "1-gpu-h100")]
     assert "3 Failed runner(s)" in findings[0].detail
     assert "runner-old" in findings[0].detail and "connection refused" in findings[0].detail
@@ -1816,7 +1816,7 @@ def test_legacy_snapshot_reports_failures_and_only_covers_its_four_pools(mod):
 
 def test_clean_runner_snapshot_evaluates_both_checks_without_alerting(mod):
     pools = [{"name": name, "failed": 0, "examples": []} for name in mod.RUNNER_POOLS]
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
     assert findings == []
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
 
@@ -1864,7 +1864,7 @@ def test_runner_issue_reconciles_checked_pools_and_preserves_unchecked_pools(
         for name in sorted(names)
     ]
     snapshot = "" if coverage == "missing" else _runner_snapshot(pools)
-    findings, evaluated = mod.runner_failure_findings(snapshot, NOW)
+    findings, evaluated = mod.runner_failure_findings(snapshot, NOW, [issue])
     ops = mod.plan_ops([issue], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
     assert [op.kind for op in ops] == operation
     if remaining:
@@ -1914,18 +1914,18 @@ def test_incomplete_shared_snapshot_or_private_error_text_cannot_clear_alerts(mo
         for name in mod.RUNNER_POOLS
         if name != "smg-org-review"
     ]
-    _, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    _, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
     assert evaluated == {"runner_monitor_blind"}
 
     example = {"name": "shared", "reason": "InvalidPod", "message": "private error"}
     pools.append({"name": "smg-org-review", "failed": 1, "examples": [example]})
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW, [])
     assert evaluated == {"runner_monitor_blind"}
     assert "private error" not in findings[0].detail
 
 
 def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
-    findings, evaluated = mod.runner_failure_findings("", NOW)
+    findings, evaluated = mod.runner_failure_findings("", NOW, [])
     assert findings == [] and evaluated == set()
 
 
@@ -1948,9 +1948,6 @@ def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
     ],
 )
 def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snapshot):
-    findings, evaluated = mod.runner_failure_findings(snapshot, NOW)
-    assert [f.check.key for f in findings] == ["runner_monitor_blind"]
-    assert evaluated == {"runner_monitor_blind"}
     old = mod.IssueState(
         99,
         "runner_failed",
@@ -1959,6 +1956,9 @@ def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snaps
         None,
         {"1-gpu-h100": NOW - timedelta(hours=5)},
     )
+    findings, evaluated = mod.runner_failure_findings(snapshot, NOW, [old])
+    assert [f.check.key for f in findings] == ["runner_monitor_blind"]
+    assert evaluated == {"runner_monitor_blind"}
     ops = mod.plan_ops([old], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
     assert not any(op.kind == "close" and op.number == 99 for op in ops)
 

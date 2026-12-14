@@ -441,6 +441,10 @@ The monitor reports `Failed runners occupy pool capacity` even when GPUs are fre
 It never deletes or patches runner records. A clean snapshot can close the issue
 90 minutes after the last failure if it covers every affected pool.
 
+The trigger's `checked_at` records when it counted the runners. The monitor uses
+that time for runner failures, even when dispatch is delayed. A snapshot can update
+or clear each runner issue only if collected after that issue's last finding.
+
 During the rollout, the old trigger still reports the three repository GPU pools
 and `k8s-runner-cpu`. A clean legacy snapshot drops recovered pools after 90 minutes
 and keeps unchecked pools in the issue. The job summary lists every unchecked pool.
@@ -539,7 +543,7 @@ One issue per check, never per node; the issue body lists the affected nodes.
 | CRIT | Monitor cannot reach Prometheus | H100 discovery fails or finds no nodes, or a node check fails |
 | WARN | H100 node cordoned | unschedulable for over 2 h |
 | WARN | GPU jobs waiting for runners | median H100 queue wait over 30 min in the last 2 h |
-| WARN | GPU memory held by no pod | over 2 GiB allocated with no pod attached for 30 min |
+| WARN | GPU memory held by no pod | over 2 GiB allocated with no pod attached at 28 or more of the last 30 one-minute checks |
 | WARN | GPU over 85C | for 15 min |
 | WARN | Workflow runs queued over 24h | runs that will never be picked up |
 
@@ -593,16 +597,23 @@ with the set's floor at zero.
 
 ### Noise rules
 
-- NPD conditions stuck `Unknown` (plugin timeouts) do not open issues: they fired
-  constantly and cleared on their own. The count is still in the run summary's fleet table.
+- NPD plugin timeouts were frequent and cleared on their own. An `Unknown` condition neither opens
+  nor clears an issue. The fleet table counts it. Recovery requires an explicit
+  `False` for every monitored condition.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state issue can close 90 minutes after the last finding if every affected scope is clear.
   An empty result cannot establish recovery. The summary names open state alerts that
   lack measurements on discovered nodes.
-- Each check needs a complete reading for that node to confirm recovery. Disk checks
-  need both `/` and `/raid`, GPU checks need GPUs 0 through 7, and NPD needs all
-  conditions in the checks table. A single failing reading still triggers an alert.
+- Each check needs complete readings for that node to confirm recovery. Disk checks
+  need both `/` and `/raid`. GPU checks need GPUs 0 through 7.
+  A single failing reading still triggers an alert.
+- For time windows, recovery requires a finite reading less than a minute old at
+  each one-minute step and at query time. The memory check counts readings even
+  while a pod owns the GPU.
+- Eight GPUs identify an H100 node here. If a node on an open alert reports another
+  capacity or an unreadable value, it still counts as present and raises `monitor_blind`.
+  Other hardware stays outside the H100 checks.
 - Losing a GPU can hide a node from the 8-GPU inventory. Any node check reading or
   current fleet measurement rules out departure. The 24 h XID and OOM counts can
   outlive a node.
@@ -613,7 +624,9 @@ with the set's floor at zero.
   the missing node. Otherwise the alert stays open. The summary distinguishes a failed
   query, an incomplete inventory and conflicting readings. A query error also fails the run.
 - The monitor reads issue state after the last Prometheus query. Closing an XID issue
-  during collection acknowledges only the previous report.
+  during collection acknowledges only the previous report. If an operator closes an
+  issue during an update, the monitor restores that report and opens a new issue
+  for unacknowledged findings.
 - Add operator notes after the hidden issue marker. Updates and automatic closures
   preserve that text. A quiet XID update changes only the marker in the body.
 - XID issues get at most one comment per 24 h. A quiet check clears reopen suppression

@@ -37,8 +37,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterable, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 ISSUE_LABEL = "ci-node-health"
@@ -52,6 +53,8 @@ RUNNER_FAILURE_CHECKS = {"runner_failed", "runner_monitor_blind"}
 CLOSE_AFTER = timedelta(minutes=90)
 COMMENT_EVERY = timedelta(hours=24)
 EVENT_REOPEN_GRACE = timedelta(hours=1)  # the gpu_xid lookback window
+MEMORY_WINDOW_MINUTES = 30
+MEMORY_LEAK_MINUTES = 28
 QUEUE_WINDOW = timedelta(hours=2)
 MAX_RECENT_RUNS = 40  # one jobs request per run: bounds the API fan-out
 STARVED_AFTER = timedelta(minutes=60)
@@ -86,6 +89,7 @@ class Finding:
     check: Check
     scope: str  # node name, runner label, or "github"
     detail: str
+    checked_at: datetime | None = None
 
 
 CHECKS: dict[str, Check] = {
@@ -195,8 +199,9 @@ CHECKS: dict[str, Check] = {
             "gpu_mem_leak",
             "WARN",
             "GPU memory held by no pod",
-            "A GPU has had over 2 GiB allocated with no pod attached for 30 minutes: an orphan "
-            "process left by a killed runner.",
+            "A GPU held over 2 GiB with no pod attached during at least "
+            f"{MEMORY_LEAK_MINUTES} of the last {MEMORY_WINDOW_MINUTES} one-minute checks. "
+            "A killed runner may have left an orphan process.",
             "`nvidia-smi --query-compute-apps=pid,used_memory --format=csv` on the node and "
             "kill the orphan.",
         ),
@@ -301,20 +306,37 @@ def _sample_value(sample: dict) -> float | None:
 
 @dataclass(frozen=True)
 class PromCheck:
-    """Keep both sides of the threshold so a quiet reading proves coverage."""
+    """Keep quiet readings to prove coverage and report failures even when coverage is partial.
+    A range can outlive its source, so recovery also needs a current reading.
+    """
 
     check: Check
-    promql: str
+    signal: str
     fires: Callable[[float], bool]
     detail: Callable[[str, float], str]
     series_label: str = "node"
     required_series: frozenset[str] = frozenset()
+    coverage: str = ""
+    window_minutes: int = 0
+
+    @property
+    def promql(self) -> str:
+        if not self.coverage:
+            return self.signal
+        evidence = self.coverage
+        if self.window_minutes:
+            minutes = f"count_over_time(({evidence})[{self.window_minutes}m:1m])"
+            evidence = f"{minutes} and {evidence}"
+        return f'({self.signal}) or label_replace({evidence}, "sample", "coverage", "", "")'
+
+
+def _fresh_readings(metric: str, labels: str = "Hostname, gpu") -> str:
+    """Filter raw scrapes before grouping. Prometheus can reuse old samples and count NaNs."""
+    return f"group by ({labels}) (abs({metric}) < +Inf and timestamp({metric}) > time() - 60)"
 
 
 GPU_IDS = frozenset(str(i) for i in range(8))
-H100_NODES_QUERY = (
-    f'max by (node) (kube_node_status_capacity{{resource="nvidia_com_gpu"}}) == {len(GPU_IDS)}'
-)
+H100_NODES_QUERY = 'max by (node) (kube_node_status_capacity{resource="nvidia_com_gpu"})'
 DISK_COLUMNS = {"/": "root_pct", "/raid": "raid_pct"}
 
 NPD_CONDITIONS = (
@@ -337,6 +359,10 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
         lambda condition, v: condition,
         "condition",
         frozenset(NPD_CONDITIONS.split("|")),
+        coverage=(
+            "min by (node, condition) (kube_node_status_condition"
+            f'{{condition=~"{NPD_CONDITIONS}",status="false"}})'
+        ),
     ),
     PromCheck(
         CHECKS["gpu_xid"],
@@ -345,6 +371,8 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
         lambda gpu, v: f"gpu{gpu}: {int(v)} XID change(s) in the last hour",
         "gpu",
         GPU_IDS,
+        coverage=_fresh_readings("DCGM_FI_DEV_XID_ERRORS"),
+        window_minutes=60,
     ),
     PromCheck(
         CHECKS["gpu_row_remap_failure"],
@@ -369,19 +397,24 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
         "max by (node) (min_over_time(kube_node_spec_unschedulable[2h]))",
         lambda v: v == 1,
         lambda node, v: "unschedulable for over 2h",
+        coverage=_fresh_readings("kube_node_spec_unschedulable", "node"),
+        window_minutes=120,
     ),
     # A pod assignment makes the unattributed series stale. Count only unattributed
     # steps and supply zero for a reporting GPU with no such steps.
     PromCheck(
         CHECKS["gpu_mem_leak"],
         'count_over_time((max by (Hostname, gpu) (DCGM_FI_DEV_FB_USED{pod=""}) > 2048)'
-        "[30m:1m]) or 0 * max by (Hostname, gpu) (DCGM_FI_DEV_FB_USED)",
-        lambda v: v >= 28,
+        f"[{MEMORY_WINDOW_MINUTES}m:1m]) or 0 * max by (Hostname, gpu) (DCGM_FI_DEV_FB_USED)",
+        lambda v: v >= MEMORY_LEAK_MINUTES,
         lambda gpu, v: (
-            f"gpu{gpu}: over 2 GiB used with no pod at {int(v)} of the last 30 one-minute checks"
+            f"gpu{gpu}: over 2 GiB used with no pod at {int(v)} of the last "
+            f"{MEMORY_WINDOW_MINUTES} one-minute checks"
         ),
         "gpu",
         GPU_IDS,
+        coverage=_fresh_readings("DCGM_FI_DEV_FB_USED"),
+        window_minutes=MEMORY_WINDOW_MINUTES,
     ),
     PromCheck(
         CHECKS["gpu_hot"],
@@ -390,21 +423,29 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
         lambda gpu, v: f"gpu{gpu}: {v:.0f}C for 15m",
         "gpu",
         GPU_IDS,
+        coverage=_fresh_readings("DCGM_FI_DEV_GPU_TEMP"),
+        window_minutes=15,
     ),
 )
 PROM_CHECK_KEYS = {pc.check.key for pc in PROM_CHECKS}
 
 
-def h100_nodes(prom: Prom) -> set[str]:
-    """Nodes that expose 8 GPUs, which is the H100 shape in this cluster.
-
-    Samples that name no node are skipped. No node at all is an error: every sample would
-    be dropped, so each check would look clear.
+def h100_nodes(prom: Prom) -> tuple[set[str], set[str]]:
+    """Eight GPUs identify this cluster's H100s. With none, every check would look clear.
+    Other named capacity readings still rule out departure.
     """
-    nodes = {_sample_node(s) for s in prom.query(H100_NODES_QUERY)} - {""}
+    nodes, other = set(), set()
+    for sample in prom.query(H100_NODES_QUERY):
+        node = _sample_node(sample)
+        if not node:
+            continue
+        if _sample_value(sample) == len(GPU_IDS):
+            nodes.add(node)
+        else:
+            other.add(node)
     if not nodes:
         raise PromError("no H100 nodes found")
-    return nodes
+    return nodes, other
 
 
 def _listed_nodes(prom: Prom) -> set[str]:
@@ -483,7 +524,8 @@ class NodeCoverage:
         key = pc.check.key
         if result.error:
             self.findings.append(_prom_failure(f"{key}: {result.error}"))
-        observed: dict[str, set[str]] = {}
+        observed = set()
+        confirmed = set()
         invalid = set()
         for node, metric, value in result.readings:
             if node not in nodes and (key, node) not in alerts:
@@ -492,8 +534,11 @@ class NodeCoverage:
             if value is None or not series:
                 invalid.add(node)
                 self.findings.append(_prom_failure(f"{key} on {node}: invalid sample"))
-            else:
-                observed.setdefault(node, set()).add(series)
+            if metric.get("sample") == "coverage":
+                if value == (pc.window_minutes or 1):
+                    confirmed.add((node, series))
+                continue
+            observed.add((node, series))
             if value is not None and pc.fires(value):
                 detail = (
                     pc.detail(series, value)
@@ -502,10 +547,12 @@ class NodeCoverage:
                 )
                 self.findings.append(Finding(pc.check, node, detail))
         if not result.error:
+            if pc.coverage:
+                observed &= confirmed
             self.checked.update(
                 (key, node)
-                for node in (observed.keys() & nodes) - invalid
-                if pc.required_series <= observed[node]
+                for node in nodes - invalid
+                if all((node, series) in observed for series in pc.required_series or (node,))
             )
 
 
@@ -516,12 +563,17 @@ def node_coverage(
     *,
     listed: set[str],
     fleet_nodes: set[str],
+    other_capacity_nodes: Set[str] = frozenset(),
     departure_error: PromError | None = None,
 ) -> NodeCoverage:
     """Only a measurement for this check and node or a confirmed departure can clear it.
     A reading from any check contradicts departure, even outside the H100 inventory.
     """
     coverage = NodeCoverage()
+    invalid_capacity = {node for _, node in alerts if node in other_capacity_nodes}
+    if invalid_capacity:
+        names = ", ".join(sorted(invalid_capacity))
+        coverage.findings.append(_prom_failure(f"invalid GPU capacity for {names}"))
     for pc in PROM_CHECKS:
         if pc.check.key in results:
             coverage.evaluate(pc, results[pc.check.key], nodes, alerts)
@@ -531,7 +583,11 @@ def node_coverage(
             coverage.notes.append(
                 f"Missing measurements for `{key}` on {node}. The alert stays open."
             )
-    reported = fleet_nodes | {node for result in results.values() for node, _, _ in result.readings}
+    reported = (
+        fleet_nodes
+        | other_capacity_nodes
+        | {node for result in results.values() for node, _, _ in result.readings}
+    )
     candidates = _departure_candidates(nodes, results, alerts)
     unverified = {node for _, node in candidates}
     if departure_error:
@@ -562,7 +618,9 @@ def _was_checked(coverage: CheckCoverage | None, key: str, scope: str | None = N
     return coverage is None or key in coverage or (scope is not None and (key, scope) in coverage)
 
 
-def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding], CheckCoverage]:
+def runner_failure_findings(
+    snapshot: str, now: datetime, open_states: Iterable[IssueState]
+) -> tuple[list[Finding], CheckCoverage]:
     """Missing/error/stale data cannot clear a previously reported runner failure."""
     if not snapshot:
         return [], set()  # manual runs without a snapshot skip this check
@@ -607,11 +665,16 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
                 )
             if count:
                 detail = "; ".join([f"{count} Failed runner(s) occupy pool slots", *details])
-                findings.append(Finding(CHECKS["runner_failed"], pool["name"], detail))
+                findings.append(Finding(CHECKS["runner_failed"], pool["name"], detail, checked_at))
+        # A dispatch can be replayed within two hours. Only a later snapshot can
+        # replace a report or clear any of its pools.
+        checked = RUNNER_FAILURE_CHECKS - {s.key for s in open_states if s.last_seen >= checked_at}
+        if "runner_failed" not in checked:
+            return [], checked
         if names == RUNNER_POOLS:
-            return findings, RUNNER_FAILURE_CHECKS.copy()
-        checked = {("runner_failed", name) for name in names}
-        return findings, {"runner_monitor_blind", *checked}
+            return findings, checked
+        checked.remove("runner_failed")
+        return findings, checked | {("runner_failed", name) for name in names}
     except (ValueError, KeyError, TypeError) as exc:
         return [Finding(CHECKS["runner_monitor_blind"], "runner-status", str(exc)[:200])], {
             "runner_monitor_blind"
@@ -805,6 +868,7 @@ class IssueState:
     unchecked_firing: dict[str, datetime] = field(default_factory=dict)
     previous_report: str | None = None
     after_marker: str = "\n"
+    original_text: dict[str, str] = field(default_factory=dict)
 
     def marked_body(self, report: str, marker: dict) -> str:
         """The monitor owns the report and marker. Operators can append notes after them."""
@@ -839,6 +903,17 @@ class IssueState:
 
 
 @dataclass(frozen=True)
+class IssueUpdate:
+    """The report the operator saw and the findings that may still need an issue."""
+
+    previous: IssueState
+    findings: list[Finding]
+    now: datetime
+    run_url: str
+    docs_url: str
+
+
+@dataclass(frozen=True)
 class Op:
     """One planned issue operation."""
 
@@ -847,6 +922,7 @@ class Op:
     key: str
     title: str
     body: str
+    update: IssueUpdate | None = None
 
 
 def _marker(body: str | None) -> tuple[str, dict, str] | None:
@@ -907,6 +983,7 @@ def parse_issue(issue: dict) -> IssueState | None:
             unchecked_firing=unchecked,
             previous_report=report,
             after_marker=notes,
+            original_text={k: issue[k] for k in ("title", "body") if k in issue},
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -1017,11 +1094,16 @@ def plan_ops(
                 for f in findings
                 if f.scope not in closed or now - closed[f.scope] >= EVENT_REOPEN_GRACE
             ]
+        seen = max((f.checked_at or now for f in findings), default=now)
         number = state.number if state else None
+        update = None
         if state is None:
             if not findings:
                 continue
-            state = IssueState(0, key, now, now, now if check.event else None, {})
+            state = IssueState(0, key, seen, seen, now if check.event else None, {})
+        else:
+            update = IssueUpdate(state, findings, now, run_url, docs_url)
+            state = replace(state)
         firing = _scopes(findings)
         carried = {
             scope
@@ -1045,8 +1127,8 @@ def plan_ops(
                 ops.append(Op("close", state.number, key, "", body))
                 continue
         if findings:
-            state.last_seen = now
-        state.nodes = {scope: state.nodes.get(scope, now) for scope in (*firing, *carried)}
+            state.last_seen = seen
+        state.nodes = {scope: state.nodes.get(scope, seen) for scope in (*firing, *carried)}
         detail = (
             "Previously failed. Review before closing."
             if check.event
@@ -1067,6 +1149,7 @@ def plan_ops(
                 key,
                 render_title(check, issue_findings),
                 render_body(check, issue_findings, state, now, run_url, docs_url),
+                update,
             )
         )
         if comment:
@@ -1084,9 +1167,28 @@ def plan_ops(
     return ops
 
 
+def _reconcile_closed_update(gh: GitHub, update: IssueUpdate, closed_at: datetime) -> list[Op]:
+    """Restore the report that was closed, then apply the normal per-node grace rule."""
+    previous = update.previous
+    gh.patch(f"issues/{previous.number}", previous.original_text)
+    return plan_ops(
+        [],
+        {previous.key: update.findings},
+        update.now,
+        update.run_url,
+        update.docs_url,
+        recently_closed={previous.key: previous.event_times(closed_at)},
+    )
+
+
 def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
     """Perform (or, in dry-run mode, print) the planned issue operations."""
-    for op in ops:
+    closed = set()
+    pending = deque(ops)
+    while pending:
+        op = pending.popleft()
+        if op.number in closed:
+            continue
         label = f"{op.kind} #{op.number}" if op.number else op.kind
         mode = "dry-run" if dry_run else "apply"
         print(f"[{mode}] {label} {op.key}: {op.title or op.body[:80]!r}")
@@ -1095,7 +1197,13 @@ def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
         if op.kind == "create":
             gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
         elif op.kind == "update":
-            gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
+            path = f"issues/{op.number}"
+            updated = gh.patch(path, {"title": op.title, "body": op.body})
+            if op.update and updated.get("state") == "closed":
+                closed.add(op.number)
+                pending.extendleft(
+                    _reconcile_closed_update(gh, op.update, parse_ts(updated["closed_at"]))
+                )
         elif op.kind == "comment":
             gh.post(f"issues/{op.number}/comments", {"body": op.body})
         elif op.kind == "close":
@@ -1331,15 +1439,10 @@ def main(argv: list[str] | None = None) -> int:
 
     findings: list[Finding] = []
     evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS - PROM_CHECK_KEYS
-    runner_findings, runner_evaluated = runner_failure_findings(
-        os.environ.get("RUNNER_FAILURES_JSON", ""), now
-    )
-    findings.extend(runner_findings)
-    evaluated |= runner_evaluated
     try:
-        nodes = h100_nodes(prom)
+        nodes, other_capacity_nodes = h100_nodes(prom)
     except PromError as exc:
-        nodes = set()
+        nodes, other_capacity_nodes = set(), set()
         results: NodeSamples = {}
         fleet = Fleet()
         findings.append(_prom_failure(str(exc)))
@@ -1367,12 +1470,18 @@ def main(argv: list[str] | None = None) -> int:
             open_states, recently_closed = issue_states(gh)
             alerts = _node_alerts(open_states)
 
+        runner_findings, runner_evaluated = runner_failure_findings(
+            os.environ.get("RUNNER_FAILURES_JSON", ""), now, open_states
+        )
+        findings.extend(runner_findings)
+        evaluated |= runner_evaluated
         coverage = node_coverage(
             nodes,
             results,
             alerts,
             listed=listed,
             fleet_nodes=fleet.current_nodes,
+            other_capacity_nodes=other_capacity_nodes,
             departure_error=departure_error,
         )
         findings.extend(coverage.findings)

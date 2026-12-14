@@ -248,7 +248,7 @@ def test_monitor_accepts_a_bounded_snapshot_with_unicode_errors_in_every_pool(tr
     assert all(p["failed"] == 3 for p in snapshot["pools"])
     assert snapshot["pools"][0]["examples"][0]["message"] == "😀" * 500
     now = datetime.fromisoformat(snapshot["checked_at"])
-    findings, evaluated = ci_node_health.runner_failure_findings(serialized, now)
+    findings, evaluated = ci_node_health.runner_failure_findings(serialized, now, [])
     assert {f.scope for f in findings if f.check.key == "runner_failed"} == pools.keys()
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
 
