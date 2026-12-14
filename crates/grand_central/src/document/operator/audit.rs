@@ -350,6 +350,8 @@ pub(super) fn composed(
     standing: &PolicySpec,
     audited: &PolicySpec,
 ) -> Result<PolicySpec, SpecRejected> {
+    use crate::document::Override;
+
     let mut composed = base(standing);
     blocks_alike(&composed, audited)?;
     let mut written = bindings(&composed).into_owned();
@@ -405,8 +407,18 @@ pub(super) fn composed(
         .flat_map(|twin| sides(twin).into_values())
         .collect();
     let aside: Vec<&str> = twins.iter().flat_map(beside).collect();
+    let overrides = written.iter().any(|binding| {
+        binding.profile_override == Override::Allowed
+            && binding.shadow.as_ref().is_some_and(of_an_audit)
+    });
     for (name, profile) in &audited.profiles {
         if composed.profiles.get(name) == Some(profile) {
+            // No binding records whether the audit kept this override.
+            if overrides && !live.contains(&name.as_str()) && !aside.contains(&name.as_str()) {
+                composed
+                    .profiles
+                    .insert(format!("{AUDIT_PREFIX}{name}"), profile.clone());
+            }
             continue;
         }
         if aside.contains(&name.as_str()) {

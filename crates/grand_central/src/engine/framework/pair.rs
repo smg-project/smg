@@ -206,15 +206,11 @@ impl Engine {
     ///
     /// The question is asked over whole lists alone. Behind a part of a
     /// list (`PairPools::part`: a hard demand the encode door judged) it is
-    /// not asked. The shed
-    /// keeps the name of the stage that left a pass nobody: it is
-    /// saturated where that stage is the overload veto. It says its list
-    /// there as it did before the question stood: the prefills that pair
-    /// where no prefill stands, and else the decode list whole, each
-    /// where wholly over its thresholds. That selection judges another
-    /// list there than this decision is handed (`admitted_pool` in the
-    /// same file), so the question over the part would answer for
-    /// another list.
+    /// not asked. The gateway judges a wider list there (`admitted_pool`).
+    /// Only a refusing binding keeps an overload veto as saturation.
+    /// Its shed names the paired prefills where no prefill stands, else
+    /// the whole decode list, when that list is wholly over its thresholds.
+    /// A steering binding reports no usable pair (`partnered`) instead.
     ///
     /// Each shed of that question names the side that selection refuses
     /// for ([`Shed::side`](crate::engine::decision::Shed::side)). Three
@@ -699,9 +695,7 @@ impl Engine {
                     // wider list than this decision is handed: the
                     // workers on the request's wire, and every worker
                     // where none is on it (`admitted_pool` there). So no
-                    // shed behind a part is made saturated by the count,
-                    // and a pass the overload veto ended keeps its name
-                    // below.
+                    // shed behind a part is made saturated by the count.
                     let part = pools.part;
                     let asked = (says && !part).then(&judged);
                     if let Some((Count::WhollyOver(_), over)) = asked {
@@ -718,10 +712,7 @@ impl Engine {
                     // is `partnered`. Else it is what the decode pool's own
                     // stages say about the partners of the prefills that
                     // stand, and the prefill's own shed stands where they
-                    // name none. A first name that is the overload veto's
-                    // sheds as saturated behind a part, and over whole
-                    // lists gives way to the name the list judged gives
-                    // it, below. Every other shed has no endpoint.
+                    // name none.
                     let named = if routable == 0 {
                         // The limit's name says a wait for room, and no
                         // prefill here stands but for its limit. So the
@@ -745,18 +736,10 @@ impl Engine {
                             .filter(|&stage| stage != NO_STAGE)
                     };
                     let reason = named.map_or(prefill_shed.reason, reason_of);
-                    // A pass the overload veto ended names that veto, the
-                    // engine's word for saturation, which the count did not
-                    // bear. The shed has no endpoint, under the stage that
-                    // refused a worker with room of the list judged
-                    // ([`Half::refused_room`]). Behind a part no list was
-                    // judged, and the pass's name stands. The decision
-                    // says its list there as it did before the question
-                    // stood, where a stage named the shed: the prefills
-                    // that pair where no prefill stands, and else the
-                    // decode list whole, each where wholly over its
-                    // thresholds.
-                    if reason == ShedReason::Saturated && part && says && named.is_some() {
+                    // A demand can narrow the pool, but only a refusing binding
+                    // can keep the veto's name without a whole-pool count.
+                    let keep_veto = part && says;
+                    if reason == ShedReason::Saturated && keep_veto && named.is_some() {
                         let (read, over) = if routable == 0 {
                             let paired = takes.places().filter(|&c| pairs(c));
                             (takes.count(paired), ShedOver::Prefills)
@@ -767,10 +750,13 @@ impl Engine {
                             scratch.shed_over = Some(over);
                         }
                     }
-                    if reason == ShedReason::Saturated && !part {
-                        let (read, over) = asked.unwrap_or_else(&judged);
-                        let judged = &sides[usize::from(over == ShedOver::Decodes)];
-                        let stage = judged.refused_room(read);
+                    if reason == ShedReason::Saturated && !keep_veto {
+                        let stage = if part {
+                            PARTNERED
+                        } else {
+                            let (read, over) = asked.unwrap_or_else(&judged);
+                            sides[usize::from(over == ShedOver::Decodes)].refused_room(read)
+                        };
                         *room =
                             shed(ShedReason::NoEndpoints, stage, prefill_shed.trace).of_side(side);
                         return;

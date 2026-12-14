@@ -270,24 +270,7 @@ fn the_pairs_default_is_told_the_prefill_profiles_word() {
     assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
 }
 
-/// The prefill's shadow is lifted by its own profile's word, as the
-/// live run is by the live profile's: a shadow that weighs load against
-/// affinity keeps the busy holder beside a live profile that passes it
-/// over, and a shadow whose stage says no such word passes it over
-/// beside a live profile that keeps it. The binding's word stands for
-/// the shadow as for the live run: under a binding that sheds neither
-/// is lifted.
-///
-/// Over a pool with every prefill over its thresholds each side's
-/// shadow follows the pair's default as its live side does. Beside a
-/// pair the weighing lift alone placed, a twin is lifted too and
-/// agrees. A shadow that does not weigh takes the default's prefill
-/// there: it is not said as shed. Beside the default's pair a twin
-/// takes the default's prefill and decode. A shadow whose own lifted
-/// run keeps a prefill is compared by that pick.
-///
-/// The decode's shadow runs behind the prefill's on one scratch and
-/// names the live decode each time.
+/// The decode shadow must still find the live decode after the prefill shadow uses the same scratch.
 #[test]
 fn a_prefills_shadow_is_lifted_by_its_own_profiles_word() {
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
@@ -326,28 +309,32 @@ fn a_prefills_shadow_is_lifted_by_its_own_profiles_word() {
         });
         (pair_of(&pair).0, pick.trace.lifted, twins)
     };
-    let said = |prefills: &[Candidate], live, shadow| said_under(false, prefills, live, shadow);
-    // A busy holder beside a free prefill: no pick exists by the lift.
     let beside = [classed(over(0, 3), 1), classed(free(1, 0), 1)];
-    let none = LiftedVeto::None;
-    assert_eq!(said(&beside, true, true), (0, none, [Some(0), Some(0)]));
-    assert_eq!(said(&beside, true, false), (0, none, [Some(1), Some(0)]));
-    assert_eq!(said(&beside, false, true), (1, none, [Some(0), Some(0)]));
-    assert_eq!(said(&beside, false, false), (1, none, [Some(1), Some(0)]));
-    // Under a binding that sheds the live run passes the busy holder
-    // over, and so does the shadow's.
-    let shed = said_under(true, &beside, true, true);
-    assert_eq!(shed, (1, none, [Some(1), Some(0)]));
-    // Every prefill over, the holder the busier one. A live profile
-    // that weighs keeps the holder by its lift, and one that does not
-    // is shed and goes to the default, which its stages place on the
-    // holder too. Each shadow does the same over the same pool.
     let over_all = [classed(over(0, 3), 1), classed(over(1, 1), 1)];
-    let lifted = LiftedVeto::Overload;
-    assert_eq!(said(&over_all, true, true), (0, lifted, [Some(0), Some(0)]));
-    for (live, shadow) in [(true, false), (false, true), (false, false)] {
-        let all = (0, lifted, [Some(0), Some(0)]);
-        assert_eq!(said(&over_all, live, shadow), all, "{live}, {shadow}");
+    // Beside a free prefill only a weighing profile can keep the busy holder.
+    // Refusal prevents that lift. With every prefill over, steering lets both
+    // profiles score the holder, either directly or in the pair's default.
+    for (live, shadow, picked, predicted) in [
+        (true, true, 0, 0),
+        (true, false, 0, 1),
+        (false, true, 1, 0),
+        (false, false, 1, 1),
+    ] {
+        assert_eq!(
+            said_under(false, &beside, live, shadow),
+            (picked, LiftedVeto::None, [Some(predicted), Some(0)]),
+            "live={live}, shadow={shadow}"
+        );
+        assert_eq!(
+            said_under(true, &beside, live, shadow),
+            (1, LiftedVeto::None, [Some(1), Some(0)]),
+            "live={live}, shadow={shadow}"
+        );
+        assert_eq!(
+            said_under(false, &over_all, live, shadow),
+            (0, LiftedVeto::Overload, [Some(0), Some(0)]),
+            "live={live}, shadow={shadow}"
+        );
     }
 }
 

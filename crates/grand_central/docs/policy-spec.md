@@ -1628,8 +1628,8 @@ Decode profiles that read holders share their table, including when the host ask
 - So is the decision of a request with encode items under `epd`.
   That binding's `profile.encode` places each item, and its pair is picked under it.
 
-- Bindings that can take the same requests must agree on the plan and, for `pd-pair` and `epd`, on `overload`.
-  They can differ in `match`, labels, profiles, `sessions` and canaries.
+- Bindings that can take the same requests must agree on the plan but may differ in profiles, canaries, labels, `match` and `sessions`.
+  For `pd-pair` and `epd`, they must also agree on `overload` and the [refusal rule](stages.md#when-every-worker-is-overloaded) from profiles, canaries and allowed overrides.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
   The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
@@ -1858,8 +1858,8 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
 
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
 
-- A host that reads one shed word asks the spec.
-  `PolicySpec::shed_word` answers the word the bindings say together, or the place and the word of the first binding that says another word than the first.
+- The gateway reads its process-wide dispatch rule only from the bindings' `overload` blocks.
+  `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 
@@ -1867,7 +1867,7 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
   Its overload series count that monitor's verdicts.
 
 **When the overload veto refuses every usable worker.**
-`shed_when_all_vetoed` controls fallback for the `single` plan, a pair's decode pool and an encode pool, and disables [`session_key_keeps_overloaded_owner`](#a-ring-that-holds-a-key-across-the-overload-veto) when true.
+When the binding and its profiles [refuse overload](stages.md#when-every-worker-is-overloaded), selection disables [`session_key_keeps_overloaded_owner`](#a-ring-that-holds-a-key-across-the-overload-veto).
 
 - A worker under its thresholds that only the liveness check doubts is not refused by this veto.
 
@@ -2432,7 +2432,7 @@ The whole ring walk skips `not-overloaded`, so an overloaded successor can win a
 All of these conditions must hold.
 
 - Validation accepts `true` only for a lone ring without `prefix_tokens` or `bounded_load`, under `best` without parameters.
-- The binding uses the `single` plan and steers (`shed_when_all_vetoed` is false).
+- The binding uses the `single` plan and its [overload rule](stages.md#when-every-worker-is-overloaded) steers.
 - Every worker the request may take must be a regular worker.
 - If the binding has a sessions rule, the rule delegates and no routable pin takes the request first.
   Its cap is off, or the host holds the key's counts.

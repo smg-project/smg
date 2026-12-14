@@ -174,6 +174,76 @@ fn conflicting_explicit_refusals_fail_at_load_in_each_binding() {
     }
 }
 
+#[test]
+fn a_later_decode_cannot_change_its_pairs_overload_rule() {
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let canary = ", canary: { profile: { decode: refuse }, percent: 5 }";
+    for (plan, first, extra, later, shared, agrees) in [
+        ("pd-pair", "refuse", "", "bare", true, false),
+        ("pd-pair", "steer", "", "refuse", true, false),
+        ("pd-pair", "bare", canary, "bare", true, false),
+        ("pd-pair", "bare", canary, "refuse", true, true),
+        ("pd-pair", "steer", "", "bare", true, true),
+        ("pd-pair", "refuse", "", "bare", false, true),
+        ("epd", "bare", "", "refuse", true, false),
+        ("epd", "refuse", "", "refuse", true, true),
+    ] {
+        let side = if plan == "epd" { "encode" } else { "decode" };
+        let pair = |profile: &str| {
+            let decode = if plan == "epd" { ", decode: bare" } else { "" };
+            format!("plan: {plan}, profile: {{ prefill: bare, {side}: {profile}{decode} }}")
+        };
+        let model = if shared { "m" } else { "other" };
+        let mut spec = capacity_spec("profile: bare");
+        let bindings = format!(
+            "- {{ match: {{ model: m, prompt_tokens: {{ min: 8 }} }}, {}{extra} }}\n\
+             - {{ match: {{ model: {model} }}, {} }}",
+            pair(first),
+            pair(later)
+        );
+        spec.bindings = serde_yaml::from_str(&bindings).expect("two bindings");
+        let checked = spec.validate_in(&catalog, &[]).err();
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).err();
+        for result in [checked, applied] {
+            let path = result.as_ref().map(|error| error.field_path());
+            assert_eq!(
+                path.as_deref(),
+                (!agrees).then_some("bindings[1].profile"),
+                "{bindings}: {result:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn pairs_share_the_rule_after_allowed_overrides_are_resolved() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    for (second, agrees) in [("bare", false), ("refuse", true)] {
+        let mut spec = capacity_spec(&format!(
+            "plan: pd-pair, profile: {{ prefill: bare, decode: {second} }}"
+        ));
+        spec.profiles.remove("steer");
+        let first = "{ match: { model: m, prompt_tokens: { min: 8 } }, plan: pd-pair, \
+                     profile: { prefill: bare, decode: bare }, override: allowed }";
+        spec.bindings
+            .insert(0, serde_yaml::from_str(first).expect("a pair"));
+        let built = AppliedSpec::validate_in(&spec, &catalog, &[]);
+        if agrees {
+            let mut applied = built.expect("both bindings refuse");
+            assert!(applied
+                .take_named()
+                .iter()
+                .any(|entry| entry.name.as_ref() == "refuse"));
+        } else {
+            assert_eq!(
+                built.expect_err("two different rules").field_path(),
+                "bindings[1].profile"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
@@ -225,11 +295,60 @@ fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
 }
 
 #[cfg(feature = "in-process")]
+fn check_promotion(engine: &Engine, shadow_sheds: bool, case: &str) {
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    let scratch = &mut Scratch::new();
+    let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+    let shadow = engine
+        .shadow(&req, &pool, &[row], &cx, scratch)
+        .expect(case);
+    check_overloaded(&live, true, case);
+    check_overloaded(&shadow, shadow_sheds, case);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_shadow_counts_the_overrides_left_after_promotion() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    for (other, retained) in [
+        ("profile: other", false),
+        ("profile: refuse", true),
+        (
+            "profile: other, canary: { profile: refuse, percent: 5 }",
+            true,
+        ),
+    ] {
+        for shadow in ["bare", "steer"] {
+            let mut spec = capacity_spec(&format!(
+                "profile: refuse, shadow: {shadow}, override: allowed"
+            ));
+            if shadow == "bare" {
+                spec.profiles.remove("steer");
+            }
+            let binding = format!("{{ match: {{ model: legacy }}, {other} }}");
+            spec.bindings
+                .insert(0, serde_yaml::from_str(&binding).expect("another binding"));
+            let built = spec.validate_in(&catalog, &[]);
+            if retained && shadow == "steer" {
+                assert_eq!(
+                    built.expect_err(other).field_path(),
+                    "profiles.refuse.filter[1].has-capacity.refuse_when_all_overloaded"
+                );
+                continue;
+            }
+            check_promotion(&built.expect(other), retained, other);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
 #[test]
 fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding_rule() {
     use crate::document::spec::{ProfileNames, SpecError};
 
-    for accepts in [false, true] {
+    for (accepts, digested) in [(false, false), (true, false), (false, true), (true, true)] {
         let checks = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&checks);
         let catalog = StageRegistry::builtin()
@@ -246,7 +365,13 @@ fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding
             });
         let mut spec = capacity_spec("profile: bare, override: allowed");
         spec.profiles.remove("steer");
-        let mut applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid binding");
+        let mut applied = if digested {
+            let digest = spec.digest().expect("the submitted revision");
+            AppliedSpec::validate_digested(&spec, digest, &catalog, &[])
+        } else {
+            AppliedSpec::validate_in(&spec, &catalog, &[])
+        }
+        .expect("valid binding");
         let mut row = over(0, 1);
         row.has_capacity = true;
         let named = applied.take_named();
@@ -257,6 +382,74 @@ fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding
             let engine = name.spec.as_ref().unwrap_or(&applied).engine();
             check_overloaded(&decide(engine, &facts(1), &[row]), accepts, &name.name);
         }
+    }
+}
+
+#[cfg(all(
+    feature = "in-process",
+    feature = "operator",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
+    use crate::{
+        document::operator::{spec_store::SpecStore, DocumentManager, Format},
+        store::MemoryStore,
+    };
+
+    let revision = |profile: &str, spare: bool| {
+        let mut spec = capacity_spec("profile: chat, override: allowed");
+        spec.generation = 0;
+        let examples = std::mem::take(&mut spec.profiles);
+        spec.profiles
+            .insert("chat".into(), examples[profile].clone());
+        if spare {
+            spec.profiles
+                .insert("spare".into(), examples["refuse"].clone());
+        }
+        serde_yaml::to_string(&spec)
+            .expect("a revision")
+            .into_bytes()
+    };
+    let dir = tempfile::tempdir().expect("a spec directory");
+    let store = Arc::new(MemoryStore::new());
+    let catalog = Arc::new(StageRegistry::builtin().naming_profiles());
+    let manager = DocumentManager::new(Arc::clone(&store), Arc::clone(&catalog), Vec::new());
+    let files = SpecStore::open(dir.path().to_owned()).expect("a spec store");
+    manager
+        .bind_store(files, || false)
+        .expect("the store binds");
+    manager
+        .enforce("", revision("bare", true), Format::Yaml)
+        .expect("no guard")
+        .ran
+        .expect("standing revision");
+    for (profile, spare) in [
+        ("steer", false),
+        ("other", true),
+        ("other", false),
+        ("steer", true),
+    ] {
+        let audit = manager
+            .audit("", revision(profile, spare), Format::Yaml)
+            .expect("no guard")
+            .ran;
+        if profile == "steer" && spare {
+            assert_eq!(
+                audit.expect_err("conflicting overrides").field_path(),
+                "profiles.spare.filter[1].has-capacity.refuse_when_all_overloaded"
+            );
+            continue;
+        }
+        audit.expect("the two revisions validate independently");
+        check_promotion(store.snapshot().spec().engine(), spare, profile);
+        let held = manager.document(0).expect("the composed revision");
+        let spec = held.format.read(&held.document).expect("a saved audit");
+        let mut applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("a reload");
+        check_promotion(applied.engine(), spare, profile);
+        let named = applied.take_named();
+        let live: Vec<_> = named.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(live, ["chat", "spare"], "only standing names are public");
     }
 }
 
@@ -345,6 +538,63 @@ fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
             shed_of(&decision),
             (ShedReason::Saturated, "not-overloaded"),
             "{preset}"
+        );
+    }
+}
+
+#[test]
+fn a_single_encode_item_requires_a_compatible_slot_to_report_overload() {
+    let engine =
+        capacity_spec("plan: epd, profile: { prefill: bare, decode: bare, encode: refuse }")
+            .validate()
+            .expect("an encode profile that refuses overload");
+    let item = RequestFacts {
+        phase: Phase::Encode,
+        ..facts(1)
+    };
+    for (compatible, slot, healthy, stalled, reason, stage) in [
+        (
+            true,
+            true,
+            true,
+            false,
+            ShedReason::Saturated,
+            "not-overloaded",
+        ),
+        (
+            true,
+            true,
+            true,
+            true,
+            ShedReason::Saturated,
+            "not-overloaded",
+        ),
+        (
+            true,
+            false,
+            true,
+            false,
+            ShedReason::NoEndpoints,
+            "has-capacity",
+        ),
+        (true, true, false, false, ShedReason::NoEndpoints, "healthy"),
+        (
+            false,
+            true,
+            true,
+            false,
+            ShedReason::NoEndpoints,
+            "ec-compatible",
+        ),
+    ] {
+        let mut encoder = over(0, 1);
+        encoder.ec_compatible = compatible;
+        encoder.has_capacity = slot;
+        encoder.health.healthy = healthy;
+        encoder.health.stalled = stalled;
+        assert_eq!(
+            shed_of(&decide(&engine, &item, &[encoder])),
+            (reason, stage)
         );
     }
 }
@@ -898,10 +1148,9 @@ fn a_keyed_request_is_steered_and_the_steer_pins_nothing() {
     assert_eq!(place(&pool, 3_000).0, home, "the pin stands");
 }
 
-/// An encode item of the `epd` plan is steered behind the plan's own
-/// rules: an encoder the pair cannot use is not usable.
+/// The first turn alone can coincide with the least loaded compatible encoder.
 #[test]
-fn an_encode_item_is_steered_among_the_encoders_the_plan_admits() {
+fn an_encode_item_rotates_only_among_the_encoders_the_plan_admits() {
     let engine = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
         .expect("the presets' form")
         .validate()
@@ -913,5 +1162,11 @@ fn an_encode_item_is_steered_among_the_encoders_the_plan_admits() {
         phase: Phase::Encode,
         ..facts(1)
     };
-    assert_eq!(order(&decide(&engine, &item, &pool)), vec![2, 1]);
+    let mut cycle = [1, 2].map(|seed| {
+        let decision = decide(&engine, &RequestFacts { seed, ..item }, &pool);
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+        order(&decision)
+    });
+    cycle.sort_unstable();
+    assert_eq!(cycle, [vec![1, 2], vec![2, 1]]);
 }

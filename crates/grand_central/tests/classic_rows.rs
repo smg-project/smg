@@ -261,11 +261,12 @@ fn same_outcome(recorded: &Outcome, here: &Outcome) -> bool {
 
 /// `None` when a row's replay is its recorded outcome; the reason
 /// otherwise, a form this crate refuses to build among them.
-fn verdict(recorded: &Outcome, replayed: &Replayed) -> Option<String> {
+fn verdict(row: &impl Recorded, replayed: &Replayed) -> Option<String> {
     match replayed {
         Replayed::Refused(why) => Some(format!("refused here: {why}")),
-        Replayed::Ran(here) => (!same_outcome(recorded, here))
-            .then(|| format!("recorded {recorded:?}, replayed {here:?}")),
+        Replayed::Ran(here) => {
+            (!row.accepts(here)).then(|| format!("recorded {:?}, replayed {here:?}", row.outcome()))
+        }
     }
 }
 
@@ -278,6 +279,10 @@ trait Recorded: DeserializeOwned {
     fn name(&self) -> &str;
 
     fn outcome(&self) -> &Outcome;
+
+    fn accepts(&self, here: &Outcome) -> bool {
+        same_outcome(self.outcome(), here)
+    }
 
     /// This crate's outcome for the row in the shape of the recorded one,
     /// or its refusal of the row's form.
@@ -310,13 +315,7 @@ fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
         .rows
         .iter()
         .filter_map(|row| {
-            let replayed = row.replay();
-            // Each of these rows places every request: a worker index
-            // cannot record a refusal.
-            if overload_apart(row.name()) && matches!(replayed, Replayed::Ran(_)) {
-                return None;
-            }
-            verdict(row.outcome(), &replayed).map(|why| format!("{source}: {}: {why}", row.name()))
+            verdict(row, &row.replay()).map(|why| format!("{source}: {}: {why}", row.name()))
         })
         .collect();
     (sheet.rows.len(), defects)
@@ -825,6 +824,45 @@ fn the_classic_all_vetoed_rows_replay_pick_for_pick_and_share_for_share() {
     let (rows, defects) = replay_sheet(classic::all_vetoed::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn an_overload_replay_can_change_workers_but_must_place_every_request() {
+    let sheet: Value = serde_json::from_str(classic::all_vetoed::INLINE).expect("the sheet");
+    let row = &sheet["rows"][0];
+    assert!(overload_apart(row["name"].as_str().expect("a row name")));
+    for (state, shed, picks, drawn, valid) in [
+        ("over", false, 3, false, true),
+        ("over", true, 3, false, false),
+        ("down", false, 3, false, false),
+        ("over", false, 2, false, false),
+        ("over", false, 3, true, true),
+        ("over", true, 3, true, false),
+        ("down", false, 3, true, false),
+        ("over", false, 2, true, false),
+    ] {
+        let mut row = row.clone();
+        for worker in row["workers"].as_array_mut().expect("workers") {
+            worker["state"] = state.into();
+        }
+        row["shed"] = shed.into();
+        if drawn {
+            let counts = &[0, 0, 2][..picks];
+            row["outcome"] = serde_json::json!({"counts": {"draws": 2, "counts": counts}});
+            if state == "down" {
+                row["steps"][1] = serde_json::json!({"states": ["over", "over", "over"]});
+            }
+        } else {
+            row["outcome"]["sequence"]
+                .as_array_mut()
+                .expect("picks")
+                .truncate(picks);
+        }
+        let text = serde_json::json!({"rows": [row]}).to_string();
+        let (rows, defects) = replay_rows::<classic::all_vetoed::Row>(&text, "overload");
+        assert_eq!(rows, 1);
+        assert_eq!(defects.is_empty(), valid, "{text} {defects:?}");
+    }
 }
 
 /// The ring rows of the all-vetoed sheet list their workers in their key's

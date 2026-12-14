@@ -859,6 +859,65 @@ fn an_overload_refusal_does_not_need_a_worker_flag() {
     assert!(refusal.headers().contains_key("retry-after"));
 }
 
+fn refusing_profile() -> PolicySpec {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {"p": {
+            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": true}}],
+            "pick": "round-robin"
+        }},
+        "bindings": [{"profile": "p"}]
+    }))
+    .expect("a policy spec")
+}
+
+#[tokio::test]
+async fn a_streamed_overload_refusal_spends_one_request_and_never_returns_the_body() {
+    use axum::{body::Body, http::Request};
+
+    use crate::app_context::testing::app_context_for_tests;
+
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let url = "http://127.0.0.1:9711";
+    let registry = Arc::new(http_registry(&[url]));
+    let worker = registry.get_by_url(url).expect("one worker");
+    assert!(registry.set_worker_overloaded(&worker, true));
+    let app = app_context_for_tests(config, registry);
+    let spec = limited_by(refusing_profile(), enforced("requests_per_minute", 1));
+    engine_on(&app.policy_registry, spec);
+    let router = Router::new(&app).await.expect("the router");
+    for (status, code, charges) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            [1, 0],
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            POLICY_RATE_LIMIT_CODE,
+            [1, 1],
+        ),
+    ] {
+        let request = Request::post("/generate")
+            .header("content-length", "2")
+            .body(Body::from("{}"))
+            .expect("a streamable body");
+        let response = router
+            .route_streaming_request(request, "/generate", false)
+            .await
+            .expect("the first placement answered the request");
+        assert_eq!(response.status(), status);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        assert!(hint(&response).is_some());
+        assert_eq!(counted_as(&app.policy_registry, "refused"), charges);
+    }
+}
+
 #[tokio::test]
 async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
     let app = create_test_app_context();
@@ -871,18 +930,9 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
         registry.register(Arc::clone(&worker)).expect("registered");
         assert!(registry.set_worker_overloaded(&worker, true));
     }
-    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": {"p": {
-            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": true}}],
-            "pick": "round-robin"
-        }}
-    }))
-    .expect("a policy spec");
     engine_on(
         &app.policy_registry,
-        AppliedSpec::validate(&spec).expect("a refusing profile"),
+        AppliedSpec::validate(&refusing_profile()).expect("a refusing profile"),
     );
     let pair = PDRouter::new(&app).await.expect("the pair router");
     let single = Router::new(&app).await.expect("the single router");

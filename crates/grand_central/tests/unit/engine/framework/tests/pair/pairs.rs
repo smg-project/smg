@@ -265,11 +265,8 @@ fn a_pairs_decision_counts_a_list_at_the_requests_places() {
 /// stands, each where wholly over its thresholds. A prefill that pairs
 /// with no decode is no prefill of that list.
 ///
-/// Under a binding that steers a decision says no list, behind a part as
-/// over whole lists. The one prefill is over its thresholds and its
-/// partner is down, so the binding has no pair to steer to. Behind a part
-/// the shed keeps the veto's name, and over whole lists it has no
-/// endpoint.
+/// A steering binding has no endpoint when the overloaded prefill's
+/// partner is down, even if a demand narrowed the lists.
 #[test]
 fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     let engine = |sheds: bool| {
@@ -340,12 +337,21 @@ fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     // A binding that steers says no list. The partner is down.
     let down = [pair_row(0, 7, false, true)];
     let apart = Some((ShedReason::NoEndpoints, "partnered"));
-    assert_eq!(said_by(&steers, &[over], &down, true), (saturated, None));
-    assert_eq!(said_by(&steers, &[over], &down, false), (apart, None));
-    assert_eq!(
-        said(&[over], &down, true),
-        (saturated, Some(ShedOver::Prefills))
-    );
+    let mut stalled = over;
+    stalled.health.stalled = true;
+    let prefills = [stalled, pair_row(1, 7, true, false)];
+    for part in [false, true] {
+        assert_eq!(said_by(&steers, &[over], &down, part), (apart, None));
+        assert_eq!(
+            said_by(&steers, &prefills, &down, part),
+            (if part { apart } else { doubt }, None),
+            "only a whole-pool count consults the first ready prefill"
+        );
+        assert_eq!(
+            said(&[over], &down, part),
+            (saturated, Some(ShedOver::Prefills))
+        );
+    }
 }
 
 /// The word of the list a shed was made over is its decision's alone:

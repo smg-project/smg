@@ -34,8 +34,6 @@ use super::{
     demands::Demands,
     records::{PoolRecords, RowWords},
 };
-#[cfg(feature = "in-process")]
-use crate::document::NamedBuilds;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -7844,8 +7842,6 @@ pub struct Engine {
     /// ([`Self::names_any`]).
     #[cfg(feature = "in-process")]
     names_any: bool,
-    #[cfg(feature = "in-process")]
-    named_builds: Option<Box<NamedBuilds<Self>>>,
     /// Per profile, whether no stage of it reads a fact of a request
     /// beside its seed and the decision's instant: every scorer and the
     /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
@@ -9495,16 +9491,6 @@ impl RowTest<'_> {
 }
 
 impl Engine {
-    #[cfg(feature = "in-process")]
-    pub(crate) fn keep_named_builds(&mut self, builds: NamedBuilds<Self>) {
-        self.named_builds = Some(Box::new(builds));
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn take_named_builds(&mut self) -> Option<Box<NamedBuilds<Self>>> {
-        self.named_builds.take()
-    }
-
     /// The engine of `profiles` under `bindings`. `needs` is what no stage
     /// declares: a sessions rule's counts and the view's list of headers.
     /// Every profile's stages are folded in here, so the summary
@@ -10138,8 +10124,6 @@ impl Engine {
             some_hold_ahead,
             #[cfg(feature = "in-process")]
             names_any: false,
-            #[cfg(feature = "in-process")]
-            named_builds: None,
             reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
@@ -14350,15 +14334,10 @@ impl Engine {
         let (model, phase) = (facts.model, facts.phase);
         // Reuse the binding the live decision kept. Otherwise look up the
         // binding and its shadow rules together, by table or by a walk.
+        let binding_and_rules = |at: usize| self.bindings.get(at).zip(self.shadow_rules.get(at));
         let (entry, &(placing, vetoed)) = match &self.by_model {
-            _ if FOUND => {
-                let at = scratch.found? as usize;
-                (self.bindings.get(at)?, self.shadow_rules.get(at)?)
-            }
-            Some(by_model) => {
-                let at = by_model.find(&self.bindings, model, phase)?;
-                (self.bindings.get(at)?, self.shadow_rules.get(at)?)
-            }
+            _ if FOUND => binding_and_rules(scratch.found? as usize)?,
+            Some(by_model) => binding_and_rules(by_model.find(&self.bindings, model, phase)?)?,
             None => {
                 let mut bound = self.bindings.iter().zip(&self.shadow_rules);
                 bound.find(|(entry, _)| entry.takes(model, phase))?

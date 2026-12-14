@@ -22,12 +22,9 @@
 //! - Two start from a call that takes the one field a document must write:
 //!   [`ProfileSpec::of`] and [`RoutingKeySpec::of`].
 
-#[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg(feature = "in-process")]
 use self::spec::HashDepths;
-#[cfg(feature = "in-process")]
 use crate::load::signals::SignalColumn;
 
 pub(crate) mod applied;
@@ -60,18 +57,20 @@ pub use spec::{
     OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };
 
-#[cfg(feature = "in-process")]
 type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);
+
+enum BuildFor<'a, T> {
+    Validation,
+    Application(&'a mut NamedBuilds<T>),
+    Override,
+}
 
 /// An override that affects validation must be installed from that same
 /// build. A declined name stays declined even if the host changes its mind.
-#[cfg(feature = "in-process")]
-#[derive(Debug)]
-pub(crate) struct NamedBuilds<T> {
+struct NamedBuilds<T> {
     checked: BTreeMap<(usize, String), Option<Box<Build<T>>>>,
 }
 
-#[cfg(feature = "in-process")]
 impl<T> NamedBuilds<T> {
     fn new() -> Self {
         Self {
@@ -85,6 +84,7 @@ impl<T> NamedBuilds<T> {
         accepted
     }
 
+    #[cfg(feature = "in-process")]
     fn take(
         &mut self,
         at: usize,

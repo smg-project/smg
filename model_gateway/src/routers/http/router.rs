@@ -3870,18 +3870,14 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    let typed = selected
+                    let refused = selected
                         .as_ref()
-                        .is_err_and(placement::SingleMiss::is_typed);
-                    if !waited && !typed {
+                        .is_err_and(placement::SingleMiss::refuses_stream);
+                    if !waited && !refused {
                         break selected.map_err(|_| None);
                     }
-                    // A request that waited, and one the engine refused by
-                    // its typed word, is judged here where it misses, as the
-                    // typed route judges one. The refusal names the model it
-                    // was placed under: no body is read. The buffered path
-                    // would ask under a new hold, for a second whole wait,
-                    // and decide a refused request a second time.
+                    // Buffering would start a second wait or charge a refused request again.
+                    // The refusal names the model used for placement while the body stays unread.
                     let site = "Router::route_streaming_request";
                     break self
                         .selected_or_refusal(site, served, served, scope, selected)
