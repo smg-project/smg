@@ -2581,14 +2581,15 @@ fn at_most_128_distinct_stop_ids_pass() {
     );
 }
 
-/// The cap is the engine's `VLLM_MAX_STOP_TOKEN_IDS` as vLLM reads it, 128
-/// when it is unset or names no count.
+/// `VLLM_MAX_STOP_TOKEN_IDS` lowers the cap and never raises it: 128 when it
+/// is unset, above 128, or names no count, which vLLM refuses at startup.
 #[test]
-fn the_cap_follows_vllm_max_stop_token_ids() {
+fn vllm_max_stop_token_ids_only_lowers_the_cap() {
     for (configured, cap) in [
         (None, 128),
         (Some("64"), 64),
-        (Some(" 256\n"), 256),
+        (Some(" 64\n"), 64),
+        (Some("256"), 128),
         (Some("many"), 128),
     ] {
         assert_eq!(stop_token_ids_cap(configured), cap, "{configured:?}");
@@ -2597,7 +2598,6 @@ fn the_cap_follows_vllm_max_stop_token_ids() {
     assert!(refuse_too_many_stop_token_ids(&ids, 64)
         .unwrap_err()
         .starts_with("Too many stop_token_ids: 65. The max number is 64."));
-    assert_eq!(refuse_too_many_stop_token_ids(&ids, 256), Ok(()));
 }
 
 /// The cap holds from vLLM 0.35 on, for a connection with any engine there;

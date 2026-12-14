@@ -1227,21 +1227,26 @@ pub(crate) const MAX_STOP_TOKEN_IDS_ENV: &str = "VLLM_MAX_STOP_TOKEN_IDS";
 /// The engine's cap when [`MAX_STOP_TOKEN_IDS_ENV`] is unset.
 const DEFAULT_MAX_STOP_TOKEN_IDS: usize = 128;
 
-/// The cap of an engine whose [`MAX_STOP_TOKEN_IDS_ENV`] is `configured`, as
-/// the engine reads it. The value is read from this process's environment,
-/// which the Rust servicer and `smg serve` share with their engines; a value
-/// that is not a count keeps the default.
+/// The cap on distinct stop ids for this process's [`MAX_STOP_TOKEN_IDS_ENV`],
+/// `configured`. The Rust servicer and `smg serve` share their engine's
+/// environment, but a gateway may front engines it did not launch, so the
+/// value only lowers the default: an engine started with a higher cap is
+/// still held to the default. A value that is not a count, which vLLM refuses
+/// at startup, keeps the default here with a warning.
 pub(crate) fn stop_token_ids_cap(configured: Option<&str>) -> usize {
     let Some(value) = configured else {
         return DEFAULT_MAX_STOP_TOKEN_IDS;
     };
-    value.trim().parse().unwrap_or_else(|_| {
-        tracing::warn!(
-            "{MAX_STOP_TOKEN_IDS_ENV}={value:?} is not a count; holding vLLM requests \
-             to {DEFAULT_MAX_STOP_TOKEN_IDS} distinct stop ids"
-        );
-        DEFAULT_MAX_STOP_TOKEN_IDS
-    })
+    match value.trim().parse::<usize>() {
+        Ok(cap) => cap.min(DEFAULT_MAX_STOP_TOKEN_IDS),
+        Err(_) => {
+            tracing::warn!(
+                "{MAX_STOP_TOKEN_IDS_ENV}={value:?} is not a count; holding vLLM requests \
+                 to {DEFAULT_MAX_STOP_TOKEN_IDS} distinct stop ids"
+            );
+            DEFAULT_MAX_STOP_TOKEN_IDS
+        }
+    }
 }
 
 /// Whether the requests of a connection to engines of `versions` are held to

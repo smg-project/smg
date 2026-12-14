@@ -271,7 +271,7 @@ pub(crate) struct ZmqConnectionMeta {
     /// The engine's cap on distinct stop ids that the vLLM requests of this
     /// connection are held to, read once at connect: none unless a rank
     /// reported a release from 0.35 on ([`caps_stop_token_ids`]), else the
-    /// engine's configured cap ([`stop_token_ids_cap`]).
+    /// cap this process's environment sets ([`stop_token_ids_cap`]).
     max_stop_token_ids: Option<usize>,
     /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
     /// by the tests alone.
