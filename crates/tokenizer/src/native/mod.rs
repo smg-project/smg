@@ -104,7 +104,7 @@ mod wide_pieces;
 
 use learned_pieces::LearnedPieces;
 use long_entries::LongEntryFilter;
-use merge::{ByteTokens, MergeTable};
+use merge::{ByteTokens, MergeTable, WholeTokens};
 use nfc::NfcQuick;
 use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
@@ -117,7 +117,7 @@ use wide_pieces::{WideKey, WidePieceTable};
 
 use crate::{
     encode_path::{Declined, Fallback},
-    word_cache::{Listing, ModelView, TokenizerOf},
+    word_cache::{Listing, ModelView, ReadBpe, TokenizerOf},
 };
 
 /// The split the `ByteLevel` pre-tokenizer applies itself when `use_regex`
@@ -1184,24 +1184,27 @@ fn is_normalized(text: &str, form: Normalizer) -> bool {
 /// when it is in that form already: only a stretch that is not settled and
 /// not in the form goes through the crate's normalizer (its iterator
 /// reports a byte-offset shift with each character, which this path has no
-/// use for), the other stretches are copied. A stretch is read by the NFC
-/// quick check where the form is NFC and the caller has one (its tables
-/// place most characters; the library reads the windows they cannot), by
-/// the library's check for the form otherwise.
+/// use for), the other stretches are copied. Where the form is NFC and the
+/// caller has the quick check, [`NfcQuick::normalize`] does this by the
+/// quick check's walk (its tables place most characters; the library reads
+/// the stretches they cannot), and the text between the stretches it writes
+/// is copied whole; otherwise each stretch is read by the library's check
+/// for the form. NFKC keeps this stretch-wise path: the walk's tables are
+/// NFC's quick check, and NFKC's answers No for every compatibility
+/// character that NFC calls Yes, so the walk would need tables of its own.
 fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> Cow<'a, str> {
-    let in_form = |stretch: &str| match (form, quick) {
-        (Normalizer::Nfc, Some(quick)) => quick.is_nfc(stretch),
-        _ => form.holds(stretch),
-    };
+    if let (Normalizer::Nfc, Some(quick)) = (form, quick) {
+        return quick.normalize(text);
+    }
     let mut owned: Option<String> = None;
     for (start, stretch, settled) in stretches(text) {
-        if settled || in_form(stretch) {
+        if settled || form.holds(stretch) {
             if let Some(out) = &mut owned {
                 out.push_str(stretch);
             }
         } else {
             let out = owned.get_or_insert_with(|| {
-                let mut out = String::with_capacity(text.len() + 16);
+                let mut out = String::with_capacity(normalized_capacity(text));
                 out.push_str(&text[..start]);
                 out
             });
@@ -1209,6 +1212,12 @@ fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> C
         }
     }
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// What a buffer for `text` normalized is made with: its length and room
+/// for a few characters that grow.
+fn normalized_capacity(text: &str) -> usize {
+    text.len() + 16
 }
 
 /// GPT-2's `bytes_to_unicode`: the alphabet character for each byte.
@@ -2572,6 +2581,40 @@ impl NativeEncoder {
         Ok((raw, normalized))
     }
 
+    /// Whether the vocabulary seed walks the merges for the entries they
+    /// prove whole (see `MergeTable::tokens_merged_whole`): on the
+    /// byte-level path, not under `ignore_merges` (where the seed takes
+    /// every entry's own id without a merge), for a file whose read resolved
+    /// the merges to ids, and where its first merges are in learned order
+    /// (`MergeTable::merges_build_up`). Asked while the read is at hand,
+    /// before the model is built; holds nothing. (A model with merge dropout
+    /// has no merge table here, so it is not walked.)
+    ///
+    /// Only a dense vocabulary walks: one spelling an id and every id below
+    /// its length (`ReadBpe::dense`). The walk proves ids, each the product
+    /// of a merge whose spelling is its halves' joined, and the seed reads
+    /// each id's spelling back (from the listing, or the model by id). With
+    /// one spelling an id, the spelling read back is the one the merge
+    /// formed, so a proven entry is seeded from its own proof. A vocabulary
+    /// that gives one id two spellings would hand the seed either, and the
+    /// alias would take the product's id instead of the merge of its own
+    /// bytes.
+    pub(crate) fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
+        let Some(table) = self.merges.as_ref().filter(|table| !table.ignore_merges) else {
+            return false;
+        };
+        self.chars.is_none()
+            && read
+                .filter(|read| read.dense)
+                .and_then(|read| {
+                    read.pairs
+                        .get()
+                        .as_deref()
+                        .map(|merges| table.merges_build_up(merges))
+                })
+                .unwrap_or(false)
+    }
+
     /// The vocabulary's own pieces with their ids, the table every thread
     /// reads before its own cache: each entry of the model's vocabulary whose
     /// spelling maps back from the byte-level alphabet to 1..=15 raw bytes,
@@ -2593,14 +2636,38 @@ impl NativeEncoder {
     /// words a seed read through the model merges would otherwise fill that
     /// cache on every thread of the pool, and the crate never clears a
     /// thread's cache of a dropped model.
-    pub(crate) fn seed_vocabulary(&mut self, model: &ModelWrapper, listing: Option<&Listing>) {
-        (self.seed, self.seed_covers_short_entries, self.long_entries) = Self::vocabulary_seed(
-            model,
-            listing,
-            &self.alphabet,
-            self.merges.as_ref(),
-            self.chars.as_deref(),
-        );
+    ///
+    /// `walk`: the file's merges in rank order, taken out of its read where
+    /// [`Self::walks_merges`] holds, for the walk that proves which entries
+    /// they merge whole.
+    pub(crate) fn seed_vocabulary(
+        &mut self,
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        walk: Option<&[[u32; 3]]>,
+    ) {
+        let (alphabet, merges, chars) =
+            (&self.alphabet, self.merges.as_ref(), self.chars.as_deref());
+        // A listing is the whole vocabulary. The seed's logged time starts
+        // before the walk, which is part of this seed.
+        let whole = merges.zip(walk).map(|(table, walk)| {
+            // The proof holds only over the table's own merges, on the
+            // byte-level path without `ignore_merges` (`walks_merges`).
+            debug_assert!(chars.is_none() && !table.ignore_merges);
+            debug_assert_eq!(walk.len(), table.merges());
+            let started = Instant::now();
+            let whole = table.tokens_merged_whole(
+                walk,
+                listing.map_or_else(|| model.get_vocab_size(), |listing| listing.len() as usize),
+            );
+            (whole, started)
+        });
+        (self.seed, self.seed_covers_short_entries, self.long_entries) = match (merges, &whole) {
+            (Some(table), Some((whole, started))) => {
+                Self::vocabulary_seed_proven(model, listing, alphabet, table, whole, *started)
+            }
+            _ => Self::vocabulary_seed(model, listing, alphabet, merges, chars),
+        };
         self.misses_wait =
             Self::merges_every_short_piece(self.merges.as_ref(), self.seed_covers_short_entries);
     }
@@ -2878,6 +2945,232 @@ impl NativeEncoder {
             filter.insert(bytes);
         }
         let filter = (covers && chars.is_none()).then_some(filter);
+        tracing::debug!(
+            entries = table.len(),
+            slots = table.slots(),
+            long_entries = long,
+            long_entry_bytes = filter.as_ref().map_or(0, LongEntryFilter::bytes),
+            covers_short_entries = covers_short,
+            threads,
+            ms = started.elapsed().as_millis() as u64,
+            "the native encoder's vocabulary pieces"
+        );
+        (table, covers_short, filter)
+    }
+
+    /// [`Self::vocabulary_seed`] on the byte-level path over `table`, where
+    /// the walk proved `whole` of the file's merges: a proven entry is seeded
+    /// with its own id, any other merged over the table as there; the seed
+    /// holds the same entries with the same ids, inserted in the same order.
+    ///
+    /// Two plain functions rather than one body shared by both seeds: one
+    /// shared body measures slower on load, on the loads that walk and on
+    /// those that do not. A fix to one belongs in the other.
+    ///
+    /// `started`: when the walk began, so that the logged time covers the
+    /// walk and the seed.
+    fn vocabulary_seed_proven(
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        alphabet: &[char; 256],
+        merges: &MergeTable,
+        whole: &WholeTokens,
+        started: Instant,
+    ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
+        let ModelWrapper::BPE(bpe) = model else {
+            return (ShortPieceTable::for_entries(0), false, None);
+        };
+        if bpe.dropout.is_some_and(|dropout| dropout > 0.0) {
+            return (ShortPieceTable::for_entries(0), false, None);
+        }
+        // The byte each alphabet character stands for, by character.
+        let mut byte_of = vec![None; alphabet.iter().map(|&c| c as usize).max().unwrap_or(0) + 1];
+        for (byte, &c) in alphabet.iter().enumerate() {
+            byte_of[c as usize] = Some(byte as u8);
+        }
+        // A listing is the whole vocabulary, and a model that was not built
+        // has no size.
+        let vocab_size =
+            listing.map_or_else(|| bpe.get_vocab_size(), |listing| listing.len() as usize);
+        // The ids of one entry (`piece` its raw bytes): its own id where the
+        // walk proved it, else the merge of its bytes over the table.
+        let ids_of = |id: u32, piece: &[u8], scratch: &mut SeedScratch| {
+            if merges.lacks_a_token_for(piece) {
+                return None;
+            }
+            scratch.ids.clear();
+            if whole.holds(id) {
+                if cfg!(debug_assertions) {
+                    merges.merge(piece, &mut scratch.ids);
+                    debug_assert_eq!(
+                        scratch.ids,
+                        [id],
+                        "entry {id} proven but not the merge of its bytes"
+                    );
+                }
+                return Some(SeededIds::of(&[id]));
+            }
+            merges.merge(piece, &mut scratch.ids);
+            (scratch.ids.len() <= SHORT_PIECE_MAX_BYTES).then(|| SeededIds::of(&scratch.ids))
+        };
+        // One id's read: `None` for an id that is no entry, else the seeded
+        // piece, the bytes of a long byte-level piece, or `None` inside for
+        // an entry that is no byte-level piece.
+        let read = |id: u32, scratch: &mut SeedScratch| -> Option<Option<Seeded>> {
+            let owned;
+            let entry: &str = match listing {
+                Some(listing) => listing.get(id)?,
+                None => {
+                    owned = bpe.id_to_token(id)?;
+                    &owned
+                }
+            };
+            let seeded = (|| {
+                let mut piece = [0u8; SHORT_PIECE_MAX_BYTES];
+                let mut len = 0;
+                // The bytes of an entry past the key's length, with the
+                // key's bytes in front: a long entry for the filter.
+                let mut long = Vec::new();
+                for c in entry.chars() {
+                    let byte = byte_of.get(c as usize).copied().flatten()?;
+                    if len < SHORT_PIECE_MAX_BYTES {
+                        piece[len] = byte;
+                        len += 1;
+                    } else {
+                        if long.is_empty() {
+                            long.extend_from_slice(&piece);
+                        }
+                        long.push(byte);
+                    }
+                }
+                if !long.is_empty() {
+                    return Some(Seeded::Long(long.into_boxed_slice()));
+                }
+                let key = ShortPieceKey::of(&piece[..len])?;
+                let ids = ids_of(id, &piece[..len], scratch)?;
+                Some(Seeded::Short(key, ids))
+            })();
+            Some(seeded)
+        };
+        // The pass reads a window of ids at a time into one list of slots
+        // the calling thread owns and reuses, and the calling thread puts
+        // each window's short pieces straight into the table: no list of
+        // them as long as the vocabulary stands beside it (the long
+        // spellings wait for the filter). What the pass holds for
+        // a time stays behind after the load as free memory: the system
+        // allocator gives back no free top below the threshold that a freed
+        // block as large as the vocabulary file has raised. The table is
+        // made before the pass, so in the slots for a count the listing
+        // gives without a merge: a short piece has no more characters than
+        // its key has bytes.
+        let mut table = match listing {
+            Some(listing) => {
+                ShortPieceTable::for_entries(listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
+                    entry.chars().nth(SHORT_PIECE_MAX_BYTES).is_none()
+                }))
+            }
+
+            // No count before the pass: the table starts small and grows
+            // in place, in a reservation for the whole vocabulary, its only
+            // bound: 33 bytes a slot of address space, written only as far
+            // as pieces are stored. Below 4,096 slots a step of growth is
+            // more than a doubling (64 to 1,024 at the 49th piece), so
+            // `fitted` may make a smaller table of what this one holds.
+            None => ShortPieceTable::with_slots(MIN_SLOTS, ShortPieceTable::slots_for(vocab_size)),
+        };
+        let mut slots: Vec<Option<Option<Seeded>>> =
+            Vec::with_capacity(SEED_WINDOW.min(vocab_size));
+        let mut entries = 0usize;
+        // Whether the table took every short entry: an insert refuses one
+        // that would make a run of `PROBE_SLOTS` taken slots.
+        let mut took_every_short = true;
+        let mut long_entries: Vec<Box<[u8]>> = Vec::new();
+        let mut again = SeedScratch::default();
+        // An id that was an entry has a slot that is `Some`; the seeded
+        // pieces are the inner `Some`s. A read leaves a short entry's ids
+        // in its scratch: one of more ids than a slot holds is read again.
+        let mut keep = |first: u32, slots: &mut Vec<Option<Option<Seeded>>>| {
+            for (id, slot) in (first..).zip(slots.drain(..)) {
+                let Some(seeded) = slot else { continue };
+                entries += 1;
+                match seeded {
+                    Some(Seeded::Short(key, ids)) => {
+                        if let Some(ids) = ids.inline() {
+                            took_every_short &= table.insert(key, ids, vocab_size);
+                        } else if let Some(Some(Seeded::Short(..))) = read(id, &mut again) {
+                            took_every_short &= table.insert(key, &again.ids, vocab_size);
+                        }
+                    }
+                    Some(Seeded::Long(bytes)) => long_entries.push(bytes),
+                    // `Asked` is unreachable: this seed asks no model.
+                    Some(Seeded::Asked(..)) | None => {}
+                }
+            }
+        };
+        let windows = || {
+            (0..vocab_size)
+                .step_by(SEED_WINDOW)
+                .map(|start| start as u32..(start + SEED_WINDOW).min(vocab_size) as u32)
+        };
+        // The windows, jobs and pool are `vocabulary_seed`'s (see there).
+        let read_window = |window: Range<u32>, slots: &mut Vec<Option<Option<Seeded>>>| {
+            let job = (SEED_WINDOW / rayon::current_num_threads().max(1)).clamp(256, 2048);
+            window
+                .into_par_iter()
+                .with_min_len(job)
+                .map_init(SeedScratch::default, |scratch, id| read(id, scratch))
+                .collect_into_vec(slots);
+        };
+        let threads = if rayon::current_thread_index().is_some() {
+            for window in windows() {
+                let first = window.start;
+                read_window(window, &mut slots);
+                keep(first, &mut slots);
+            }
+            rayon::current_num_threads()
+        } else {
+            let pooled = rayon::ThreadPoolBuilder::new()
+                .num_threads(SEED_THREADS)
+                .thread_name(|index| format!("vocab-seed-{index}"))
+                .build_scoped(
+                    |thread| thread.run(),
+                    |pool| {
+                        for window in windows() {
+                            let first = window.start;
+                            pool.install(|| read_window(window, &mut slots));
+                            keep(first, &mut slots);
+                        }
+                    },
+                );
+            match pooled {
+                Ok(()) => SEED_THREADS,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not build the vocabulary seed's pool; reading on the calling thread"
+                    );
+                    let mut scratch = SeedScratch::default();
+                    for window in windows() {
+                        let first = window.start;
+                        slots.extend(window.map(|id| read(id, &mut scratch)));
+                        keep(first, &mut slots);
+                    }
+                    1
+                }
+            }
+        };
+        let covers = entries == vocab_size;
+        let long = long_entries.len();
+        let held = table.len();
+        let table = table.fitted();
+        // A short piece the seed misses is no entry only where the seed
+        // holds every short entry the pass read.
+        let covers_short = covers && took_every_short && table.len() == held;
+        let mut filter = LongEntryFilter::for_entries(long);
+        for bytes in &long_entries {
+            filter.insert(bytes);
+        }
+        let filter = covers.then_some(filter);
         tracing::debug!(
             entries = table.len(),
             slots = table.slots(),
