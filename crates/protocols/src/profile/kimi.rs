@@ -274,13 +274,14 @@ fn validate_strict_tool_schemas(
     let root = (None, req.tools.as_deref().unwrap_or_default());
     let messages = req.messages.iter().enumerate();
     let messages = messages.map(|(i, msg)| (Some(i), message_tools(msg)));
+    let mut work = WORK_PER_REQUEST;
     for (message, tools) in std::iter::once(root).chain(messages) {
         for (index, tool) in tools.iter().enumerate() {
             let function = &tool.function;
             let (Some(true), Some(parameters)) = (function.strict, &function.parameters) else {
                 continue;
             };
-            if SchemaGraph::read(parameters).has_endless_schema() {
+            if SchemaGraph::read(parameters, &mut work).has_endless_schema() {
                 let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
                 let field = format!("{prefix}tools[{index}].function.parameters");
                 let message = format!(
@@ -386,6 +387,8 @@ fn reference_or_annotation(key: &str) -> bool {
 
 /// Shared schemas can otherwise be expanded once for every combination of branches.
 const WORK_PER_VALUE: usize = 32;
+/// Padding raises a schema's own budget, so this bounds a request's time and memory.
+const WORK_PER_REQUEST: usize = 1 << 18;
 const BYTES_PER_STEP: usize = 64;
 
 /// Intersect all constraints on one value before expanding its container kind.
@@ -529,8 +532,9 @@ fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
 }
 
 impl<'a> SchemaGraph<'a> {
-    fn read(root: &'a Value) -> Self {
+    fn read(root: &'a Value, work: &mut usize) -> Self {
         let dialect = Dialect::declared(root);
+        let budget = (*work).min(WORK_PER_VALUE * values_in(root).count());
         let mut graph = Self {
             root,
             root_id: root
@@ -538,11 +542,12 @@ impl<'a> SchemaGraph<'a> {
                 .and_then(|map| dialect.resource_id(map))
                 .and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
             dialect,
-            left: WORK_PER_VALUE * values_in(root).count(),
+            left: budget,
             ..Self::default()
         };
         graph.index_resources();
         graph.stopped = graph.read_nodes().is_err();
+        *work -= budget - graph.left;
         graph
     }
 
@@ -1081,11 +1086,12 @@ impl<'a> SchemaGraph<'a> {
             self.nodes[owner].impossible = true;
             return Ok(());
         }
-        // Visit narrow requirements before expensive merges, in a stable order.
+        // Visit narrow requirements before expensive merges. Ids order names
+        // in constant time, where comparing two names would read both.
         self.spend(sort_cost(object.required.len()))?;
         object.required.sort_by_cached_key(|&id| {
             let count = fields.get(&Property::Named(id)).map_or(0, Vec::len);
-            (count, self.property_names[id])
+            (count, id)
         });
         let has_patterns = rules.iter().any(|rule| patterns(rule).is_some());
         let mut read_default = false;
