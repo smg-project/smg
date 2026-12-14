@@ -35,7 +35,14 @@ use super::{
 };
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
-    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::{
+            placement::{miss_failure, PlacementFailure, SingleMiss, NO_TRUSTED_WORKERS_CODE},
+            snapshot::WorkerRegistry,
+        },
+        error,
+        grpc::backend_client::BasicWorkerBuilder,
+    },
 };
 
 /// A configuration whose three TLS files are under `directory`, with
@@ -877,4 +884,46 @@ async fn a_worker_taken_out_for_its_health_after_its_wait_stays_out() {
     );
     assert_eq!(engine.dials(), dials);
     assert!(waits.waiting.lock().is_empty());
+}
+
+/// A model whose every worker this side refuses answers 503
+/// `no_trusted_workers`, whatever its placement said of placing nobody:
+/// nothing, or the stage that emptied the pool. One worker that passes
+/// leaves the answer to the placement.
+#[test]
+fn a_pool_refused_whole_answers_no_trusted_workers_under_any_miss() {
+    let refused = Engine::refused();
+    let passing = Engine::default();
+    let out = |engine: &Engine| unchecked_worker_stated(engine, WorkerStatus::NotReady);
+    let whole = [out(&refused), out(&refused)];
+    let part = [out(&refused), out(&passing)];
+    let code = |miss: &SingleMiss, pool: &[Arc<dyn Worker>], shedding: bool| match miss_failure(
+        miss.clone(),
+        pool,
+        "model",
+        shedding,
+    ) {
+        PlacementFailure::Refused(answer) => {
+            Some(error::extract_error_code_from_response(&answer).to_owned())
+        }
+        _ => None,
+    };
+    for miss in [
+        SingleMiss::UNSAID,
+        SingleMiss::Shed("healthy"),
+        SingleMiss::Shed("not-overloaded"),
+    ] {
+        for shedding in [false, true] {
+            assert_eq!(
+                code(&miss, &whole, shedding).as_deref(),
+                Some(NO_TRUSTED_WORKERS_CODE),
+                "{miss:?}, shedding={shedding}"
+            );
+            assert_eq!(
+                code(&miss, &part, shedding),
+                None,
+                "{miss:?}, shedding={shedding}"
+            );
+        }
+    }
 }
