@@ -563,6 +563,143 @@ fn texts_of_one_kind_throughout_encode_as_the_library_does() {
 }
 
 #[test]
+fn a_text_no_piece_of_its_length_starts_and_ends_like_is_not_asked() {
+    // `aa` is a piece and `aaa` is not, nor any piece of three bytes that
+    // starts with `a` and ends with `aa`: a word of `a` asks the model for
+    // `a` and `aa` at each `a`, not for `aaa`.
+    let library = library(&definition());
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let ModelWrapper::Unigram(model) = library.get_model() else {
+        panic!("the model of the definition is Unigram");
+    };
+    let word = format!("{MARKER}{}", "a".repeat(2000));
+    let asked = Cell::new(0_usize);
+    let (mut best, mut ids) = (Vec::new(), Vec::new());
+    encoder.best_path(
+        |text| {
+            asked.set(asked.get() + 1);
+            model.token_to_id(text)
+        },
+        &word,
+        &mut best,
+        &mut ids,
+    );
+    assert_eq!(ids, library_ids(&library, &word[MARKER.len()..], false));
+    assert!(asked.get() <= 2 * 2001, "{} texts asked", asked.get());
+}
+
+#[test]
+fn a_run_of_unknown_characters_no_piece_starts_like_is_not_asked() {
+    // No piece starts with the first byte of `文`: the run of them is one
+    // unknown piece, and its text is not asked of the model.
+    let library = library(&definition());
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let ModelWrapper::Unigram(model) = library.get_model() else {
+        panic!("the model of the definition is Unigram");
+    };
+    let run = "\u{6587}".repeat(100);
+    let word = format!("{MARKER}{run}");
+    let asked = std::cell::RefCell::new(Vec::new());
+    let (mut best, mut ids) = (Vec::new(), Vec::new());
+    encoder.best_path(
+        |text| {
+            asked.borrow_mut().push(text.to_owned());
+            model.token_to_id(text)
+        },
+        &word,
+        &mut best,
+        &mut ids,
+    );
+    assert_eq!(ids, library_ids(&library, &run, false));
+    assert!(!asked.borrow().contains(&run), "{:?}", asked.borrow());
+}
+
+#[test]
+fn every_piece_is_a_candidate_where_it_starts() {
+    // Pieces of every first byte length, of 1 to 40 bytes and around 64,
+    // 256 and 512 bytes, each of a mix of characters: none is turned away.
+    let letters = ["a", "z", "\u{e9}", "\u{4e2d}", "\u{1f600}", MARKER];
+    let mut pieces = Vec::new();
+    for (at, first) in letters.iter().enumerate() {
+        for len in (1..=40).chain([63, 64, 65, 255, 256, 257, 300, 511, 512, 513]) {
+            let mut piece = String::from(*first);
+            for letter in letters.iter().cycle().skip(at + 1) {
+                if piece.len() >= len {
+                    break;
+                }
+                piece.push_str(letter);
+            }
+            pieces.push(piece);
+        }
+    }
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    for piece in &pieces {
+        assert!(candidates.may_be(piece.as_bytes()), "{piece:?}");
+    }
+}
+
+#[test]
+fn no_text_is_a_candidate_of_no_pieces() {
+    // The empty piece adds nothing: no text of any length starts with it.
+    let candidates = super::Candidates::of(["", ""].into_iter());
+    for text in [
+        "a",
+        "ab",
+        "abc",
+        "a".repeat(32).as_str(),
+        "a".repeat(300).as_str(),
+    ] {
+        assert!(!candidates.may_be(text.as_bytes()), "{text:?}");
+    }
+    assert!(!candidates.may_be(b""));
+}
+
+#[test]
+fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
+    // The key is the first byte, the last two bytes and the length below
+    // 256. A text one bit of the key away from a piece is turned away when
+    // that piece is the only one, whichever bit it is.
+    let (first, end, len) = (b'a', *b"bc", 3_usize);
+    let bit = super::Candidates::end_bit(first, end, len);
+    for flip in 0..8 {
+        assert_ne!(
+            super::Candidates::end_bit(first ^ 1 << flip, end, len),
+            bit,
+            "first byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, [end[0] ^ 1 << flip, end[1]], len),
+            bit,
+            "next to last byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, [end[0], end[1] ^ 1 << flip], len),
+            bit,
+            "last byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, end, len ^ 1 << flip),
+            bit,
+            "length, bit {flip}"
+        );
+    }
+    // Past 255 the length shares its bit with the one 256 shorter.
+    assert_eq!(super::Candidates::end_bit(first, end, len + 256), bit);
+    let candidates = super::Candidates::of(["abc"].into_iter());
+    assert!(candidates.may_be(b"abc"));
+    for text in ["abb", "abe", "acc", "bbc", "aabc", "Abc"] {
+        assert!(
+            !candidates.may_end(text.as_bytes()[0], text.as_bytes()),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn a_batch_encodes_as_each_text_alone() {
     let (library, ours) = pair(&definition());
     let batch = ours
