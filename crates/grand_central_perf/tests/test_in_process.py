@@ -64,6 +64,9 @@ class Workloads(unittest.TestCase):
         with self.subTest(step="document"):
             turn = rebuild.split("let decide", 1)[1].split("measure(", 1)[0]
             self.assertNotIn("document.clone()", turn)
+        with self.subTest(step="registry"):
+            setup = rebuild.split("let decide", 1)[0]
+            self.assertIn("set_registry(", setup)
         with self.subTest(step="list"):
             self.assertIn("published(workers)", rebuild)
             self.assertNotIn("host.place(", rebuild)
@@ -82,6 +85,23 @@ class Workloads(unittest.TestCase):
         reports = source.split("fn reports(", 1)[1].split("\n}", 1)[0]
         self.assertIn('"resident-work"', reports)
         self.assertIn("resident(&mut loads)", reports)
+
+    def test_cost_terms_read_fields_the_worker_reports_vary(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        reports = source.split("fn reports(", 1)[1].split("\n}", 1)[0]
+        varied_by = {
+            "load.queued": "num_waiting_reqs",
+            "load.running": "num_running_reqs",
+            "load.waiting_uncached_tokens": "one_rank_load(queued",
+        }
+        for cell in cells()["cell"]:
+            if "least-cost" not in cell["args"]:
+                continue
+            profile = json.loads(cell["args"].split("--profile ")[1].split()[0])
+            for score in profile["score"]:
+                for term in score.get("least-cost", {}).get("terms", {}):
+                    with self.subTest(cell=cell["name"], term=term):
+                        self.assertIn(varied_by[term], reports)
 
     def test_tenant_runs_exclude_turns_that_leave_the_tenant_unset(self):
         threads = (BENCH / "runs/threads.rs").read_text()
@@ -233,9 +253,12 @@ class InProcess(unittest.TestCase):
                 with self.subTest(limit=by, extra=extra):
                     self.refuses("--tenants", "1000", "--entry", "place", "--limit", by, *extra)
 
-    def test_every_limit_a_run_names_is_met_by_each_timed_turn(self):
+    def test_every_switch_and_limit_a_run_names_is_met_by_each_timed_turn(self):
         place = "--cell power_of_two --entry place"
         refused = [
+            ("--put-out", "2", "--cell cache_aware --entry place --admission enforced"),
+            ("--put-out", "3", "--cell pair_round_robin --entry place --admission enforced"),
+            ("--admission", "enforced-turn", "--cell cache_aware --entry place"),
             ("--limit", "tenant", "--cell host_scorer --entry place_text --limit-mode refused"),
             ("--limit", "tenant", "--cell power_of_two --entry place_text"),
             ("--limit", "both", "--cell power_of_two --entry place_handed"),
@@ -245,15 +268,23 @@ class InProcess(unittest.TestCase):
             ("--limit", "tenant", f"{place} --admission enforced-turn"),
             ("--limit", "admission", "--cell pair_round_robin_by_estimate --entry place"),
             ("--admission", "held", "--cell cache_aware_by_size --entry place"),
+            ("--limit", "admission", "--cell power_of_two_by_size_beside_a_ring --entry place"),
+            ("--admission", "enforced", "--cell power_of_two_by_tenant --entry place"),
         ]
         for switch, value, line in refused:
             with self.subTest(switch=switch, value=value, line=line):
                 self.refuses(switch, value, *line.split())
         for line in [
+            f"{place} --admission enforced --put-out 2",
+            "--cell cache_aware --entry place --admission enforced --put-out 1",
             f"{place} --limit tenant --limit-mode refused",
             "--cell host_scorer --entry place --limit tenant",
             "--cell power_of_two --entry place_text --limit admission",
             "--cell pair_round_robin --entry place --limit admission",
+            "--cell power_of_two_by_size --entry place --limit admission",
+            "--cell power_of_two_by_size --entry place --admission enforced",
+            "--cell power_of_two_by_tenant --entry place --admission elsewhere",
+            "--cell power_of_two_by_tenant --entry place --limit admission --limit-elsewhere 1",
         ]:
             with self.subTest(line=line):
                 run = self.bench(*line.split())

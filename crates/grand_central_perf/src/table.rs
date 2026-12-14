@@ -119,10 +119,31 @@ pub struct Table {
     pub cells: Vec<Cell>,
 }
 
+/// What a run reads of each side.
+#[derive(Debug)]
+pub struct Plan<'a> {
+    /// The head's cells, read on both sides, in the head's order.
+    pub cells: Vec<&'a Cell>,
+    /// The base's cells, read on the base alone: their ids are missing on the head.
+    pub gone: Vec<&'a Cell>,
+}
+
 /// Whether no pool size stands twice: a size is one column of a cell, on both sides.
 pub fn distinct(sizes: &[u32]) -> bool {
     let seen: BTreeSet<&u32> = sizes.iter().collect();
     seen.len() == sizes.len()
+}
+
+/// Adds to `names` the cell each is read beside by `control`, and that cell's own: the
+/// walk ends where a cell names no control, or one it has met.
+fn with_controls<'a>(
+    names: &mut BTreeSet<&'a str>,
+    mut control: impl FnMut(&str) -> Option<&'a str>,
+) {
+    let mut walk: Vec<&str> = names.iter().copied().collect();
+    while let Some(name) = walk.pop() {
+        walk.extend(control(name).filter(|&control| names.insert(control)));
+    }
 }
 
 /// Whether a name is lower-case letters, digits and the marks of `also`.
@@ -188,7 +209,7 @@ impl Table {
     }
 
     /// The names a run asks for by `--set` or `--cells`. The pull-request set is the
-    /// whole run, which names none: it also reads the cells the head's table dropped.
+    /// whole run, which names none (see [`Table::plan`]).
     pub fn asked(&self, set: Option<CellSet>, names: &[String]) -> Result<Vec<String>> {
         match set {
             None => Ok(names.to_vec()),
@@ -203,38 +224,69 @@ impl Table {
         }
     }
 
-    /// The cells a run takes, in the table's order. No name asks for every cell of the
-    /// pull-request set. A named cell brings the cell it is read beside.
-    pub fn selected(&self, names: &[String]) -> Result<Vec<&Cell>> {
+    /// The cells each side of a run reads, `self` being the head's table. A run reads its
+    /// named cells, or in a whole run each pull-request cell of either table, and the
+    /// control each is read beside: the head's, else the base's. Both sides read a cell the
+    /// head holds. The base alone reads one the head lacks and, in a whole run, each of its
+    /// pull-request cells that the head runs neither in that set nor as a control of one.
+    pub fn plan<'a>(&'a self, base: &'a Self, names: &[String]) -> Result<Plan<'a>> {
+        let head = self;
+        let whole = names.is_empty();
+        let mut head_run = head.selected(names)?;
+        with_controls(&mut head_run, |name| head.cell(name)?.control.as_deref());
+        let whole_run_takes = |cell: &Cell| whole && cell.set == CellSet::PullRequest;
+        let both_read = |name: &str| {
+            head_run.contains(name)
+                || (head.cell(name).is_some() && !base.cell(name).is_some_and(whole_run_takes))
+        };
+        let mut read = head_run.clone();
+        read.extend(
+            base.cells
+                .iter()
+                .filter(|&cell| whole_run_takes(cell))
+                .map(|cell| cell.name.as_str()),
+        );
+        with_controls(&mut read, |name| {
+            let base_control = || base.cell(name)?.control.as_deref();
+            match head.cell(name) {
+                Some(cell) if both_read(name) => cell.control.as_deref().or_else(base_control),
+                _ => base_control(),
+            }
+        });
+        let is_read = |cell: &&Cell| read.contains(cell.name.as_str());
+        Ok(Plan {
+            cells: head
+                .cells
+                .iter()
+                .filter(is_read)
+                .filter(|cell| both_read(&cell.name))
+                .collect(),
+            gone: base
+                .cells
+                .iter()
+                .filter(is_read)
+                .filter(|cell| !both_read(&cell.name))
+                .collect(),
+        })
+    }
+
+    /// The cells a run names, or every cell of the pull-request set where it names none.
+    fn selected(&self, names: &[String]) -> Result<BTreeSet<&str>> {
         if names.is_empty() {
             let whole = self
                 .cells
                 .iter()
                 .filter(|cell| cell.set == CellSet::PullRequest);
-            return Ok(whole.collect());
+            return Ok(whole.map(|cell| cell.name.as_str()).collect());
         }
-        let mut wanted: BTreeSet<&str> = BTreeSet::new();
-        for name in names {
-            let Some(cell) = self.cell(name) else {
+        let named = |name: &String| match self.cell(name) {
+            Some(cell) => Ok(cell.name.as_str()),
+            None => {
                 let known: Vec<&str> = self.cells.iter().map(|c| c.name.as_str()).collect();
-                bail!("no cell {name:?}; the table's cells: {}", known.join(", "));
-            };
-            wanted.insert(&cell.name);
-            // A control may be read beside a control of its own: the walk ends where a
-            // cell names none, or names one it has met.
-            let mut beside = cell.control.as_deref();
-            while let Some(control) = beside {
-                if !wanted.insert(control) {
-                    break;
-                }
-                beside = self.cell(control).and_then(|c| c.control.as_deref());
+                bail!("no cell {name:?}; the table's cells: {}", known.join(", "))
             }
-        }
-        Ok(self
-            .cells
-            .iter()
-            .filter(|cell| wanted.contains(cell.name.as_str()))
-            .collect())
+        };
+        names.iter().map(named).collect()
     }
 
     fn check(&self) -> Result<()> {

@@ -3,13 +3,17 @@
 //! modes use a fresh list and one caller keeps generations in order.
 //!
 //! `list` measures publication and the first decision. `validate` adds the
-//! next generation's validation. `apply` also installs that generation.
+//! next generation's validation. `apply` also installs that generation,
+//! which joins each worker of the registry the engine follows.
 
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
-use smg_worker::identity::basic::Worker;
+use smg_grand_central::{
+    document::{AppliedSpec, PolicySpec},
+    engine::Members,
+};
+use smg_worker::{identity::basic::Worker, test_support::WorkerRegistry};
 
 use super::{measure, published, Host, Run};
 
@@ -62,6 +66,15 @@ pub(super) fn measured(
     let Some(&what) = STATED.get() else {
         return false;
     };
+    // The engine follows a registry of the run's workers, as a gateway's
+    // engine follows its own.
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in workers.iter() {
+        registry
+            .register(Arc::clone(worker))
+            .expect("a free address");
+    }
+    host.engine.set_registry(registry as Arc<dyn Members>);
     // The one caller takes the lock uncontended, and no turn copies the document.
     let next = Mutex::new(document.clone());
     let decide = |seed| {

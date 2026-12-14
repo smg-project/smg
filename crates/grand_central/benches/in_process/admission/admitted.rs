@@ -562,24 +562,29 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// Every limit a run names is met by each timed turn. Only the `place`
-/// entry's own turn on the standard loop states a tenant and counts a shed
-/// turn. The admission is written into the cell's first binding, which
-/// takes each turn only where it is the cell's one binding.
+/// Every switch that makes the run's turn, and every limit it names, is met
+/// by each timed turn. A cell whose callers make turns of their own times
+/// those. Only the `place` entry's own turn states a tenant and counts a
+/// shed turn. An admission written into the cell's first binding needs that
+/// binding to take every timed turn.
 pub(super) fn met(run: &Run) {
-    let own_turn = run.entry == "place"
-        && run.cell.uses_standard_loop()
-        && run.ticketed == Ticketed::No
-        && super::waited::stated(run).is_none();
+    let put_out = super::waited::stated(run).is_some();
+    let limits_turn = states_tenants(run) || refuses(run);
+    let makes_turn = run.ticketed != Ticketed::No || put_out || limits_turn;
     assert!(
-        own_turn || !(states_tenants(run) || refuses(run)),
-        "--limit tenant, --limit both and --limit-mode refused: --entry place on a single \
-         request's cell whose callers ask the run's turn, with no ticket and no --put-out 2 or 3"
+        !makes_turn || run.cell.uses_standard_loop(),
+        "--admission enforced-*, --put-out 2 and 3, --limit tenant, --limit both and \
+         --limit-mode refused: a single request's cell whose callers ask the run's turn"
     );
-    let limited = run.admission.is_some() || run.limit.is_some();
+    let own_turn = run.entry == "place" && run.ticketed == Ticketed::No && !put_out;
     assert!(
-        !limited || run.cell.binds_once(),
-        "--admission and --limit: a cell whose document holds one binding, which takes each turn"
+        own_turn || !limits_turn,
+        "--limit tenant, --limit both and --limit-mode refused: --entry place, with no ticket \
+         and no --put-out 2 or 3"
+    );
+    assert!(
+        !charges_own_binding(run) || run.cell.first_binding_takes_every_turn(),
+        "--admission and --limit: a cell whose first binding takes every timed turn"
     );
 }
 
@@ -713,6 +718,12 @@ const KINDS: &str = concat!(
 /// and `--limit both`.
 pub(super) fn states_tenants(run: &Run) -> bool {
     matches!(run.limit, Some(Limit::Tenant | Limit::Both))
+}
+
+/// Whether [`named`] writes an admission into the cell's own binding: every
+/// run but one that names all its limits at another binding.
+fn charges_own_binding(run: &Run) -> bool {
+    !run.elsewhere && (run.admission.is_some() || (run.limit.is_some() && !run.limit_elsewhere))
 }
 
 /// Whether a limit refuses the run's requests: under `--limit-mode
@@ -1002,7 +1013,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // limits where they stand at the cell's own binding. A run that names
     // its rate limits elsewhere and no load limit writes none.
     let batch = run.admission.is_some() || apart.is_none();
-    if batch && !run.elsewhere {
+    if charges_own_binding(run) {
         document.bindings[own].admission = named("batch");
     }
     let elsewhere = match (&apart, run.elsewhere) {

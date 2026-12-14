@@ -336,8 +336,8 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ShadowSpec,
-        TenantSpec,
+        AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
+        ShadowSpec, TenantSpec,
     },
     engine::{
         Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
@@ -447,8 +447,24 @@ impl Cell {
         self.single_request() && self.caller.is_none()
     }
 
-    fn binds_once(&self) -> bool {
-        (self.document)().bindings.len() == 1
+    /// Whether the first binding, where a run's limits are written, takes
+    /// every timed turn: each is of the model and no longer than a
+    /// conversation's last prompt, the longest a turn states.
+    fn first_binding_takes_every_turn(&self) -> bool {
+        let asked = &(self.document)().bindings[0].matcher;
+        let longest = conversations::FULL;
+        let holds_every_prompt = |bounds: Option<&Bounds<u32>>| {
+            bounds.is_none_or(|bounds| {
+                bounds.min.is_none_or(|min| min == 0)
+                    && bounds.max.is_none_or(|max| max as usize >= longest)
+            })
+        };
+        matches!(asked.model.as_str(), "*" | MODEL)
+            && asked.tenant.is_none()
+            && asked.priority.is_none()
+            && asked.header.is_none()
+            && holds_every_prompt(asked.prompt_tokens.as_ref())
+            && holds_every_prompt(asked.uncached_tokens.as_ref())
     }
 
     /// The cell `name` names.

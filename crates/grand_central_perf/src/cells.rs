@@ -37,7 +37,7 @@ use crate::{
     programs::{lock, Side},
     report,
     run::{self, Counter, Memory, Ran},
-    table::{distinct, Cell, Table},
+    table::{distinct, Cell, Plan, Table},
 };
 
 /// What a run is asked.
@@ -714,7 +714,7 @@ pub fn finished(
 /// cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let named = head.selected(&settings.cells)?;
+    let Plan { cells, gone } = head.plan(base, &settings.cells)?;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -723,27 +723,6 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A cell that is read brings the cell it is read beside, and that cell brings its
-    // own. Both sides read a cell beside the control that the head's table names. Where
-    // that table names none for the cell, or has no such cell, the base reads it beside
-    // its own table's. So a control that the head's table dropped from a cell it keeps
-    // is read on the base still, with what that control is read beside, and a control
-    // that the head's table put another in the place of is read by neither side.
-    let mut wanted: BTreeSet<&str> = named.iter().map(|cell| cell.name.as_str()).collect();
-    let mut walk: Vec<&str> = wanted.iter().copied().collect();
-    while let Some(name) = walk.pop() {
-        let mut tables = [head, base].into_iter();
-        let control = tables.find_map(|table| table.cell(name)?.control.as_deref());
-        walk.extend(control.filter(|&control| wanted.insert(control)));
-    }
-    let read = |cell: &&Cell| wanted.contains(cell.name.as_str());
-    let cells: Vec<&Cell> = head.cells.iter().filter(read).collect();
-    // The cells that the head's table dropped are read on the base alone: their ids are
-    // then missing on the head, and the gate fails a gated id that is. A whole run
-    // reads each of them, and a run of named cells the ones its cells are read beside.
-    let whole = settings.cells.is_empty();
-    let dropped = |cell: &&Cell| head.cell(&cell.name).is_none() && (whole || read(cell));
-    let gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
     // A control that the head's table dropped from a cell it keeps is read on the base
     // still: the cell's figures beside it are then missing on the head, and the gate
     // fails a gated id that is.

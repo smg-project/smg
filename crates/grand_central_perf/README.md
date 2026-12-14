@@ -93,13 +93,15 @@ Profiles that score `resident-work` get a resident token count for each worker.
 | `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
 | `compose-...` | A profile a user writes, beside the preset it differs from. |
 | `limit-...`, `tenants-...` | Each amount of a rate limit and lookups over 1, 1,000 or 50,000 tenant counters populated before timing. |
-| `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and the match of a request among many bindings. |
+| `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and many bindings of other models, whose match a list keeps from its first request. |
 | `decide-at`, `list-new`, `spec-validate`, `spec-apply` | A plain decision, then the added cost of publishing a list, validating a document and applying it. |
 
 The engine takes the published worker reports before warm-up, even with `--upkeep-thread 0`.
 `--rebuild validate|apply|list` requires one caller counting decisions at `decide_at` with one list, one engine, no admission or limit, and no custom caller.
 Each rebuild uses a fresh list because a reused list would accumulate an entry per generation.
+The engine of a rebuild follows a registry of the run's workers, so `apply` joins each worker into the new document's stages.
 The conversion count belongs to a list, so rebuilds omit `conversions=`.
+Tickets, `--put-out 2` and `3`, and tenant or refusing limits need a single request's cell with no custom caller.
 
 The host registers its stages once per run.
 Subtract `list-new` from `spec-validate` for validation and `spec-validate` from `spec-apply` for application.
@@ -116,7 +118,7 @@ For counted runs above 65,536 tenants, each caller must cover the warm-up seeds,
 The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
 
 A cell's `set` is `pull-request`, the default, or `nightly`.
-A run that names no cell, or `--set pull-request`, runs the pull-request cells and reads every cell the head's table dropped.
+A run that names no cell, or `--set pull-request`, runs the pull-request cells, and on the base alone each base pull-request cell that the head leaves out.
 `--set nightly` runs `spec-apply` and `sessions-million` with their controls, as a run of named cells does.
 No workflow runs `--set nightly`.
 
@@ -141,7 +143,9 @@ Newer cells run only on the head when the base has no table.
 A cell is the same cell on both sides by its name, and both sides run it by the head's two run lengths.
 The Numbers and the gate's page flag cells whose commands or programs differ between the two sides.
 Their results reflect both the benchmark change and the code change.
-A whole run reads a cell that the head's table dropped on the base alone, and the gate fails its gated ids as missing.
+A whole run reads on the base alone each pull-request cell that the head drops, or makes nightly and names as the control of none of its pull-request cells.
+The gate fails their gated ids as missing.
+Every other cell the run reads that the head keeps, a control included, runs on both sides.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.

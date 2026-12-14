@@ -227,8 +227,8 @@ fn a_run_that_names_no_cell_is_the_whole_run_of_the_pull_request_set() {
     for (set, names, asked, read) in cases {
         let got = parsed.asked(set, &names).unwrap();
         assert_eq!(got, asked, "{set:?} {names:?}");
-        let selected = parsed.selected(&got).unwrap();
-        let names: Vec<&str> = selected.iter().map(|cell| cell.name.as_str()).collect();
+        let plan = parsed.plan(&parsed, &got).unwrap();
+        let names: Vec<&str> = plan.cells.iter().map(|cell| cell.name.as_str()).collect();
         assert_eq!(names, read, "{set:?}");
     }
     let daily = Table::parse(&table(&cells[..2].concat())).unwrap();
@@ -237,6 +237,135 @@ fn a_run_that_names_no_cell_is_the_whole_run_of_the_pull_request_set() {
         format!("{error:#}").contains("no cell of that set"),
         "{error:#}"
     );
+}
+
+#[test]
+fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
+    let plain = || cell("plain", LINE, "");
+    let beside = |name: &str, control: &str| cell(name, LINE, &format!("control = \"{control}\""));
+    let nightly = |name: &str, more: &str| cell(name, LINE, &format!("{more}\nset = \"nightly\""));
+    // What the head changed, the base's cells, the head's, the cells a run names, the
+    // cells both sides read, and the cells the base alone reads.
+    let cases = [
+        (
+            "moved a gated cell to the nightly set",
+            vec![plain(), beside("turn", "plain")],
+            vec![plain(), nightly("turn", "control = \"plain\"")],
+            vec![],
+            vec!["plain"],
+            vec!["turn"],
+        ),
+        (
+            "deleted a nightly cell",
+            vec![plain(), nightly("long", "")],
+            vec![plain()],
+            vec![],
+            vec!["plain"],
+            vec![],
+        ),
+        (
+            "dropped a cell and moved its control to the nightly set",
+            vec![
+                plain(),
+                cell("pair", LINE, ""),
+                beside("has-capacity", "pair"),
+            ],
+            vec![plain(), nightly("pair", "")],
+            vec![],
+            vec!["plain"],
+            vec!["pair", "has-capacity"],
+        ),
+        (
+            "dropped a cell's control and moved that control to the nightly set",
+            vec![
+                plain(),
+                cell("pair", LINE, ""),
+                beside("has-capacity", "pair"),
+            ],
+            vec![plain(), nightly("pair", ""), cell("has-capacity", LINE, "")],
+            vec![],
+            vec!["plain", "has-capacity"],
+            vec!["pair"],
+        ),
+        (
+            "dropped the control of a named cell and kept that control nightly",
+            vec![
+                plain(),
+                cell("admitted", LINE, ""),
+                beside("gated", "admitted"),
+            ],
+            vec![plain(), nightly("admitted", ""), cell("gated", LINE, "")],
+            vec!["gated"],
+            vec!["admitted", "gated"],
+            vec![],
+        ),
+        (
+            "deleted the control of a named cell, whose own control the head keeps",
+            vec![plain(), beside("b", "plain"), beside("a", "b")],
+            vec![plain(), cell("a", LINE, "")],
+            vec!["a"],
+            vec!["plain", "a"],
+            vec!["b"],
+        ),
+        (
+            "deleted a cell's control, whose own control the head keeps",
+            vec![plain(), beside("b", "plain"), beside("a", "b")],
+            vec![plain(), cell("a", LINE, "")],
+            vec![],
+            vec!["plain", "a"],
+            vec!["b"],
+        ),
+        (
+            "dropped a cell whose control both sides keep nightly",
+            vec![plain(), nightly("ring", ""), beside("by-ring", "ring")],
+            vec![plain(), nightly("ring", "")],
+            vec![],
+            vec!["plain", "ring"],
+            vec!["by-ring"],
+        ),
+        (
+            "dropped a cell whose control it reads",
+            vec![plain(), beside("turn", "plain")],
+            vec![plain()],
+            vec![],
+            vec!["plain"],
+            vec!["turn"],
+        ),
+        (
+            "made a cell's control nightly",
+            vec![plain(), cell("slow", LINE, "")],
+            vec![plain(), nightly("slow", ""), beside("fast", "slow")],
+            vec![],
+            vec!["plain", "slow", "fast"],
+            vec![],
+        ),
+        (
+            "dropped the control of a named cell",
+            vec![plain(), cell("extra", LINE, ""), beside("turn", "extra")],
+            vec![plain(), cell("turn", LINE, "")],
+            vec!["turn"],
+            vec!["turn"],
+            vec!["extra"],
+        ),
+        (
+            "dropped a cell no named cell is read beside",
+            vec![plain(), cell("old", LINE, ""), beside("turn", "plain")],
+            vec![plain(), beside("turn", "plain")],
+            vec!["turn"],
+            vec!["plain", "turn"],
+            vec![],
+        ),
+    ];
+    let parsed = |cells: &[String]| Table::parse(&table(&cells.concat())).unwrap();
+    let names =
+        |cells: &[&Cell]| -> Vec<String> { cells.iter().map(|cell| cell.name.clone()).collect() };
+    for (what, base, head, asked, both, alone) in cases {
+        let (base, head) = (parsed(&base), parsed(&head));
+        let asked: Vec<String> = asked.into_iter().map(ToString::to_string).collect();
+        let plan = head.plan(&base, &asked).unwrap();
+        assert_eq!(names(&plan.cells), both, "{what}: both sides");
+        assert_eq!(names(&plan.gone), alone, "{what}: the base alone");
+    }
 }
 
 #[test]
@@ -326,14 +455,14 @@ fn a_named_cell_brings_the_cell_it_is_read_beside() {
     let table = Table::parse(&table(&cells.concat())).unwrap();
     let names = |asked: &[&str]| -> Vec<String> {
         let asked: Vec<String> = asked.iter().map(ToString::to_string).collect();
-        let cells = table.selected(&asked).unwrap();
+        let cells = table.plan(&table, &asked).unwrap().cells;
         cells.into_iter().map(|cell| cell.name.clone()).collect()
     };
     assert_eq!(names(&[]), ["plain", "turn", "eviction", "sessions"]);
     // A control's control comes too, and the table's order stays.
     assert_eq!(names(&["eviction"]), ["plain", "turn", "eviction"]);
     assert_eq!(names(&["sessions", "turn"]), ["plain", "turn", "sessions"]);
-    let error = table.selected(&["absent".to_string()]).unwrap_err();
+    let error = table.plan(&table, &["absent".to_string()]).unwrap_err();
     assert!(format!("{error:#}").contains("plain, turn, eviction, sessions"));
     // A cell runs by its own two lengths where it has them. The lengths a run is asked
     // take the table's place, and no cell's own.

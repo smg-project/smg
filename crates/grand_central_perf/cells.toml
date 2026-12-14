@@ -197,7 +197,7 @@ control = "pick-random"
 
 [[cell]]
 name = "pick-best-sample"
-part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder."
+part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder: it draws no sample and decides as `best` does."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
 control = "pick-best"
@@ -260,7 +260,7 @@ control = "pick-best"
 
 [[cell]]
 name = "filter-not-tried"
-part = "The `not-tried` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+part = "The `not-tried` filter alone, under the `best` picker, over a first attempt: a request that names no tried worker leaves the filter's test out of its decision."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["not-tried"],"pick":"best"}'
 control = "pick-best"
@@ -316,7 +316,7 @@ control = "pick-best"
 
 [[cell]]
 name = "score-bucket"
-part = "The `bucket` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+part = "The `bucket` scorer alone, under the `best` picker, over a single request: it orders prefills alone, so it gives every worker one score."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["bucket"],"pick":"best"}'
 control = "pick-best"
@@ -337,9 +337,9 @@ control = "pick-best"
 
 [[cell]]
 name = "score-least-cost"
-part = "The `least-cost` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+part = "The `least-cost` scorer alone, under the `best` picker, pricing the waiting uncached tokens that each worker reports."
 program = "in_process"
-args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":"missing-as-zero"}}],"pick":"best"}'
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":[{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},"unreported":"missing-as-zero"}}],"pick":"best"}'
 control = "pick-best"
 
 [[cell]]
@@ -457,7 +457,7 @@ control = "plain"
 
 [[cell]]
 name = "bindings-16"
-part = "The cell's binding behind 15 bindings of other models: the cost of matching a request to its binding."
+part = "The cell's binding behind 15 bindings of other models: a list keeps its model's binding from its first request, so no timed decision matches one."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --other-models 15'
 control = "plain"
@@ -485,7 +485,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation, then make the first decision on a fresh list. Subtract `spec-validate` to isolate the cost of applying it."
+part = "Validate and apply the next generation, joining each worker of the engine's registry, then make the first decision on a fresh list. Subtract `spec-validate` to isolate the cost of applying it."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"
