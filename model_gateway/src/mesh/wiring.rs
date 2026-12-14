@@ -168,7 +168,11 @@ impl PeerList for ClusterStatePeerList {
         let state = self.state.read();
         state
             .values()
-            .filter(|node| node.status == NodeStatus::Alive as i32 && node.name != self.self_name)
+            .filter(|node| {
+                node.status == NodeStatus::Alive as i32
+                    && node.name != self.self_name
+                    && !smg_mesh::is_discovered(node)
+            })
             .map(|node| node.name.clone())
             .collect()
     }

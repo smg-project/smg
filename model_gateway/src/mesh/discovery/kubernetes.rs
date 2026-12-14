@@ -1,9 +1,7 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
-//! Membership follows pod names, the gateway count follows Ready pod UIDs.
-//! A cluster-wide watch follows one pod per name. A namesake in another namespace
-//! is ignored while the followed pod serves, and takes the name over at a later event of its own.
-//! Only a completed list can tell the mesh which pods disappeared between watches.
+//! Cluster-wide watches track pods by `namespace/name` and count Ready UIDs.
+//! Namesakes need distinct mesh names, for example `--mesh-server-name blue/r1`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,15 +19,12 @@ use kube::{
     },
 };
 use rustls::crypto::ring;
-use smg_mesh::{
-    gossip::{NodeState, NodeStatus},
-    member_transition_line, status_of, MemberTable, Written,
-};
+use smg_mesh::MemberTable;
 use smg_service_discovery::{
     build_watcher_config, matches_selector, pod_ip, pod_is_ready, selector_string, watch_client,
 };
 use tokio::task;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::DiscoveryConfig;
 
@@ -84,17 +79,13 @@ impl MeshDiscoveryConfig {
     }
 }
 
-fn ready_address(
+fn pod_address(
     pod: &Pod,
     name: &str,
     config: &MeshDiscoveryConfig,
     default_mesh_port: u16,
 ) -> Option<SocketAddr> {
-    let status = pod.status.as_ref()?;
-    if status.phase.as_deref() != Some("Running") || !pod_is_ready(status.conditions.as_deref()) {
-        return None;
-    }
-    let ip = pod_ip(name, status.pod_ip.as_deref()?)?;
+    let ip = pod_ip(name, pod.status.as_ref()?.pod_ip.as_deref()?)?;
     let port = pod
         .metadata
         .annotations
@@ -117,12 +108,8 @@ fn ready_address(
 
 struct WatchedPod {
     uid: String,
-    /// A pod of the same name in another namespace is a namesake, not a replacement.
-    namespace: Option<String>,
     listed: bool,
     reported_terminating: bool,
-    /// Ready at a mesh address and not terminating: no namesake takes the name over.
-    serving: bool,
 }
 
 #[derive(Default)]
@@ -191,7 +178,7 @@ impl RouterPods {
             Event::InitDone => {
                 self.by_name.retain(|name, pod| {
                     if !pod.listed {
-                        log_pod_change(name, members.pod_deleted(name));
+                        members.pod_deleted(name);
                     }
                     pod.listed
                 });
@@ -205,34 +192,19 @@ impl RouterPods {
         let Some(name) = pod.metadata.name.as_deref() else {
             return;
         };
+        let qualified = match (&config.namespace, &pod.metadata.namespace) {
+            (None, Some(namespace)) => Some(format!("{namespace}/{name}")),
+            _ => None,
+        };
+        let name = qualified.as_deref().unwrap_or(name);
         let Some(uid) = pod.metadata.uid.as_ref() else {
             warn!("Router pod {name} has no UID, skipping");
             return;
         };
-        let deleted = matches!(event, Event::Delete(_));
-        let terminating = pod.metadata.deletion_timestamp.is_some();
-        let address = if deleted || terminating {
-            None
-        } else {
-            ready_address(pod, name, config, default_mesh_port)
-        };
-        let namespace = &pod.metadata.namespace;
-        let followed = self.by_name.get(name);
-        if let Some(followed) = followed.filter(|followed| {
-            followed.namespace != *namespace && (followed.serving || address.is_none())
-        }) {
-            warn!(
-                "Router pod {name} in namespace {} is ignored while the mesh follows the pod \
-                 of that name in {}: mesh members are told apart by name only",
-                namespace.as_deref().unwrap_or("none"),
-                followed.namespace.as_deref().unwrap_or("none")
-            );
-            return;
-        }
-        if deleted {
-            if followed.is_none_or(|old| old.uid == *uid) {
+        if matches!(event, Event::Delete(_)) {
+            if self.by_name.get(name).is_none_or(|old| old.uid == *uid) {
                 self.by_name.remove(name);
-                log_pod_change(name, members.pod_deleted(name));
+                members.pod_deleted(name);
             }
             return;
         }
@@ -241,63 +213,30 @@ impl RouterPods {
             .entry(name.to_owned())
             .or_insert_with(|| WatchedPod {
                 uid: uid.clone(),
-                namespace: namespace.clone(),
                 listed: true,
                 reported_terminating: false,
-                serving: false,
             });
         watched.listed = true;
+        let terminating = pod.metadata.deletion_timestamp.is_some();
         if watched.uid != *uid {
             watched.uid.clone_from(uid);
-            watched.namespace.clone_from(namespace);
             members.pod_replaced(name);
         } else if terminating && watched.reported_terminating {
             // A repeated sight of the same terminating UID must leave later probes valid.
             return;
         }
         watched.reported_terminating = terminating;
-        watched.serving = address.is_some();
-        let written = if terminating {
-            members.pod_terminating(name)
-        } else if let Some(address) = address {
-            members.pod_ready(name, address.to_string())
-        } else {
-            members.pod_not_ready(name)
+        let address =
+            pod_address(pod, name, config, default_mesh_port).map(|addr| addr.to_string());
+        let ready = !terminating
+            && pod.status.as_ref().is_some_and(|status| {
+                status.phase.as_deref() == Some("Running")
+                    && pod_is_ready(status.conditions.as_deref())
+            });
+        match (ready, address) {
+            (true, Some(address)) => members.pod_ready(name, address),
+            (_, address) => members.pod_unavailable(name, address, terminating),
         };
-        log_pod_change(name, written);
-    }
-}
-
-fn log_pod_change(name: &str, written: Option<Written>) {
-    let Some((held, node)) = written else {
-        debug!("Router pod {name}: the entry held stands");
-        return;
-    };
-    // A relist may change the address without changing the status.
-    let unchanged = held
-        .as_ref()
-        .is_some_and(|held| held.status == node.status && held.address == node.address);
-    if !unchanged {
-        let how = match status_of(&node) {
-            NodeStatus::Alive => format!("a ready pod at {}", node.address),
-            NodeStatus::Suspected => "a pod not ready".to_owned(),
-            _ => "a deleted pod".to_owned(),
-        };
-        let was = was(held.as_ref(), &node.address);
-        info!(
-            "{}",
-            member_transition_line(&node, format_args!("{how}{was}"))
-        );
-    }
-}
-
-/// The `was` clause of a transition line: the status held before, when the
-/// member was in the table, and the address held before, when it moved.
-fn was(held: Option<&NodeState>, address: &str) -> String {
-    match held {
-        None => String::new(),
-        Some(held) if held.address == address => format!("; was {:?}", status_of(held)),
-        Some(held) => format!("; was {:?} at {}", status_of(held), held.address),
     }
 }
 

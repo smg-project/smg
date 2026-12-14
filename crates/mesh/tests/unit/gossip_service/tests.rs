@@ -617,7 +617,7 @@ mod membership_rule {
     use super::super::{ClusterState, GossipService, NodeState, NodeStatus, NodeUpdate};
     use crate::{
         gossip_controller::GossipController,
-        service::{restart_targets, MemberTable, Probe, DISCOVERED},
+        service::{restart_targets, write_member, MemberTable, Probe, Write, DISCOVERED},
         MeshServerBuilder,
     };
 
@@ -1269,7 +1269,9 @@ mod membership_rule {
     enum PodChange {
         Ready,
         NotReady,
+        NotReadyAt(&'static str),
         Terminating,
+        TerminatingAt(&'static str),
         Deleted,
         Replaced,
     }
@@ -1279,11 +1281,30 @@ mod membership_rule {
             match self {
                 Self::Ready => drop(members.pod_ready(name, POD.into())),
                 Self::NotReady => drop(members.pod_not_ready(name)),
+                Self::NotReadyAt(address) => {
+                    members.pod_unavailable(name, Some(address.into()), false);
+                }
                 Self::Terminating => drop(members.pod_terminating(name)),
+                Self::TerminatingAt(address) => {
+                    members.pod_unavailable(name, Some(address.into()), true);
+                }
                 Self::Deleted => drop(members.pod_deleted(name)),
                 Self::Replaced => members.pod_replaced(name),
             }
         }
+    }
+
+    fn watched_pod(name: &str) -> (ClusterState, MemberTable, NodeState) {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let (_, pod) = members.pod_ready(name, POD.into()).expect("ready pod");
+        (state, members, pod)
+    }
+
+    fn confirm(state: &ClusterState, target: &NodeState, name: &str, address: &str) -> NodeState {
+        let probe = Probe::start(target, &state.read(), "m");
+        let reply = answer(name, address, NodeStatus::Alive);
+        GossipController::record_in_table(state, "m", &probe, &reply).expect("fresh reply")
     }
 
     #[test]
@@ -1297,9 +1318,7 @@ mod membership_rule {
             (Deleted, true),
             (Deleted, false),
         ] {
-            let state = table(&[&entry("m", OWN, Alive, None)]);
-            let members = MemberTable::new(Arc::clone(&state), "m");
-            let (_, pod) = members.pod_ready("r1", POD.into()).expect("first pod");
+            let (state, members, pod) = watched_pod("r1");
             let pending = Probe::start(&pod, &state.read(), "m");
             if !reply_first {
                 end.apply(&members, "r1");
@@ -1319,9 +1338,7 @@ mod membership_rule {
             );
             assert_eq!(late.is_some(), reply_first, "{end:?}");
             assert!(replacement.metadata[DISCOVERED].is_empty());
-            let fresh = Probe::start(&replacement, &state.read(), "m");
-            let new = answer("new", POD, Alive);
-            GossipController::record_in_table(&state, "m", &fresh, &new).expect("new pod answered");
+            confirm(&state, &replacement, "new", POD);
             assert_eq!(state.read()["r1"].metadata[DISCOVERED].as_slice(), b"new");
         }
     }
@@ -1335,53 +1352,373 @@ mod membership_rule {
     }
 
     #[test]
+    fn a_watched_alias_keeps_its_restart_socket_across_two_way_gossip() {
+        use NodeStatus::{Alive, Down, Leaving};
+
+        for (name, misses) in [("pod", 0), ("pod", 2), ("blue/r1", 0), ("blue/r1", 2)] {
+            let (state, members, pod) = watched_pod(name);
+            let local = gossip(&state, "m");
+            let target = after_misses(&local, pod, misses);
+            confirm(&state, &target, "r1", ELSEWHERE);
+            let alias = state.read()[name].clone();
+            assert_eq!(alias.metadata[DISCOVERED].as_slice(), b"r1");
+
+            let older = NodeState {
+                version: 1,
+                ..entry(name, POD, Alive, None)
+            };
+            let peer = table(&[&older, &entry("p", "10.1.0.3:7100", Alive, None)]);
+            gossip(&peer, "p").merge_state(Probe::state_sync(&state.read(), "m").nodes);
+            let verdict = peer.read()[name].clone();
+            assert_eq!((verdict.status(), verdict.version), (Down, alias.version));
+            assert!(!crate::is_discovered(&verdict));
+            let returned = Probe::state_sync(&peer.read(), "p").nodes;
+            local.merge_state(returned.clone());
+            assert!(
+                !local.merge_state(returned),
+                "repeated verdicts change nothing"
+            );
+
+            for version in [5, 7] {
+                assert!(restart_targets(&state.read(), "m").next().is_none());
+                local.merge_state(vec![NodeState {
+                    version,
+                    ..entry("r1", ELSEWHERE, Leaving, None)
+                }]);
+                assert!(
+                    Probe::can_relay(&state.read(), "m", &alias),
+                    "leave {version}"
+                );
+                confirm(&state, &alias, "r1", ELSEWHERE);
+                assert_eq!(state.read()[name], alias, "{name} after {misses} misses");
+            }
+            local.merge_state(vec![entry(name, POD, Leaving, None)]);
+            members.pod_deleted(name);
+            let expected = if name == "blue/r1" { Down } else { Alive };
+            assert_eq!(state.read()["r1"].status(), expected, "{name}");
+            assert!(state.read()["m"].metadata.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_locally_watched_socket_can_link_a_bare_member_before_an_answer() {
+        use NodeStatus::{Alive, Down, Suspected};
+        use PodChange::{Deleted, NotReady, Terminating};
+
+        for (before, change, expected) in [
+            (None, NotReady, Suspected),
+            (None, Terminating, Down),
+            (None, Deleted, Down),
+            (Some(NotReady), Deleted, Down),
+            (Some(Terminating), Deleted, Down),
+            (Some(Deleted), Deleted, Alive),
+        ] {
+            for address in [POD, ELSEWHERE] {
+                for mark in [None, Some("")] {
+                    let (state, members, _) = watched_pod("blue/r1");
+                    if let Some(change) = before {
+                        change.apply(&members, "blue/r1");
+                    }
+                    gossip(&state, "m").merge_state(vec![
+                        entry("blue/r1", ELSEWHERE, Alive, Some("")),
+                        entry("r1", address, Alive, mark),
+                    ]);
+                    change.apply(&members, "blue/r1");
+                    let want = if address == POD { expected } else { Alive };
+                    assert_eq!(
+                        state.read()["r1"].status(),
+                        want,
+                        "{before:?} then {change:?}, {address}, {mark:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_last_pod_to_answer_as_a_member_can_withdraw_it() {
+        use NodeStatus::{Alive, Down, Leaving, Suspected};
+        use PodChange::{Deleted, NotReady, Replaced, Terminating};
+
+        for (blue_member, socket, advertised, misses) in [
+            (None, "10.1.0.3:7100", ELSEWHERE, 0),
+            (None, ELSEWHERE, POD, 2),
+            (Some(Alive), ELSEWHERE, ELSEWHERE, 0),
+            (Some(Alive), ELSEWHERE, POD, 2),
+            (Some(Alive), POD, POD, 0),
+            (Some(Leaving), POD, ELSEWHERE, 2),
+        ] {
+            for (change, expected) in [
+                (NotReady, Suspected),
+                (Terminating, Down),
+                (Deleted, Down),
+                (Replaced, Alive),
+            ] {
+                let (state, members, blue) = watched_pod("blue/r1");
+                if let Some(status) = blue_member {
+                    confirm(&state, &blue, "r1", POD);
+                    if socket == POD {
+                        gossip(&state, "m").merge_state(vec![blue.clone()]);
+                    }
+                    if status == Leaving {
+                        gossip(&state, "m").merge_state(vec![entry("r1", POD, Leaving, None)]);
+                        members.pod_ready("blue/r1", POD.into()).expect("relisted");
+                    }
+                }
+                let (_, green) = members
+                    .pod_ready("green/r1", socket.into())
+                    .expect("green listed");
+                let target = after_misses(&gossip(&state, "m"), green, misses);
+                let current = confirm(&state, &target, "r1", advertised);
+                assert!(state.read()["blue/r1"].metadata[DISCOVERED].is_empty());
+                if blue_member.is_some() && socket == POD {
+                    assert!(!Probe::can_relay(&state.read(), "m", &blue));
+                }
+                change.apply(&members, "blue/r1");
+                assert_eq!(state.read()["r1"], current, "{change:?} at {socket}");
+
+                change.apply(&members, "green/r1");
+                let held = state.read();
+                assert_eq!(held["r1"].status(), expected, "{change:?}, {misses} misses");
+                assert_eq!(held["r1"].address, advertised);
+                assert_eq!(held["green/r1"].status(), Down);
+                let removed = matches!(change, Deleted | Replaced);
+                assert_eq!(held["green/r1"].metadata[DISCOVERED].is_empty(), removed);
+                assert_eq!(held["m"].metadata.is_empty(), removed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_previous_qualified_member_does_not_hide_the_replacement_at_the_watched_socket() {
+        use NodeStatus::{Alive, Down, Leaving};
+
+        for (prior, confirmed, address, expected) in [
+            (Leaving, true, POD, Down),
+            (Leaving, true, ELSEWHERE, Down),
+            (Leaving, false, POD, Down),
+            (Leaving, false, ELSEWHERE, Alive),
+            (Alive, true, POD, Down),
+        ] {
+            let previous = entry("blue/r1", ELSEWHERE, prior, None);
+            let state = table(&[&entry("m", OWN, Alive, None), &previous]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_ready("blue/r1", POD.into());
+            if confirmed {
+                let target = entry("blue/r1", POD, prior, None);
+                confirm(&state, &target, "r1", address);
+                assert!(restart_targets(&state.read(), "m").next().is_none());
+            } else {
+                gossip(&state, "m").merge_state(vec![entry("r1", address, Alive, None)]);
+            }
+            members.pod_deleted("blue/r1");
+            if prior == Leaving {
+                assert_eq!(state.read()["blue/r1"], previous);
+            }
+            assert_eq!(
+                state.read()["r1"].status(),
+                expected,
+                "confirmed={confirmed}, {address}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_at_the_previous_socket_cannot_hide_a_watch_correction() {
+        use NodeStatus::{Alive, Down, Suspected};
+        use PodChange::{NotReadyAt, TerminatingAt};
+
+        for (change, expected) in [(NotReadyAt(POD), Suspected), (TerminatingAt(POD), Down)] {
+            let (state, members, _) = watched_pod("blue/r1");
+            NotReadyAt(ELSEWHERE).apply(&members, "blue/r1");
+            let old = state.read()["blue/r1"].clone();
+            let probe = Probe::start(&old, &state.read(), "m");
+            let reply = answer("r1", POD, Alive);
+            assert!(GossipController::record_in_table(&state, "m", &probe, &reply).is_none());
+            assert!(!Probe::can_relay(&state.read(), "m", &old));
+            gossip(&state, "m").merge_state(vec![entry("r1", POD, Alive, None)]);
+            change.apply(&members, "blue/r1");
+            assert_eq!(state.read()["r1"].status(), expected, "{change:?}");
+            members.pod_deleted("blue/r1");
+            assert_eq!(state.read()["r1"].status(), Down);
+        }
+    }
+
+    #[test]
+    fn a_peer_retry_can_bind_only_the_socket_the_watch_saw() {
+        use NodeStatus::{Alive, Down};
+
+        for (watched, socket, expected) in [
+            (POD, POD, Down),
+            (POD, ELSEWHERE, Alive),
+            (ELSEWHERE, ELSEWHERE, Down),
+            (ELSEWHERE, POD, Alive),
+        ] {
+            let (state, members, pod) = watched_pod("blue/r1");
+            let local = gossip(&state, "m");
+            let down = after_misses(&local, pod, 2);
+            let failed = Probe::start(&down, &state.read(), "m");
+            write_member(
+                &mut state.write(),
+                "m",
+                Write::Retire {
+                    probe: &failed,
+                    answered: None,
+                },
+            );
+            assert!(!Probe::can_relay(&state.read(), "m", &down));
+            if watched != POD {
+                members.pod_replaced("blue/r1");
+                members.pod_unavailable("blue/r1", Some(watched.into()), false);
+            }
+            local.merge_state(vec![NodeState {
+                version: 1,
+                ..entry("blue/r1", socket, Alive, None)
+            }]);
+            let target = NodeState {
+                address: socket.into(),
+                ..state.read()["blue/r1"].clone()
+            };
+            confirm(&state, &target, "r1", "10.1.0.3:7100");
+            members.pod_deleted("blue/r1");
+            assert_eq!(
+                state.read()["r1"].status(),
+                expected,
+                "watch {watched}, retry {socket}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unavailable_replacement_retires_the_previous_discovery() {
+        use NodeStatus::Down;
+
+        for socket in [None, Some(POD), Some(ELSEWHERE)] {
+            let (state, members, old) = watched_pod("blue/r1");
+            members.pod_replaced("blue/r1");
+            members.pod_unavailable("blue/r1", socket.map(str::to_owned), false);
+            assert!(!Probe::can_relay(&state.read(), "m", &old));
+            assert_eq!(state.read()["blue/r1"].status(), Down);
+        }
+    }
+
+    #[test]
+    fn a_withdrawal_checks_the_restart_socket_separately_from_the_member_address() {
+        use NodeStatus::{Alive, Leaving};
+        use PodChange::{Deleted, NotReady, NotReadyAt, Ready, Replaced, Terminating};
+
+        let departed = entry("r1", ELSEWHERE, Leaving, None);
+        let other_port = NotReadyAt("10.1.0.1:7000");
+        for (before, change, invalidates) in [
+            (Some(Ready), NotReady, true),
+            (Some(Ready), NotReadyAt(POD), true),
+            (Some(Ready), Terminating, true),
+            (Some(Ready), Deleted, true),
+            (Some(Ready), Replaced, true),
+            (None, NotReady, false),
+            (None, NotReadyAt(POD), true),
+            (Some(NotReadyAt(POD)), NotReady, false),
+            (Some(NotReadyAt(POD)), NotReadyAt(POD), false),
+            (Some(NotReadyAt(POD)), other_port, true),
+            (Some(other_port), NotReadyAt(POD), true),
+        ] {
+            for socket in [POD, ELSEWHERE] {
+                let state = table(&[&entry("m", OWN, Alive, None), &departed]);
+                let members = MemberTable::new(Arc::clone(&state), "m");
+                if let Some(before) = before {
+                    before.apply(&members, "blue/r1");
+                }
+                gossip(&state, "m").merge_state(vec![entry("r1", socket, Alive, None)]);
+                let target = entry("r1", socket, Leaving, None);
+                let pending = Probe::start(&target, &state.read(), "m");
+                change.apply(&members, "blue/r1");
+                let reply = answer("r1", socket, Alive);
+                let late = GossipController::record_in_table(&state, "m", &pending, &reply);
+                let stale = invalidates && socket == POD;
+                assert_eq!(
+                    late.is_none(),
+                    stale,
+                    "{before:?} then {change:?} at {socket}"
+                );
+                if stale {
+                    let fresh = Probe::start(&target, &state.read(), "m");
+                    GossipController::record_in_table(&state, "m", &fresh, &reply)
+                        .expect("the peer report remains usable");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn withdrawing_a_suspected_pod_rejects_a_pending_reply_once() {
+        use NodeStatus::{Alive, Leaving};
+
+        let departed = entry("r1", ELSEWHERE, Leaving, None);
+        for name in ["blue/r1", "pod"] {
+            let state = table(&[&entry("m", OWN, Alive, None), &departed]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            let (_, pod) = members.pod_ready(name, POD.into()).expect("ready");
+            let suspected = after_misses(&gossip(&state, "m"), pod, 1);
+            let pending = Probe::start(&suspected, &state.read(), "m");
+            let reply = answer("r1", ELSEWHERE, Alive);
+            members.pod_not_ready(name);
+            assert!(GossipController::record_in_table(&state, "m", &pending, &reply).is_none());
+            let current = state.read()[name].clone();
+            let fresh = Probe::start(&current, &state.read(), "m");
+            members.pod_not_ready(name);
+            GossipController::record_in_table(&state, "m", &fresh, &reply)
+                .expect("relisting the same unavailable pod leaves the new probe valid");
+        }
+    }
+
+    #[test]
+    fn moving_a_pod_invalidates_probes_of_its_old_socket_but_a_relist_does_not() {
+        use NodeStatus::{Alive, Leaving};
+
+        for address in [POD, "10.1.0.3:7100"] {
+            for bound in [false, true] {
+                let (state, members, pod) = watched_pod("blue/r1");
+                let reply = answer("r1", ELSEWHERE, Alive);
+                let local = gossip(&state, "m");
+                if bound {
+                    confirm(&state, &pod, "r1", ELSEWHERE);
+                    local.merge_state(vec![entry("r1", ELSEWHERE, Leaving, None)]);
+                }
+                local.merge_state(vec![entry("r1", POD, Alive, Some(""))]);
+                let target = NodeState {
+                    address: POD.into(),
+                    ..state.read()["r1"].clone()
+                };
+                let pending = Probe::start(&target, &state.read(), "m");
+                members.pod_ready("blue/r1", address.into());
+                let late = GossipController::record_in_table(&state, "m", &pending, &reply);
+                assert_eq!(late.is_some(), address == POD, "{address}, bound={bound}");
+            }
+        }
+    }
+
+    #[test]
     fn a_peers_binding_stands_only_where_it_matches_the_one_held() {
         use NodeStatus::{Alive, Down};
 
-        let holding = |held: NodeState| {
-            move |state: &ClusterState| {
-                state.write().insert(held.name.clone(), held.clone());
-            }
-        };
-        let watched_as = |state: &ClusterState| {
-            let members = MemberTable::new(Arc::clone(state), "m");
-            let (_, pod) = members.pod_ready("r1", POD.into()).expect("ready pod");
-            let probe = Probe::start(&pod, &state.read(), "m");
-            let reply = answer("new", ELSEWHERE, Alive);
-            GossipController::record_in_table(state, "m", &probe, &reply).expect("answered");
-        };
-        type Setup = Box<dyn Fn(&ClusterState)>;
-        let rows: Vec<(&str, Setup, Option<&str>)> = vec![
-            ("nothing", Box::new(|_: &ClusterState| {}), Some("")),
-            (
-                "a ready pod",
-                Box::new(holding(entry("r1", POD, Alive, Some("")))),
-                Some(""),
-            ),
-            (
-                "the same binding",
-                Box::new(holding(entry("r1", POD, Down, Some("old")))),
-                Some("old"),
-            ),
-            (
-                "another binding",
-                Box::new(holding(entry("r1", POD, Down, Some("new")))),
-                Some(""),
-            ),
-            ("a watched pod's binding", Box::new(watched_as), Some("new")),
-            (
-                "a member's word",
-                Box::new(holding(entry("r1", POD, Alive, None))),
-                None,
-            ),
+        let own = entry("m", OWN, Alive, None);
+        let holding = |status, mark| table(&[&own, &entry("r1", POD, status, mark)]);
+        let (watched, _, pod) = watched_pod("r1");
+        confirm(&watched, &pod, "new", ELSEWHERE);
+
+        let rows = [
+            ("nothing", table(&[&own]), Some("")),
+            ("a ready pod", holding(Alive, Some("")), Some("")),
+            ("the same binding", holding(Down, Some("old")), Some("old")),
+            ("another binding", holding(Down, Some("new")), Some("")),
+            ("a watched pod's binding", watched, Some("new")),
+            ("a member's word", holding(Alive, None), None),
         ];
         let stale = NodeState {
             version: 6,
             ..entry("r1", POD, Down, Some("old"))
         };
-        for (held, setup, binding) in rows {
-            let state = table(&[&entry("m", OWN, Alive, None)]);
-            setup(&state);
+        for (held, state, binding) in rows {
             assert!(
                 gossip(&state, "m").merge_state(vec![stale.clone()]),
                 "{held}"
@@ -1416,9 +1753,7 @@ mod membership_rule {
             (Replaced, true),
             (Deleted, true),
         ] {
-            let state = table(&[&entry("m", OWN, Alive, None)]);
-            let members = MemberTable::new(Arc::clone(&state), "m");
-            members.pod_ready("r1", POD.into());
+            let (state, members, _) = watched_pod("r1");
             end.apply(&members, "r1");
             if gossip_first {
                 gossip(&state, "m").merge_state(sent.clone());
@@ -1431,10 +1766,7 @@ mod membership_rule {
             let current = state.read()["r1"].clone();
             assert!(current.metadata[DISCOVERED].is_empty(), "{case}");
             assert!(Probe::can_relay(&state.read(), "m", &current), "{case}");
-            let probe = Probe::start(&current, &state.read(), "m");
-            let reply = answer("new", POD, Alive);
-            GossipController::record_in_table(&state, "m", &probe, &reply)
-                .expect("the replacement answered");
+            confirm(&state, &current, "new", POD);
             assert_eq!(
                 state.read()["r1"].metadata[DISCOVERED].as_slice(),
                 b"new",
@@ -1446,13 +1778,10 @@ mod membership_rule {
     #[test]
     fn a_pod_withdrawal_invalidates_restarts_under_the_answering_name() {
         use NodeStatus::{Alive, Down, Leaving};
-        use PodChange::{Deleted, NotReady, Ready, Replaced, Terminating};
+        use PodChange::{Deleted, NotReady, Ready, Replaced, Terminating, TerminatingAt};
 
         let departed = entry("r1", ELSEWHERE, Leaving, None);
-        let target = NodeState {
-            address: POD.into(),
-            ..departed.clone()
-        };
+        let target = entry("r1", POD, Leaving, None);
         let reply = answer("r1", ELSEWHERE, Alive);
         let changes = [
             (None, NotReady, false),
@@ -1465,16 +1794,21 @@ mod membership_rule {
             (Some(NotReady), Deleted, false),
             (Some(NotReady), Replaced, false),
             (Some(Terminating), Deleted, false),
+            (Some(TerminatingAt(POD)), Deleted, false),
+            (Some(TerminatingAt("10.1.0.3:7100")), Deleted, false),
             (Some(Terminating), Replaced, false),
         ];
-        for (alias, peer_removed) in [("pod", false), ("pod", true)] {
+        for (alias, report) in [
+            ("pod", None),
+            ("pod", Some((Down, Some("")))),
+            ("pod", Some((Leaving, None))),
+            ("blue/r1", None),
+            ("blue/r1", Some((Down, Some("")))),
+            ("blue/r1", Some((Leaving, None))),
+        ] {
             for (before, during, accepted) in changes {
-                let state = table(&[&entry("m", OWN, Alive, None)]);
-                let members = MemberTable::new(Arc::clone(&state), "m");
-                let (_, pod) = members.pod_ready(alias, POD.into()).expect("first pod");
-                let probe = Probe::start(&pod, &state.read(), "m");
-                GossipController::record_in_table(&state, "m", &probe, &reply)
-                    .expect("answered as r1");
+                let (state, members, pod) = watched_pod(alias);
+                confirm(&state, &pod, "r1", ELSEWHERE);
                 assert_eq!(state.read()[alias].metadata[DISCOVERED].as_slice(), b"r1");
                 let peer = gossip(&state, "m");
                 peer.merge_state(vec![departed.clone(), entry("r1", POD, Alive, None)]);
@@ -1482,8 +1816,8 @@ mod membership_rule {
                 if let Some(change) = before {
                     change.apply(&members, alias);
                 }
-                if peer_removed {
-                    assert!(peer.merge_state(vec![entry(alias, POD, Down, Some(""))]));
+                if let Some((status, mark)) = report {
+                    assert!(peer.merge_state(vec![entry(alias, POD, status, mark)]));
                 }
                 assert!(Probe::can_relay(&state.read(), "m", &target));
                 let pending = Probe::start(&target, &state.read(), "m");
@@ -1492,7 +1826,7 @@ mod membership_rule {
                 assert_eq!(
                     late.is_some(),
                     accepted,
-                    "{alias}, peer removed={peer_removed}, {before:?} then {during:?}"
+                    "{alias}, peer report={report:?}, {before:?} then {during:?}"
                 );
                 if !accepted {
                     assert_eq!(state.read()["r1"], departed);
