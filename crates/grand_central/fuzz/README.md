@@ -5,7 +5,8 @@ A target reads the fuzzer's input as YAML the way a host reads its spec file, an
 A document is refused with a non-empty message by the reader or by the validator, or it validates, builds an engine and makes one decision, without a panic.
 The checks are in `src/lib.rs`, whose module doc states them.
 An assertion the harness makes names its class after the word `breach`: `empty-reader-message` or `empty-validator-message`.
-Any other panic is the reader's, the validator's or the engine's own.
+Any other panic on an input is the reader's, the validator's or the engine's own.
+A panic before the first input is the harness's: a fixture it cannot read, or a source that gives no spec.
 
 Validation is over Grand Central's stock catalog.
 That catalog refuses what only a host can state: a tenant, a held request, a named profile, an issued session id.
@@ -47,11 +48,12 @@ It then runs each target for the bounded time and prints a Markdown table, one r
 ```
 
 It exits 1 when any target has a crash, never ran, or ended with an error and no artifact.
-It exits 2 for an unknown option or a number outside 1 to 999999.
+It exits 2 for an unknown option, a number outside 1 to 999999 or a target named twice.
 Logs go to `logs/<label>/<target>.log` and crash inputs to `artifacts/<label>/<target>/`.
 The growing corpus is under `corpus/<target>/`, shared by every label.
 For each `spec_shaped` crash, `run.sh` also writes the document its bytes meant to `documents/<label>/spec_shaped/<artifact-name>.yaml`.
 It writes one only for a crash of that run, and keeps a document already there, so a later run does not write one from other bases.
+The crashes of a label add up across its runs, so a run that checks a fix takes a new `--label`.
 With `CARGO_TARGET_DIR` set, the instrumented build goes to `$CARGO_TARGET_DIR/grand-central-fuzz`.
 
 One target by hand, with libFuzzer's own options after `--`:

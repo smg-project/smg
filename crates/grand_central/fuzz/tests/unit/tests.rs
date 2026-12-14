@@ -132,6 +132,18 @@ fn empty_bytes_give_the_first_base_unedited() {
 }
 
 #[test]
+fn an_edit_cut_short_by_the_end_of_the_bytes_leaves_the_edit_before_it() {
+    // The first base, two edits: the first removes the root's first entry, and the last byte
+    // starts a second at the root with no byte left to choose what it does.
+    let document = shaped::document(&[0, 2, 0, 0, 1, 2]);
+    assert_ne!(
+        Some(document),
+        shaped::bases().next(),
+        "the first edit stays when the second is cut short"
+    );
+}
+
+#[test]
 fn a_second_call_with_the_same_bytes_gives_the_same_document() {
     for bytes in inputs(256) {
         assert_eq!(

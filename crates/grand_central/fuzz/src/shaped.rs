@@ -7,9 +7,10 @@
 //! are its key and each of its parent's slots with `/*` appended, so every profile is in
 //! `profiles/*` and every binding in `bindings/*`.
 //!
-//! The same bytes give the same document, and empty bytes the first base unedited. An edit adds
-//! at most one node of a base, so a document is no larger than [`MAX_EDITS`] + 1 bases. A key is
-//! one a base writes: a field no base writes is out of this generator's reach.
+//! The same bytes give the same document, and empty bytes the first base unedited. An edit that
+//! uses the last byte may have been cut short, and is left out. An edit adds at most one node of
+//! a base, so a document is no larger than [`MAX_EDITS`] + 1 bases. A key is one a base writes:
+//! a field no base writes is out of this generator's reach.
 //!
 //! The bases are read where the crate was built. Bytes mean a document only beside the bases
 //! they were made with, and libFuzzer keeps a failure as its bytes. While the bases are those
@@ -18,7 +19,7 @@
 
 use std::{collections::BTreeMap, fmt, fs, path::Path, sync::LazyLock};
 
-use libfuzzer_sys::arbitrary::{Arbitrary, Error, Result, Unstructured};
+use libfuzzer_sys::arbitrary::{Arbitrary, Result, Unstructured};
 use serde_yaml::{Mapping, Value};
 
 /// The most edits one input makes to its base.
@@ -171,9 +172,14 @@ pub fn document(data: &[u8]) -> String {
     let mut spec = u.choose(&bases.specs).cloned().unwrap_or(Value::Null);
     let edits = u.int_in_range(0..=MAX_EDITS).unwrap_or(0);
     for _ in 0..edits {
-        if edit(&mut spec, &[String::new()], &mut u, bases).is_err() {
+        // An edit that ends with the bytes may have been cut short, and out of bytes every
+        // choice is its first: the first base grafted onto the root, whatever the edits before
+        // it made. Such an edit is left out.
+        let mut edited = spec.clone();
+        if edit(&mut edited, &[String::new()], &mut u, bases).is_err() || u.is_empty() {
             break;
         }
+        spec = edited;
     }
     serde_yaml::to_string(&spec).unwrap_or_default()
 }
@@ -197,11 +203,6 @@ impl fmt::Debug for Shaped {
 /// Walks down from `node` while the bytes say so and changes the node it stops at. Returns
 /// whether the caller is to remove that node.
 fn edit(node: &mut Value, slots: &[String], u: &mut Unstructured, bases: &Bases) -> Result<bool> {
-    // Out of bytes every choice is its first: the walk would end at the document's first leaf
-    // and set it to the first scalar, whatever the edits before it made.
-    if u.is_empty() {
-        return Err(Error::NotEnoughData);
-    }
     let children =
         node.as_mapping().map_or(0, Mapping::len) + node.as_sequence().map_or(0, Vec::len);
     if children > 0 && u.ratio(2, 3)? {

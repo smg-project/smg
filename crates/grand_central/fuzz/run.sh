@@ -39,6 +39,10 @@ while [ $# -gt 0 ]; do
     *) targets+=("$1"); shift ;;
   esac
 done
+# A target named twice would run twice under one label, and its second run would take the place
+# of the first's log and exit code.
+repeated=$(printf '%s\n' "${targets[@]}" | sort | uniq -d)
+if [ -n "$repeated" ]; then echo "run.sh: a target named twice: $repeated" >&2; exit 2; fi
 # A run is bounded: libFuzzer reads a total time of zero as no bound at all, and so one too long
 # for the 32 bits it keeps the seconds in.
 for number in "$minutes" "$jobs" "$max_len"; do
