@@ -1,20 +1,23 @@
-//! The programs of one cell: its mock workers and the gateway in front of
-//! them.
+//! The programs of one cell: its mock workers and the gateways in front of
+//! them, each where the cell's topology places it.
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateway with their addresses and the cell's spec. The bed is up once
-//! the gateway reads every worker as healthy, and every program ends when
-//! the bed is stopped or dropped.
+//! the gateways with their addresses and the cell's spec. The bed is up once
+//! each gateway reads every worker as healthy. A worker stated for later
+//! starts when the bed is told, and every program ends when the bed is
+//! stopped or dropped.
 
 mod gateway;
 mod ports;
 mod run_folder;
+mod topology;
 mod worker;
 
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    slice,
     time::{Duration, Instant},
 };
 
@@ -26,10 +29,14 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-use self::ports::{Ports, HANDED};
 pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
+use self::{
+    gateway::Gateway,
+    ports::{Ports, HANDED},
+    topology::{Topology, WorkerPlace},
+};
 pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
@@ -103,21 +110,25 @@ struct Program {
 
 /// The programs of one cell, up.
 pub struct Bed {
-    /// The gateway's address.
-    pub gateway: String,
-    /// The address of the gateway's metrics page.
-    pub metrics: String,
-    /// The workers, in the cell's order.
+    /// The gateways, the default one first.
+    gateways: Vec<Gateway>,
+    /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
+    /// The workers that start later, each on the ports kept for it.
+    later: Vec<WorkerPlace>,
     programs: Vec<Program>,
-    /// The bed's ports. Nothing reads them: they are held here so that they
-    /// go back when the bed is gone.
-    _ports: Ports,
+    /// What a later start needs: the programs' files, the run folder and
+    /// the client.
+    paths: Programs,
+    dir: PathBuf,
+    client: Client,
+    /// The bed's ports, held here so that they go back when the bed is gone.
+    ports: Ports,
 }
 
 impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
-    /// waits until the gateway reads every worker as healthy. A start that
+    /// waits until each gateway reads every worker as healthy. A start that
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
@@ -135,13 +146,24 @@ impl Bed {
             cell.name
         );
         cell.cell.check()?;
+        Self::start_checked(cell, programs, dir, client).await
+    }
+
+    /// What `start` does once the cell has passed its check. The bed places
+    /// words that the check refuses yet (`gateways`, `controller`, `joins`):
+    /// its own tests start them from here.
+    async fn start_checked(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+    ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        for worker in &cell.cell.workers {
-            make_way(&dir.join(format!("worker-{}.log", worker.name)))?;
+        for program in Topology::programs(&cell.cell)? {
+            make_way(&dir.join(format!("{program}.log")))?;
         }
-        make_way(&dir.join("gateway.log"))?;
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
@@ -163,38 +185,87 @@ impl Bed {
         client: &Client,
         deadline: Instant,
     ) -> Result<Self> {
-        let ports = HANDED.pick(2 * cell.workers.len() + 2)?;
-        let mut numbers = ports.numbers().to_vec().into_iter();
-        let mut port = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
-        let (gateway_port, metrics_port) = (port()?, port()?);
-        let mut bed = Self {
-            gateway: format!("http://{HOST}:{gateway_port}"),
-            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
-            workers: Vec::new(),
-            programs: Vec::new(),
-            _ports: ports,
-        };
-        for worker in &cell.workers {
-            let worker_ports = (port()?, port()?);
-            bed.start_worker(&programs.mock_worker, worker, worker_ports, dir)?;
-        }
-        bed.until_workers_ready(client, deadline).await?;
-        let gateway_ports = (gateway_port, metrics_port);
-        bed.start_gateway(
-            &programs.gateway,
-            cell,
-            dir,
-            gateway_ports,
-            client,
-            deadline,
-        )
-        .await?;
+        let ports = HANDED.pick(Topology::ports(cell))?;
+        let topology = Topology::of(cell, ports.numbers())?;
+        let mut bed = Self::empty(programs, dir, client, ports);
+        bed.start_topology(topology, cell, deadline).await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
         // the ports it was given.
-        bed.all_alive()?;
-        bed.on_their_ports()?;
+        bed.standing()?;
         Ok(bed)
+    }
+
+    /// A bed with no program yet.
+    fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
+        Self {
+            gateways: Vec::new(),
+            workers: Vec::new(),
+            later: Vec::new(),
+            programs: Vec::new(),
+            paths: paths.clone(),
+            dir: dir.to_path_buf(),
+            client: client.clone(),
+            ports,
+        }
+    }
+
+    /// Starts the programs of `topology` in the order they need each other:
+    /// the workers, then the controller, then the gateways. The workers
+    /// that start later are kept, each for its `start_later`.
+    async fn start_topology(
+        &mut self,
+        topology: Topology,
+        cell: &cell::Cell,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.later = topology.later;
+        self.start_workers(&topology.workers, deadline).await?;
+        let no_controller = topology.controller.is_none();
+        ensure!(no_controller, "`controller` is not supported yet");
+        for place in &topology.gateways {
+            self.start_gateway(place, cell, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the worker `name`, which the cell states for later, as the
+    /// bed's start starts a worker: on the ports kept for it, and on new
+    /// ones where it finds one taken. A start that fails leaves no program
+    /// behind and the worker still to start. No gateway is told of it here.
+    pub async fn start_later(&mut self, name: &str) -> Result<()> {
+        let at = self.later.iter().position(|place| place.spec.name == name);
+        let at = at.ok_or_else(|| anyhow!("the bed has no worker `{name}` that starts later"))?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        let mut tries = 1;
+        loop {
+            match self.started_apart(&self.later[at], deadline).await {
+                Ok(mut started) => {
+                    self.later.remove(at);
+                    self.workers.append(&mut started.workers);
+                    self.programs.append(&mut started.programs);
+                    return Ok(());
+                }
+                Err(error) if try_again(&error, tries, deadline) => {
+                    // The old pair stays the bed's: no other bed gets a port found taken.
+                    let ports = self.ports.pick_more(2)?;
+                    self.later[at].ports = (ports[0], ports[1]);
+                    tries += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The worker at `place`, started in a bed of its own, which ends the
+    /// worker's program when dropped: by a start that failed or was given up.
+    async fn started_apart(&self, place: &WorkerPlace, deadline: Instant) -> Result<Self> {
+        let mut apart = Self::empty(&self.paths, &self.dir, &self.client, HANDED.pick(0)?);
+        let place = slice::from_ref(place);
+        apart.start_workers(place, deadline).await?;
+        // An answer can come from another process that holds one of its ports.
+        apart.standing()?;
+        Ok(apart)
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
@@ -236,10 +307,7 @@ impl Bed {
                         return Ok(());
                     }
                 }
-                self.all_alive()?;
-                // A program can live on without a port it could not bind. The
-                // bed is then started again at once, as for one that ended.
-                self.on_their_ports()?;
+                self.standing()?;
                 sleep(POLL).await;
             }
         })
@@ -254,9 +322,28 @@ impl Bed {
         })
     }
 
-    /// Fails where a program's log says that a port it was given was taken.
-    fn on_their_ports(&self) -> Result<()> {
-        match self.programs.iter().find(|program| program.port_taken()) {
+    /// Fails where a program has ended or found a port taken. An end counts as
+    /// a taken port only where the ended program's own log names one, read once
+    /// after the end: any other end is the failure, whatever the other logs say.
+    /// Else it names the first ended, then the first live, program whose log does.
+    fn standing(&mut self) -> Result<()> {
+        let mut ended_on_a_taken_port = None;
+        for (at, program) in self.programs.iter_mut().enumerate() {
+            if let Some(status) = program.child.try_wait()? {
+                ensure!(
+                    program.port_taken(),
+                    "{} ended: {status}\n{}",
+                    program.name,
+                    program.tail()
+                );
+                ended_on_a_taken_port.get_or_insert(at);
+            }
+        }
+        let taken = match ended_on_a_taken_port {
+            Some(at) => self.programs.get(at),
+            None => self.programs.iter().find(|program| program.port_taken()),
+        };
+        match taken {
             Some(program) => bail!(
                 "{} found a port taken ({PORT_TAKEN})\n{}",
                 program.name,
@@ -276,7 +363,7 @@ impl Bed {
         Ok(())
     }
 
-    /// Ends every program, the gateway first, and waits for each to be gone.
+    /// Ends every program, the last started first, and waits for each to be gone.
     pub async fn stop(mut self) {
         for program in self.programs.iter_mut().rev() {
             // A program that has ended already is no failure of the stop.

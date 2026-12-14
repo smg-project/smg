@@ -31,3 +31,18 @@ fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
     assert!(!numbers.iter().any(held));
     assert!(second.numbers.iter().all(held));
 }
+
+#[test]
+fn ports_picked_later_are_the_beds_own_until_it_is_gone() {
+    static OWN: Handed = Handed::new();
+    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
+
+    let mut ports = OWN.pick(2).unwrap();
+    let first = ports.numbers().to_vec();
+    let more = ports.pick_more(2).unwrap();
+    assert_eq!(ports.numbers(), [first.clone(), more.clone()].concat());
+    assert!(more.iter().all(|port| !first.contains(port)) && more[0] != more[1]);
+    assert!(more.iter().all(held));
+    drop(ports);
+    assert!(!first.iter().chain(&more).any(held));
+}
