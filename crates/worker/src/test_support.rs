@@ -46,8 +46,8 @@ use crate::{
     registry,
     registry::Generation,
     worker::{
-        HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerStatus,
-        WorkerType,
+        EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
+        WorkerStatus, WorkerType,
     },
 };
 
@@ -501,11 +501,12 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
     )
 }
 
-/// A connector that hands out [`NoEngine`] connections and counts the
-/// connects it was asked for.
+/// A connector that hands out [`NoEngine`] connections, counts the connects
+/// it was asked for and keeps the API key each keyed gRPC connect brought.
 #[derive(Debug, Default)]
 pub struct CountingConnector {
     connects: AtomicUsize,
+    keys: Mutex<Vec<Option<String>>>,
 }
 
 impl CountingConnector {
@@ -513,10 +514,26 @@ impl CountingConnector {
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
+
+    /// The API key of each gRPC connect made through
+    /// [`EngineConnector::connect_grpc_with`], in order.
+    pub fn keys(&self) -> Vec<Option<String>> {
+        self.keys.lock().clone()
+    }
 }
 
 #[async_trait]
 impl EngineConnector for CountingConnector {
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.keys.lock().push(dial.api_key().map(str::to_owned));
+        self.connect_grpc(base_url, runtime).await
+    }
+
     async fn connect_grpc(
         &self,
         _base_url: &str,
