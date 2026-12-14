@@ -1,32 +1,14 @@
-//! A host's own stages beside the stock ones: the cells named `host_...`
-//! and `pair_host_...`.
+//! The `_hinted` cells in `host_` and `pair_host_` use stages from "A stage with parameters"
+//! in `docs/extending.md`. Compare each cell and its unsuffixed twin against the preset alone.
 //!
-//! The three stages are the ones the extending page shows
-//! (`docs/extending.md`, "A stage with parameters"): a scorer, a filter and
-//! a picker, each registered through the calls a host has
-//! ([`StageRegistry::scorer_with`] and its two siblings) in a catalog of
-//! its own ([`catalog`]). A cell's document is a preset with one of them
-//! added ([`scorer`], [`filter`]) or put in the picker's place
-//! ([`picker`]).
+//! - The hinted scorer and filter read each row independently (`row_wise`). The hinted
+//!   picker takes the best of all supplied rows in order (`takes_best`).
+//! - The twin uses [`Silent`]. Both hints default to false. One missing hint makes the
+//!   profile read every worker's row.
+//! - The example scorer and picker also declare that late reports cannot make them refuse
+//!   a request. The controller reads `refuses_by_reports`, but these benchmarks do not.
 //!
-//! A stage tells the engine what it may be spared. A scorer or a filter
-//! says that it reads each row alone (`row_wise`), and a picker that it
-//! takes the best of the rows it is handed (`takes_best`). Each word is no
-//! by default, and one stage that leaves it so has its whole profile read
-//! every worker's row. So each stage stands here twice: as the page writes
-//! it, with its words, and with no word of its own ([`Silent`]). A cell
-//! whose name ends in `_hinted` holds the first, and the cell of the same
-//! name without that ending holds the second. The preset's own cell is the
-//! floor of both.
-//!
-//! The page's scorer and its picker say one word more: neither turns a
-//! request away by a late report (`refuses_by_reports`). A served
-//! controller reads that word, and no cell of this bench does.
-//!
-//! One stage more is none of that page's: a scorer that places a keyed
-//! request by itself ([`OwnsHead`]), in the place of the hash ring's
-//! ([`owner`]). It writes the walk with no bound, so its cell counts what
-//! the engine pays to reach such a scorer.
+//! [`OwnsHead`] separately measures keyed placement by a host scorer in place of the ring scorer.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -39,8 +21,6 @@ use smg_grand_central::{
     stages::{Best, Lifecycle, StageRegistry},
 };
 
-/// The page's scorer: the worker `preferred` names scores one, and every
-/// other worker nothing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferWorker {
@@ -71,19 +51,16 @@ impl Scorer for PreferWorker {
         TieBand::NORMALIZED
     }
 
-    /// A row's score reads that row alone.
     fn row_wise(&self) -> bool {
         true
     }
 
-    /// It only places: it turns no request away.
     fn refuses_by_reports(&self) -> bool {
         false
     }
 }
 
-/// The page's filter: it keeps the workers with `slots` of their eight
-/// request slots free.
+/// The example filter assumes eight request slots per worker.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFree {
@@ -99,14 +76,11 @@ impl Filter for MinFree {
         facts.in_flight(candidate).saturating_add(self.slots) <= 8
     }
 
-    /// Its word on a row reads that row alone.
     fn row_wise(&self) -> bool {
         true
     }
 }
 
-/// The page's picker: it passes over the first `rows` of the workers it is
-/// handed and takes the best of the rest.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PastFirst {
@@ -133,8 +107,6 @@ impl Picker for PastFirst {
         Best.pick(facts, candidates, &kept[from..], &scores[from..], band, out);
     }
 
-    /// Where it passes over no row it takes the best of every row it is
-    /// handed, in their order.
     fn takes_best(&self) -> bool {
         self.rows == 0
     }
@@ -145,12 +117,8 @@ impl Picker for PastFirst {
     }
 }
 
-/// A scorer that places a keyed request by itself, as a host writes one
-/// with the walk that has no bound ([`Scorer::own_by_place`]): it names
-/// the list's rows from its head, until it hands out as many as a decision
-/// names, and scores a row higher the nearer it stands to that head. The
-/// engine reaches it through the walk held to its most, as the trait
-/// provides it ([`Scorer::own_by_place_most`]).
+/// Leave [`Scorer::own_by_place_most`] at its default to measure how the engine reaches
+/// a host's [`Scorer::own_by_place`] implementation without passing it the caller's bound.
 #[derive(Debug)]
 struct OwnsHead;
 
@@ -178,8 +146,7 @@ impl Scorer for OwnsHead {
         true
     }
 
-    /// The keyed entry asks a scorer that places by itself where its
-    /// profile reads the ring a host lends.
+    /// The keyed entry consults the owning scorer when its profile needs the host's ring.
     fn needs(&self) -> Needs {
         Needs::NONE.with_ring()
     }
@@ -202,9 +169,7 @@ impl Scorer for OwnsHead {
     }
 }
 
-/// A stage of this file under another name and with no word of its own:
-/// each declaration of its trait stands at the default, as in a stage
-/// whose author wrote its name and its one method.
+/// Delegate the stage's work under a second name but keep the trait defaults for its hints.
 #[derive(Debug)]
 struct Silent<S>(&'static str, S);
 
@@ -256,19 +221,12 @@ impl Picker for Silent<PastFirst> {
     }
 }
 
-/// The scorer as the page writes it.
 pub(super) const SCORER: &str = "prefer-worker";
-/// The scorer with no word of its own.
 pub(super) const SILENT_SCORER: &str = "prefer-worker-silent";
-/// The filter as the page writes it.
 pub(super) const FILTER: &str = "min-free";
-/// The filter with no word of its own.
 pub(super) const SILENT_FILTER: &str = "min-free-silent";
-/// The picker as the page writes it.
 pub(super) const PICKER: &str = "past-first";
-/// The picker with no word of its own.
 pub(super) const SILENT_PICKER: &str = "past-first-silent";
-/// The scorer that places a keyed request by itself.
 const OWNER: &str = "owns-head";
 
 /// The host can still match labels and honor a pair's first canary decision.
@@ -317,8 +275,7 @@ fn drop_session_exception(profile: &mut ProfileSpec) {
     }
 }
 
-/// `document` with the scorer `name` added to each of its profiles, at
-/// weight one: it prefers the worker of id 89, as the page's entry does.
+/// Omitting the weight gives this benchmark's scorer the default weight of one.
 pub(super) fn scorer(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         drop_session_exception(profile);
@@ -330,8 +287,6 @@ pub(super) fn scorer(mut document: PolicySpec, name: &str) -> PolicySpec {
     document
 }
 
-/// `document` with the filter `name` added to each of its profiles: it
-/// asks two free slots, as the page's entry does.
 pub(super) fn filter(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         profile.filter.push(FilterSpec::Added {
@@ -342,8 +297,7 @@ pub(super) fn filter(mut document: PolicySpec, name: &str) -> PolicySpec {
     document
 }
 
-/// `document` with the picker `name` in the place of each profile's own:
-/// it passes over no row, so it takes what `best` takes.
+/// Skipping zero rows gives the same picks as `best`.
 pub(super) fn picker(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         drop_session_exception(profile);
@@ -355,8 +309,6 @@ pub(super) fn picker(mut document: PolicySpec, name: &str) -> PolicySpec {
     document
 }
 
-/// `document` with the scorer that places a keyed request by itself as
-/// each profile's one scorer, in the place of its own.
 pub(super) fn owner(mut document: PolicySpec) -> PolicySpec {
     for profile in document.profiles.values_mut() {
         profile.score = vec![ScoreSpec::Name(OWNER.to_owned())];
