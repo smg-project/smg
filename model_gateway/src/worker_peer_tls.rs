@@ -26,15 +26,20 @@
 //!
 //! A worker may be stated ready while its certificate is still refused: an
 //! update of a worker whose health checks are off does that, whatever the
-//! worker was. The registry tells each such turn, and the worker is taken
-//! out again (`keep_refused_out`).
+//! worker was. So does the mesh, at each of its passes, for a worker another
+//! gateway owns and calls healthy. The registry tells each such turn, and
+//! the worker is taken out again (`keep_refused_out`). The wait that dials
+//! it stays the one it was: a worker has one wait, however often it is
+//! taken out (`Waits`).
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use openai_protocol::worker::WorkerStatus;
+use parking_lot::Mutex;
 use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
 use smg_worker::{
@@ -49,19 +54,117 @@ use tokio::{
     sync::{broadcast, watch},
     time::sleep,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::RouterConfig,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::refused_backs},
 };
 
-/// The changes of the rules, as the waits of [`readmit`] hear them. Each
-/// wait holds a receiver, which keeps what it saw last: a change that
-/// lands while the wait dials is heard when the dial is over. A wake-up
-/// sent to whoever waits at that moment would be lost on a wait that
-/// dials, and the worker would stay out for one more interval.
-type Changes = watch::Sender<()>;
+/// What the waits of [`readmit`] share, for as long as the rules live.
+#[derive(Debug)]
+struct Waits {
+    /// The changes of the rules, as the waits hear them. Each wait holds a
+    /// receiver, which keeps what it saw last: a change that lands while
+    /// the wait dials is heard when the dial is over. A wake-up sent to
+    /// whoever waits at that moment would be lost on a wait that dials,
+    /// and the worker would stay out for one more interval.
+    changed: watch::Sender<()>,
+    /// The worker each wait dials, under the worker's id: a worker has one
+    /// wait. One that is taken out again while its wait runs starts no
+    /// second, and the first keeps the time of its next dial. The mesh
+    /// states a worker ready at each of its passes, 30 seconds apart: a
+    /// wait for each turn would leave 2,880 of them after a day, each
+    /// dialling the same engine, and a wait begun anew at each turn would
+    /// never reach an interval of 60 seconds.
+    waiting: Mutex<HashMap<WorkerId, Weak<dyn Worker>>>,
+}
+
+impl Waits {
+    fn new() -> Self {
+        Self {
+            changed: watch::Sender::new(()),
+            waiting: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Tells the waits that the rules changed: each dials its worker now.
+    fn rules_changed(&self) {
+        self.changed.send_replace(());
+    }
+
+    /// Counts a wait for `worker`, which stands under `id`, unless one
+    /// dials it already. Whether a wait is to start.
+    ///
+    /// The caller has taken the worker out by now. A wait that looks at
+    /// its worker after this sees that, and goes on ([`Self::ends`]).
+    fn begins(&self, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
+        let own = Arc::downgrade(worker);
+        let mut waiting = self.waiting.lock();
+        if waiting
+            .get(id)
+            .is_some_and(|counted| Weak::ptr_eq(counted, &own))
+        {
+            return false;
+        }
+        // A wait counted here for another worker ends at its next look:
+        // that worker stands under the id no more.
+        waiting.insert(id.clone(), own);
+        true
+    }
+
+    /// Whether the wait for `worker` under `id` is over. One that is over
+    /// is counted no more.
+    ///
+    /// The worker is looked at where the waits are counted. Whoever takes
+    /// it out after this look finds no wait, and starts one. Whoever took
+    /// it out before is seen here, and the wait goes on. Looked at outside,
+    /// a wait could end as its worker is taken out, by a caller that still
+    /// counted it: the worker would be left with no wait.
+    fn ends(&self, registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
+        let mut waiting = self.waiting.lock();
+        if still_waits(registry, id, worker) {
+            return false;
+        }
+        forget(&mut waiting, id, &Arc::downgrade(worker));
+        true
+    }
+
+    /// Counts no more the wait for a worker that is gone.
+    fn forget(&self, id: &WorkerId, worker: &Weak<dyn Worker>) {
+        forget(&mut self.waiting.lock(), id, worker);
+    }
+}
+
+/// Takes the wait for `worker` out of `waiting`. Another worker's wait,
+/// counted under the same id since, is left.
+fn forget(
+    waiting: &mut HashMap<WorkerId, Weak<dyn Worker>>,
+    id: &WorkerId,
+    worker: &Weak<dyn Worker>,
+) {
+    if waiting
+        .get(id)
+        .is_some_and(|counted| Weak::ptr_eq(counted, worker))
+    {
+        waiting.remove(id);
+    }
+}
+
+/// Whether `worker` is still for a wait of [`readmit`] to dial: it stands
+/// under `id`, and it is out of service, or stated ready while this side
+/// refuses its certificate still. Such a worker is taken out again within
+/// a moment ([`keep_refused_out`]), and a wait that ended on that moment
+/// would lose the dial it woke for.
+fn still_waits(registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
+    let stands = registry
+        .get(id)
+        .is_some_and(|standing| Arc::ptr_eq(&standing, worker));
+    let status = worker.status();
+    stands
+        && (status == WorkerStatus::NotReady
+            || (status == WorkerStatus::Ready && worker.peer_refusal().is_some()))
+}
 
 /// The gateway's rules for `grpcs://` workers, for as long as it serves:
 /// the files as they were last read, and the watch that reads them again.
@@ -149,15 +252,15 @@ impl WorkerPeerRules {
 pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
     // A change of the rules is when a refused worker may pass again: it
     // wakes the waits of [`readmit`].
-    let changed = Arc::new(Changes::new(()));
+    let waits = Arc::new(Waits::new());
     match Handle::try_current() {
         Ok(runtime) => {
             runtime.spawn(keep_refused_out(
                 registry.subscribe_events(),
                 refused_backs(),
                 Arc::downgrade(registry),
-                Arc::downgrade(&changed),
-                changed.subscribe(),
+                Arc::downgrade(&waits),
+                waits.changed.subscribe(),
             ));
         }
         Err(_) => warn!(
@@ -168,8 +271,8 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
     let registry = Arc::downgrade(registry);
     trust.on_change(move || {
         if let Some(registry) = registry.upgrade() {
-            changed.send_replace(());
-            demote_refused(&registry, &changed);
+            waits.rules_changed();
+            demote_refused(&registry, &waits);
         }
     });
 }
@@ -181,8 +284,9 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// and others may state it ready after that. An update of a worker whose
 /// health checks are off does: it lays a ready worker in the place of the
 /// one it found, over the same connection. So does a registration that
-/// adopts a connection. The registry says each of these, and the worker is
-/// looked at here as a change of the rules looks at it.
+/// adopts a connection. So does each pass of the mesh, for a worker whose
+/// owner calls it healthy. The registry says each of these, and the worker
+/// is looked at here as a change of the rules looks at it.
 ///
 /// One refusal the registry does not say: that of an engine behind a host's
 /// connection, found as the gateway makes its own client for it under the
@@ -199,7 +303,7 @@ async fn keep_refused_out(
     mut events: broadcast::Receiver<WorkerEvent>,
     mut backs: watch::Receiver<()>,
     registry: Weak<WorkerRegistry>,
-    changed: Weak<Changes>,
+    waits: Weak<Waits>,
     mut rules: watch::Receiver<()>,
 ) {
     loop {
@@ -208,7 +312,7 @@ async fn keep_refused_out(
             Ok(()) = backs.changed() => None,
             () = async { while rules.changed().await.is_ok() {} } => return,
         };
-        let (Some(registry), Some(changed)) = (registry.upgrade(), changed.upgrade()) else {
+        let (Some(registry), Some(waits)) = (registry.upgrade(), waits.upgrade()) else {
             return;
         };
         match event {
@@ -225,12 +329,12 @@ async fn keep_refused_out(
                     new: worker,
                     ..
                 },
-            )) => demote_if_refused(&registry, &changed, &worker_id, &worker),
+            )) => demote_if_refused(&registry, &waits, &worker_id, &worker),
             Some(Ok(WorkerEvent::StatusChanged { .. } | WorkerEvent::Removed { .. })) => {}
             // A back was refused as it was made, or turns were missed:
             // every worker is looked at.
             None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                demote_refused(&registry, &changed);
+                demote_refused(&registry, &waits);
             }
             Some(Err(broadcast::error::RecvError::Closed)) => return,
         }
@@ -247,17 +351,21 @@ async fn keep_refused_out(
 /// certificate to judge. It is refused at its next dial, and leaves the
 /// choice as a worker that is down does: by its probes, or by its circuit
 /// breaker.
-fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Changes) {
+fn demote_refused(registry: &Arc<WorkerRegistry>, waits: &Arc<Waits>) {
     for (id, worker) in registry.get_all_with_ids() {
-        demote_if_refused(registry, changed, &id, &worker);
+        demote_if_refused(registry, waits, &id, &worker);
     }
 }
 
 /// [`demote_refused`] for one worker: `worker`, as `registry` holds it
 /// under `id`.
+///
+/// A worker whose health checks are off may be taken out here again and
+/// again while one wait dials it: another states it ready at each turn.
+/// The first time is a warning. The later ones start no wait and say less.
 fn demote_if_refused(
     registry: &Arc<WorkerRegistry>,
-    changed: &Changes,
+    waits: &Arc<Waits>,
     id: &WorkerId,
     worker: &Arc<dyn Worker>,
 ) {
@@ -275,6 +383,21 @@ fn demote_if_refused(
         return;
     }
     let health = &worker.metadata().health_config;
+    // The reload runs inside the gateway's runtime: on its blocking
+    // threads from the watch, on a task's from a caller of its own.
+    let runtime = Handle::try_current();
+    // Asked after the worker is out, and only where a wait can start: a
+    // wait counted and never started would keep every later one away.
+    let waited_for = health.disable_health_check && runtime.is_ok() && !waits.begins(id, worker);
+    if waited_for {
+        debug!(
+            worker = worker.redacted_url(),
+            refusal,
+            "the worker was stated ready while its certificate is refused still: \
+             it is out of service again, and the wait that dials it goes on"
+        );
+        return;
+    }
     warn!(
         worker = worker.redacted_url(),
         refusal,
@@ -284,9 +407,7 @@ fn demote_if_refused(
     if !health.disable_health_check {
         return;
     }
-    // The reload runs inside the gateway's runtime: on its blocking
-    // threads from the watch, on a task's from a caller of its own.
-    let Ok(runtime) = Handle::try_current() else {
+    let Ok(runtime) = runtime else {
         warn!(
             worker = worker.redacted_url(),
             "the worker's health checks are off and no runtime is here to dial it by: \
@@ -299,7 +420,8 @@ fn demote_if_refused(
         Arc::downgrade(registry),
         id.clone(),
         Arc::downgrade(worker),
-        changed.subscribe(),
+        Arc::downgrade(waits),
+        waits.changed.subscribe(),
         every,
     ));
 }
@@ -310,16 +432,20 @@ fn demote_if_refused(
 /// and the first handshake that passes makes it ready again.
 ///
 /// The wait ends with the worker `demoted`: once it is gone, another is
-/// laid in its place, or anyone else moved it to another status. The
+/// laid in its place, it is ready with a certificate that passes, or
+/// anyone moved it to a status that is neither ([`still_waits`]). The
 /// worker is known by itself and not by its revision, which the mesh
 /// raises in place for a worker that goes on as it is.
 ///
-/// `changed` holds the changes of the rules this wait has not seen yet,
-/// those that landed while it dialled included ([`Changes`]).
+/// It is the worker's one wait, counted in `waits` until it is over
+/// ([`Waits::ends`]). `changed` holds the changes of the rules this wait
+/// has not seen yet, those that landed while it dialled included
+/// ([`Waits::changed`]).
 async fn readmit(
     registry: Weak<WorkerRegistry>,
     id: WorkerId,
     demoted: Weak<dyn Worker>,
+    waits: Weak<Waits>,
     mut changed: watch::Receiver<()>,
     every: Duration,
 ) {
@@ -332,12 +458,12 @@ async fn readmit(
             () = sleep(every) => {}
         }
         let (Some(registry), Some(worker)) = (registry.upgrade(), demoted.upgrade()) else {
+            if let Some(waits) = waits.upgrade() {
+                waits.forget(&id, &demoted);
+            }
             return;
         };
-        let stands = registry
-            .get(&id)
-            .is_some_and(|standing| Arc::ptr_eq(&standing, &worker));
-        if !stands || worker.status() != WorkerStatus::NotReady {
+        if is_over(&waits, &registry, &id, &worker) {
             return;
         }
         // The health check of a refused worker dials, whatever its
@@ -345,18 +471,33 @@ async fn readmit(
         // engine answers is not asked: the worker's health checks are off,
         // and it was in service unasked until the rules refused it.
         let _ = worker.check_health_async().await;
-        match put_back(&registry, &id, &worker) {
-            Dialled::PutBack => {
-                info!(
-                    worker = worker.redacted_url(),
-                    "the worker's certificate passes the rules of grpcs:// workers again: \
-                     it is back in service"
-                );
-                return;
-            }
-            Dialled::Moved => return,
-            Dialled::Waits => {}
+        if put_back(&registry, &id, &worker) == Dialled::PutBack {
+            info!(
+                worker = worker.redacted_url(),
+                "the worker's certificate passes the rules of grpcs:// workers again: \
+                 it is back in service"
+            );
         }
+        // Asked again, whatever the dial left: a worker put back and taken
+        // out before this look is this wait's still.
+        if is_over(&waits, &registry, &id, &worker) {
+            return;
+        }
+    }
+}
+
+/// Whether the wait of [`readmit`] for `worker` is over. While the rules
+/// live it is asked where the waits are counted ([`Waits::ends`]). With
+/// the rules gone nothing takes a worker out, and nothing is counted.
+fn is_over(
+    waits: &Weak<Waits>,
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+) -> bool {
+    match waits.upgrade() {
+        Some(waits) => waits.ends(registry, id, worker),
+        None => !still_waits(registry, id, worker),
     }
 }
 
@@ -367,7 +508,7 @@ enum Dialled {
     PutBack,
     /// This side still refuses the worker's certificate: it waits.
     Waits,
-    /// The worker is no longer this wait's: gone, replaced, or moved by
+    /// The worker is not one to put back: gone, replaced, or moved by
     /// anyone else to another status.
     Moved,
 }

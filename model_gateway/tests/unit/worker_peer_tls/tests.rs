@@ -30,7 +30,7 @@ use smg_worker::{
 };
 use tokio::sync::{watch, Notify};
 
-use super::{demote_refused, keep_refused_out, put_back, Changes, Dialled, WorkerPeerRules};
+use super::{demote_refused, keep_refused_out, put_back, Dialled, Waits, WorkerPeerRules};
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
@@ -257,7 +257,7 @@ fn unchecked_worker_stated(engine: &Engine, status: WorkerStatus) -> Arc<dyn Wor
 /// Starts the watch that takes out a worker stated ready while refused
 /// ([`keep_refused_out`]), as [`super::follow`] does. The rules live for as
 /// long as the sender returned does.
-fn watched(registry: &Arc<WorkerRegistry>) -> (Arc<Changes>, tokio::task::JoinHandle<()>) {
+fn watched(registry: &Arc<WorkerRegistry>) -> (Arc<Waits>, tokio::task::JoinHandle<()>) {
     watched_over(registry, &watch::Sender::new(()))
 }
 
@@ -270,16 +270,16 @@ fn watched(registry: &Arc<WorkerRegistry>) -> (Arc<Changes>, tokio::task::JoinHa
 fn watched_over(
     registry: &Arc<WorkerRegistry>,
     backs: &watch::Sender<()>,
-) -> (Arc<Changes>, tokio::task::JoinHandle<()>) {
-    let changed = Arc::new(Changes::new(()));
+) -> (Arc<Waits>, tokio::task::JoinHandle<()>) {
+    let waits = Arc::new(Waits::new());
     let watch = tokio::spawn(keep_refused_out(
         registry.subscribe_events(),
         backs.subscribe(),
         Arc::downgrade(registry),
-        Arc::downgrade(&changed),
-        changed.subscribe(),
+        Arc::downgrade(&waits),
+        waits.changed.subscribe(),
     ));
-    (changed, watch)
+    (waits, watch)
 }
 
 /// A registry whose one worker is ready, over `engine`, with its health
@@ -320,8 +320,8 @@ async fn is_put_back(worker: &Arc<dyn Worker>, within: Duration) -> bool {
 async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answers() {
     let engine = Engine::refused();
     let (registry, _id, worker) = registry_over(&engine);
-    let changed = Changes::new(());
-    demote_refused(&registry, &changed);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 
     assert!(!is_put_back(&worker, 5 * every(&worker)).await);
@@ -330,7 +330,7 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
     // The rules change, which wakes the wait: its one dial passes.
     let dials = engine.dials();
     engine.admit();
-    changed.send_replace(());
+    waits.rules_changed();
     assert!(
         is_put_back(&worker, every(&worker) / 2).await,
         "the worker stayed out after a handshake that passed"
@@ -346,8 +346,8 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
 async fn a_worker_whose_revision_is_raised_in_place_is_still_put_back() {
     let engine = Engine::refused();
     let (registry, _id, worker) = registry_over(&engine);
-    let changed = Changes::new(());
-    demote_refused(&registry, &changed);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
     assert!(!is_put_back(&worker, 2 * every(&worker)).await);
     assert!(engine.dials() >= 1, "the wait runs");
 
@@ -365,15 +365,15 @@ async fn a_worker_whose_revision_is_raised_in_place_is_still_put_back() {
 async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
     let engine = Engine::refused();
     let (registry, id, worker) = registry_over(&engine);
-    let changed = Changes::new(());
-    demote_refused(&registry, &changed);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
     assert!(!is_put_back(&worker, 2 * every(&worker)).await);
 
     let other = unchecked_worker(&Engine::default());
     assert!(registry.replace(&id, Arc::clone(&other)));
     registry.transition_status(&id, WorkerStatus::NotReady);
     engine.admit();
-    changed.send_replace(());
+    waits.rules_changed();
     assert!(!is_put_back(&other, 5 * every(&other)).await);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 }
@@ -386,8 +386,8 @@ async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
 async fn a_change_of_the_rules_during_a_dial_is_heard_when_the_dial_is_over() {
     let engine = Engine::refused();
     let (registry, _id, worker) = registry_over(&engine);
-    let changed = Changes::new(());
-    demote_refused(&registry, &changed);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 
     // The wait's first dial comes at its interval, and is held there.
@@ -397,7 +397,7 @@ async fn a_change_of_the_rules_during_a_dial_is_heard_when_the_dial_is_over() {
 
     // The files are corrected while that dial runs.
     engine.admit();
-    changed.send_replace(());
+    waits.rules_changed();
     engine.let_go();
     assert!(
         is_put_back(&worker, every(&worker) / 2).await,
@@ -415,8 +415,8 @@ async fn a_change_of_the_rules_during_a_dial_is_heard_when_the_dial_is_over() {
 async fn a_refused_worker_an_update_states_ready_is_taken_out_again() {
     let engine = Engine::refused();
     let (registry, id, worker) = registry_over(&engine);
-    let (changed, _watch) = watched(&registry);
-    demote_refused(&registry, &changed);
+    let (waits, _watch) = watched(&registry);
+    demote_refused(&registry, &waits);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 
     let updated = unchecked_worker_stated(&engine, WorkerStatus::Ready);
@@ -436,7 +436,7 @@ async fn a_refused_worker_an_update_states_ready_is_taken_out_again() {
 
     // The wait goes on over the worker that stands now.
     engine.admit();
-    changed.send_replace(());
+    waits.rules_changed();
     assert!(
         is_put_back(&updated, every(&updated) / 2).await,
         "no wait dials the worker the update laid in the place of the one that waited"
@@ -459,7 +459,7 @@ async fn a_worker_whose_engine_is_refused_under_a_request_is_taken_out() {
     let engine = Engine::default();
     let (registry, _id, worker) = registry_over(&engine);
     let backs = watch::Sender::new(());
-    let (changed, _watch) = watched_over(&registry, &backs);
+    let (waits, _watch) = watched_over(&registry, &backs);
 
     engine.refuse();
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -477,7 +477,7 @@ async fn a_worker_whose_engine_is_refused_under_a_request_is_taken_out() {
     );
 
     engine.admit();
-    changed.send_replace(());
+    waits.rules_changed();
     assert!(is_put_back(&worker, every(&worker) / 2).await);
 }
 
@@ -487,18 +487,153 @@ async fn a_worker_whose_engine_is_refused_under_a_request_is_taken_out() {
 async fn the_watch_of_the_registry_leaves_a_worker_that_passes_and_ends_with_the_rules() {
     let engine = Engine::default();
     let (registry, id, worker) = registry_over(&engine);
-    let (changed, watch) = watched(&registry);
+    let (waits, watch) = watched(&registry);
     registry.transition_status(&id, WorkerStatus::NotReady);
     registry.transition_status(&id, WorkerStatus::Ready);
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(worker.status(), WorkerStatus::Ready);
     assert_eq!(engine.dials(), 0);
 
-    drop(changed);
+    drop(waits);
     tokio::time::timeout(Duration::from_secs(1), watch)
         .await
         .expect("the watch outlived the rules")
         .expect("the watch ended in a panic");
+}
+
+/// The mesh states a worker ready at each of its passes, for as long as the
+/// gateway that owns the worker calls it healthy, and the worker is taken
+/// out each time. One wait dials it through all of that, at its own
+/// interval: no wait more for each pass, and none begun anew.
+#[tokio::test(start_paused = true)]
+async fn a_refused_worker_stated_ready_at_every_pass_has_one_wait() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let (waits, _watch) = watched(&registry);
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    for pass in 0..20 {
+        registry.transition_status(&id, WorkerStatus::Ready);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(worker.status(), WorkerStatus::NotReady, "after pass {pass}");
+    }
+    assert_eq!(engine.dials(), 0, "no interval is over yet");
+
+    // One interval after the worker was first taken out, and one dial.
+    tokio::time::sleep(every(&worker)).await;
+    assert_eq!(
+        engine.dials(),
+        1,
+        "the engine is dialled by a wait for each pass"
+    );
+
+    // The wait dials on at its interval, and puts the worker back.
+    engine.admit();
+    assert!(
+        is_put_back(&worker, every(&worker)).await,
+        "no wait dials the worker at its interval"
+    );
+    assert_eq!(engine.dials(), 2);
+}
+
+/// A wait may wake in the moment between the turn that states its worker
+/// ready and the look that takes the worker out again. This side refuses
+/// the certificate still, so the worker is the wait's still: the wait
+/// dials, and does not end there with its dial undone.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_wakes_on_a_worker_stated_ready_and_refused_still_goes_on() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+
+    // No watch runs here: the worker stays as the turn left it.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    assert_eq!(
+        engine.dials(),
+        1,
+        "the wait ended on a worker the rules refuse still"
+    );
+
+    // The look that follows the turn takes the worker out, and starts no
+    // second wait: the change of the rules is one dial.
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    engine.admit();
+    waits.rules_changed();
+    assert!(is_put_back(&worker, every(&worker) / 2).await);
+    assert_eq!(engine.dials(), 2);
+}
+
+/// A worker that was put back has no wait: one starts when the rules
+/// refuse it again.
+#[tokio::test(start_paused = true)]
+async fn a_worker_put_back_and_refused_again_is_dialled_again() {
+    let engine = Engine::refused();
+    let (registry, _id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    engine.admit();
+    waits.rules_changed();
+    assert!(is_put_back(&worker, every(&worker) / 2).await);
+
+    engine.refuse();
+    demote_refused(&registry, &waits);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    engine.admit();
+    waits.rules_changed();
+    assert!(
+        is_put_back(&worker, every(&worker) / 2).await,
+        "the wait that was over is counted still: no wait dials the worker"
+    );
+}
+
+/// The count of the waits: a worker has one until that one is over, and
+/// the wait of a worker that stands no more leaves the count of the worker
+/// laid in its place.
+#[test]
+fn a_worker_has_one_wait_until_that_wait_is_over() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    let waits = Waits::new();
+
+    assert!(waits.begins(&id, &worker));
+    assert!(
+        !waits.begins(&id, &worker),
+        "a second wait for a worker that has one"
+    );
+
+    // Out of service, or stated ready while refused still: the wait goes
+    // on, and is counted.
+    assert!(!waits.ends(&registry, &id, &worker));
+    registry.transition_status(&id, WorkerStatus::Ready);
+    assert!(!waits.ends(&registry, &id, &worker));
+    assert!(!waits.begins(&id, &worker));
+
+    // Ready with a certificate that passes: the wait is over, and the next
+    // refusal starts one.
+    engine.stand(None);
+    assert!(waits.ends(&registry, &id, &worker));
+    assert!(
+        waits.begins(&id, &worker),
+        "a worker whose wait was over is counted still"
+    );
+
+    // Another worker laid in its place has a wait of its own.
+    let other = unchecked_worker(&engine);
+    assert!(registry.replace(&id, Arc::clone(&other)));
+    assert!(waits.begins(&id, &other));
+    assert!(
+        waits.ends(&registry, &id, &worker),
+        "the wait of a worker that stands no more goes on"
+    );
+    assert!(
+        !waits.begins(&id, &other),
+        "the end of another worker's wait took this one's count"
+    );
 }
 
 /// A read of the files refuses the worker again while it is dialled: the
