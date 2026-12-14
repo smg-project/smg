@@ -241,7 +241,9 @@ view:
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }
@@ -254,8 +256,13 @@ Where no worker at all can take the request, it is placed as one that names no w
 A value with a byte other than a tab or printable ASCII names no worker, and its request is placed as one with no such header.
 
 A request with no such header is placed by its `x-smg-routing-key` header.
-With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
-With neither, every worker scores the same, and `best` picks one at random.
+While the binding steers, this session key keeps its overloaded owner among regular workers.
+With no session key, the ring uses the client's key from `x-forwarded-for`, or `cookie` where that is absent.
+If its owner is overloaded, a client key moves to the next free worker on the ring.
+With neither key, every eligible worker scores the same and `best` picks one at random.
+
+If every worker is overloaded, the binding steers client and keyless requests to a worker with the fewest requests in flight.
+
 [The request's key](policy-spec.md#the-requests-key) has the rules of each source.
 
 ## The `index` block

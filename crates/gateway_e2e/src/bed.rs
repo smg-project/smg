@@ -132,6 +132,7 @@ impl Bed {
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
+    /// A cell that does not pass its check starts no program.
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
@@ -144,6 +145,19 @@ impl Bed {
             dir.display(),
             cell.name
         );
+        cell.cell.check()?;
+        Self::start_checked(cell, programs, dir, client).await
+    }
+
+    /// What `start` does once the cell has passed its check. The bed places
+    /// words that the check refuses yet (`gateways`, `controller`, `joins`):
+    /// its own tests start them from here.
+    async fn start_checked(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+    ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;

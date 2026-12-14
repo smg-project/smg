@@ -39,6 +39,17 @@ fn a_run_takes_its_lists_by_commas() {
     // A run that names no repeats takes its gate file's.
     assert_eq!(cmd.repeats, None);
     assert_eq!(run_of(&["--repeats", "5"]).repeats, Some(5));
+    let counted = run_of(&[
+        "--counters",
+        "valgrind",
+        "--counted-counts",
+        "2000,6000",
+        "--counted-repeats",
+        "1",
+    ]);
+    assert_eq!(counted.counters, Counters::Valgrind);
+    assert_eq!(counted.counted_counts, [2000, 6000]);
+    assert_eq!(counted.counted_repeats, Some(1));
 
     let plain = run_of(&[]);
     assert!(plain.cells.is_empty() && plain.sizes.is_empty() && plain.counts.is_empty());
@@ -100,13 +111,16 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
     assert!(refused(&["--sizes", "8,0"]));
     assert!(refused(&["--counts", "few"]));
     assert!(refused(&["--counters", "guess"]));
+    assert!(refused(&["--counted-repeats", "0"]));
     // One length, or two the wrong way round, is refused before a folder is opened.
-    for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
-        let error = run_settings(&run_of(&["--counts", counts])).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("--counts"),
-            "{counts}: {error:#}"
-        );
+    for switch in ["--counts", "--counted-counts"] {
+        for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
+            let error = run_settings(&run_of(&[switch, counts])).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("{switch}:")),
+                "{counts}: {error:#}"
+            );
+        }
     }
 }
 

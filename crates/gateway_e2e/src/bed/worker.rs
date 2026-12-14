@@ -1,5 +1,5 @@
-//! The mock workers of a bed: their commands, their start, and what their
-//! admin API says and is told.
+//! The mock workers of a bed: each started on ports of its own and waited
+//! for, then found by the cell's name or by the address the gateway names.
 
 use std::{path::Path, time::Instant};
 
@@ -11,6 +11,7 @@ use tokio::process::Command;
 use super::{rows, topology::WorkerPlace, Bed, HOST};
 use crate::{cell, http};
 
+/// One mock worker of a bed that is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worker {
     /// The cell's name of the worker.
@@ -64,7 +65,8 @@ impl Bed {
             .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
     }
 
-    /// The cell's name of the worker an answer's routed-worker header names.
+    /// The cell's name of the worker the gateway names in an answer's
+    /// routed-worker header.
     pub fn name_of(&self, routed: &str) -> Option<&str> {
         let routed = routed.trim_end_matches('/');
         self.workers

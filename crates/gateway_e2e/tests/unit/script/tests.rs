@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
 
-pub(crate) fn bed() -> Bed {
+pub(super) fn bed() -> Bed {
     bed_of(&[
         ("idle", "http://127.0.0.1:7001"),
         ("busy", "http://127.0.0.1:7002"),
@@ -150,7 +150,7 @@ async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
 
 /// A metrics page of the held gauge and the count of requests ever held:
 /// `gauge` and `held` by the read's number, from 0.
-pub(crate) fn held_and_gauge(gauge: u32, held: u32) -> String {
+pub(super) fn held_and_gauge(gauge: u32, held: u32) -> String {
     let body = format!(
         "smg_policy_admission_held{{admission=\"gate\"}} {gauge}\n\
          smg_policy_admission_requests_total{{admission=\"gate\",band=\"0\",result=\"held\"}} {held}\n"

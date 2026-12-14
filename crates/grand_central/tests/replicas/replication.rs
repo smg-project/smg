@@ -721,7 +721,7 @@ fn count(n: usize) -> u64 {
 
 /// The leader's address and the standby's: one host, two addresses, so
 /// both listen on one replication port as replicas configured alike do.
-/// Linux routes the second with no alias. Another host refuses its bind:
-/// a case that binds it is ignored there, with that reason.
+/// Linux routes the second with no alias. Where a host has no such address,
+/// a case that binds it skips.
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 const FOLLOWER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));

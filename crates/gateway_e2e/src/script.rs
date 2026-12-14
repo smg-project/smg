@@ -2,10 +2,6 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-mod send;
-mod stream;
-mod until;
-
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use anyhow::{bail, Context, Result};
@@ -14,18 +10,20 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::{select, task::JoinSet, time::sleep};
 
-use self::{
-    send::{in_turn, own_rise, requests, served_by, together, until_counted},
-    stream::{end_open, held_open},
-    until::{held_so_far, until_metric, until_reads},
-};
 use crate::{
     bed::Bed,
-    cell::{Cell, Condition, ReportRead, Step, REQUEST_NUMBER},
+    cell::{Cell, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
 };
 
+mod open;
+mod send;
+mod state_load;
+mod until;
+
+/// The route of a send that names none.
+const CHAT: &str = "/v1/chat/completions";
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -106,86 +104,17 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                let requests = requests(send, bed, client).with_context(at)?;
-                // What the workers this send's requests go to have counted
-                // so far: the worker a send names, or all of them together.
-                // A read send to the gateway is held against no count, and
-                // reads none.
-                let to = send.to.as_deref();
-                let before = match (to, send.open && !send.held) {
-                    (None, false) => 0,
-                    _ => counted(bed, client, to).await.with_context(at)?,
-                };
-                let sent = u64::from(send.count);
-                if send.held {
-                    let page = page_beside(&mut open, client, bed).await.with_context(at)?;
-                    held = Some((held_so_far(&page), sent));
-                }
-                if send.open {
-                    for (number, request) in requests.into_iter().enumerate() {
-                        open.spawn(held_open(send.name.clone(), number, request));
-                    }
-                    // The requests are on their way: each is counted when it
-                    // arrives, and the step ends when all are. So nothing of
-                    // this script is on its way behind a step: a worker's
-                    // count that is read later holds every request sent
-                    // before it, and one that rises over a later step rises
-                    // by that step's own requests alone. Held requests reach
-                    // a worker when the gateway lets them, so the cell reads
-                    // no worker's count behind them; the `until` behind their
-                    // step waits for the count of held requests to rise by
-                    // their number.
-                    if !send.held {
-                        until_counted(bed, client, &mut open, to, before + sent, sent)
-                            .await
-                            .with_context(at)?;
-                    }
-                } else {
-                    let mut answers = if send.at_once.together() {
-                        together(requests).await
-                    } else {
-                        in_turn(requests).await
-                    };
-                    for answer in &mut answers {
-                        answer.worker = served_by(answer, send, bed);
-                    }
-                    seen.answers.insert(send.name.clone(), answers);
-                }
-                if let Some(worker) = to {
-                    // The script's own share of that worker's count: what
-                    // the count rose by over the step. Every answer of a
-                    // read send is in, so the worker has counted what it
-                    // counts of the requests. One it refused ahead of its
-                    // generation route, as a body over its size limit, is
-                    // none of them, and its answer is still read against
-                    // the cell.
-                    let now = counted(bed, client, to).await.with_context(at)?;
-                    let rise = own_rise(worker, before, now, sent).with_context(at)?;
-                    *own.entry(worker).or_default() += rise;
-                }
-            }
-            Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
-            Step::StateLoad(state) => {
-                let worker = bed.worker(&state.worker).with_context(at)?;
-                let load = Value::Object(state.load.clone());
-                bed.state_load(client, worker, &load)
+                send::run(send, bed, client, &mut open, &mut own, &mut held, &mut seen)
                     .await
                     .with_context(at)?;
             }
-            Step::Until(until) => match &until.condition {
-                Condition::ReportRead(ReportRead::Worker(want)) => {
-                    until_reads(want, until.within_ms, bed, client, &mut open)
-                        .await
-                        .with_context(at)?;
-                }
-                Condition::Metric(want) => {
-                    let rise = held.take();
-                    until_metric(want, until.within_ms, rise, bed, client, &mut open)
-                        .await
-                        .with_context(at)?;
-                }
-                unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
-            },
+            Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
+            Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
+            Step::Until(until) => {
+                until::run(until, &mut held, bed, client, &mut open)
+                    .await
+                    .with_context(at)?;
+            }
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }
         bed.all_alive().with_context(at)?;
@@ -197,20 +126,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
     seen.metrics = page_beside(&mut open, client, bed).await?;
-    end_open(&mut open).await?;
+    open::end_open(&mut open).await?;
     Ok(seen)
-}
-
-/// What the workers have counted: the worker `to` names, or all of them
-/// together.
-async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
-    let mut all = 0;
-    for worker in &bed.workers {
-        if to.is_none_or(|name| name == worker.name) {
-            all += bed.received(client, worker).await?;
-        }
-    }
-    Ok(all)
 }
 
 /// The gateway's share of the requests a worker counted: all of them less
@@ -248,6 +165,16 @@ pub fn fill(text: &str, number: Option<u32>, bed: &Bed) -> String {
     out
 }
 
+/// The count of requests ever held, over every admission and band: it
+/// rises once for each request at its hold, and never falls.
+const EVER_HELD: &str = "smg_policy_admission_requests_total";
+
+/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
+fn held_so_far(page: &[Sample]) -> f64 {
+    let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
+    metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
+}
+
 /// Drives `work` to its end while the open requests end beside it: one
 /// that failed ends the wait with its error, and one that ended well
 /// neither stops nor restarts `work`.
@@ -277,4 +204,4 @@ async fn page_beside(
 
 #[cfg(test)]
 #[path = "../tests/unit/script/tests.rs"]
-pub(crate) mod tests;
+mod tests;

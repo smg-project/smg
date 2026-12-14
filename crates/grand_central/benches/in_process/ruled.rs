@@ -10,8 +10,10 @@
 //! draws name no place.
 //! In a pair's cell under `--refused limit` every call waits for a
 //! prefill's room: the rule is asked of both lists before the call waits.
-//! Where a picker that may decide a side of the pair takes turns it is asked
-//! ahead of the first decision, whose wait stands. Under any other it is
+//! Where a profile that may decide a side of the pair holds it, it is asked
+//! ahead of the first decision, whose wait stands: by a picker that takes
+//! turns, or by a scorer that orders the side by its rows where the picker
+//! draws no two rows. Under any other it is
 //! asked behind that decision, and one decision more says the wait. What
 //! that costs a waiting call is this entry's count less the `place`
 //! entry's there.
@@ -28,8 +30,8 @@
 //! So is one under `passthrough`: the rule is asked on of the list in its
 //! order behind the pick it refused, as far as the last worker, which is
 //! the request's place, and no decision is made again.
-//! So is a pair or an encode request where a picker that may decide a
-//! side of its pair takes turns. Its rule is asked of both of the pair's
+//! So is a pair or an encode request where a profile that may decide a
+//! side of its pair holds it. Its rule is asked of both of the pair's
 //! lists ahead of its first decision, under every entry that states one,
 //! and that decision is made among the workers the rule takes.
 //!

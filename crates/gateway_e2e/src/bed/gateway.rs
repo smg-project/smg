@@ -1,5 +1,5 @@
-//! The gateway of a bed: its command, its start, and what its worker list
-//! says.
+//! The gateway of a bed: its command, the wait until it reads every worker
+//! as healthy, and what its worker list says of a worker's load.
 
 use std::{path::Path, time::Instant};
 
@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, topology::GatewayPlace, worker::Worker, Bed, HOST};
+use super::{rows, topology::GatewayPlace, Bed, Worker, HOST};
 use crate::{
     cell::{self, ATTEMPTS, SPEC_FILE},
     http,

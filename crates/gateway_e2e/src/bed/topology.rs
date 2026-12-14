@@ -72,7 +72,7 @@ impl Topology {
         }
         let (mut workers, mut later) = (Vec::new(), Vec::new());
         for spec in cell.workers.iter().cloned() {
-            let starts_later = spec.joins == Some(Joins::Later);
+            let starts_later = spec.joins.flatten() == Some(Joins::Later);
             let place = WorkerPlace {
                 spec,
                 ports: ports()?,
@@ -84,7 +84,7 @@ impl Topology {
             }
         }
         Ok(Self {
-            controller: cell.controller.clone(),
+            controller: cell.controller.clone().flatten(),
             gateways,
             workers,
             later,
@@ -99,7 +99,7 @@ impl WorkerPlace {
 }
 
 fn gateway_names(cell: &Cell) -> Vec<String> {
-    let stated = cell.gateways.clone();
+    let stated = cell.gateways.clone().flatten();
     stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
 }
 

@@ -39,6 +39,10 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the command line is parsed once, and a run's switches are its largest variant"
+)]
 enum Cmd {
     /// The head's bench programs, built from the checkout into a folder with its cell table
     Build(BuildCmd),
@@ -46,7 +50,7 @@ enum Cmd {
     Base(BaseCmd),
     /// Every cell at every pool size, base against head: instructions, allocation calls, memory
     Run(RunCmd),
-    /// Print the Numbers tables, the gate's verdicts and the speed bar of a finished run's folder
+    /// Print the Numbers tables, the gate's verdicts, the speed bar and the summary of a finished run's folder
     Report(ReportCmd),
     /// Print the cell table: its programs, and each cell, its part and its line
     Cells(CellsCmd),
@@ -100,12 +104,21 @@ struct RunCmd {
     /// Interleaved repeats per side [the gate file's `repeats`]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     repeats: Option<u64>,
-    /// perf stat's count of instructions [auto: where perf can count them]
+    /// How instructions are counted [auto: by perf stat, where it can count them]
     #[arg(long, value_enum, default_value_t = Counters::Auto)]
     counters: Counters,
     /// Two run lengths, the shorter first, in the place of the table's (a cell's own stand)
     #[arg(long, value_delimiter = ',')]
     counts: Vec<u64>,
+    /// Two run lengths for the runs that count instructions alone (a cell's own stand)
+    #[arg(long, value_delimiter = ',')]
+    counted_counts: Vec<u64>,
+    /// Count instructions in this many repeats a side, the first ones [every repeat]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    counted_repeats: Option<u64>,
+    /// Run this many counted runs at a time beside the plain runs (their counts follow no load; the times do) [each in its turn]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=64))]
+    counted_jobs: Option<u64>,
     /// The cpu list every run is pinned to
     #[arg(long)]
     cores: Option<String>,
@@ -151,13 +164,19 @@ fn folder(given: Option<&PathBuf>, repo: &Path, name: &str) -> PathBuf {
     given.map_or_else(|| repo.join(HOME).join(name), |path| absolutize(path))
 }
 
+/// Two run lengths of a switch, the shorter first, where it names them.
+fn lengths(given: &[u64], switch: &str) -> Result<Option<[u64; 2]>> {
+    match given[..] {
+        [] => Ok(None),
+        [short, long] if 0 < short && short < long => Ok(Some([short, long])),
+        _ => bail!("{switch}: two run lengths, the shorter first"),
+    }
+}
+
 fn run_settings(cmd: &RunCmd) -> Result<Settings> {
     let repo = absolutize(&cmd.repo);
-    let counts = match cmd.counts[..] {
-        [] => None,
-        [short, long] if 0 < short && short < long => Some([short, long]),
-        _ => bail!("--counts: two run lengths, the shorter first"),
-    };
+    let counts = lengths(&cmd.counts, "--counts")?;
+    let counted_counts = lengths(&cmd.counted_counts, "--counted-counts")?;
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
     // A run that names no repeats takes its gate file's.
@@ -175,6 +194,13 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         counters,
         counters_note,
         counts,
+        counted_counts,
+        counted_repeats: cmd
+            .counted_repeats
+            .map(|repeats| usize::try_from(repeats).unwrap_or(usize::MAX)),
+        counted_jobs: cmd
+            .counted_jobs
+            .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
     })
 }
@@ -184,7 +210,10 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
 /// gates and bars.
 fn run_report(cmd: &ReportCmd) -> Result<i32> {
     let (pages, warned) = finished(&cmd.out, cmd.gates.as_deref(), cmd.bars.as_deref())?;
-    println!("{}\n{}\n{}", pages.numbers, pages.gate, pages.bars);
+    println!(
+        "{}\n{}\n{}\n{}",
+        pages.numbers, pages.gate, pages.bars, pages.summary
+    );
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
         return Ok(2);

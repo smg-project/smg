@@ -94,7 +94,7 @@ fn a_served_decode_calls_side_keeps_the_calls_own_session_verdict() {
     let (side, issue) = issued.expect("a pick's issue");
     assert_eq!(side.session_verdict, SessionVerdict::Pinned);
     assert_eq!(on_file(), (LeaseState::ISSUED, SessionVerdict::Pinned));
-    assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+    assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
     assert_eq!(on_file(), claimed);
 }
 
@@ -668,7 +668,7 @@ fn a_served_pairs_later_decode_counts_its_key_from_its_calls_issue() {
         let mut counted = [held, 0, 0];
         counted[1 + other] = 1;
         assert_eq!(keys(), counted, "the call's issue, on the decode it picked");
-        assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+        assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
         assert_eq!(keys(), [held, 0, 0], "the issue taken back");
     }
 }
