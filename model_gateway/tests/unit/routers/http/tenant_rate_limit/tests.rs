@@ -917,6 +917,148 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
     same(&request::<ResponsesRequest>(
         json!({"model": "m", "input": TEN_WORDS}),
     ));
+    let plain_resp = request::<ResponsesRequest>(json!({
+        "model": "m",
+        "instructions": "system prompt",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": TEN_WORDS}]}],
+    }));
+    let plain_resp_tokens = plain_resp.estimated_input_tokens(None);
+    for extra_part in [
+        json!({"type": "input_image", "image_url": "https://example.com/a.png"}),
+        json!({"type": "input_image", "file_id": "file_img_1", "detail": "high"}),
+        json!({"type": "input_file", "file_id": "file_doc_1"}),
+        json!({"type": "input_file", "filename": "a.pdf", "file_data": "JVBERi0xLjQ="}),
+    ] {
+        let req = request::<ResponsesRequest>(json!({
+            "model": "m",
+            "instructions": "system prompt",
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": TEN_WORDS},
+                extra_part
+            ]}],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_resp_tokens
+        );
+    }
+    for extra_item in [
+        json!({
+            "type": "computer_call_output",
+            "call_id": "comp_1",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/shot.png"}
+        }),
+        json!({
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "result": "iVBORw0KGgo="
+        }),
+        json!({"type": "image_generation_call", "id": "ig_ref"}),
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": [{"type": "input_image", "image_url": "https://example.com/tool.png"}]
+        }),
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_2",
+            "output": [{"type": "input_file", "file_url": "https://example.com/tool.pdf"}]
+        }),
+        json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_3",
+            "output": [{"type": "input_image", "file_id": "file_custom_img"}]
+        }),
+        json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_4",
+            "output": [{"type": "input_file", "file_id": "file_custom_doc"}]
+        }),
+    ] {
+        let req = request::<ResponsesRequest>(json!({
+            "model": "m",
+            "instructions": "system prompt",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": TEN_WORDS}]},
+                extra_item
+            ],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_resp_tokens
+        );
+    }
+    for prompt_var in [
+        json!({"type": "input_image", "image_url": "https://example.com/prompt.png"}),
+        json!({"type": "input_file", "file_id": "file_prompt_1"}),
+    ] {
+        let req = request::<ResponsesRequest>(json!({
+            "model": "m",
+            "instructions": "system prompt",
+            "prompt": {"id": "pmpt_1", "variables": {"attachment": prompt_var}},
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": TEN_WORDS}]}],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_resp_tokens
+        );
+    }
+    let fn_text_only = request::<ResponsesRequest>(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "id": "m1", "role": "user", "content": [
+                {"type": "input_text", "text": TEN_WORDS}
+            ]},
+            {"type": "reasoning", "id": "r1", "summary": [], "content": [
+                {"type": "reasoning_text", "text": "think aloud"}
+            ]},
+            {"type": "agent_message", "author": "a", "recipient": "b", "content": [
+                {"type": "input_text", "text": "subtask text"}
+            ]},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "tool reply"}
+            ]},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": [
+                {"type": "input_text", "text": "custom reply"}
+            ]}
+        ],
+    }));
+    let fn_with_media = request::<ResponsesRequest>(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "id": "m1", "role": "user", "content": [
+                {"type": "input_text", "text": TEN_WORDS},
+                {"type": "input_image", "image_url": "https://example.com/m.png"}
+            ]},
+            {"type": "reasoning", "id": "r1", "summary": [], "content": [
+                {"type": "reasoning_text", "text": "think aloud"}
+            ]},
+            {"type": "agent_message", "author": "a", "recipient": "b", "content": [
+                {"type": "input_text", "text": "subtask text"}
+            ]},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "tool reply"},
+                {"type": "input_image", "image_url": "https://example.com/f.png"}
+            ]},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": [
+                {"type": "input_text", "text": "custom reply"},
+                {"type": "input_file", "file_id": "file_c2"}
+            ]}
+        ],
+    }));
+    same(&fn_with_media);
+    // 10 message words + 2 reasoning + 2 agent + 2 fn_output + 2 custom_output
+    // = 18 words -> ceil(18 * 1.3) = 24 tokens.
+    assert_eq!(fn_text_only.estimated_input_tokens(None), 24);
+    assert_eq!(
+        fn_with_media.estimated_input_tokens(Some(&fn_with_media.routing_text())),
+        24
+    );
+    assert_eq!(fn_with_media.estimated_input_tokens(None), 24);
     same(&request::<CreateMessageRequest>(json!({
         "model": "m",
         "max_tokens": 8,

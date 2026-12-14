@@ -22,8 +22,9 @@ use openai_protocol::{
     },
     rerank::RerankRequest,
     responses::{
-        CustomToolCallOutputContent, CustomToolInputContentPart, ResponseContentPart,
-        ResponseInput, ResponseInputOutputItem, ResponsesRequest, StringOrContentParts,
+        AgentMessageContentPart, CustomToolCallOutputContent, CustomToolInputContentPart,
+        ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseReasoningContent,
+        ResponsesRequest, StringOrContentParts,
     },
     systemone::SystemOneRequest,
 };
@@ -215,11 +216,57 @@ impl TenantCharge for GenerateRequest {
     }
 }
 
+/// Counts the whitespace-separated words of a Responses request's routed text
+/// (`instructions` plus `input`) directly from borrowed strings, matching
+/// `extract_text_for_routing` without allocating a concatenated copy or
+/// counting routing markers as words.
+fn responses_routed_words(request: &ResponsesRequest) -> usize {
+    let instructions = request.instructions.as_deref().map_or(0, word_count);
+    let input = match &request.input {
+        ResponseInput::Text(text) => word_count(text),
+        ResponseInput::Items(items) => items
+            .iter()
+            .map(|item| match item {
+                ResponseInputOutputItem::Message { content, .. } => content
+                    .iter()
+                    .filter_map(ResponseContentPart::text)
+                    .map(word_count)
+                    .sum(),
+                ResponseInputOutputItem::SimpleInputMessage { content, .. } => match content {
+                    StringOrContentParts::String(text) => word_count(text),
+                    StringOrContentParts::Array(parts) => parts
+                        .iter()
+                        .filter_map(ResponseContentPart::text)
+                        .map(word_count)
+                        .sum(),
+                },
+                ResponseInputOutputItem::Reasoning { content, .. } => content
+                    .iter()
+                    .map(|ResponseReasoningContent::ReasoningText { text }| word_count(text))
+                    .sum(),
+                ResponseInputOutputItem::AgentMessage { content, .. } => content
+                    .iter()
+                    .filter_map(AgentMessageContentPart::text)
+                    .map(word_count)
+                    .sum(),
+                _ => 0,
+            })
+            .sum(),
+    };
+    instructions + input
+}
+
 /// The function and custom tool calls in the history with their outputs, a
 /// function call's arguments by the words of their JSON. The instructions
 /// are in the routing text. Images, files and the built-in tools' items are
 /// not counted.
 impl TenantCharge for ResponsesRequest {
+    /// Counts the prompt's own text words directly without reading markers
+    /// from `routing_text` and without copying the prompt into a fresh buffer.
+    fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
+        tokens_for_words(responses_routed_words(self) + self.unrouted_words())
+    }
+
     fn unrouted_words(&self) -> usize {
         let ResponseInput::Items(items) = &self.input else {
             return 0;
