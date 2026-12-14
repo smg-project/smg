@@ -5,6 +5,10 @@ fn invalid_tool_call_warning_is_correlated_and_content_free() {
         sync::{Arc, Mutex},
     };
 
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
     #[derive(Clone)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Write for Capture {
@@ -18,13 +22,14 @@ fn invalid_tool_call_warning_is_correlated_and_content_free() {
     }
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let capture = Capture(bytes.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .without_time()
-        .with_target(false)
-        .with_writer(move || capture.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .json()
+            .without_time()
+            .with_target(false)
+            .with_writer(move || capture.clone())
+            .with_filter(LevelFilter::INFO),
+    );
     let secret = r#"{"private_argument":"must-not-be-logged", "broken": private_token}"#;
     let mut emitter =
         ResponseStreamEventEmitter::new("resp_diagnostic".into(), "fixture-model".into(), 0);

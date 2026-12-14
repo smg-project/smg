@@ -660,7 +660,6 @@ fn the_default_policy_sends_a_prompt_back_to_the_worker_it_was_sent_to() {
     for seed in 1..32 {
         assert_eq!(sent(&asked, seed), first, "seed {seed}");
     }
-    // Sixteen other prompts are placed by their seeds, over idle workers.
     let others: Vec<u32> = (1..=16)
         .map(|at| sent(&prompt(at * 100_000), u64::from(at)))
         .collect();
@@ -1016,7 +1015,6 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
 fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
         let engine = InProcess::new(keyed_under_sessions(kept));
-        // Two engines of two ranks, then two workers alone.
         let (list, engine_of) = engines(&[2, 2, 1, 1]);
         let members = PublishedList::new(Arc::clone(&list));
         let prompt = |first: u32| (first..first + 1_024).collect::<Vec<u32>>();
@@ -1861,7 +1859,6 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     let members = PublishedList::new(Arc::clone(&list));
     let said: Vec<u32> = (0..256).collect();
     let deep = sent_by_map(&engine, &members, &said, 0, None);
-    // Two hundred requests in flight leave the deep holder no room.
     (0..200).for_each(|_| list[deep as usize].increment_load());
     let other = sharing_the_first_head();
     let shallow = sent_by_map(&engine, &members, &other, 2, None);
@@ -2098,7 +2095,6 @@ fn a_head_stands_by_the_fourth_row_of_its_address() {
     let shared = "http://worker-0:8000";
     for seed in 0..8 {
         for all_tried in [false, true] {
-            // One boundary: a head that is passed leaves no other to stand.
             let mut document = hashed_document(None);
             document.view.boundaries = vec![256];
             let (engine, map) = lending_under(&document);
@@ -2399,13 +2395,14 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// Between two holders of a conversation's deepest head a turn goes to the
 /// one with the least expected wait, whatever overlap decay the settings
 /// name: beside a hash index the settings write no decay, so a decay of
-/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
-/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
-/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
-/// decay written into the stage would rank first. The classic policy's
-/// hash decision reads no decay: it picks among the live holders of the
-/// deepest boundary by expected wait (`select_worker_hash` and
-/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+/// 0.01 and of 1.0 decide as none does. Regular workers drain at
+/// `default_throughput` (2,000 tokens a second): the quick holder waits on
+/// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
+/// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
+/// backlog (which a decay written into the stage would rank first). The
+/// classic policy's hash decision reads no decay: it picks among the live
+/// holders of the deepest boundary by expected wait (`select_worker_hash`
+/// and `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
 #[test]
 fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
     use crate::document::routing_settings::{PolicySettings, RoutingSettings};
@@ -2431,22 +2428,20 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let (engine, _map) = lending_under(&document);
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
-        // Every send is decided at one instant: a holder's lifetime is
-        // counted from it, whatever the pace of the test's run.
         let now = Instant::now();
         let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
         let (quick, slow) = (holders[0], holders[1]);
         let reports = || {
             let reports = (0..4_u32).map(|at| {
-                let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                let (queued, kv) = if at == quick {
+                    (10_000, 0.1)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (2_000, 0.99)
                 } else {
-                    (50_000, 1_000.0)
+                    (50_000, 0.5)
                 };
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(queued, 0.1, rate))
+                (url, one_rank_load(queued, kv, 2_000.0))
             });
             LoadSnapshot::from_loads_for_test(reports.collect())
         };
@@ -2495,8 +2490,6 @@ fn a_long_conversation_of_text_goes_back_to_its_worker_by_the_string_tree() {
         said.push_str(&format!("turn {turn:059}"));
         assert_eq!(sent(&said, turn), first, "turn {turn}");
     }
-    // The tree is the host's to keep. With every worker taken out of it
-    // before a request, the request's seed places it.
     let moved = (0..32).any(|seed| {
         for worker in list.iter() {
             tree.remove_tenant_all(&TenantId::from(worker.url()));
@@ -2619,7 +2612,6 @@ impl Lifecycle for Hears {
                 let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
                 ("left models", id, named)
             }
-            // The ids that stand, one word each.
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));
                 self.heard.lock().extend(standing);
@@ -2953,8 +2945,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     };
     *cache_index = IndexKind::Hash;
     *cache_boundaries = vec![800, 1_000];
-    // A window of one second, so that seven workers are older than it
-    // within the case's own time.
     let settings = RoutingSettings {
         policy,
         worker_warmup_secs: 1,
@@ -2980,7 +2970,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     let older = PublishedList::new(Arc::from(list.clone()));
     let mut said: Vec<u32> = (0..4_096).collect();
     let first = sent(&older, &said, 0);
-    // The eighth worker is admitted now, beside seven older than the window.
     list.push(ready_worker("http://worker-7:8000", MODEL));
     let members = PublishedList::new(Arc::from(list));
     let mut back = 0;

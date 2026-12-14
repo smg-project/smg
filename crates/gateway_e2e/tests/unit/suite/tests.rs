@@ -105,8 +105,7 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
 
 /// A new run folder is made by the run itself: a folder that stands at a
 /// name already, of another user or an earlier run, is passed over and kept
-/// as it is. The folder is open to its owner alone, and stays after the
-/// run.
+/// as it is. The folder is open to its owner alone.
 #[test]
 fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -114,10 +113,10 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     fs::create_dir(&taken).unwrap();
     fs::write(taken.join(SEEN_FILE), "kept").unwrap();
     let names = || (0..3).map(|n| format!("run-{n}"));
-    let made = new_folder(root.path(), names()).unwrap();
+    let (made, _) = new_folder(root.path(), names()).unwrap();
     assert_eq!(made, root.path().join("run-1"));
     assert_eq!(
-        new_folder(root.path(), names()).unwrap(),
+        new_folder(root.path(), names()).unwrap().0,
         root.path().join("run-2")
     );
     assert_eq!(fs::read_to_string(taken.join(SEEN_FILE)).unwrap(), "kept");
@@ -138,15 +137,17 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
 
     // The default stands under the system's temporary folder, and two runs
     // get two folders.
-    let (one, other) = (new_run_folder().unwrap(), new_run_folder().unwrap());
-    assert_ne!(one, other);
-    for dir in [one, other] {
+    let one = new_run_folder().unwrap();
+    let other = new_run_folder().unwrap();
+    assert_ne!(one.0, other.0);
+    for (dir, folder) in [one, other] {
         assert!(
             dir.starts_with(std::env::temp_dir()) && dir.is_dir(),
             "{}",
             dir.display()
         );
-        fs::remove_dir(&dir).unwrap();
+        folder.remove(&whole(&dir).unwrap()).unwrap();
+        assert!(!dir.try_exists().unwrap());
     }
 }
 
@@ -554,4 +555,81 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     assert!(!failed.contains("the spec"), "{failed}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
     assert!(!dir.join(SEEN_FILE).exists());
+}
+
+/// A run folder the harness made goes once every cell passed. It stays, and
+/// the last line names it, once a cell failed. A folder the user named stays.
+#[test]
+fn a_made_run_folder_goes_when_every_cell_passed_and_a_named_one_stays() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let ended = |name: &str, finding: Option<&str>| Outcome {
+        name: name.to_string(),
+        findings: finding.map(str::to_string).into_iter().collect(),
+        took: Duration::ZERO,
+        dir: root.path().join(name),
+    };
+    let passed = [ended("plans/one", None), ended("plans/two", None)];
+    let failed = [
+        ended("plans/one", None),
+        ended("plans/two", Some("no answer")),
+    ];
+    let filled = |name: &str| {
+        let (out, folder) = new_folder(root.path(), [name.to_string()]).unwrap();
+        fs::create_dir_all(out.join("plans/one")).unwrap();
+        fs::write(out.join("plans/one").join(SEEN_FILE), "seen").unwrap();
+        (out, folder)
+    };
+
+    let (named, _) = filled("named-passed");
+    let (made, folder) = filled("made-passed");
+    symlink(&named, made.join("plans/link")).unwrap();
+    let line = close_run_folder(&made, Some(folder), &passed).unwrap();
+    assert_eq!(line, None);
+    assert!(!made.exists());
+    assert!(named.join("plans/one").join(SEEN_FILE).is_file());
+
+    let (made, folder) = filled("made-failed");
+    let line = close_run_folder(&made, Some(folder), &failed).unwrap();
+    assert_eq!(
+        line,
+        Some(format!("the run folder is kept: {}", made.display()))
+    );
+    assert!(made.join("plans/one").join(SEEN_FILE).is_file());
+
+    assert_eq!(close_run_folder(&named, None, &passed).unwrap(), None);
+    assert!(named.join("plans/one").join(SEEN_FILE).is_file());
+    let line = close_run_folder(&named, None, &failed).unwrap();
+    assert_eq!(
+        line,
+        Some(format!("the run folder is kept: {}", named.display()))
+    );
+    assert!(named.join("plans/one").join(SEEN_FILE).is_file());
+}
+
+#[test]
+fn a_passing_run_leaves_a_replacement_run_folder_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let (out, folder) = new_folder(root.path(), ["run".to_string()]).unwrap();
+    let passed = Outcome {
+        name: "one".to_string(),
+        findings: vec![],
+        took: Duration::ZERO,
+        dir: out.join("one"),
+    };
+    fs::create_dir(&passed.dir).unwrap();
+    fs::write(passed.dir.join(SEEN_FILE), "seen").unwrap();
+    let moved = root.path().join("moved");
+    fs::rename(&out, &moved).unwrap();
+    fs::create_dir(&out).unwrap();
+    let file = out.join("keep");
+    fs::write(&file, "mine").unwrap();
+
+    let closed = close_run_folder(&out, Some(folder), &[passed]);
+    assert_eq!(fs::read_to_string(file).ok().as_deref(), Some("mine"));
+    let seen = moved.join("one").join(SEEN_FILE);
+    assert_eq!(fs::read_to_string(seen).unwrap(), "seen");
+    let error = format!("{:#}", closed.unwrap_err());
+    assert!(error.contains("the run folder was replaced"), "{error}");
 }

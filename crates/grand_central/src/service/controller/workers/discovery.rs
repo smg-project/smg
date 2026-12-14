@@ -23,7 +23,7 @@ use std::{
 };
 
 use smg_service_discovery::{
-    start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
+    start_service_discovery, DiscoveryConfig, ModelIdSource, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
 use smg_worker::{health::overload::OverloadThresholds, jobs::WorkerJobs, worker::HttpPoolConfig};
@@ -100,6 +100,52 @@ impl DiscoverySettings {
 
     pub(super) fn timing(&self) -> StartTiming {
         self.0.timing
+    }
+
+    pub(in crate::service::controller) fn decision_flags(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let provider = match (&self.0.config, self.runtime()) {
+            (_, RuntimeDiscoveryConfig::Consul(consul)) => {
+                json!(["consul", consul.catalog_settings()])
+            }
+            (DiscoveryConfig::File(file), _) => {
+                // The provider opens a relative path from the working directory.
+                let path = std::path::absolute(&file.path).unwrap_or_else(|_| file.path.clone());
+                json!([
+                    "file",
+                    path.as_os_str().as_encoded_bytes(),
+                    file.check_interval_secs
+                ])
+            }
+            (DiscoveryConfig::Kubernetes(pods), _) => {
+                let mut pods = pods.clone();
+                // `namespace` and `NAMESPACE` name one source.
+                pods.model_id_source = pods
+                    .model_id_source
+                    .as_deref()
+                    .and_then(|source| ModelIdSource::parse(source).ok())
+                    .map(|source| format!("{source:?}"));
+                json!(DiscoveryConfig::Kubernetes(pods))
+            }
+            (DiscoveryConfig::Slurm(jobs), _) => {
+                let mut jobs = jobs.clone();
+                // Slurm matches accounts in any case.
+                jobs.account = jobs.account.map(|account| account.to_ascii_lowercase());
+                for names in [
+                    &mut jobs.job_names,
+                    &mut jobs.encode_job_names,
+                    &mut jobs.prefill_job_names,
+                    &mut jobs.decode_job_names,
+                ] {
+                    names.sort_unstable();
+                    names.dedup();
+                }
+                json!(DiscoveryConfig::Slurm(jobs))
+            }
+            (other, _) => json!(other),
+        };
+        json!([provider, self.0.roles as u8, self.timing()])
     }
 
     pub(in crate::service::controller) fn runtime(&self) -> &RuntimeDiscoveryConfig {

@@ -42,6 +42,28 @@ pub async fn run_ws_proxy(
     session_id: String,
     cancel_token: CancellationToken,
 ) -> anyhow::Result<()> {
+    run_ws_proxy_on_send(
+        client_ws,
+        upstream_url,
+        auth_header,
+        registry,
+        session_id,
+        cancel_token,
+        || {},
+    )
+    .await
+}
+
+/// [`run_ws_proxy`] calling `on_send` on the line that dials the upstream.
+pub async fn run_ws_proxy_on_send(
+    client_ws: WebSocket,
+    upstream_url: &str,
+    auth_header: &str,
+    registry: Arc<RealtimeRegistry>,
+    session_id: String,
+    cancel_token: CancellationToken,
+    on_send: impl FnOnce(),
+) -> anyhow::Result<()> {
     // Connect to upstream WebSocket with auth.
     // Let tungstenite auto-add WebSocket handshake headers (Connection, Upgrade,
     // Sec-WebSocket-Version, Sec-WebSocket-Key); we only add app-specific headers.
@@ -59,6 +81,7 @@ pub async fn run_ws_proxy(
     // process-level CryptoProvider being installed.
     let connector = get_tls_connector();
 
+    on_send();
     let (upstream_ws, _response) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)),

@@ -19,7 +19,7 @@ use super::{
     ended::reported_each,
     limits::among_hosts,
     load_limits_of, pool, request,
-    shared::{auto, count, passing, staffed},
+    shared::{auto, count, passing_to, staffed},
 };
 use crate::{
     engine::{
@@ -73,26 +73,26 @@ fn in_flight(flying: &[Vec<Placement<'_>>]) -> usize {
 fn each_passing(gateways: &[Gateway], most: usize) -> Vec<Vec<Placement<'_>>> {
     gateways
         .iter()
-        .map(|gateway| passing(gateway.engine, &gateway.members, most))
+        .map(|gateway| passing_to(gateway.engine, &gateway.members, most))
         .collect()
 }
 
-/// Four gateways at four hosts on one report: 7 each, at most C + N = 28, then a full room.
+/// Four gateways at four hosts on one report: 3 on each worker, 6 each, C = 24 and no more.
 #[test]
-fn a_fleet_at_its_count_holds_the_room_and_one_request_a_gateway() {
+fn a_fleet_at_its_count_holds_each_workers_room_and_no_more() {
     let gateways = fleet(4, 4);
     let flying = each_passing(&gateways, 7);
     let passed: Vec<_> = flying.iter().map(Vec::len).collect();
-    assert_eq!(passed, [7, 7, 7, 7], "a quarter of 24 and one more: C + N");
+    assert_eq!(passed, [6, 6, 6, 6], "a quarter of each worker's 12: C");
     the_fleets_report(&gateways, &flying);
     for gateway in &gateways {
-        assert_eq!(load_limits_of(gateway.engine), [(28.0, 24.0, 2)]);
+        assert_eq!(load_limits_of(gateway.engine), [(24.0, 24.0, 2)]);
         gateway.engine.sweep(Instant::now());
-        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
+        assert_eq!(passing_to(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
-/// One of four dies with its 7 running: the three left reach 6 each over the 17 left.
+/// One of four dies with its 6 running: the three left reach 6 each over each worker's 9 left.
 #[tokio::test]
 async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
     let gateways = fleet(4, 4);
@@ -124,7 +124,7 @@ async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
     let waiting = waiting.iter().map(|(_, tickets)| *tickets).sum::<u32>();
     assert_eq!(waiting, 1, "the room is full: the ticket waits");
     for gateway in &left[1..] {
-        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
+        assert_eq!(passing_to(gateway.engine, &gateway.members, 0).len(), 0);
     }
     // The requests of the three end. Those of the fourth run on.
     for placed in &mut flying[..3] {
@@ -139,24 +139,20 @@ async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
     assert_eq!(
         turn,
         Poll::Ready(Turn::Now),
-        "the report turns it: a third of 17"
+        "the report turns it: each worker holds the fourth's 3 of 12"
     );
     let mut turned = place(Some(ticket)).expect("its turn came");
     turned.sent(Side::Single);
     flying[0].push(turned);
     for (at, gateway) in left.iter().enumerate() {
         let most = 6 - flying[at].len();
-        flying[at].extend(passing(gateway.engine, &gateway.members, most));
-        assert_eq!(flying[at].len(), 6, "a third of 17, and one more");
+        flying[at].extend(passing_to(gateway.engine, &gateway.members, most));
+        assert_eq!(flying[at].len(), 6, "a third of each worker's 9 left");
     }
-    assert_eq!(
-        in_flight(&flying),
-        25,
-        "the fourth's 7 and 18, under C + N - 1 = 27"
-    );
+    assert_eq!(in_flight(&flying), 24, "the fourth's 6 and 18: C");
 }
 
-/// The three left turn to three hosts before a report states the dead one's 7: 34 of 24.
+/// The three left turn to three hosts before a report states the dead one's 6: 30 of 24.
 #[test]
 fn a_dead_gateways_sends_that_no_report_states_overfill_the_room() {
     let gateways = fleet(4, 4);
@@ -166,54 +162,54 @@ fn a_dead_gateways_sends_that_no_report_states_overfill_the_room() {
         gateway.engine.sweep(Instant::now());
         assert_eq!(
             load_limits_of(gateway.engine),
-            [(7.0, 24.0, 2)],
-            "its own 7"
+            [(6.0, 24.0, 2)],
+            "its own 6"
         );
-        let more = passing(gateway.engine, &gateway.members, 2);
-        assert_eq!(more.len(), 2, "a third of 24 and one more, 7 out");
+        let more = passing_to(gateway.engine, &gateway.members, 2);
+        assert_eq!(more.len(), 2, "a third of each worker's 12, 3 out");
         flying[at].extend(more);
     }
     assert_eq!(
         in_flight(&flying),
-        34,
-        "C + N of the three, and the dead one's 7"
+        30,
+        "C of the three, and the dead one's 6"
     );
     the_fleets_report(&gateways[..3], &flying);
     for gateway in &gateways[..3] {
-        assert_eq!(load_limits_of(gateway.engine), [(34.0, 24.0, 2)]);
-        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
+        assert_eq!(load_limits_of(gateway.engine), [(30.0, 24.0, 2)]);
+        assert_eq!(passing_to(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
-/// Two gateways on different reports pass 13 + 6 and 13: 32 of 24, over C + N = 26.
+/// Two gateways on different reports pass 12 + 6 and 12: 30 of 24, over C.
 #[test]
 fn gateways_that_read_different_reports_overfill_the_room() {
     let gateways = fleet(2, 2);
-    let mut flying = vec![passing(gateways[0].engine, &gateways[0].members, 13)];
-    assert_eq!(flying[0].len(), 13, "a half of 24 and one more");
-    // The first reads a report of its own 13. The second's timer has not fired.
+    let mut flying = vec![passing_to(gateways[0].engine, &gateways[0].members, 13)];
+    assert_eq!(flying[0].len(), 12, "a half of each worker's 12");
+    // The first reads a report of its own 12. The second's timer has not fired.
     the_fleets_report(&gateways[..1], &flying);
-    flying.push(passing(gateways[1].engine, &gateways[1].members, 13));
+    flying.push(passing_to(gateways[1].engine, &gateways[1].members, 13));
     assert_eq!(
         flying[1].len(),
-        13,
-        "a half of 24 and one more, on the report of 0"
+        12,
+        "a half of each worker's 12, on the report of 0"
     );
-    let more = passing(gateways[0].engine, &gateways[0].members, 6);
-    assert_eq!(more.len(), 6, "a half of the 11 left and one more");
+    let more = passing_to(gateways[0].engine, &gateways[0].members, 6);
+    assert_eq!(more.len(), 6, "a half of each worker's 6 left");
     flying[0].extend(more);
     assert_eq!(
         in_flight(&flying),
-        32,
-        "13 + 6 over a report of 13, 13 over one of 0"
+        30,
+        "12 + 6 over a report of 12, 12 over one of 0"
     );
     the_fleets_report(&gateways, &flying);
     for gateway in &gateways {
-        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
+        assert_eq!(passing_to(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
-/// A fourth joins while three read three: 9, 9, 9 and 7, C + C/N + N = 34, until the turn.
+/// A fourth joins while three read three: 8, 8, 8 and 6, C + C/N = 30, until the turn.
 #[test]
 fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
     let mut gateways = fleet(3, 3);
@@ -222,8 +218,8 @@ fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
     let passed: Vec<_> = flying.iter().map(Vec::len).collect();
     assert_eq!(
         passed,
-        [9, 9, 9, 7],
-        "a third of 24 and one more, and a quarter"
+        [8, 8, 8, 6],
+        "a third of each worker's 12, and a quarter"
     );
     the_fleets_report(&gateways, &flying);
     for gateway in &gateways[..3] {
@@ -233,19 +229,19 @@ fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
         gateway.engine.sweep(Instant::now());
         assert_eq!(
             load_limits_of(gateway.engine),
-            [(34.0, 24.0, 2)],
+            [(30.0, 24.0, 2)],
             "none taken back"
         );
-        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
+        assert_eq!(passing_to(gateway.engine, &gateway.members, 0).len(), 0);
     }
-    // Once the overfill drains and a fresh report is read, C + N holds.
+    // Once the overfill drains and a fresh report is read, C holds.
     for placed in &mut flying {
         placed.clear();
     }
     the_fleets_report(&gateways, &flying);
     for (at, gateway) in gateways.iter().enumerate() {
-        flying[at].extend(passing(gateway.engine, &gateway.members, 7));
-        assert_eq!(flying[at].len(), 7, "a quarter of 24, and one more");
+        flying[at].extend(passing_to(gateway.engine, &gateway.members, 7));
+        assert_eq!(flying[at].len(), 6, "a quarter of each worker's 12");
     }
 }
 

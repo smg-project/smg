@@ -444,6 +444,7 @@ fn a_row_awaits_its_connect_signal_with_its_checks_off_unless_ready_or_draining(
             ..WorkerFacts::default()
         },
         status,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
     };

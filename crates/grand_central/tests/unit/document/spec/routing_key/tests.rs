@@ -186,19 +186,17 @@ fn a_client_source_hands_the_clients_key_alone() {
     );
 }
 
-/// A target source names the request's worker by a number and hands no
-/// key: neither read of a key takes its header, and a host is told no
-/// header of it to keep for a key. A number is decimal digits, with one
-/// `+` ahead of them or none, as large as a place can be. A text that
-/// is no such number names a worker that is no place of any list. A
-/// header that is absent, empty or not visible ASCII names no worker,
-/// and neither does any header under a block with no target source.
+/// A target source names the request's worker by a number and hands no key:
+/// neither read of a key takes its header, and a host is told no header of it
+/// to keep for a key. A number is decimal digits with one `+` ahead or none, as
+/// large as a place can be; any other text names a worker that is no place of
+/// any list. A header that is absent, empty or not visible ASCII names no
+/// worker, nor does any header under a block with no target source.
 ///
-/// The gateway's own policy takes the header's value where it is text
-/// and not empty (`crates/external_router/src/header_utils.rs`, lines
-/// 94 to 103) and reads it as a number
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 154 and
-/// 155).
+/// The gateway's policy takes the header's value where it is text and not empty
+/// (`crates/external_router/src/header_utils.rs`, `extract_target_worker`) and
+/// reads it as a number (`model_gateway/src/policies/consistent_hashing.rs`,
+/// `target_among`).
 #[test]
 fn a_target_source_names_a_place_and_hands_no_key() {
     let block = sources(
@@ -243,21 +241,18 @@ impl LentRing for Stands {
     fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
 }
 
-/// The keys of a request are its two keys, as each is derived alone,
-/// and where the key a ring places it by stands on the ring its caller
-/// lends: that ring's own hash of the routing key's text as its source
-/// handed it, with no lineage where the block strips it, and of the
-/// client's value where the request carries no routing key. With no
-/// ring lent the two keys are read and no position is taken.
+/// Each of a request's two keys is derived alone. Where the key a ring places
+/// the request by stands is the lent ring's own hash of the routing key's text
+/// as its source handed it, with no lineage where the block strips it, and of
+/// the client's value where the request carries no routing key.
 ///
-/// The gateway's own policy asks its ring for the same text: the
-/// routing key's header value, or the request id behind it, each
-/// without its lineage under the override
-/// (`model_gateway/src/policies/registry.rs`, lines 534 to 541 and 497
-/// to 503 at 882be6f4f; `consistent_hashing.rs`, lines 170 to 174), and
-/// with neither the client's `x-forwarded-for` or `cookie`, whole
-/// (lines 206 to 222). Its ring hashes the text it is asked for
-/// (`hash_ring.rs`, line 268).
+/// The gateway's policy asks its ring for the same text: the routing key's
+/// header value, or the request id behind it, each without its lineage under
+/// the override (`model_gateway/src/policies/registry.rs`, lines 534 to 541 and
+/// 497 to 503; `consistent_hashing.rs`, lines 170 to 174), and with neither the
+/// client's `x-forwarded-for` or `cookie`, whole (lines 206 to 222). Its ring
+/// hashes the text it is asked for (`hash_ring.rs`, line 268). All lines are
+/// those of 882be6f4f.
 #[test]
 fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {
     let sources = sources(
@@ -324,10 +319,9 @@ fn a_key_from_an_unlisted_header_leaves_as_its_fingerprint_alone() {
     );
 }
 
-/// The keys behind a routing key that is handed are the keys one read of
-/// the sources derives, and the routing key's sources are read no second
-/// time: behind a key no header is read, and behind none the client's
-/// source alone.
+/// The keys behind a handed routing key are those one read of the sources
+/// derives, and the sources are read no second time: behind a key no header is
+/// read, and behind none the client's source alone.
 #[test]
 fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
     let sources = sources(
@@ -359,11 +353,10 @@ fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
     }
 }
 
-/// The keys behind a client's value that is handed are the keys one read
-/// of the sources derives for a request with no routing key. The value
-/// handed is the one the client's key is taken of: the first client source
-/// the request carries, and none where that value is empty or no visible
-/// text, with no source read behind it.
+/// The keys behind a handed client's value are those one read derives for a
+/// request with no routing key. The value handed is the one the client's key is
+/// taken of: the first client source the request carries, and none where that
+/// value is empty or no visible text, with no source read behind it.
 #[test]
 fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
     let sources = sources(
@@ -439,10 +432,9 @@ impl<'a> SourceRead<'a> for ByForm<'a> {
     }
 }
 
-/// The sources read a request by the kept form of each of their names. A
-/// reader that answers by that form alone hands the routing value, the
-/// client's value and the number a request names its worker by, as a
-/// reader by text hands them.
+/// The sources read a request by the kept form of each name: a reader that
+/// answers by that form alone hands the routing value, the client's value and
+/// the target number as a reader by text does.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_sources_read_a_request_by_their_kept_names() {
@@ -478,10 +470,9 @@ mod issued {
     use super::*;
     use crate::stages::StageRegistry;
 
-    /// The sources of the one binding of a document that names the sticky
-    /// rule `rule`, under a view that lists `x-smg-routing-key` alone and
-    /// may state a key block. The document validates in the build of a
-    /// host that issues session ids.
+    /// The sources of the one binding of a document that names the sticky rule
+    /// `rule`, under a view that lists `x-smg-routing-key` alone and may state
+    /// a key block.
     fn issuing(rule: &str, key: &str) -> KeySources {
         let document: PolicySpec = serde_json::from_str(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"}}]}}"#
@@ -502,12 +493,11 @@ mod issued {
     const UNDER_ROUTING_KEY: &str = ":session:x-smg-routing-key";
     const UNDER_CONVERSATION: &str = ":session:x-conversation";
 
-    /// A rule that issues an id reads it behind its own headers, under a
-    /// name of the reserved form: a key as the rule's header hands one, in
-    /// the clear. A request that brings a key is not asked the name. The id
-    /// comes back under the rule's sticky header, which the name says, and
-    /// no name of that form is among the headers a host keeps of a request.
-    /// The reserved part alone is asked of nobody.
+    /// A rule that issues an id reads it behind its own headers, under a name
+    /// of the reserved form, and keys it as the rule's header would, in the
+    /// clear. A request that brings a key is not asked the name, and the
+    /// reserved part alone is asked of nobody. No name of that form is among
+    /// the headers a host keeps of a request.
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
         let sources = issuing(
@@ -558,12 +548,11 @@ mod issued {
     }
 
     /// Under a block of sources the id stands behind every one of them, the
-    /// request's own id too. It is a key as the header it comes back under
-    /// hands one: the first header of a session's key that takes an id's
-    /// bytes. Here that header is outside `view.headers`, so the issued key
-    /// leaves as its fingerprint alone, and the request that brings the id back
-    /// under that header keys the same. An issued id stands ahead of a
-    /// client's value, as a key the request brought does.
+    /// request's own id too. It keys as the header it comes back under would:
+    /// the first header of a session's key that takes an id's bytes. Here that
+    /// header is outside `view.headers`, so the issued key leaves as its
+    /// fingerprint alone, and a request that brings the id back under it keys
+    /// the same. An issued id stands ahead of a client's value.
     #[test]
     fn an_issued_id_keys_as_the_header_it_comes_back_under() {
         let sources = issuing(
@@ -619,12 +608,11 @@ mod issued {
     }
 }
 
-/// Under a view that writes no `routing_key`, bindings that name one
-/// sessions rule read the rule's own headers. An applied spec builds the
-/// rule's sources once, and each such binding holds that one list: a rule
-/// of many headers under many bindings is built as one rule. A binding
-/// that names another rule holds that rule's list, though it reads the
-/// same header.
+/// Under a view that writes no `routing_key`, bindings that name one sessions
+/// rule read the rule's own headers. An applied spec builds the rule's sources
+/// once and each such binding holds that one list, so a rule of many headers
+/// under many bindings is built as one rule. A binding that names another rule
+/// holds that rule's list, though it reads the same header.
 #[test]
 fn the_bindings_of_one_rule_share_the_rules_sources() {
     let document: PolicySpec = serde_json::from_str(
@@ -664,13 +652,12 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
 }
 
-/// Under the view's `routing_key` every binding reads the spec's one
-/// block, and its sources follow one word of the binding alone: whether
-/// the rule it names issues a session id. So the block is built twice at
-/// most, and the bindings share one of the two lists, whatever rules they
-/// name: a spec of many bindings holds its sources once. The target
-/// header's text is shared as the list is: a long name stands once a form,
-/// however many bindings read the block.
+/// Under the view's `routing_key` every binding reads the spec's one block, and
+/// its sources follow one word of the binding alone: whether the rule it names
+/// issues a session id. So the block is built twice at most and the bindings
+/// share one of the two lists whatever rules they name. The target header's
+/// text is shared as the list is: a long name stands once a form, however many
+/// bindings read the block.
 #[test]
 fn the_bindings_share_each_form_of_the_views_block() {
     let document: PolicySpec = serde_json::from_str(
