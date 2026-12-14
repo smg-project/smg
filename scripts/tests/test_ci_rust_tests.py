@@ -227,6 +227,19 @@ class ShardTableTests(unittest.TestCase):
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
 
+    def test_the_engine_filter_covers_the_schema_the_harness_coverage_test_reads(self):
+        # The harness's coverage test holds its known gaps file to Grand
+        # Central's spec schema, read from this file by path: a change there
+        # can change its result, so it runs the engine shard.
+        path = "crates/grand_central/policyspec.schema.json"
+        source = REPO / "crates" / "gateway_e2e" / "src" / "coverage.rs"
+        self.assertIn('"/../grand_central/policyspec.schema.json"', source.read_text())
+        filters = path_filters()
+        self.assertTrue(filter_matches(filters["rust-engine"], path), path)
+        # Only that file: the rest of Grand Central changes no test of the shard.
+        source = "crates/grand_central/src/lib.rs"
+        self.assertFalse(filter_matches(filters["rust-engine"], source))
+
     def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
         # Grand Central's page test holds its benchmarks page's table of
         # gates to the gate files, read from this folder by path: a change

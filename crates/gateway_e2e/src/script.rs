@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -115,6 +115,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     .await
                     .with_context(at)?;
             }
+            unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }
         bed.all_alive().with_context(at)?;
     }
@@ -197,7 +198,7 @@ async fn page_beside(
     client: &Client,
     bed: &Bed,
 ) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, &bed.metrics)).await??;
+    let page = beside_open(open, http::get_text(client, bed.metrics_page(None)?)).await??;
     Ok(metrics::parse(&page))
 }
 

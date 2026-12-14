@@ -3,9 +3,13 @@
 //! caller share ([`callers_engine_on`]): its spec gives one tenant a
 //! profile of its own, and the bands over `default` another.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use axum::http::HeaderValue;
+use llm_tokenizer::registry::TokenizerRegistry;
+use smg_data_connector::{
+    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -16,9 +20,14 @@ use tracing_test::traced_test;
 
 use super::*;
 use crate::{
+    app_context::AppContext,
     config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
     middleware::AuthConfig,
-    routers::common::{placement::tests::engine_on, snapshot::WorkerRegistry},
+    routers::{
+        common::{placement::tests::engine_on, snapshot::WorkerRegistry},
+        gateway::Gateway,
+    },
+    server::{build_app, health::ProbeState, http_client, AppState},
     tenant::{TenantKey, MAX_TENANT_ID_LEN},
 };
 
@@ -678,6 +687,58 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
     assert!(put.is_ok(), "the engine's next number");
     let expected = [("before_reload", Some("above 0")), ("after_reload", None)];
+    logs_assert(|lines| check_warnings(lines, expected));
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
+    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let config = RouterConfig {
+        tenant_api_keys: tenant_keys(&["other"]),
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let policies = Arc::new(PolicyRegistry::of_config(&config));
+    let context = Arc::new(
+        AppContext::builder()
+            .client(http_client())
+            .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
+            .worker_registry(Arc::new(WorkerRegistry::new()))
+            .policy_registry(Arc::clone(&policies))
+            .router_config(config)
+            .response_storage(Arc::new(MemoryResponseStorage::new()))
+            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+            .worker_monitor(None)
+            .worker_job_queue(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::new(OnceLock::new()))
+            .mcp_orchestrator(Arc::new(OnceLock::new()))
+            .build()
+            .expect("an app context"),
+    );
+    engine_on(&policies, queued_under(tenants, &["before"], &CUT, 1).1);
+    let state = Arc::new(AppState {
+        router: Arc::new(Gateway::new(context.worker_registry.clone())),
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context,
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+        secret_sources: Default::default(),
+        secrets: None,
+    });
+    let serving = AuthConfig::with_tenant_keys(None, &tenant_keys(&["acme"]));
+    let admin = AuthConfig::new(None);
+    let _routes =
+        build_app(state, serving, admin, None, 1 << 20, vec![], vec![]).expect("the routes build");
+
+    let engine = policies.engine().expect("the engine of the start");
+    let (document, spec) = queued_under(tenants, &["pushed"], &CUT, 2);
+    let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
+    assert!(put.is_ok(), "the engine's next number");
+    let expected = [("before", Some("above 0")), ("pushed", None)];
     logs_assert(|lines| check_warnings(lines, expected));
 }
 
