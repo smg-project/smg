@@ -242,13 +242,7 @@ fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
     assert_eq!(ticket_of(&kept), anew, "nothing more was given up");
 }
 
-/// A controller that runs alone leads under the same term behind every
-/// start, and each run's file starts its count at a draw of its own. So
-/// the number a request held in the run before names no ticket of this
-/// run, though this run minted numbers for another request of its
-/// gateway. Its request is a new arrival: it takes a ticket of its own
-/// behind the one that waits. At that ticket's turn the ticket's own
-/// request is placed, and the request of the run before waits on.
+/// Two files under the same term draw separate counts, so an unknown ticket joins at the back.
 #[test]
 fn a_frame_that_states_a_number_of_the_run_before_is_a_new_arrival() {
     // The run before: its load limit is full, and request 3 takes a ticket.

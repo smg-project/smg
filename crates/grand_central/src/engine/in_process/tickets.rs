@@ -963,12 +963,8 @@ struct File {
     /// How many tickets this file issued; each new number's count derives from it
     /// ([`number`]).
     issued: u64,
-    /// Where the count under a controller's term starts: a random draw per file
-    /// ([`Tickets::under`]), below 2^31. A controller that runs alone leads the same term after
-    /// every restart. Without the draw two runs would mint the same numbers, and a request held
-    /// across the restart could state another request's ticket; with it, such a number names
-    /// no ticket here and its request is a new arrival. Not a proof: two draws can meet, at odds
-    /// of the numbers in use over 2^31. The first 2^31 numbers of a file are in issue order.
+    /// The ticket counter's random start under a controller's term ([`Tickets::under`]), below
+    /// 2^31. The first 2^31 numbers of a file are in issue order.
     base: u64,
     tickets: FxHashMap<u64, Ticket>,
     /// The waiting tickets, by admission.
