@@ -519,6 +519,50 @@ fn a_long_piece_is_asked_only_where_its_first_byte_stands() {
 }
 
 #[test]
+fn pieces_of_30_to_34_bytes_encode_as_the_library_does() {
+    // Pieces of 30 to 34 bytes of `b`: where each starts, ends a word, and
+    // ends one byte short of a word's end, the paths are the library's.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for (len, score) in [(30, -6.5), (31, -6.6), (32, -6.7), (33, -6.8), (34, -6.9)] {
+        vocabulary.push(json!(["b".repeat(len), score]));
+    }
+    let (library, ours) = pair(&definition);
+    for len in 28..=36 {
+        for text in [
+            "b".repeat(len),
+            format!("a{}", "b".repeat(len)),
+            format!("{}c", "b".repeat(len)),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{len} of `b`"
+            );
+        }
+    }
+}
+
+#[test]
+fn texts_of_one_kind_throughout_encode_as_the_library_does() {
+    // One character, spaces alone, characters no piece covers, the marker,
+    // and one piece over and over: each in a run of every length to 70.
+    let (library, ours) = pair(&definition());
+    for unit in ["a", " ", "\u{6587}", "\u{1f600}", MARKER, "ca", "abc"] {
+        for count in 0..=70 {
+            let text = unit.repeat(count);
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{count} of {unit:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_batch_encodes_as_each_text_alone() {
     let (library, ours) = pair(&definition());
     let batch = ours
