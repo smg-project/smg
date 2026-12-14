@@ -529,7 +529,10 @@
           "maxProperties": 1,
           "propertyNames": {
             "not": {
-              "const": "has-room"
+              "enum": [
+                "has-room",
+                "has-capacity"
+              ]
             }
           },
           "additionalProperties": {
@@ -550,6 +553,18 @@
           },
           "required": [
             "has-room"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "has-capacity": {
+              "$ref": "#/$defs/HasCapacityParams"
+            }
+          },
+          "required": [
+            "has-capacity"
           ],
           "additionalProperties": false
         }
@@ -631,6 +646,17 @@
           "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
         }
       ]
+    },
+    "HasCapacityParams": {
+      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, it leaves that to\nthe binding's other profiles and its overload block.",
+      "type": "object",
+      "properties": {
+        "refuse_when_all_overloaded": {
+          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "ScoreSpec": {
       "description": "A scorer: its bare name (a stock scorer at its defaults, or a scorer the host adds at weight one), a stock scorer mapped to its weight and parameters, or the name of a scorer the host adds mapped to its weight and parameters. The stock scorers a document names bare: least-load, least-requests, fewest-sessions, session-affinity, prefix-affinity, kv-pressure, warmup-slice, bucket, consistent-hash.",
