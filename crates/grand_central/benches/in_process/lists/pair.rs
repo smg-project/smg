@@ -124,7 +124,6 @@ use smg_worker::{
     test_support::no_health_check,
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
-use tokio::runtime::{Builder, Runtime};
 
 use super::{
     conversations, encode, end_tokens, handed, labelled, lend, mix, place, plain, preset,
@@ -414,7 +413,7 @@ impl PairAdmission for Gates {
     }
 }
 
-#[path = "refused_places.rs"]
+#[path = "../refused_places.rs"]
 mod refused_places;
 use refused_places::RefusedSet;
 
@@ -917,20 +916,19 @@ pub(super) fn shadow_each_side(document: &mut PolicySpec) {
 fn measure_pair(
     run: &Run,
     host: &Host,
-    upkeep: Runtime,
     publish: impl Fn() + Sync,
-    converted: impl Fn() -> u64,
+    converted: Option<impl Fn() -> u64>,
     flip: Option<&RefusedSet>,
     decide: impl Fn(u64) -> Option<u32> + Sync,
 ) {
     if let Some(prefills) = flip {
-        super::measure(run, host, upkeep, publish, converted, |seed| {
+        super::measure(run, host, publish, converted, |seed| {
             assert!(prefills.refuse(0));
             assert!(prefills.open(0));
             decide(seed)
         });
     } else {
-        super::measure(run, host, upkeep, publish, converted, decide);
+        super::measure(run, host, publish, converted, decide);
     }
 }
 
@@ -941,11 +939,11 @@ fn measure_pair(
 pub(super) fn runs(run: &Run) -> bool {
     let Cell {
         behind,
+        catalog,
         document,
         fits,
         name,
         request,
-        validated,
         ..
     } = run.cell;
     if !name.starts_with("pair_") {
@@ -1052,16 +1050,9 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    assert!(
-        !super::admitted::states_tenants(run),
-        "--limit tenant takes a single request's cell: a pair's request states no tenant here"
-    );
-    assert!(
-        !super::admitted::refuses(run),
-        "--limit-mode refused takes a single request's cell: a pair's turn counts no limit's shed"
-    );
     super::admitted::named(run, &mut document);
-    let spec = super::admitted::applied(run, validated, &document);
+    let validate = super::admitted::validator(run, catalog());
+    let spec = validate(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     super::admitted::counted(run, engine);
     behind(engine);
@@ -1128,49 +1119,33 @@ pub(super) fn runs(run: &Run) -> bool {
     );
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
-    let mut loads = reports(&prefills);
+    let mut loads = reports(&document, &prefills);
     for report in loads.values_mut() {
         let rank = &mut report.loads[0];
         if rank.gen_throughput > 0.0 {
             rank.prefill_throughput = Some(rank.gen_throughput);
         }
     }
-    loads.extend(reports(&decodes));
+    loads.extend(reports(&document, &decodes));
     let loads = signals::stated(&document, &decodes, loads);
     feed.publish(&loads);
-    // What a host does once, as for one list: it hands its load monitor's
-    // channel and spawns the engine's task.
     engine.set_loads(receiver.expect("the feed's channel"));
-    let upkeep = Builder::new_current_thread().enable_time().build();
-    let upkeep = upkeep.expect("a runtime");
-    upkeep.spawn(engine.run());
     let host = Host {
         engine,
         list: published(&prefills),
         request,
         plain: request(0).plain(),
     };
-    // A cell whose callers hold conversations: they reach the decodes by
-    // the run's own place for them, and ask the engine's entry.
+    // Conversation callers reach the decodes through CONVERSE at the engine's entry.
     if run.cell.caller.is_some() {
         let decodes: &'static Decodes = Box::leak(Box::new(decode_side));
         assert!(CONVERSE.set(decodes).is_ok(), "one run a process");
-        let converted = || host.conversions() + engine.conversions(decodes.list.lent());
+        let converted = Some(|| host.conversions_with(&[&decodes.list]));
         let decide = |seed| decodes.place::<false>(&host, seed);
-        measure_pair(
-            run,
-            &host,
-            upkeep,
-            || feed.publish(&loads),
-            converted,
-            flip,
-            decide,
-        );
+        measure_pair(run, &host, || feed.publish(&loads), converted, flip, decide);
         return true;
     }
-    // A pair's reports are converted a list: its two lists' counts together.
-    let converted = || host.conversions() + engine.conversions(decode_side.list.lent());
-    // The one call a host makes for a request, where the run asks it.
+    let converted = Some(|| host.conversions_with(&[&decode_side.list]));
     if place::asked_with_lists(run, true) {
         // The one call answers workers and no trace: nothing there says
         // which pairs the default made.
@@ -1190,18 +1165,18 @@ pub(super) fn runs(run: &Run) -> bool {
                 !handed::stated(run),
                 "the cell beside a decode ring takes no handed entry"
             );
-            measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
+            measure_pair(run, &host, publish, converted, flip, |_| {
                 decode_side.called::<false, true>(&host, rule, named)
             });
             return true;
         }
         if handed::stated(run) {
-            measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
+            measure_pair(run, &host, publish, converted, flip, |_| {
                 decode_side.called::<true, false>(&host, rule, named)
             });
             return true;
         }
-        measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
+        measure_pair(run, &host, publish, converted, flip, |_| {
             decode_side.called::<false, false>(&host, rule, named)
         });
         return true;
@@ -1209,10 +1184,10 @@ pub(super) fn runs(run: &Run) -> bool {
     let publish = || feed.publish(&loads);
     if name == DEFAULT {
         let decide = |seed| decode_side.place::<true>(&host, seed);
-        measure_pair(run, &host, upkeep, publish, converted, flip, decide);
+        measure_pair(run, &host, publish, converted, flip, decide);
         return true;
     }
     let decide = |seed| decode_side.place::<false>(&host, seed);
-    measure_pair(run, &host, upkeep, publish, converted, flip, decide);
+    measure_pair(run, &host, publish, converted, flip, decide);
     true
 }

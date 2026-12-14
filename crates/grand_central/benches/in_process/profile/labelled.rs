@@ -17,10 +17,7 @@
 
 use std::sync::Arc;
 
-use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
-    stages::StageRegistry,
-};
+use smg_grand_central::{document::PolicySpec, stages::StageRegistry};
 use smg_worker::{
     identity::{
         basic::{ConnectionMode, Worker},
@@ -75,14 +72,10 @@ pub(super) fn held(document: &mut PolicySpec, at: usize) {
     document.bindings[at].labels.push(label);
 }
 
-/// `document` as a host that holds a binding's labels applies it: its
-/// catalog says so, and takes a document that lists none as the stock
-/// catalog does. What a cell validates by whose host adds no stage; a
-/// host's own catalog says the word beside its stages. It says too that a
-/// later decode is handed its pair's first decision, as a cell's guard
-/// does: a pair's cell takes a canary by that word (`--canary N`).
-pub(super) fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin().holding_labels();
-    let catalog = catalog.following_first_decisions();
-    super::priority::applied(document, catalog)
+/// The host holds a binding's labels and hands a later decode its pair's
+/// first decision, as a pair's canary requires.
+pub(super) fn catalog() -> StageRegistry {
+    StageRegistry::builtin()
+        .holding_labels()
+        .following_first_decisions()
 }

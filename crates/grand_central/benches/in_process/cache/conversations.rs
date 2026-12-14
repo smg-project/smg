@@ -56,7 +56,7 @@ use super::{indexed, mix, place, ruled, stretch, Host, Run, CALLER_WARM, MODEL};
 const HEAD: usize = 32;
 const BEGINS: usize = 1_024;
 const GROWS: usize = 64;
-const FULL: usize = 2_048;
+pub(super) const FULL: usize = 2_048;
 
 /// The turns of one conversation.
 const TURNS: u64 = ((FULL - BEGINS) / GROWS + 1) as u64;
