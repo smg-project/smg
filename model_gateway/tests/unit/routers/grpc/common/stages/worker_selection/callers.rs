@@ -78,7 +78,8 @@ fn said_since(said: &Said) -> Vec<&'static str> {
 /// A first selection states the request's caller off its input: the
 /// tenant's own profile takes the requests of its tenant and no other's,
 /// and the bands' profile another tenant's request in a band over
-/// `default`. A request whose input holds no meta states no caller.
+/// `default`. A request with no tenant meta still matches by its priority
+/// header.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -87,7 +88,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
         (Some(OWN_TENANT), Some("interactive"), "own"),
         (Some("auth:other"), None, "rest"),
         (Some("auth:other"), Some("interactive"), "high"),
-        (None, Some("interactive"), "rest"),
+        (None, Some("interactive"), "high"),
+        (None, None, "rest"),
     ] {
         let mut ctx = prepared_ctx(Arc::clone(&registry), None);
         ctx.input.tenant_request_meta = tenant.map(caller);
@@ -99,8 +101,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
 
 /// One request of each binding, selected and then retried twice, under a
 /// spec whose stages take a lease's words where `leased`. A retry holds
-/// the request no more. It states the caller again off the meta and the
-/// headers the build kept, so the binding its caller names decides each
+/// the request no more. It hands the engine the tenant and the headers
+/// the build kept, so the binding its caller names decides each
 /// retry as it decided the first attempt. The first answer keeps the
 /// engine's side where `leased`, and none where not.
 async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
@@ -182,23 +184,20 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
 
 /// [`workers_stage`] under a spec whose long prompts are placed on a hash
 /// ring by the routing key. A prompt of eight token ids or more goes by the
-/// profile `ring`, keyed by the header `x-talk`. Every other request takes
-/// the workers in turn, keyed by `x-chat`. The spec is checked as a gateway
-/// checks the one it hosts (`RouterConfig::hosted_policy`), over the
-/// gateway's own table: the check takes a ring by the routing key beside a
-/// match, and a key for each binding.
+/// profile `ring`. Every other request takes the workers in turn.
+/// The view reads `x-talk` and then `x-chat`. The gateway checks the spec
+/// over its own table (`RouterConfig::hosted_policy`).
 fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk","x-chat"]},
+        "view":{"headers":["x-talk","x-chat"],
+                "routing_key":{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}},
         "profiles":{
             "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
             "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring",
-             "routing_key":{"sources":[{"header":"x-talk"}]}},
-            {"match":{"model":"*"},"profile":"turns",
-             "routing_key":{"sources":[{"header":"x-chat"}]}}]}"#,
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring"},
+            {"match":{"model":"*"},"profile":"turns"}]}"#,
     )
 }
 
@@ -271,21 +270,19 @@ async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
 /// [`hosting`] a spec that names two hash ring profiles of one rule for the
 /// model's requests. A prompt of eight token ids or more goes by `long`,
 /// and every other request by `short`. Both read the ring by the routing
-/// key, and both bindings key a request by the header `x-talk`. The check
+/// key, and the view keys a request by the header `x-talk`. The check
 /// takes a second ring profile beside a match where one model's requests
 /// read the ring alike.
 fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
             "long":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
             "short":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
         "bindings":[
-            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
-             "routing_key":{"sources":[{"header":"x-talk"}]}},
-            {"match":{"model":"*"},"profile":"short",
-             "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+            {"match":{"model":"*"},"profile":"short"}]}"#,
     )
 }
 
@@ -322,7 +319,7 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let limits = serde_json::json!([
         { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }

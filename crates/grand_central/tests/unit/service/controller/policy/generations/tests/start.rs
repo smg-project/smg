@@ -3,7 +3,11 @@
 
 use std::{
     cell::{Cell, RefCell},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -67,12 +71,18 @@ fn a_door_takes_one_source() {
 #[test]
 fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {
     let (store, door) = generations();
+    assert_eq!(door.applied_or_file_digest(), None);
     door.defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
+    let before = door
+        .applied_or_file_digest()
+        .expect("the validated startup file");
     assert_eq!(standing(&store), (0, None), "passed, not applied");
     assert_eq!(door.apply_counts().applied, 0);
     door.at_take();
     assert_eq!(standing(&store).0, 1);
+    assert_eq!(door.applied_or_file_digest(), Some(before));
+    assert_eq!(standing(&store).1, Some(before));
     assert_eq!(door.document(0).expect("held").document, RANDOM.as_bytes());
     assert!(
         door.deferred.lock().is_none(),
@@ -82,6 +92,8 @@ fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {
     yaml(&door, LEAST_LOAD).expect("a changed document");
     door.at_take();
     assert_eq!(standing(&store).0, 2);
+    assert_ne!(door.applied_or_file_digest(), Some(before));
+    assert_eq!(door.applied_or_file_digest(), standing(&store).1);
     assert_eq!(door.apply_counts().applied, 2);
 }
 
@@ -310,4 +322,52 @@ fn a_starts_document_refused_at_its_take_leaves_the_door_its_source() {
     assert_eq!(door.apply_counts(), applied(0, 1));
     assert!(door.deferred.lock().is_none(), "the bytes are let go");
     assert!(door.bound(), "a source all the same");
+}
+
+/// The elector's take and the file's watch can hand the start's document
+/// at once. One of them holds it through its pass, and the other finds it
+/// let go: a document the door refuses is refused once.
+#[test]
+fn a_starts_document_handed_by_two_at_once_is_refused_once() {
+    static PASSES: AtomicU32 = AtomicU32::new(0);
+    // The start's pass runs. A hand-over's pass faults, and slowly: the
+    // second caller comes while it is in flight.
+    fn faulting_slowly(
+        document: &PolicySpec,
+        digest: Digest,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<AppliedSpec, SpecError> {
+        let passed = PASSES.fetch_add(1, Ordering::SeqCst);
+        if passed > 0 {
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(passed, 0, "a fault of the validator");
+        AppliedSpec::validate_digested(document, digest, catalog, denied_headers)
+    }
+    let store = Arc::new(MemoryStore::new());
+    let door = Generations::validating(Arc::clone(&store), stock(), faulting_slowly, None);
+    door.defer(RANDOM.into(), Format::Yaml)
+        .expect("a valid document");
+    thread::scope(|scope| {
+        scope.spawn(|| door.deferred_now());
+        // A hand-over that made no pass would leave this wait without end.
+        let waited = Instant::now();
+        while PASSES.load(Ordering::SeqCst) < 2 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "the first hand-over made no pass of the validator"
+            );
+            thread::yield_now();
+        }
+        scope.spawn(|| door.deferred_now());
+    });
+    assert_eq!(
+        PASSES.load(Ordering::SeqCst),
+        2,
+        "the start's pass and one of the hand-over"
+    );
+    assert_eq!(standing(&store), (0, None));
+    assert_eq!(door.apply_counts(), applied(0, 1));
+    assert!(door.deferred.lock().is_none(), "the bytes are let go");
 }

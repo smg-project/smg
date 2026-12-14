@@ -14,12 +14,14 @@
 //! as let go, which no ticket of the host's own enters, and the word a
 //! host reads ahead of that ticket. They cover the wait and the size that
 //! a queue of the admission's scheduler states for that ticket's band.
+//! They cover the scheduler's `refusal` block, which a host reads beside
+//! its own ticket and beside its own shed at the admission's cap.
 
 use serde_json::json;
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission, Bounds},
+    document::spec::{Admission, Bounds, TenantSpec},
     engine::{
         decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
@@ -38,6 +40,7 @@ mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
+mod refusal_block;
 mod room;
 mod waits;
 mod would_refuse;
@@ -64,28 +67,34 @@ fn holding(own: bool) -> InProcess {
 
 /// The document whose one binding names an admission of the bands up to
 /// [`TOP`], which runs under `mode`.
+/// Every tenant's cap lets a request stay one band above the last queue.
 fn admitting(mode: &str) -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.tenants.insert(
+        "*".to_owned(),
+        TenantSpec {
+            max_priority: Some(TOP + 1),
+            ..TenantSpec::default()
+        },
+    );
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }],
+        "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": HINT, "max": HINT },
-            "queues": [{ "priority": { "max": TOP }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": TOP, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
 /// An engine of `document` whose host said that it holds requests.
 fn holds(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(applied.expect("the document validates"))
 }

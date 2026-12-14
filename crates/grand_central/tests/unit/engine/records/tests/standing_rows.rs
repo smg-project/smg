@@ -17,11 +17,7 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
     let workers = fleet(3);
     workers[1].increment_routing_key_load("key-a");
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-        }
-    }
+    document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
     assert!(grouped.engine().needs().active_sessions);
     let pool = PoolRecords::new(&workers, &grouped, &clock);
@@ -66,11 +62,7 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     let clock = DecisionClock::new();
     let workers = fleet(3);
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-        }
-    }
+    document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
     let pool = PoolRecords::new(&workers, &grouped, &clock);
     assert!(

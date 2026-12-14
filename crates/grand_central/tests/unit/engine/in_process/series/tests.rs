@@ -8,6 +8,7 @@
 //! (tests/unit/engine/in_process/admitted).
 
 use std::{
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         in_process::{
             lists::PublishedList,
@@ -32,25 +33,32 @@ use crate::{
 /// What stood on a page ahead of the engine's text in these cases.
 const EARLIER: &str = "# TYPE an_earlier_family counter\nan_earlier_family 1\n";
 
-/// The engine of the stock round-robin document under a host that states
-/// each request's priority band. Where `admitting` says so its one binding
-/// names the admission `batch`: on, under `count-only`, holding every band
-/// under zero by one load limit, two sends a worker.
+/// The cut count at zero, followed by the admission's first family.
+const CUT_THEN_REQUESTS: &str = "\
+    # HELP smg_policy_tenant_priority_cut_total Requests whose stated priority band was cut to \
+    their tenant's highest.\n\
+    # TYPE smg_policy_tenant_priority_cut_total counter\n\
+    smg_policy_tenant_priority_cut_total 0\n\
+    # HELP smg_policy_admission_requests_total Requests of a held band by their first answer.\n";
+
+/// The engine of the stock round-robin document. Where `admitting` says
+/// so its one binding names the admission `batch`, which holds every band
+/// under zero by one load limit, two sends a worker, under `count-only`.
 fn engine(admitting: bool) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     if admitting {
         let written = json!({
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
         });
         let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
         document.admissions.insert("batch".to_owned(), admission);
-        document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+        document.bindings[0].admission = Some("batch".to_owned());
     }
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
@@ -58,12 +66,11 @@ fn engine(admitting: bool) -> &'static InProcess {
 }
 
 /// The stock round-robin document under the generation `number`, as a
-/// host validates it that states each request's priority band and holds
-/// requests. Its one binding names the admission `batch`: on, under
-/// `mode`, holding every band under zero by one load limit, one send a worker,
-/// and at most eight tickets.
+/// host validates it that holds requests. Its one binding names the
+/// admission `batch`: on, under `mode`, holding every band under zero by
+/// one load limit, one send a worker, and at most eight tickets.
 fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
-    let every = json!([{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }]);
+    let every = json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }]);
     banded_under(number, mode, every)
 }
 
@@ -73,7 +80,7 @@ fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
 fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -84,10 +91,8 @@ fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -122,13 +127,14 @@ fn spec_rows(number: u64, applied: u64, rejected: u64) -> [String; 3] {
     ]
 }
 
-/// Under a document that turns no admission on the page gains the spec's
-/// two families and nothing else, to the byte: the number of the document
-/// the engine started under, that document as the one it put in force,
+/// The stock preset leaves priorities and admissions unused. Its page
+/// gains the count of hosts and the spec's two families, and nothing
+/// else, to the byte: no count while the host stated none, the number
+/// of the document the engine started under, one document put in force,
 /// and no refusal. A stock preset states the number 1. A document that
 /// states no generation runs under 0, and the gauge reads 0 for it.
 #[test]
-fn a_page_gains_the_specs_two_families_alone_with_no_admission_on() {
+fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_on() {
     let mut unnumbered = PolicySpec::preset("round_robin").expect("a built-in preset");
     unnumbered.generation = 0;
     let applied = AppliedSpec::validate_in(&unnumbered, &StageRegistry::builtin(), &[]);
@@ -140,7 +146,13 @@ fn a_page_gains_the_specs_two_families_alone_with_no_admission_on() {
 
     let [number, applied, rejected] = spec_rows(1, 1, 0);
     let told = format!(
-        "# HELP smg_policy_spec_generation The generation of the policy spec the engine runs.\n\
+        "# HELP smg_policy_hosts Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).\n\
+         # TYPE smg_policy_hosts gauge\n\
+         smg_policy_hosts 0\n\
+         # HELP smg_policy_hosts_wait_seconds How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).\n\
+         # TYPE smg_policy_hosts_wait_seconds gauge\n\
+         smg_policy_hosts_wait_seconds 0\n\
+         # HELP smg_policy_spec_generation The generation of the policy spec the engine runs.\n\
          # TYPE smg_policy_spec_generation gauge\n\
          {number}\n\
          # HELP smg_policy_spec_apply_total Policy spec documents handed to the engine, by result (applied, rejected).\n\
@@ -149,6 +161,40 @@ fn a_page_gains_the_specs_two_families_alone_with_no_admission_on() {
          {rejected}\n"
     );
     assert_eq!(appended(engine(false)), told);
+}
+
+/// The count of hosts is the engine's own: the gauge reads the count its
+/// host stated last, under any document and across the documents put in
+/// force, and stands once, behind the admission's families and ahead of
+/// the spec's two.
+#[test]
+fn the_gauge_of_hosts_reads_the_count_stated_last() {
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(admitted_under(1, "count-only"))));
+    let row = |engine: &InProcess| {
+        let told = appended(engine);
+        assert_eq!(told.matches("# TYPE smg_policy_hosts gauge").count(), 1);
+        let (hosts, spec) = (
+            told.find("# HELP smg_policy_hosts "),
+            told.find("# HELP smg_policy_spec_generation "),
+        );
+        let admissions = told.rfind("# TYPE smg_policy_admission_");
+        assert!(admissions < hosts && hosts < spec, "{told}");
+        let mut rows = told
+            .lines()
+            .filter(|row| row.starts_with("smg_policy_hosts "));
+        let row = rows.next().expect("the gauge's row").to_owned();
+        assert_eq!(rows.next(), None, "one row");
+        row
+    };
+    assert_eq!(row(engine), "smg_policy_hosts 0");
+    for hosts in [3_u32, 1, 12] {
+        engine.set_hosts(NonZeroU32::new(hosts).expect("a count above zero"));
+        assert_eq!(row(engine), format!("smg_policy_hosts {hosts}"));
+    }
+    let next = engine.apply(admitted_under(2, "count-only"));
+    next.expect("a number above the standing one");
+    assert_eq!(row(engine), "smg_policy_hosts 12");
 }
 
 /// A document the engine puts in force moves the gauge to its number and
@@ -190,11 +236,12 @@ fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
 
 /// An admission that is on shows its rows from the first page, ahead of
 /// any request: the counts of each band it holds, at zero, and the three
-/// families of its tickets, at zero. No model was asked yet, so no load limit
-/// is shown, and the page gains four families.
+/// families of its tickets, at zero. The admission has a load limit, so
+/// the cut count stands at zero ahead of its four families.
 #[test]
 fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     let told = appended(engine(true));
+    assert!(told.starts_with(CUT_THEN_REQUESTS), "{told}");
     for row in [
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 0"#,
         r#"smg_policy_admission_requests_total{admission="batch",band="other",result="would-hold"} 0"#,
@@ -204,16 +251,16 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The admission's four, and the spec's two behind them.
-    assert_eq!(told.matches("# TYPE ").count(), 6, "{told}");
+    // The cut, the admission's four, the hosts' two and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 9, "{told}");
     assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
 /// What the engine counted is what its page shows. Behind one request of
 /// a held band that was sent, the band's count of the requests that
 /// passed reads one, and the load limit of the request's model shows its use
-/// over the ceiling of its two workers, and those workers. The page holds
-/// the six families.
+/// over the ceiling of its two workers, and those workers. The request's
+/// band is under the cap, so the cut count still reads zero.
 #[test]
 fn a_page_shows_what_the_engine_counted() {
     let engine = engine(true);
@@ -226,16 +273,18 @@ fn a_page_shows_what_the_engine_counted() {
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Single);
     let told = appended(engine);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",load_limit="0"}}"#);
+    assert!(told.starts_with(CUT_THEN_REQUESTS), "{told}");
+    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     for row in [
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 1"#,
         &format!("smg_policy_admission_load_limit_use_ratio{labels} 0.25"),
         &format!("smg_policy_admission_load_limit_workers{labels} 2"),
+        &format!("smg_policy_admission_load_limit_workers_without_window{labels} 0"),
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The admission's six, and the spec's two behind them.
-    assert_eq!(told.matches("# TYPE ").count(), 8, "{told}");
+    // The cut, the admission's seven, the hosts' two and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 12, "{told}");
     drop(placement);
 }
 
@@ -321,14 +370,14 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     // The queue of band -100 ages. The two beside it hold the other bands
     // under zero, and neither ages.
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -101, "size": 8, "timeout_ms": 1000 },
         {
-            "priority": { "min": -100, "max": -100 },
+            "priority": -100,
             "size": 8,
             "timeout_ms": 1000,
             "starvation_threshold_ms": 1,
         },
-        { "priority": { "min": -99, "max": -1 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -1, "size": 8, "timeout_ms": 1000 },
     ]);
     let ageing = banded_under(1, "enforce", queues);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(ageing)));
@@ -354,10 +403,13 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     let low = held(-100);
     held(-50);
 
-    // Room opens for one, and the upkeep's pass comes past the threshold:
-    // it finds the low band's ticket starved.
-    drop(fitted.pop());
-    engine.sweep(Instant::now() + Duration::from_millis(5));
+    // The low band's ticket waits past its threshold. Then room opens for
+    // one: the wake behind the give-up finds that ticket starved. The
+    // profile places by turns, so the request behind the first two goes
+    // where the first went: the first is the one given up, and the higher
+    // band's ticket waits on.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    drop(fitted.remove(0));
     assert_eq!(engine.turn(low).await, Turn::Now);
     let placed = place(-100, Some(low)).expect("its turn came");
 

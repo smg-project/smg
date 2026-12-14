@@ -1,0 +1,44 @@
+shows: An enforced budget of cached input tokens takes the cached part the worker reports at a request's end, and refuses the next request while it is in debt, with 429 policy_rate_limit_exceeded, the amount cached_tokens and a Retry-After.
+
+workers:
+  # The realistic engine reports the part of a prompt it served from its
+  # cache: none the first time, and the second time all but its last,
+  # partial block of 16 tokens.
+  - name: a
+    args: [--engine, realistic, --block-size, "16"]
+
+script:
+  - send: { as: first, prompt_tokens: 600 }
+  - send: { as: repeat, prompt_tokens: 600 }
+  - send: { as: after }
+
+expect:
+  # rate-limit-tenants.md: with no estimate, the cached budget "refuses
+  # the request only while it is below zero", and the counts of the
+  # worker's answer correct it at the end. The repeat's 592 cached tokens
+  # leave a debt of 472: 236 seconds of refill, less the time gone.
+  - answers:
+      of: first
+      status: 200
+  - answers:
+      of: repeat
+      status: 200
+  - answers:
+      of: after
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 230, max: 236 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: cached, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: cached, result: refused, amount: cached_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: cached, kind: cached }
+      is: 592

@@ -19,7 +19,7 @@ fn document(bound: &[(&str, &str)]) -> PolicySpec {
                 model: (*model).to_owned(),
                 ..Match::default()
             },
-            profile: Some((*name).to_owned()),
+            profile: Some((*name).into()),
             ..BindingSpec::default()
         };
         document.bindings.insert(0, binding);

@@ -8,6 +8,7 @@
 //! told by.
 
 use super::*;
+use crate::engine::decision::Overlap;
 
 /// A pair's first pick states what its prefill holds of the request
 /// ([`Pick::overlap`](crate::engine::Pick::overlap)), where the
@@ -18,8 +19,6 @@ use super::*;
 /// prefill side reads no holder, whatever its decode side reads.
 #[test]
 fn a_pairs_first_pick_states_what_its_prefill_holds() {
-    use crate::engine::decision::Overlap;
-
     let under = |prefill: &str, decode: &str| {
         let document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -49,22 +48,7 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     );
 }
 
-/// The word a pair's pass states by is the lookup's for every model that
-/// a binding names, under every document. The document's own word stands
-/// ahead of the lookup where every binding that can be a model's first
-/// binding of the prefill phase reads who holds a prompt by its own
-/// profile: the bindings up to the first that names every model. A
-/// document one of whose such bindings reads none says no such word: its
-/// pass asks the model's binding. The word is the model's, as the lookup
-/// is, and no request's own. A binding behind the first that names every
-/// model can decide a request only under a document that states a request
-/// field, and there this build's validator leaves no pair a side that
-/// reads holders: the last row pins it. For a model that no binding names
-/// the word answers yes where the lookup answers no, and no pass states
-/// by it: such a request has no pick. A road that asks its lists by the
-/// answer stands on a second word, said where the first is and one of
-/// those bindings names every model: it answers as the lookup for every
-/// model. Each document's row pins where the build says each word.
+/// The model can have holders even when a particular request reads none.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     // Whether the build says the passes' word, whether it says the word of
@@ -102,9 +86,9 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
           },
           "bindings": [
             { "match": { "model": "plain-*" }, "plan": "pd-pair",
-              "profiles": { "prefill": "drawn", "decode": "drawn" } },
+              "profile": { "prefill": "drawn", "decode": "drawn" } },
             { "plan": "pd-pair",
-              "profiles": { "prefill": "reading", "decode": "drawn" } }
+              "profile": { "prefill": "reading", "decode": "drawn" } }
           ]
         }"#;
     let mixed: PolicySpec = serde_json::from_str(mixed).expect("a document of this build");
@@ -128,7 +112,7 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
           },
           "bindings": [
             { "match": { "model": "plain-*" }, "plan": "pd-pair",
-              "profiles": { "prefill": "reading", "decode": "drawn" } }
+              "profile": { "prefill": "reading", "decode": "drawn" } }
           ]
         }"#;
     let only: PolicySpec = serde_json::from_str(only).expect("a document of this build");
@@ -143,13 +127,6 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     assert!(!rules.profile_reads_affinity(unnamed, Phase::Prefill));
     assert!(rules.states_prefill(unnamed), "the passes' word");
     assert!(!rules.reads_holders_at_prefill(unnamed), "the lists' word");
-    // The document that would say the word beside a request field: the
-    // first binding names every model, asks a header and reads holders,
-    // and a drawn pair stands behind it for a request without the header.
-    // The build's walk ends at the first, and the lookup would answer by
-    // it too. This build's validator refuses the document: no pair's side
-    // reads who holds a prompt beside a request field. A build that admits
-    // it turns this row to each word's equality with the lookup.
     let asking = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
@@ -161,16 +138,17 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
           "bindings": [
             { "match": { "model": "*", "header": { "name": "x-tier", "values": ["gold"] } },
               "plan": "pd-pair",
-              "profiles": { "prefill": "reading", "decode": "drawn" } },
+              "profile": { "prefill": "reading", "decode": "drawn" } },
             { "plan": "pd-pair",
-              "profiles": { "prefill": "drawn", "decode": "drawn" } }
+              "profile": { "prefill": "drawn", "decode": "drawn" } }
           ]
         }"#;
     let asking: PolicySpec = serde_json::from_str(asking).expect("a document of this build");
-    let refused = AppliedSpec::validate(&asking).err();
-    let refused = refused.map(|refusal| format!("{refusal:?}"));
-    let named = |text: &str| text.contains("bindings[0].profiles.prefill");
-    assert!(refused.as_deref().is_some_and(named), "{refused:?}");
+    assert_eq!(words(&asking, MODEL), (true, true, true));
+    let host = host_of(asking, 2, 2);
+    let plain = host.decide(&OPEN, 1, None);
+    assert_eq!(plain.pick().expect("a pair").overlap(), Overlap::NONE);
+    assert_eq!(column_lengths(), [0, 0], "the request has no x-tier header");
 }
 
 /// Under `cache_aware` on both sides, a prompt sent to a pair goes to
@@ -232,25 +210,6 @@ fn the_decode_asked_again_writes_no_prefill() {
     }
 }
 
-/// A binding of the decode phase alone listed ahead of the pair's takes
-/// a decode request asked alone and leaves the pair its decode side.
-/// The decodes' list keeps the record that side reads where the first
-/// binding reads none, so a prompt's decode stays there too.
-#[test]
-fn a_decode_binding_listed_ahead_leaves_the_pair_its_record() {
-    let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
-    let mut document = pair.expect("the pair presets");
-    let stock = PolicySpec::preset("round_robin").expect("a preset");
-    let mut ahead = stock.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.profile = Some("ahead".into());
-    document.bindings.insert(0, ahead);
-    let turns = stock.profiles.into_values().next();
-    let turns = turns.expect("the preset's profile");
-    document.profiles.insert("ahead".into(), turns);
-    the_decode_stays_and_the_prefills_turn(&host_of(document, 4, 4));
-}
-
 /// A host's indexes of cache events: one chain index for every model,
 /// of blocks of the sixteen tokens [`prompt`] hashes by.
 struct Indexes(Arc<ChainIndex>);
@@ -265,50 +224,8 @@ impl overlap::CacheIndexes for Indexes {
     }
 }
 
-/// The document of [`decodes_with_blocks`]: prefills that take turns
-/// and decodes under `cache_aware`, behind a binding of the decode
-/// phase alone listed ahead of the pair's, `cache_aware` too. Where
-/// `pair_alone`, the pair's decode profile reads sent prefixes alone
-/// (`source: predictor`) and the binding ahead reads cache events too.
-/// Where not, the two stand the other way round.
-fn decode_binding_ahead(pair_alone: bool) -> PolicySpec {
-    use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
-
-    let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
-    let mut document = pair.expect("the pair presets");
-    let stock = PolicySpec::preset("cache_aware").expect("a preset");
-    let mut ahead = stock.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.profile = Some("ahead".into());
-    document.bindings.insert(0, ahead);
-    let aware = stock.profiles.into_values().next();
-    let aware = aware.expect("the preset's profile");
-    document.profiles.insert("ahead".into(), aware);
-    let alone = if pair_alone { "decode" } else { "ahead" };
-    let profile = document.profiles.get_mut(alone).expect("the profile");
-    for stage in &mut profile.score {
-        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
-            prefix.source = Some(AffinitySource::Predictor);
-        }
-    }
-    document
-}
-
-/// A host of four prefills and four decodes under
-/// [`decode_binding_ahead`]. The host's index of cache events holds a
-/// block of another prompt for every decode. The decodes' pool keeps
-/// the word of the binding ahead, which is never the pair's decode
-/// profile's here.
-fn decodes_with_blocks(pair_alone: bool) -> Host {
-    let host = host_of(decode_binding_ahead(pair_alone), 4, 4);
-    let spec = host.engine.spec();
-    let engine = spec.engine();
-    assert_eq!(
-        engine.side_reads_sent_alone(MODEL, Phase::Decode),
-        pair_alone
-    );
-    let pools_word = engine.pool_record_for(MODEL, Phase::Decode);
-    assert_eq!(pools_word, Some(!pair_alone), "the binding ahead's");
+/// The host's index of cache events holds a block of another prompt for every decode.
+pub(super) fn index_decodes(host: &Host) {
     let index = Arc::new(ChainIndex::new());
     for (at, decode) in host.decodes.iter().enumerate() {
         let number = index.intern_worker(decode.url()).expect("a number");
@@ -324,30 +241,6 @@ fn decodes_with_blocks(pair_alone: bool) -> Host {
         stored.expect("the block is stored");
     }
     host.engine.affinity().set_indexes(Arc::new(Indexes(index)));
-    host
-}
-
-/// A pair's decode side reads the record of sent prefixes by its own
-/// profile's word, whichever profile its pool keeps the record for.
-/// The index of cache events holds a block for every decode, and a
-/// binding of the decode phase alone is listed ahead of the pair's.
-/// Where the pair's decode profile reads sent prefixes alone, a
-/// prompt's decode stays, at the pair's first decision and at the
-/// decode asked again: that side is handed what it sent to a worker
-/// with a block, and its pick is written there. Where the binding
-/// ahead reads alone and the pair's decode profile reads cache events
-/// too, that side reads the index for those workers, as before: a
-/// prompt the index holds for none of them takes its draws.
-#[test]
-fn a_pairs_decode_side_reads_the_record_by_its_own_profiles_word() {
-    the_decode_stays_and_the_prefills_turn(&decodes_with_blocks(true));
-
-    let host = decodes_with_blocks(false);
-    let sent = prompt(&host, 1_000);
-    let decodes: BTreeSet<usize> = (1..33)
-        .map(|seed| host.picked(&decide_prompt(&host, &sent, seed, None)).1)
-        .collect();
-    assert!(decodes.len() > 1, "{decodes:?}");
 }
 
 /// A document that turns a side's word of the record is read by the
@@ -363,7 +256,10 @@ fn a_pairs_decode_side_reads_the_record_by_its_own_profiles_word() {
 /// decision writes the prompt's decode, and the prompt stays there.
 #[test]
 fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
-    let host = decodes_with_blocks(false);
+    use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
+
+    let host = host_under("round_robin", "cache_aware");
+    index_decodes(&host);
     let sent = prompt(&host, 1_000);
     let now = Instant::now();
     let decode = |seed| {
@@ -376,7 +272,14 @@ fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
     }
     assert!(before.len() > 1, "{before:?}");
 
-    let mut next = decode_binding_ahead(true);
+    let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
+    let mut next = pair.expect("the pair presets");
+    let profile = next.profiles.get_mut("decode").expect("the decode profile");
+    for stage in &mut profile.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.source = Some(AffinitySource::Predictor);
+        }
+    }
     next.generation = 4;
     let next = AppliedSpec::validate(&next).expect("a valid document");
     let applied = host.engine.apply(next);
@@ -438,10 +341,10 @@ fn ruled_host(cap: u16, prefills: usize, decodes: usize) -> Host {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
+    let mut rule = stock.rule(0).cloned();
     let ruled = rule.as_mut().expect("the stock rule");
     (ruled.inflight_cap, ruled.assignment) = (cap, Assignment::MinLoad);
-    document.bindings[0].sessions = rule;
+    document.set_rule(0, rule);
     host_of(document, prefills, decodes)
 }
 
@@ -611,12 +514,12 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
+    let mut rule = stock.rule(0).cloned();
     let ruled = rule.as_mut().expect("the stock rule");
     // A key idles out inside the life of a pair's lease.
     (ruled.ttl_s, ruled.sweep_s) = (1, 1);
     ruled.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = rule;
+    document.set_rule(0, rule);
     let (host, classes) = (host_of(document, 1, 2), every(1, 2));
     let asks = host.asks(&classes, true);
     let decided = |at: Instant| {
@@ -987,7 +890,7 @@ fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
 #[test]
 fn a_guards_decode_call_claims_under_its_pairs_lease() {
     let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     // The claim made last leads the key's pins while it stands.
     rule.expect("the pair's rule").recovery = Recovery::Latest;
     let host = host_of(document, 2, 2);
@@ -1028,7 +931,7 @@ fn a_guards_decode_call_claims_under_its_pairs_lease() {
 fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
     for leased in [true, false] {
         let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the pair's rule");
         (rule.ttl_s, rule.sweep_s, rule.recovery) = (1, 1, Recovery::Latest);
         let host = host_of(document, 2, 2);
@@ -1119,7 +1022,7 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
 
 /// How many entries each of the calling thread's two columns shows, the
 /// prefills' first, as its last decision of a pair left them.
-fn column_lengths() -> [usize; 2] {
+pub(super) fn column_lengths() -> [usize; 2] {
     BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
         columns.each_ref().map(|column| column.rows().len())
@@ -1231,9 +1134,9 @@ fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
 pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = stock.rule(0).cloned().expect("the stock rule");
     (rule.assignment, rule.rule_placed) = (assignment, kept);
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document.view.headers.extend(stock.view.headers);
     document
 }

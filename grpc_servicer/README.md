@@ -260,12 +260,19 @@ media:
   `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
   `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
   `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
+- **SGLang Rust media worker** (`SMG_SGLANG_MM_PROCESSOR=smg`) and **managed
+  EPD encoder**: configured via `SMG_SGLANG_MM_FETCH_TIMEOUT_MS`,
+  `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_SGLANG_MM_FETCH_MAX_RETRIES`,
+  `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS`, falling back to the corresponding
+  `SMG_MM_FETCH_*` variables when unset or blank.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
 performed by vLLM's own `inprocess` or `redis` processors; configure those
-through the engine's media loader settings. SGLang and TokenSpeed currently
-use the Router's media pipeline, so set the budgets on the Router for them.
+through the engine's media loader settings. Default SGLang workers (without
+`SMG_SGLANG_MM_PROCESSOR=smg` or managed EPD) and TokenSpeed use the Router's
+media pipeline, so set the budgets on the Router for them.
 
 Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
@@ -1390,8 +1397,12 @@ livenessProbe:
 ### SGLang
 
 ```bash
-sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode
+python -m smg_grpc_servicer.sglang --model-path meta-llama/Llama-2-7b-hf --port 50051
 ```
+
+On SGLang `< 1.0`, `sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode`
+also launches the servicer. SGLang `1.0+` restricts `--grpc-mode` to
+`--encoder-only`, so use `python -m smg_grpc_servicer.sglang` directly.
 
 With an object storage source (`s3://`, `gs://`, or `az://`), the frontend
 prepares SGLang's metadata cache before reading model configuration. Weights
@@ -1459,7 +1470,7 @@ spells such a worker's structural tags without `optional`, `plus` and `star` (a
 Both SGLang gRPC servicers support inference with adapters loaded at startup:
 
 ```bash
-sglang serve --model-path BASE_MODEL --grpc-mode \
+python -m smg_grpc_servicer.sglang --model-path BASE_MODEL \
     --enable-lora --lora-paths adapter=/weights/adapter
 ```
 
@@ -1550,8 +1561,8 @@ address wants the Rust servicer.
 
 #### Rust request path (`--servicer-impl rust`)
 
-`sglang serve --grpc-mode` (`python -m sglang.launch_server --grpc-mode`)
-hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
+`python -m smg_grpc_servicer.sglang` (and `sglang serve --grpc-mode` on
+SGLang `< 1.0`) hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
 that entry serves the `sglang.grpc.scheduler.SglangScheduler` contract from
 Rust (`smg.servicer.SglangGrpcServer`, which needs the `smg` wheel) instead:
 the scheduler runs headless in a spawned child over the msgpack ZMQ wire
@@ -1566,18 +1577,18 @@ deprecation line). A `SGLANG_PLUGINS` whitelist without
 
 ```bash
 # Rust request path (the default)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 
 # The deprecated Python servicer, same entrypoint (the launcher logs the deprecation)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --servicer-impl python
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --servicer-impl python
 
 # The environment form, overridden by the flag when both are given
-SMG_SGLANG_SERVICER_IMPL=python sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+SMG_SGLANG_SERVICER_IMPL=python python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 ```
 
-`python -m sglang.launch_server --help` lists the flag; `sglang serve --help`
-prints SGLang's help before it loads plugins, so the flag is missing from that
-listing but accepted. The Router cannot tell the two implementations apart: text
+`python -m smg_grpc_servicer.sglang --help` (and `python -m sglang.launch_server --help`)
+list the flag; `sglang serve --help` prints SGLang's help before it loads plugins, so the
+flag is missing from that listing but accepted. The Router cannot tell the two implementations apart: text
 generation with sampled and prompt logprobs, reasoning-token counts, LoRA ids
 and custom logit processors forwarded as the Python servicer forwards them,
 `Embed`, `FlushCache` and profiling (the scheduler's own control requests,
@@ -1670,9 +1681,14 @@ frontend dispatches to the encoders the plan ends its shapes with one image
 through them (the prompt the model's chat template renders around the
 engine's own minimal warm-up image; a template without an image placeholder
 leaves the media step out, a media step the encoders cannot serve yet is a logged step), so
-the scheduler's first media forward is paid before SERVING too; under
-data parallelism the servicer routes a request by load, not by rank, so each
-prefill shape warms one rank and the log says so),
+the scheduler's first media forward is paid before SERVING too — except on managed EPD
+Prefill/Decode workers, which have no frontend encoder dispatch and whose managed fence
+refuses raw `mm_inputs`, so they plan text-only stand-in warm-up; a managed
+encoder (`--encoder-only`) runs one minimal image through Rust preprocessing
+and the encoder forward before SERVING under the same knob; under
+data parallelism the Rust path (including managed EPD) pins each shape to every rank
+(dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each
@@ -1697,7 +1713,9 @@ and labels are the ones every engine's Rust servicer exposes (see the vLLM
 section above); the scheduler matches string stops itself, so this servicer
 has no `smg_servicer_string_stops_total` series. A port equal to `--port` is
 refused before the scheduler starts, and the flag is refused under the Python
-servicer, which exposes no endpoint of its own.
+servicer, which exposes no endpoint of its own. `python -m smg_grpc_servicer.sglang`
+also refuses `--enable-metrics` under the Python servicer, which has no HTTP sidecar
+on this entrypoint.
 
 Under `--enable-metrics` the scheduler ranks record SGLang's scheduler series
 (running and queued requests, KV cache usage, generation throughput, queue
@@ -1710,7 +1728,7 @@ on this path; the families above are their counterparts. A listener that
 cannot start is logged, and the servicer runs on.
 
 ```bash
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --metrics-port 29100
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --metrics-port 29100
 ```
 
 #### Headless over ZMQ (no SGLang change)
@@ -1781,8 +1799,8 @@ decodes them unchanged; a struct change upstream otherwise shows up in
 
 An engine whose tensor-parallel ranks span pods is launched on every pod with
 the same flags, `--nnodes N --dist-init-addr <the leader>:<port>` among them,
-and the pod's own `--node-rank <k>`: the gRPC servicer (`sglang serve
---grpc-mode`) or the headless launcher above on the leader pod (`--node-rank
+and the pod's own `--node-rank <k>`: the gRPC servicer (`python -m
+smg_grpc_servicer.sglang`, or `sglang serve --grpc-mode` on SGLang `< 1.0`) or the headless launcher above on the leader pod (`--node-rank
 0`), the scheduler ranks alone on the worker pods. Every rank joins the
 process group through the TCP store at `--dist-init-addr`, which rank 0 on
 the leader pod hosts, and keeps that connection for its lifetime, so the
@@ -1894,7 +1912,7 @@ smg-grpc-servicer[sglang]  ──optional dep──>  sglang     (lazy import)
 smg-grpc-servicer          ──external runtime──>  tensorrt_llm (the shim beside its LLM API, lazy)
 smg-grpc-servicer          ──depends on────>  smg-grpc-proto  (hard dependency)
 vllm                       ──optional──────>  smg-grpc-servicer (via vllm serve --grpc)
-sglang                     ──optional──────>  smg-grpc-servicer (via --grpc-mode)
+sglang                     ──optional──────>  smg-grpc-servicer (via python -m smg_grpc_servicer.sglang or --grpc-mode on SGLang < 1.0)
 ```
 
 Backend dependencies are isolated via extras or runtime installs to avoid conflicts between vLLM, MLX, TokenSpeed, SGLang, and TensorRT-LLM.

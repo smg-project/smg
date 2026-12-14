@@ -17,10 +17,38 @@
 //! with every bit turned: the two kinds share no entry in the one tree.
 //!
 //! **A worker that left** is told by the holder of the worker objects, in
-//! the turn that takes its row out ([`SentTrees::left`]). The turn queues
+//! the turn that ends its object ([`SentTrees::left`]). The turn queues
 //! the worker's address and walks no tree. The next pass takes out every
-//! entry under that address. So a worker whose next life takes the address
-//! ahead of that pass loses what that life was sent by then too.
+//! entry under that address. So a worker registered at the address ahead
+//! of that pass loses what it was sent by then too.
+//!
+//! **A worker's next life at its address** is no removal where its object
+//! is laid in the standing one's place, at a leader's write and at a
+//! follower's event, and it is its old life's worker with models added:
+//! it stands in every list its old life stood in, and its row states
+//! every other fact as its old life's did. The holder tells nobody
+//! there, and the trees keep what the address was sent, as the trees a
+//! gateway lends its engine keep it. So an engine that restarted into
+//! such a next life is read as warm until each prefix is sent again: one
+//! cold run a prefix. A next life that left a model or changed its role
+//! is told as a worker that left is. Its entries in a list it left would
+//! name nobody and hide another worker's shorter match there: a match
+//! answers the tenants of its deepest node alone. The old life's models
+//! are the ones its row stated: the registry writes a worker's lists from
+//! its registration, and a refresh of its cards moves none. A standby's
+//! restore is told too: it ends the worker that stands at such an address
+//! first. A worker that stated no model stood under the wildcard, which
+//! is no model's list: it left none by stating its first.
+//!
+//! A next life whose row moves any other fact is told as well: a wire,
+//! who dials it, what it states for a hard demand, a label. A request's
+//! places are read by such facts, so a request that took the old life can
+//! find the next no place, and the address's entries would hide another
+//! worker's shorter match from it. The incarnation is not compared.
+//! Neither is a KV transfer engine id that states a value among the
+//! labels: a health loop writes it behind a registration, and a worker's
+//! object holds it as no label. An id that states no value is a label
+//! like any other, and is compared.
 //!
 //! **The size** is the model's `index` entry of the document in force: its
 //! `max_size`, in tokens summed over the workers, met once every `sweep_s`

@@ -60,7 +60,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
-            placement::{Placed, RequestEnd, SharedEnd},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -425,6 +425,9 @@ pub(crate) struct RoutingSnapshot {
     /// writes it. A retry and `decode_again` use it to keep the workers that
     /// apply the fields.
     pub cache_partition: CachePartitionDemand,
+    /// The wire the first selection held the request to (an SGLang-only
+    /// request's), which any later selection of the request is held to too.
+    pub runtime_pin: Option<WireConstraint>,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
@@ -1875,6 +1878,14 @@ impl WorkerSelection {
 
     pub fn decode_worker(&self) -> Option<&Arc<dyn Worker>> {
         self.decode().map(Placed::worker)
+    }
+
+    /// A single request's count, for its send ([`Placed::take_count`]).
+    pub(crate) fn take_count(&self) -> CountAtSend {
+        match self {
+            Self::Single { worker } => worker.take_count(),
+            Self::Disaggregated { .. } => CountAtSend::default(),
+        }
     }
 
     /// A pair's decode as its placement answered it, which its load guard

@@ -149,8 +149,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     for at in [0, 1] {
         let mut ruled = by_size("passthrough", "round_robin");
         ruled.view.headers.clone_from(&manual.view.headers);
-        let rule = &manual.bindings[0].sessions;
-        ruled.bindings[at].sessions.clone_from(rule);
+        ruled.set_rule(at, manual.rule(0).cloned());
         assert!(ruled.bindings[at].sessions.is_some(), "the preset's rule");
         let (first, picked) = asked_first(hosted_by_binding(&ruled));
         assert!(!picked, "a rule on binding {at}");
@@ -159,7 +158,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     // A source of a routing value, the request's own id: a request made
     // states its key and its placement names it, and a pick names none.
     let mut keyed = by_size("passthrough", "round_robin");
-    keyed.bindings[1].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -364,8 +363,10 @@ fn a_draw_under_a_requests_binding_takes_every_worker_that_passes_and_no_other()
 }
 
 /// A request that states a route's rule, and a retry, are made under such
-/// a document as under any: the call asks neither a pick ahead of its
-/// maker. The rule takes one worker of eight and the retry has tried the
+/// a document: the call asks no pick of a ruled request ahead of its
+/// maker, and a retry's one pick is named by its list's word, which a
+/// model whose requests find their bindings by their own facts has none
+/// of. The rule takes one worker of eight and the retry has tried the
 /// seven others, so each lands on that worker, under the binding its
 /// facts find, and each is given a whole decision.
 #[test]

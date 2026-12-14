@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use axum::response::Response;
 use openai_protocol::common::GenerationRequest;
+use smg_grand_central::engine::Demands;
 use smg_worker::identity::basic::{ConnectionMode, Worker, WorkerType};
 use tracing::debug;
 
@@ -121,6 +122,14 @@ impl ContextRequirements {
         self.output_tokens
     }
 
+    pub(crate) fn require_windows(self, demands: &mut Demands) {
+        let input = self
+            .input_tokens
+            .saturating_add(usize::from(self.scoring_position));
+        demands.input_window = u32::try_from(input).unwrap_or(u32::MAX);
+        demands.output_window = self.output_tokens.unwrap_or(0);
+    }
+
     /// Unknown windows remain eligible; no character estimate or token sum is used.
     /// Direct-ZMQ workers in the shared pipeline retain post-selection validation.
     /// A prefill worker is held to the input alone: in a disaggregated request
@@ -132,6 +141,15 @@ impl ContextRequirements {
         self.binds_nobody()
             || bound_window(worker, model_id)
                 .is_none_or(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
+    }
+
+    /// Whether a window known here holds this demand. An unknown window is
+    /// not known to hold it, even where the demand binds nobody: what the
+    /// known windows of a pool leave of a demand ([`Self::left_by`]) binds
+    /// nobody where no window is known.
+    pub(crate) fn known_to_admit(self, worker: &dyn Worker, model_id: &str) -> bool {
+        bound_window(worker, model_id)
+            .is_some_and(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
     }
 
     /// Whether every worker of the list `floor` was read from admits this
@@ -281,6 +299,15 @@ pub(crate) fn context_length_exceeded(input_tokens: usize, limit: u32, model_id:
             "This model's maximum context length is {limit} tokens. However, your request has \
              {input_tokens} input tokens. Please reduce the length of the input."
         ),
+    )
+}
+
+/// The refusal for a request the controller found too long for every worker's window, where
+/// this gateway knows no window to name.
+pub(crate) fn context_window_refused(model_id: &str) -> Response {
+    error::bad_request(
+        CONTEXT_LENGTH_EXCEEDED,
+        format!("The request does not fit the context window of any worker of {model_id}."),
     )
 }
 

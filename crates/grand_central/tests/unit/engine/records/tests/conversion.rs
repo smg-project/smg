@@ -2,6 +2,7 @@
 //! converts, what a decision beside it reads, and the look-ups draws pay.
 
 use super::*;
+use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -491,4 +492,31 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 0, "62 counted");
     let _ = drawn(&spec, &clock, &pool, &workers, &loads, 32);
     assert_eq!(pool.conversions(), 1);
+}
+
+#[test]
+fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let silent = Instant::now();
+    let pushed = silent + Duration::from_secs(20);
+    let report = ranked_load(pushed, &[(1, Some(silent)), (1, Some(pushed))]);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+    let live = Live::at(spec.engine(), &clock, pushed, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    let load = written[0].load.expect("a report");
+    assert_eq!(load.queued, 2);
+    assert_eq!(load.report_age_ms, 20_000);
+    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
+        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
+        assert_eq!(
+            cutoff.load(&written[0]).is_some(),
+            fresh,
+            "age limit {limit} ms"
+        );
+    }
 }

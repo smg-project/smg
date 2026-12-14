@@ -1,5 +1,5 @@
 //! The cases of an admission whose bindings hold their workers to labels
-//! (`match.labels`): its load limits count the workers of a list that carry the
+//! (`labels`): its load limits count the workers of a list that carry the
 //! labels, and no other worker of it.
 
 use std::time::Instant;
@@ -19,16 +19,14 @@ use crate::{
 /// `tier=gold`.
 fn gold(mut document: PolicySpec) -> PolicySpec {
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     document
 }
 
-/// The engine of `document` under a host that states each request's
-/// priority band and holds a binding's labels, as its catalog says.
+/// The engine of `document` under a host that holds a binding's labels,
+/// as its catalog says.
 fn holding(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
@@ -64,7 +62,8 @@ fn tiers(carry: &[bool]) -> Arc<[Arc<dyn Worker>]> {
 fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
     // Four workers of two sends each, and two of them carry the label:
     // the limit is four, where the whole list's would be eight.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let list = tiers(&[true, false, true, false]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -104,8 +103,7 @@ fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
 /// snapshot.
 #[tokio::test(start_paused = true)]
 async fn a_report_of_a_worker_outside_the_cut_restates_no_load_limit() {
-    let load_limits =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = gold(admitting(stock("round_robin"), 1, load_limits));
     document.view.max_report_age_ms = Some(15_000);
     let engine = holding(&document);
@@ -155,7 +153,7 @@ fn long_held(load_limits: Value) -> PolicySpec {
           "long":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document = serde_json::from_str(text).expect("a well-formed document");
@@ -168,7 +166,8 @@ fn long_held(load_limits: Value) -> PolicySpec {
 /// the cut is in the load limit, and its send to another worker is in none.
 #[test]
 fn a_send_of_a_binding_that_names_no_admission_counts_on_a_worker_of_the_cut() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(&long_held(load_limits));
     let list = tiers(&[true, false, true, false]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -214,7 +213,8 @@ fn a_send_of_a_binding_that_names_no_admission_counts_on_a_worker_of_the_cut() {
 /// no more.
 #[test]
 fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next_pass() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let ask = |members: &PublishedList| {
         let request = request(-100, 0, WorkerLists::Single(members.lent()));
@@ -252,12 +252,11 @@ fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next
 /// sends, until its report states them.
 #[tokio::test(start_paused = true)]
 async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
-    let load_limits =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = beside_a_plain_model(gold(admitting(stock("round_robin"), 1, load_limits)));
     document.view.max_report_age_ms = Some(15_000);
     // The plain model's binding lists no label: it decides over its list.
-    document.bindings[0].matcher.labels.clear();
+    document.bindings[0].labels.clear();
     let engine = holding(&document);
     assert!(engine.loaded().document.first_ask.sends_serve_load_limits);
     let (feed, channel) = monitor(&queued(&[0, 0]));
@@ -307,7 +306,8 @@ async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
 /// counted as passed, ahead of the shed that its binding's labels make.
 #[test]
 fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let members = PublishedList::new(tiers(&[false, false]));
     let request = request(-100, 0, WorkerLists::Single(members.lent()));
@@ -353,10 +353,10 @@ fn tiered_side(name: &str, worker_type: WorkerType, carry: &[bool]) -> Arc<[Arc<
 /// and the pair is judged under their limits.
 #[test]
 fn a_pairs_load_limits_count_the_workers_of_each_side_that_carry_the_labels() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = holding(&gold(admitting(presets, 1, load_limits)));
     // The prefills at 0 and 2 carry the label, and the decode at 1: two
@@ -407,7 +407,7 @@ fn long_held_pairs(load_limits: Value) -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = gold(admitting(presets, 1, load_limits));
     let mut rest = document.bindings[0].clone();
-    rest.matcher.labels.clear();
+    rest.labels.clear();
     rest.admission = None;
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
@@ -426,10 +426,10 @@ fn long_held_pairs(load_limits: Value) -> PolicySpec {
 /// and held to it.
 #[test]
 fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let engine = holding(&long_held_pairs(load_limits));
     // The prefill at 0 carries the label, and the decode at 1.
     let prefills = tiered_side("prefill", WorkerType::Prefill, &[true, false]);

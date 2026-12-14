@@ -422,9 +422,10 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     ruled.generation = 2;
     ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
     ruled.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#).expect("a sessions rule");
+    ruled.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut ruled.bindings {
-        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#);
-        binding.sessions = Some(rule.expect("a sessions rule"));
+        binding.sessions = Some("sticky".to_owned());
     }
     let ruled = AppliedSpec::validate(&ruled).expect("the document validates");
     let applied = host.engine.apply(ruled);
@@ -487,9 +488,11 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
 
     document.generation = 2;
     document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#)
+        .expect("a sessions rule");
+    document.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut document.bindings {
-        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#);
-        binding.sessions = Some(rule.expect("a sessions rule"));
+        binding.sessions = Some("sticky".to_owned());
     }
     let ruled = AppliedSpec::validate(&document).expect("the document validates");
     let applied = host.engine.apply(ruled);

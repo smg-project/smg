@@ -1,5 +1,8 @@
 //! A standby takes the fleet when its leader stops.
 
+#[path = "../../common/loopback_alias.rs"]
+mod loopback_alias;
+
 use std::collections::HashSet;
 
 use smg_grand_central::{
@@ -7,7 +10,7 @@ use smg_grand_central::{
 };
 
 use crate::{
-    fleet::{within, Harness, GATEWAY, POLL_INTERVAL, PROBE_INTERVAL, ROOM},
+    fleet::{within, Harness, GATEWAY, POLL_INTERVAL, PROBE_INTERVAL, ROOM, STANDBY},
     given_up, kept, keyed, nth, picked, replicas, ASKS, CASE, FLEET, HELD, MODEL,
 };
 
@@ -21,11 +24,11 @@ use crate::{
 /// booked nowhere twice, and the promoted controller's own load monitor
 /// reads the engines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the standby binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_standby_takes_the_fleet_when_its_leader_stops() {
+    if !loopback_alias::answers_or_skip(STANDBY, "a_standby_takes_the_fleet_when_its_leader_stops")
+    {
+        return;
+    }
     let case = async {
         let dir = replicas::lease_dir();
         let (mut harness, standby) = Harness::start_pair(&dir.path().join("lease"))

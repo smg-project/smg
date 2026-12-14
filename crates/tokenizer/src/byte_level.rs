@@ -30,7 +30,7 @@ use tokenizers::{decoders::DecoderWrapper, Tokenizer as HfTokenizer};
 
 use crate::{
     traits::{IncrementalDecoder, TokenIdType},
-    word_cache::{token_of, Listing},
+    word_cache::{decode_entries, Listing},
 };
 
 /// Highest code point in the byte-level alphabet plus one (the 68 bytes that
@@ -253,16 +253,14 @@ impl ByteLevelTable {
             return None;
         }
         let max_id = max_token_id(tokenizer, model_max_id)?;
-        let count = max_id as usize + 1;
-        let added = tokenizer.get_added_vocabulary();
-        let mut table = ByteLevelTableBuilder::with_capacity(count);
+        let mut table = ByteLevelTableBuilder::with_capacity(max_id as usize + 1);
         let mut bytes = Vec::new();
-        for id in 0..count {
-            match token_of(tokenizer, listing, id as u32) {
-                Some(token) => {
+        for entry in decode_entries(tokenizer, listing, max_id) {
+            match entry {
+                Some((token, special)) => {
                     bytes.clear();
                     push_token_bytes(&token, &mut bytes);
-                    table.push(&bytes, added.is_special_token(&token));
+                    table.push(&bytes, special);
                 }
                 None => table.push_absent(),
             }
@@ -849,38 +847,67 @@ pub(crate) mod tests {
     pub(crate) const SPECIAL: &str = "<|im_end|>";
     const ADDED: &str = "<tool>";
 
-    /// The lookup the decode tables take agrees with `id_to_token` on
-    /// every id, with the read's listing and without it: an added token
-    /// first, then the model's token; and the table built from the
-    /// listing is the table built from the model.
+    /// The walk the decode tables take gives every id the token and the
+    /// special flag that `id_to_token` and `is_special_token` give it, with
+    /// the read's listing and without it: an added token first, then the
+    /// model's token; among the added tokens one that is text, a special
+    /// one on a model token's id, a special one of more than 127 bytes, and
+    /// a special one added again as text, which the added vocabulary still
+    /// calls special. The table built from the listing is the table built
+    /// from the model.
     #[test]
-    fn the_token_lookup_and_the_table_agree_with_and_without_the_listing() {
-        use crate::word_cache::{token_of, Listing};
+    fn the_decode_walk_agrees_with_the_decode_lookups_with_and_without_the_listing() {
+        use crate::word_cache::{decode_entries, Listing};
         let mut tokenizer = byte_level_tokenizer();
-        tokenizer
-            .add_tokens([AddedToken::from(ADDED, false)])
-            .expect("add token");
         let vocab: Vocab = tokenizer.get_vocab(false).into_iter().collect();
         let listing = Listing::of(&vocab).expect("a dense vocabulary lists");
         assert_eq!(listing.len() as usize, vocab.len());
+        let model_token = listing.get(1).expect("a model token").to_owned();
+        let long = format!("<{}>", "x".repeat(130));
+        tokenizer
+            .add_tokens([AddedToken::from(ADDED, false)])
+            .expect("add token");
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from(model_token.as_str(), true),
+                AddedToken::from(long.as_str(), true),
+                AddedToken::from("<again>", true),
+            ])
+            .expect("add special tokens");
+        tokenizer
+            .add_tokens([AddedToken::from("<again>", false)])
+            .expect("add the token again");
+        let added = tokenizer.get_added_vocabulary();
+        assert_eq!(tokenizer.token_to_id(&model_token), Some(1));
+        assert!(added.is_special_token("<again>"));
+        let again = tokenizer.token_to_id("<again>").expect("an id");
+        assert!(!added.get_added_tokens_decoder()[&again].special);
         let model_max_id = Some(listing.len() - 1);
         let max_id = max_token_id(&tokenizer, model_max_id).expect("ids");
         assert!(
             max_id >= listing.len(),
             "the added tokens sit past the model's ids"
         );
-        for id in 0..=max_id + 1 {
-            let expected = tokenizer.id_to_token(id);
-            assert_eq!(
-                token_of(&tokenizer, Some(&listing), id).as_deref(),
-                expected.as_deref(),
-                "id {id} with the listing"
-            );
-            assert_eq!(
-                token_of(&tokenizer, None, id).as_deref(),
-                expected.as_deref(),
-                "id {id} without it"
-            );
+        let expected: Vec<Option<(String, bool)>> = (0..=max_id)
+            .map(|id| {
+                let token = tokenizer.id_to_token(id)?;
+                let special = added.is_special_token(&token);
+                Some((token, special))
+            })
+            .collect();
+        assert!(
+            expected
+                .iter()
+                .flatten()
+                .filter(|(_, special)| *special)
+                .count()
+                >= 3
+        );
+        for read in [Some(&listing), None] {
+            let walked: Vec<Option<(String, bool)>> = decode_entries(&tokenizer, read, max_id)
+                .map(|entry| entry.map(|(token, special)| (token.into_owned(), special)))
+                .collect();
+            assert_eq!(walked, expected, "listed: {}", read.is_some());
         }
         let listed = ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, Some(&listing))
             .expect("a byte-level table");

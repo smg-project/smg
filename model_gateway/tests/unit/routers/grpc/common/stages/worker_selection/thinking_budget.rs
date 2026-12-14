@@ -220,6 +220,25 @@ async fn thinking_token_budget_keeps_prefill_admission_on_the_capable_pool() {
     assert_eq!(prefill.load(), 0);
 }
 
+#[test]
+fn thinking_token_budget_only_prefers_vision_decodes_that_can_enforce_it() {
+    use smg_worker::labels::SUPPORTS_VISION_LABEL;
+
+    let registry = WorkerRegistry::new();
+    let budget = (SUPPORTS_THINKING_TOKEN_BUDGET_LABEL, "true");
+    let vision = (SUPPORTS_VISION_LABEL, "true");
+    let text = (SUPPORTS_VISION_LABEL, "false");
+    register(&registry, 9600, Prefill, Vllm, &[budget, vision]);
+    register(&registry, 9601, Decode, Vllm, &[vision]);
+    register(&registry, 9602, Decode, Vllm, &[budget, text]);
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, Default::default());
+    let demand = PairDemands::new(true, true);
+    assert!(demand.decode_vision(MODEL, &pairs, None, None).required);
+    let limited = demand.with_thinking_budget(true);
+    assert!(!limited.decode_vision(MODEL, &pairs, None, None).required);
+}
+
 #[tokio::test]
 async fn thinking_token_budget_requires_both_capable_workers_to_form_a_pair() {
     let registry = Arc::new(WorkerRegistry::new());

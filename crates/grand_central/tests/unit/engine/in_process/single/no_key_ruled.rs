@@ -28,11 +28,11 @@ fn ruled(preset: &str, assignment: Assignment, rule_placed: RulePlaced) -> Polic
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings[0].sessions.clone();
+    let rule = manual.rule(0).cloned();
     let mut rule = rule.expect("the stock rule");
     rule.assignment = assignment;
     rule.rule_placed = rule_placed;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document.generation = 1;
     document
 }
