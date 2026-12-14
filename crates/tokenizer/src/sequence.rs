@@ -41,8 +41,9 @@ pub struct Sequence {
     /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
     incremental: Option<Box<dyn IncrementalDecoder>>,
     eager_stop_matching: bool,
-    /// Whether the sequence began from seed tokens: its end is then read the
-    /// way the seed was (see `Decoder::finish_seeded_decode` in `traits`).
+    /// Whether the sequence began from seed tokens: its window then holds
+    /// only what followed the seed's set-up, and it ends through
+    /// `Decoder::finish_decode`; else through `finish_unseeded_decode`.
     seeded: bool,
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
@@ -276,10 +277,10 @@ impl Sequence {
         );
         let step = if self.seeded {
             self.tokenizer
-                .finish_seeded_decode(ids, prefix, index, self.skip_special_tokens)?
+                .finish_decode(ids, prefix, index, self.skip_special_tokens)?
         } else {
             self.tokenizer
-                .finish_decode(ids, prefix, index, self.skip_special_tokens)?
+                .finish_unseeded_decode(ids, prefix, index, self.skip_special_tokens)?
         };
         if step.prefix_mismatch {
             self.prefix_mismatches += 1;

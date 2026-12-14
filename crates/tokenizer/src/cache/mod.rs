@@ -509,7 +509,7 @@ impl Decoder for CachedTokenizer {
             .finish_decode(ids, prefix, prefix_index, skip_special_tokens)
     }
 
-    fn finish_seeded_decode(
+    fn finish_unseeded_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
         prefix: &mut String,
@@ -517,7 +517,7 @@ impl Decoder for CachedTokenizer {
         skip_special_tokens: bool,
     ) -> Result<DecodeStep> {
         self.inner
-            .finish_seeded_decode(ids, prefix, prefix_index, skip_special_tokens)
+            .finish_unseeded_decode(ids, prefix, prefix_index, skip_special_tokens)
     }
 
     fn incremental_decoder(
