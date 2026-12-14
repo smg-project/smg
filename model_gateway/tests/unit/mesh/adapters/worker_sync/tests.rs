@@ -556,7 +556,7 @@ async fn reconcile_recovers_missed_put_and_missed_tombstone() {
 }
 
 #[tokio::test]
-async fn each_pass_builds_the_fleet_once() {
+async fn a_pass_builds_one_fleet_for_its_imports_and_one_per_removal() {
     let (ns, registry, adapter) = setup();
     let put = |ids: [&str; 3]| {
         for id in ids {
@@ -570,27 +570,29 @@ async fn each_pass_builds_the_fleet_once() {
     let backfill: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::backfill_existing;
     let reconcile: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::reconcile_once;
     let delete_all = || ns.keys("").iter().for_each(|key| ns.delete(key));
-    let cases: [(&str, &dyn Fn(), _, _); 3] = [
+    let cases: [(&str, &dyn Fn(), _, _, _); 3] = [
         (
             "the start's backfill imports",
             &|| put(["w1", "w2", "w3"]),
             backfill,
             3,
+            1,
         ),
         (
             "a reconcile pass imports",
             &|| put(["w4", "w5", "w6"]),
             reconcile,
             6,
+            1,
         ),
-        ("a reconcile pass removes", &delete_all, reconcile, 0),
+        ("a reconcile pass removes", &delete_all, reconcile, 0, 6),
     ];
-    for (case, seed, pass, standing) in cases {
+    for (case, seed, pass, standing, builds) in cases {
         seed();
         let before = registry.fleet_builds();
         pass(&adapter);
         assert_eq!(registry.len(), standing, "{case}");
-        assert_eq!(registry.fleet_builds() - before, 1, "{case}");
+        assert_eq!(registry.fleet_builds() - before, builds, "{case}");
     }
 }
 

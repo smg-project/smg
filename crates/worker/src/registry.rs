@@ -175,6 +175,8 @@ struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
     events: Vec<WorkerEvent>,
+    /// New aliases of the batch's workers, each with its canonical model.
+    held_aliases: Vec<(String, String)>,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
 }
@@ -191,8 +193,15 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
     fn drop(&mut self) {
         let mut update = self.0.global_routing_update.lock();
         update.batch = None;
+        let aliases = std::mem::take(&mut update.held_aliases);
         if update.changed {
             self.0.publish_global(update);
+        } else {
+            drop(update);
+        }
+        // Outside the publication lock, which an alias entry precedes.
+        for (alias, canonical_id) in aliases {
+            self.0.add_model_alias(&alias, &canonical_id);
         }
     }
 }
@@ -2691,8 +2700,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.worker_origins.insert(worker_id.clone(), origin);
 
         let update = self.global_routing_update.lock();
-        self.workers.insert(worker_id.clone(), Arc::clone(&worker));
-        self.membership_changed(update);
+        let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        self.membership_changed(update, left.is_some());
 
         // The worker's series are kept for the time its address is
         // registered (see `metrics::series`), and building a worker writes
@@ -2789,9 +2798,12 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
-    /// Group synchronous writes on this thread, so a pass that writes several
+    /// Group synchronous writes on this thread, so a pass that adds several
     /// workers builds the fleet once. The batch ends before the caller can
-    /// yield. A competing writer, or a new alias, publishes the changes so far.
+    /// yield. What enters, a worker and the new aliases it brings, waits for
+    /// that end. A worker leaving, alone or replaced, or a competing writer
+    /// publishes the changes so far. So no published fleet offers a worker
+    /// that left, and no alias names a worker the fleet does not show.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2805,16 +2817,9 @@ impl<G: Generation> WorkerRegistry<G> {
         write()
     }
 
-    fn publish_batch_so_far(&self) {
-        let update = self.global_routing_update.lock();
-        if update.changed && update.batching_here() {
-            self.publish_global(update);
-        }
-    }
-
-    fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+    fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, left: bool) {
         update.changed = true;
-        if !update.batching_here() {
+        if left || !update.batching_here() {
             self.publish_global(update);
         }
     }
@@ -2965,10 +2970,19 @@ impl<G: Generation> WorkerRegistry<G> {
             ),
             Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
-                // Readers judge aliases from the fleet, so it shows this
-                // batch's workers before a new alias resolves.
-                self.publish_batch_so_far();
-                entry.insert(Arc::from(canonical_id));
+                let mut update = self.global_routing_update.lock();
+                if update.batching_here() {
+                    update
+                        .held_aliases
+                        .push((alias.to_owned(), canonical_id.to_owned()));
+                    return;
+                }
+                drop(update);
+                // A held alias arrives after its batch, when its worker may
+                // have left.
+                if self.model_declares_alias(canonical_id, alias) {
+                    entry.insert(Arc::from(canonical_id));
+                }
             }
         }
     }
@@ -3748,7 +3762,7 @@ mod overload_edge {
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
             if wrote || left.is_some() {
-                self.membership_changed(update);
+                self.membership_changed(update, left.is_some());
             }
             left
         }

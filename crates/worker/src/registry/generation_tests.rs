@@ -108,15 +108,96 @@ fn a_batch_publishes_one_fleet_before_releasing_its_events() {
             Ok(WorkerEvent::Registered { worker_id, .. }) if &worker_id == id
         ));
     }
-    let before = BUILT.get();
     registry.batch_membership(2, || {
+        let third = registry
+            .register(ready_worker("http://c:8000", "m"))
+            .expect("register third");
         registry.remove(&first).expect("remove first");
-        registry.remove(&second).expect("remove second");
-        assert!(events.is_empty());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == third
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Removed { worker_id, .. }) if worker_id == first
+        ));
     });
-    assert_eq!(BUILT.get() - before, 3);
-    assert!(registry.global_generation().members().is_empty());
-    assert_eq!(events.len(), 2);
+    assert_eq!(registry.global_generation().members().len(), 2);
+    assert!(events.is_empty());
+}
+
+#[test]
+fn inside_a_batch_what_enters_waits_and_what_leaves_publishes() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    type Write = fn(&WorkerRegistry<Members>, &WorkerId);
+    // Each write, and whether the fleet shows it before the batch ends.
+    let cases: [(&str, Write, bool); 4] = [
+        (
+            "a worker entering",
+            |registry, _| {
+                let plain = ready_worker("http://b:8000", "m");
+                registry.register(plain).expect("registered");
+            },
+            false,
+        ),
+        (
+            "a worker entering with a new alias",
+            |registry, _| {
+                let aliased = worker_with_model_aliases(
+                    "http://b:8000",
+                    "m",
+                    &["alias"],
+                    WorkerType::Regular,
+                );
+                registry.register(aliased).expect("registered");
+            },
+            false,
+        ),
+        (
+            "a worker leaving",
+            |registry, id| {
+                registry.remove(id).expect("removed");
+            },
+            true,
+        ),
+        (
+            "a worker replaced in another role",
+            |registry, id| {
+                let decode =
+                    worker_with_model_aliases("http://a:8000", "m", &[], WorkerType::Decode);
+                assert!(registry.replace(id, decode));
+            },
+            true,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, write, at_once) in cases {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("standing");
+        let shown = || {
+            let fleet = registry.global_generation();
+            let live = registry.get_all();
+            fleet.members().len() == live.len()
+                && live
+                    .iter()
+                    .all(|worker| fleet.members().iter().any(|m| Arc::ptr_eq(m, worker)))
+        };
+        let (inside, alias_ahead) = registry.batch_membership(2, || {
+            write(&registry, &id);
+            let shows = shown();
+            (
+                shows,
+                !shows && registry.resolve_model_alias("alias").is_some(),
+            )
+        });
+        if inside != at_once || alias_ahead || !shown() {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
@@ -142,26 +223,45 @@ fn a_batch_publishes_completed_writes_even_on_early_return() {
 }
 
 #[test]
-fn a_new_alias_resolves_only_once_the_fleet_shows_its_worker() {
+fn a_batch_publishes_its_new_aliases_with_one_fleet() {
     use crate::test_support::{worker_with_model_aliases, Members};
 
     let registry = WorkerRegistry::<Members>::new();
-    let ranked = |url| worker_with_model_aliases(url, "m", &["alias"], WorkerType::Regular);
+    let models = ["m", "n", "o"];
+    let alias = |model: &str| format!("{model}-alias");
+    let before = registry.fleet_builds();
+    registry.batch_membership(models.len(), || {
+        for model in models {
+            let (url, name) = (format!("http://{model}:8000"), alias(model));
+            let worker =
+                worker_with_model_aliases(&url, model, &[name.as_str()], WorkerType::Regular);
+            registry.register(worker).expect("registered");
+        }
+    });
+    assert_eq!(registry.fleet_builds() - before, 1);
+    for model in models {
+        assert_eq!(
+            registry.resolve_model_alias(&alias(model)).as_deref(),
+            Some(model)
+        );
+    }
+}
+
+#[test]
+fn a_held_alias_whose_worker_left_in_the_batch_never_resolves() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = WorkerRegistry::<Members>::new();
     registry
         .register(ready_worker("http://a:8000", "m"))
         .expect("plain");
     registry.batch_membership(2, || {
-        registry
-            .register(ranked("http://b:8000"))
-            .expect("first rank");
-        assert_eq!(registry.resolve_model_alias("alias").as_deref(), Some("m"));
-        assert_eq!(registry.global_generation().members().len(), 2);
-        registry
-            .register(ranked("http://c:8000"))
-            .expect("second rank");
-        assert_eq!(registry.global_generation().members().len(), 2);
+        let aliased =
+            worker_with_model_aliases("http://b:8000", "m", &["alias"], WorkerType::Regular);
+        let id = registry.register(aliased).expect("aliased");
+        registry.remove(&id).expect("removed");
     });
-    assert_eq!(registry.global_generation().members().len(), 3);
+    assert_eq!(registry.resolve_model_alias("alias"), None);
 }
 
 #[test]
