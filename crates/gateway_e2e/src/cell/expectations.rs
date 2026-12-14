@@ -22,13 +22,13 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The cell file path of a supported expectation kind.
-    pub(crate) fn kind_path(&self) -> Option<&'static str> {
+    /// The entry's key in the file.
+    pub(crate) fn word(&self) -> &'static str {
         match &self.expectation {
-            Expectation::Answers(_) => Some("expect[].answers"),
-            Expectation::Received(_) => Some("expect[].received"),
-            Expectation::Metric(_) => Some("expect[].metric"),
-            Expectation::Peak(_) => None,
+            Expectation::Answers(_) => "answers",
+            Expectation::Received(_) => "received",
+            Expectation::Peak(_) => "peak",
+            Expectation::Metric(_) => "metric",
         }
     }
 
