@@ -238,13 +238,18 @@ pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOut
 }
 
 /// The cap on a request's distinct stop ids that `VLLM_MAX_STOP_TOKEN_IDS`,
-/// `value`, sets on a vLLM engine from 0.35 on, read as vLLM's `int()` reads
-/// a count: surrounding whitespace and underscores between digits are
-/// allowed. `None` when unset, so the client keeps vLLM's default. A value
-/// that is not a count fails the connection: vLLM refuses at startup one that
-/// `int()` cannot read, and a negative one makes it refuse every request.
-pub(super) fn max_stop_token_ids(value: Option<&str>) -> Result<Option<usize>, String> {
-    let Some(value) = value else {
+/// `value`, sets on a vLLM engine from 0.35 on. `None` when unset, so the
+/// client keeps vLLM's default, and on a connection not `capped`, whose
+/// engines are older and do not read the variable. Surrounding whitespace is
+/// trimmed and underscores are dropped. A value that `int()` cannot read
+/// stops a 0.35 engine at startup, before this runs, so the looser read
+/// changes nothing. A value that is not a count fails the connection: a
+/// negative one starts the engine but makes it refuse every request.
+pub(super) fn max_stop_token_ids(
+    capped: bool,
+    value: Option<&str>,
+) -> Result<Option<usize>, String> {
+    let (true, Some(value)) = (capped, value) else {
         return Ok(None);
     };
     match value.trim().replace('_', "").parse() {

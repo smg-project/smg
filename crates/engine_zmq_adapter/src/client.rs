@@ -929,6 +929,12 @@ impl ZmqEngineClient {
         self.meta.vocab_bounds.get().copied()
     }
 
+    /// Whether the vLLM requests of this connection are held to a cap on
+    /// distinct stop ids: some engine reported a release from 0.35 on.
+    pub fn stop_token_ids_capped(&self) -> bool {
+        self.meta.stop_token_ids_capped
+    }
+
     /// Hold the vLLM requests of this connection to the engine's own cap on
     /// distinct stop ids, `max`, in place of vLLM's default of 128. The
     /// engine reports none, so only the servicer calls this: it launched the

@@ -407,23 +407,30 @@ fn generate_request(id: &str, stream: bool, stop: Vec<String>) -> vllm::Generate
     }
 }
 
-/// `VLLM_MAX_STOP_TOKEN_IDS` is read as vLLM reads a count, lowered or
-/// raised. Unset, the client keeps vLLM's default. A value that is not a
-/// count fails the connection.
+/// `VLLM_MAX_STOP_TOKEN_IDS` is read as a count, lowered or raised, on a
+/// connection the cap holds on. Unset, the client keeps vLLM's default. A
+/// value that is not a count fails the connection. Before 0.35 the engine
+/// does not read the variable, so neither does the servicer.
 #[test]
 fn vllm_max_stop_token_ids_is_read_as_a_count() {
-    for (value, max) in [
-        (None, Some(None)),
-        (Some("64"), Some(Some(64))),
-        (Some(" 256\n"), Some(Some(256))),
-        (Some("1_000"), Some(Some(1000))),
-        (Some("many"), None),
-        (Some("-1"), None),
+    for (capped, value, max) in [
+        (true, None, Some(None)),
+        (true, Some("64"), Some(Some(64))),
+        (true, Some(" 256\n"), Some(Some(256))),
+        (true, Some("1_000"), Some(Some(1000))),
+        (true, Some("many"), None),
+        (true, Some("-1"), None),
+        (false, Some("-1"), Some(None)),
+        (false, Some(""), Some(None)),
     ] {
-        assert_eq!(max_stop_token_ids(value).ok(), max, "{value:?}");
+        assert_eq!(
+            max_stop_token_ids(capped, value).ok(),
+            max,
+            "{capped} {value:?}"
+        );
     }
     assert_eq!(
-        max_stop_token_ids(Some("-1")),
+        max_stop_token_ids(true, Some("-1")),
         Err(r#"VLLM_MAX_STOP_TOKEN_IDS="-1" is not a count of stop token ids"#.to_string())
     );
 }

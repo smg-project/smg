@@ -46,9 +46,10 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // The engines this process launches inherit its environment, so
             // their cap on distinct stop ids is read here, as vLLM's own
             // frontend reads it. Unset, the client keeps vLLM's default.
-            if let Some(max) =
-                super::max_stop_token_ids(std::env::var("VLLM_MAX_STOP_TOKEN_IDS").ok().as_deref())?
-            {
+            if let Some(max) = super::max_stop_token_ids(
+                client.stop_token_ids_capped(),
+                std::env::var("VLLM_MAX_STOP_TOKEN_IDS").ok().as_deref(),
+            )? {
                 client.set_max_stop_token_ids(max);
             }
             // A PD decode side's prompt KV is pulled only by a consumer of
