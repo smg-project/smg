@@ -568,6 +568,72 @@ def test_cut_refreshes_the_lock_file_through_cargo(repo: Sandbox) -> None:
     assert done.returncode == 1 and "Cargo.lock needs a refresh" in done.stderr
 
 
+HARNESS_LOCK = "bench/harness/Cargo.lock"
+
+
+def harness_lock(version: str) -> str:
+    """A standalone lock file (a workspace of its own) that records the workspace crate smg-symphony by path."""
+    return f'version = 4\n\n[[package]]\nname = "smg-symphony"\nversion = "{version}"\n'
+
+
+def test_a_bump_refreshes_every_lock_file_that_records_a_workspace_crate(repo: Sandbox) -> None:
+    """A tracked lock file outside the root that records a workspace crate is refreshed through its own manifest
+    after the root's, by the branch's bump and main's move alike; a failed refresh names it among the finish lines.
+    A lock file that records no workspace crate is left alone."""
+    topic = "chore/main-versions-1.15.0-dev"
+    repo.commit_main("chore: a lock file", "Cargo.lock", "# lock\n")
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, harness_lock("0.5.0"))
+    other = 'version = 4\n\n[[package]]\nname = "other"\nversion = "0.1.0"\n'
+    repo.commit_main("chore: another lock", "bench/other/Cargo.lock", other)
+    # cargo writes the harness lock from the manifest, and fails it on main's move
+    refresh = (
+        "for arg; do\n"
+        '  [ "${previous:-}" = --manifest-path ] && manifest=$arg\n'
+        "  previous=$arg\n"
+        "done\n"
+        '[ -n "${manifest:-}" ] || exit 0\n'
+        f'[ "$(git branch --show-current)" != {topic} ] || exit 101\n'
+        "version=$(sed -n 's/^version = \"\\(.*\\)\"/\\1/p' crates/symphony/Cargo.toml)\n"
+        'printf \'version = 4\\n\\n[[package]]\\nname = "smg-symphony"\\nversion = "%s"\\n\' "$version"'
+        ' > "${manifest%Cargo.toml}Cargo.lock"\n'
+    )
+    (repo.bin / "cargo").write_text(CARGO_STUB + refresh)
+    done = repo.tool("cut", "1.14.0-rc.1", PUSH="1", check=False)
+    assert done.returncode == 1
+    harness = "cargo update --workspace --manifest-path bench/harness/Cargo.toml"
+    assert repo.cargo_log.read_text().splitlines() == [
+        "cargo update --workspace --offline",
+        f"{harness} --offline",
+        "cargo update --workspace --offline",
+        f"{harness} --offline",
+        harness,
+    ]
+    assert (
+        f"{harness} failed: {HARNESS_LOCK} does not follow the versions;"
+        f" the version edits sit on {topic}. Once the cause is fixed, finish by hand:"
+        in done.stderr
+    )
+    assert finish_lines(done.stderr)[:3] == [
+        "python3 scripts/release/sync_versions.py refs/heads/release/1.14 1.15.0-dev",
+        "cargo update --workspace",
+        harness,
+    ]
+    assert repo.read(HARNESS_LOCK, "release/1.14") == harness_lock("0.6.0").rstrip()
+    assert repo.read("bench/other/Cargo.lock", "release/1.14") == other.rstrip()
+
+
+def test_a_bump_stops_while_a_standalone_lock_file_records_an_old_version(repo: Sandbox) -> None:
+    """The bump checks the versions once the lock files are refreshed: a standalone lock file cargo left behind holds
+    it."""
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, harness_lock("0.5.0"))
+    done = repo.tool("cut", "1.14.0-rc.1", check=False)
+    assert done.returncode == 1
+    assert "the versions are still inconsistent" in done.stderr
+    assert repo.cargo_log.read_text().splitlines() == [
+        "cargo update --workspace --manifest-path bench/harness/Cargo.toml --offline"
+    ]
+
+
 def land_main_move(repo: Sandbox, dev: str) -> None:
     """The pull request a cut opened to move main 'merges': origin's main moves to the topic; the clone follows."""
     repo.git("push", "--quiet", "origin", f"refs/heads/chore/main-versions-{dev}:refs/heads/main")
@@ -2611,6 +2677,68 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     assert len(repo.curl_calls()) == calls, "REGISTRY=0 reads nothing"
 
 
+def test_the_registry_row_reads_a_version_refresh_of_a_lock_file_in_a_crate_as_no_change_of_it(
+    repo: Sandbox,
+) -> None:
+    """A commit whose only change inside a held crate moves the versions a lock file there records (another
+    crate's bump refreshing it) is no change the published version misses, as the version checker counts it; a
+    commit that moves more of that lock file is one."""
+    lock = "crates/symphony/bench/Cargo.lock"
+
+    def bench_lock(openapi: str, more: str = "") -> str:
+        return f'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "{openapi}"\n{more}'
+
+    repo.commit_main("chore(symphony): a bench lock", lock, bench_lock("0.2.0"))
+    repo.cut()  # smg-symphony 0.6.0
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put(
+        "clients/openapi-gen/Cargo.toml", versioned("openapi-gen", "0.2.1") + "publish = false\n"
+    )
+    repo.put(lock, bench_lock("0.2.1"))
+    repo.git("commit", "--quiet", "-am", "chore(openapi-gen): bump, the bench lock follows")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    refreshed = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert "[ok]   registry:" in refreshed.stdout
+    assert "smg-symphony 0.6.0" in refreshed.stdout.split("[note] registry:")[-1]
+
+    repo.git("config", "color.ui", "always")  # a forced colour hides no line of the diff
+    repo.git("switch", "--quiet", "release/1.14")
+    registry = 'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "00"\n'
+    repo.put(
+        lock, bench_lock("0.2.1", f'\n[[package]]\nname = "serde"\nversion = "1.0.0"\n{registry}')
+    )
+    repo.git("commit", "--quiet", "-am", "chore(symphony): the bench takes serde")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    moved = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert (
+        "smg-symphony 0.6.0 (1 commit(s) after its bump; the registry gave no publish time)"
+        in moved.stdout
+    )
+
+
+def test_the_registry_row_fails_when_the_commits_on_a_component_cannot_be_read(
+    repo: Sandbox,
+) -> None:
+    """A failed read of the commits after a published version is no count of none: the row fails on a short
+    report, and the read that failed is named."""
+    repo.cut()
+    stub = repo.bin / "git"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in *":(exclude,glob)crates/symphony/"*) [ -z "${GIT_FAILS-}" ] || exit 128 ;; esac\n'
+        f'exec {shutil.which("git")} "$@"\n'
+    )
+    stub.chmod(0o755)
+    done = repo.tool(
+        "check", "1.14.0-rc.1", check=False, GIT_FAILS="1", CRATES_STUB="smg-symphony=0.6.0"
+    )
+    assert done.returncode == 1
+    assert "the commits on crates/symphony could not be read" in done.stderr
+    assert "crates and packages compared with crates.io / PyPI (the report is short)" in done.stdout
+
+
 def test_check_fails_the_registry_item_when_the_component_list_cannot_be_read(
     repo: Sandbox,
 ) -> None:
@@ -2759,6 +2887,20 @@ def test_ship_dry_run_lists_every_step_and_writes_nothing(repo: Sandbox) -> None
     assert "would dispatch: gh workflow run release-pypi.yml --ref v1.14.0" in final, (
         "the final's plan carries the registry dispatches a candidate's leaves out"
     )
+
+
+def test_ship_dry_run_names_the_lock_files_the_bump_refreshes_at_the_release_branch(
+    repo: Sandbox,
+) -> None:
+    """The dry run lists the lock files as the bump finds them: at the release branch's head, by its own version
+    checker. One that only the caller's checkout carries is not among them."""
+    lock = 'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+    repo.commit_main("chore: the harness lock", HARNESS_LOCK, lock)
+    repo.cut()
+    repo.commit_main("chore: a lock on main alone", "bench/main/Cargo.lock", lock)
+    done = repo.tool("ship", "1.14.0-rc.2", "--dry-run")
+    bump = next(line for line in ship_lines(done.stdout) if line.startswith("would commit "))
+    assert f"cargo update --workspace for {HARNESS_LOCK})" in bump
 
 
 def test_ship_plans_the_bump_by_a_pull_request_when_a_rule_the_caller_cannot_bypass_applies(
@@ -3327,6 +3469,26 @@ def test_bump_main_gives_a_main_still_below_the_release_its_development_version(
         " --title chore(release): main's versions follow v1.14.0"
     )
     assert repo.origin_ref("refs/heads/main") == main_head, "main moves by its pull request only"
+
+
+def test_a_move_stops_before_its_first_edit_when_the_lock_files_cannot_be_listed(
+    repo: Sandbox,
+) -> None:
+    """The lines that finish main's move by hand name every lock file it refreshes: when a tracked lock file cannot
+    be read, the move stops before its first edit, not with a recipe that leaves the lock files out."""
+    finished_release(repo)
+    repo.commit_main(
+        "chore: a lock file cargo cannot read", "bench/broken/Cargo.lock", "[[package\n"
+    )
+    done = repo.tool("bump-main", "1.14.0", check=False)
+    assert done.returncode == 1
+    assert (
+        "the lock files to refresh could not be listed (the cause is above; nothing is edited yet)"
+        in done.stderr
+    )
+    assert "cargo update" not in done.stderr
+    assert repo.git("status", "--porcelain") == ""
+    assert repo.version_of("crates/symphony/Cargo.toml") == "0.5.0"
 
 
 def test_bump_main_refuses_a_candidate(repo: Sandbox) -> None:
