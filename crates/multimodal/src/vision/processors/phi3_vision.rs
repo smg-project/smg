@@ -79,6 +79,15 @@ struct WhiteRows {
     below: usize,
 }
 
+/// An image after [`Phi3VisionProcessor::hd_transform`]: the canvas, the
+/// white rows it holds as rows, and its floats from
+/// [`Phi3VisionProcessor::hd_tensor`].
+struct HdImage {
+    canvas: DynamicImage,
+    white: Option<WhiteRows>,
+    tensor: Array3<f32>,
+}
+
 impl Default for Phi3VisionProcessor {
     fn default() -> Self {
         Self::new()
@@ -268,10 +277,12 @@ impl Phi3VisionProcessor {
     /// 4. Pad height to multiple of 336 (centered, white padding)
     /// 5. If transposed, transpose back
     ///
-    /// With the image, the white rows the padding gave it, where it has any
-    /// as rows: none for an image already whole tiles high, and none for a
-    /// transposed one, whose band the transpose back turns into columns.
-    fn hd_transform(&self, image: &DynamicImage) -> (DynamicImage, Option<WhiteRows>) {
+    /// With the canvas, the white rows the padding gave it, where it has any
+    /// as rows (none for an image already whole tiles high, and none for a
+    /// transposed one, whose band the transpose back turns into columns),
+    /// and its floats from [`Self::hd_tensor`], which both paths read: no
+    /// caller takes a canvas without them.
+    fn hd_transform(&self, image: &DynamicImage) -> HdImage {
         let (width, height) = image.dimensions();
 
         let transposed = width < height;
@@ -304,12 +315,18 @@ impl Phi3VisionProcessor {
         // Transpose back if needed (transpose is self-inverse). The image has
         // then been read for the last time and its canvas is offered back to
         // the pool it came from.
-        if transposed {
+        let (canvas, white) = if transposed {
             let turned = transforms::transpose_rgb(&padded);
             buffer_pool::recycle(padded.into_raw());
             (DynamicImage::ImageRgb8(turned), None)
         } else {
             (DynamicImage::ImageRgb8(padded), white)
+        };
+        let tensor = self.hd_tensor(&canvas, white);
+        HdImage {
+            canvas,
+            white,
+            tensor,
         }
     }
 
@@ -361,8 +378,7 @@ impl Phi3VisionProcessor {
 
     /// The HD image's floats through the table, the white rows `padding_336`
     /// gave it (`white`) as a fill of the table's value for 255; a canvas
-    /// with none is a walk of the table over every byte. Both paths make
-    /// their floats here.
+    /// with none is a walk of the table over every byte.
     fn hd_tensor(&self, hd_image: &DynamicImage, white: Option<WhiteRows>) -> Array3<f32> {
         match white {
             None => transforms::to_tensor_by_table(hd_image, &self.table),
@@ -421,13 +437,15 @@ impl Phi3VisionProcessor {
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
         };
 
-        // 2. HD transform
-        let (hd_image, white) = self.hd_transform(&image);
+        // 2. HD transform, and 3. to tensor [0, 1] and normalize, in
+        //    torchvision's steps (the reference composes `ToTensor` and
+        //    `Normalize`: three roundings)
+        let HdImage {
+            canvas: hd_image,
+            tensor,
+            ..
+        } = self.hd_transform(&image);
         let (hd_w, hd_h) = hd_image.dimensions();
-
-        // 3. To tensor [0, 1] and normalize, in torchvision's steps (the
-        //    reference composes `ToTensor` and `Normalize`: three roundings)
-        let tensor = self.hd_tensor(&hd_image, white);
         // The HD image has been read for the last time: its buffer is offered
         // to the pool, which keeps a padding's canvas for the next request
         // (`padding_336` says what the buffer of an unpadded image is).
@@ -497,7 +515,11 @@ impl Phi3VisionProcessor {
             DynamicImage::ImageRgb8(_) => Cow::Borrowed(image),
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
         };
-        let (hd_image, white) = self.hd_transform(&image);
+        let HdImage {
+            canvas: hd_image,
+            white,
+            tensor,
+        } = self.hd_transform(&image);
         let (hd_w, hd_h) = hd_image.dimensions();
         let (h, w) = (hd_h as usize, hd_w as usize);
         let tile = TILE_SIZE as usize;
@@ -505,7 +527,6 @@ impl Phi3VisionProcessor {
 
         // The global image is interpolated from the normalized floats, which
         // no byte table gives: its 336x336 floats are written as words.
-        let tensor = self.hd_tensor(&hd_image, white);
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         let (global_slot, rest) = slot.split_at_mut(crop_bytes);
         write_floats(global_slot, &global, dtype);
@@ -631,6 +652,16 @@ fn write_float_tiles_under_white_rows(
         write_floats(&mut word[..dtype.element_size()], &[value], dtype);
         word
     });
+    debug_assert!(
+        planes.chunks_exact(plane_len).zip(white).all(|(plane, white)| {
+            let band = |rows: Range<usize>| &plane[rows.start * width..rows.end * width];
+            band(0..image_rows.start)
+                .iter()
+                .chain(band(image_rows.end..plane_len / width))
+                .all(|value| value.to_bits() == white.to_bits())
+        }),
+        "a float of the white rows outside {image_rows:?} is not the white value: its word fill differs from its floats"
+    );
     for (index, crop) in tile_slot.chunks_exact_mut(3 * tile * run_bytes).enumerate() {
         let (grid_y, grid_x) = (index / columns, index % columns);
         let rows = grid_y * tile..(grid_y + 1) * tile;
@@ -644,27 +675,25 @@ fn write_float_tiles_under_white_rows(
         {
             let (above, rest) = block.split_at_mut((first - rows.start) * run_bytes);
             let (among, below) = rest.split_at_mut((last - first) * run_bytes);
-            fill_words(above, &word[..dtype.element_size()]);
+            fill_words(above, *word, dtype);
             for (y, run) in (first..last).zip(among.chunks_exact_mut(run_bytes)) {
                 let start = y * width + grid_x * tile;
                 write_floats(run, &plane[start..start + tile], dtype);
             }
-            fill_words(below, &word[..dtype.element_size()]);
+            fill_words(below, *word, dtype);
         }
     }
 }
 
-/// `dst` filled with `word`, a wire word of two or four bytes, again and
-/// again.
-fn fill_words(dst: &mut [u8], word: &[u8]) {
-    match *word {
-        [a, b] => dst.as_chunks_mut::<2>().0.fill([a, b]),
-        [a, b, c, d] => dst.as_chunks_mut::<4>().0.fill([a, b, c, d]),
-        _ => {
-            for run in dst.chunks_exact_mut(word.len()) {
-                run.copy_from_slice(word);
-            }
-        }
+/// `dst` filled with `dtype`'s word of one value, again and again: the
+/// first `dtype.element_size()` bytes of `word`, as [`write_floats`] writes
+/// that value into them.
+fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
+    let [a, b, c, d] = word;
+    match dtype {
+        EncoderDtype::Uint8 => dst.fill(a),
+        EncoderDtype::BFloat16 | EncoderDtype::Float16 => dst.as_chunks_mut::<2>().0.fill([a, b]),
+        EncoderDtype::Float32 => dst.as_chunks_mut::<4>().0.fill([a, b, c, d]),
     }
 }
 
@@ -847,7 +876,7 @@ mod tests {
         let kept = vec![0u8; allocation_capacity(672 * 672 * 3)];
         let address = kept.as_ptr();
         pool.recycle(kept);
-        let hd = with_pool(pool, || on_caller(|| processor.hd_transform(&image).0));
+        let hd = with_pool(pool, || on_caller(|| processor.hd_transform(&image).canvas));
         assert_eq!(hd.dimensions(), (672, 672));
         assert_eq!(
             hd.as_bytes().as_ptr(),
@@ -869,7 +898,7 @@ mod tests {
         let processor = Phi3VisionProcessor::new();
         let image = create_test_image(504, 504, Rgb([128, 128, 128]));
 
-        let (hd_image, _) = processor.hd_transform(&image);
+        let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
         // Should be multiple of 336
@@ -886,7 +915,7 @@ mod tests {
         let processor = Phi3VisionProcessor::new();
         let image = create_test_image(400, 600, Rgb([100, 100, 100]));
 
-        let (hd_image, _) = processor.hd_transform(&image);
+        let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
         // Should be multiple of 336
@@ -899,7 +928,7 @@ mod tests {
         let processor = Phi3VisionProcessor::new();
         let image = create_test_image(600, 400, Rgb([150, 150, 150]));
 
-        let (hd_image, _) = processor.hd_transform(&image);
+        let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
         // Should be multiple of 336
@@ -1150,40 +1179,79 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == 9));
         }
-        let (_, wide) = processor.hd_transform(&create_test_image(1920, 1080, Rgb([1, 2, 3])));
+        let wide = processor.hd_transform(&create_test_image(1920, 1080, Rgb([1, 2, 3])));
         assert_eq!(
-            wide,
+            wide.white,
             Some(WhiteRows {
                 above: 147,
                 below: 147
             })
         );
-        let (_, tall) = processor.hd_transform(&create_test_image(1080, 1920, Rgb([1, 2, 3])));
-        assert_eq!(tall, None);
+        let tall = processor.hd_transform(&create_test_image(1080, 1920, Rgb([1, 2, 3])));
+        assert_eq!(tall.white, None);
     }
 
     /// The fill of the white rows gives the floats the table walk gives, bit
-    /// for bit, under every normalization a config can give the processor
-    /// (the checkpoint's, a config's own, means and stds at their extremes):
-    /// the kept value is the table's own for 255, and a canvas whose image
-    /// rows hold every byte value in every channel, with white rows of every
-    /// height from none to all but one row, reads the same both ways. So
-    /// does every canvas the HD rule gives the images here.
+    /// for bit, and the words that writing the walked floats gives, under
+    /// the normalizations here: the checkpoint's, a config's own, means and
+    /// stds at their extremes, and five whose `table[c][255]` is `-0.0` or
+    /// subnormal, which `validate` accepts, or NaN or an infinity of each
+    /// sign, which it refuses and `from_preprocessor_config` does not. The
+    /// kept value is the table's own for 255; a canvas whose
+    /// image rows hold every byte value in every channel, with white rows of
+    /// every height from none to all but one row, reads the same both ways,
+    /// and so does every canvas the HD rule gives the images here. The wire
+    /// of a 16:9 and a 4:3 image in each float dtype is the float path's
+    /// floats written out.
     #[test]
-    fn the_white_rows_filled_are_the_table_walked_under_every_normalization() {
+    fn the_white_rows_filled_read_and_write_as_the_table_walked() {
         use crate::test_support::lcg_rgb_image;
 
+        /// A normalization and a test of what its `table[0][255]` is.
+        struct Norm {
+            mean: [f64; 3],
+            std: [f64; 3],
+            white_is: fn(f32) -> bool,
+        }
+        let norm = |mean, std, white_is| Norm {
+            mean,
+            std,
+            white_is,
+        };
         let norms = [
-            (CLIP_MEAN, CLIP_STD),
-            ([0.25, 0.5, 0.75], [0.125, 0.25, 0.375]),
-            ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
-            ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
-            ([1.0, -2.0, 1e6], [1e-6, 1e3, 3.0]),
+            norm(CLIP_MEAN, CLIP_STD, f32::is_normal),
+            norm([0.25, 0.5, 0.75], [0.125, 0.25, 0.375], f32::is_normal),
+            norm([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], f32::is_normal),
+            norm([0.5, 0.5, 0.5], [0.5, 0.5, 0.5], f32::is_normal),
+            norm([1.0, -2.0, 1e6], [1e-6, 1e3, 3.0], |v| v.to_bits() == 0),
+            norm([1.0, 0.5, 0.5], [0.0, 0.5, 0.5], f32::is_nan),
+            norm([0.0, 0.5, 0.5], [0.0, 0.5, 0.5], |v| v == f32::INFINITY),
+            norm([0.0, 0.5, 0.5], [-0.0, 0.5, 0.5], |v| {
+                v == f32::NEG_INFINITY
+            }),
+            norm([1.0, 0.5, 0.5], [-0.5, 0.5, 0.5], |v| {
+                v.to_bits() == (-0.0_f32).to_bits()
+            }),
+            norm([0.0, 0.5, 0.5], [1e38, 0.5, 0.5], f32::is_subnormal),
         ];
         let width = 256;
-        for (mean, std) in norms {
+        for Norm {
+            mean,
+            std,
+            white_is,
+        } in norms
+        {
             let processor = Phi3VisionProcessor::with_norm(4, mean, std);
-            processor.validate().expect("a finite table");
+            assert!(
+                white_is(processor.table[0][255]),
+                "mean {mean:?} std {std:?}: table[0][255] is {}",
+                processor.table[0][255]
+            );
+            assert_eq!(
+                processor.validate().is_ok(),
+                processor.table[0][255].is_finite(),
+                "mean {mean:?} std {std:?}"
+            );
             for channel in 0..3 {
                 assert_eq!(
                     processor.white[channel].to_bits(),
@@ -1236,28 +1304,50 @@ mod tests {
                     (1920, 1080),
                     (5, 3),
                 ] {
-                    let (hd_image, white) = processor.hd_transform(&lcg_rgb_image(w, h, w ^ h));
-                    let walked = transforms::to_tensor_by_table(&hd_image, &processor.table);
-                    let made = processor.hd_tensor(&hd_image, white);
+                    let hd = processor.hd_transform(&lcg_rgb_image(w, h, w ^ h));
+                    let walked = transforms::to_tensor_by_table(&hd.canvas, &processor.table);
                     assert!(
-                        made.iter()
+                        hd.tensor
+                            .iter()
                             .map(|v| v.to_bits())
                             .eq(walked.iter().map(|v| v.to_bits())),
                         "{crops} crops, {w}x{h}, mean {mean:?} std {std:?}"
                     );
                 }
             }
+            let (wide, four_three) = (lcg_rgb_image(1920, 1080, 6), lcg_rgb_image(1024, 768, 7));
+            assert_eq!(
+                processor.hd_transform(&wide).white,
+                Some(WhiteRows {
+                    above: 147,
+                    below: 147
+                })
+            );
+            assert_eq!(
+                processor.hd_transform(&four_three).white,
+                Some(WhiteRows {
+                    above: 84,
+                    below: 84
+                })
+            );
+            assert_the_one_pass_wire_is_the_written_tensor(
+                &processor,
+                &[&wide, &four_three],
+                &format!("mean {mean:?} std {std:?}"),
+            );
         }
     }
 
-    /// Both paths make their floats through `hd_tensor`, and the wire takes
-    /// its `bfloat16` and `float32` words of the white rows from the kept
-    /// value: a processor whose kept value is changed writes it in every
-    /// white row of a wide image's tiles, on the float path and on the wire,
-    /// and elsewhere in the tiles what the processor writes (the global view
-    /// reads the white rows, so it is not compared); the `float16` tiles
-    /// come from the bytes through the table, as before. A square image and
-    /// a tall one have no white rows: every output is the table's.
+    /// The float path and the wire take the white rows from the kept value:
+    /// a processor whose kept value is changed writes it in every white row
+    /// of a wide image's tiles, in the floats and in the `bfloat16` and
+    /// `float32` words, and elsewhere in the tiles what the processor writes
+    /// (the global view reads the white rows, so it is not compared); the
+    /// `float16` tiles come from the bytes through the table writer. A square
+    /// image and a tall one have no white rows: every output is the table's.
+    /// Both paths read the floats `hd_transform` makes with its canvas, so
+    /// neither can make them otherwise; this test sees the floats and words
+    /// of the tiles, not which function wrote the global view's floats.
     #[test]
     fn both_paths_take_the_white_rows_from_the_kept_value() {
         use crate::test_support::lcg_rgb_image;

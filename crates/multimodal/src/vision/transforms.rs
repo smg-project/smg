@@ -379,7 +379,7 @@ fn deinterleave_contiguous(
 }
 
 /// [`deinterleave_contiguous`] through a per-channel table: one load per byte.
-// Inlined into each of its two callers, as into its one caller before.
+// Inlined into each caller, whose band closure then holds the whole loop.
 #[inline(always)]
 fn deinterleave_contiguous_by_table(
     rgb: &[u8],
@@ -593,6 +593,10 @@ pub(crate) fn to_tensor_by_table_under_white_rows(
     );
     let pixels = h * w;
     let (top, bottom) = (white_above * w, (h - white_below) * w);
+    debug_assert!(
+        raw[..top * 3].iter().chain(&raw[bottom * 3..]).all(|&byte| byte == 255),
+        "a row of the {white_above} above or {white_below} below is not white: its fill differs from the table"
+    );
     let mut data = planar_storage(&raw, pixels);
     for (plane, white) in data.chunks_exact_mut(pixels).zip(white) {
         plane[..top].fill(white);
@@ -600,8 +604,9 @@ pub(crate) fn to_tensor_by_table_under_white_rows(
     }
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
-    // A band walk of its own rather than `deinterleave_rgb_to_planes_by_table`,
-    // so that the callers of that one compile as they did with it theirs alone.
+    // A band walk of its own rather than a call of
+    // `deinterleave_rgb_to_planes_by_table`, so that function's two callers
+    // stay its only ones and compile without this one.
     deinterleave_banded(
         &raw[top * 3..bottom * 3],
         &mut r_plane[top..bottom],
