@@ -1869,11 +1869,14 @@ async fn serve_stub(app: axum::Router) -> String {
 
 #[tokio::test]
 async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
-    // Two DP ranks share one base worker. The `@{rank}` suffix in
-    // worker.url() is not a valid endpoint; metrics must be scraped
-    // from base_url(), once per base worker (#1993).
-    let hits = Arc::new(AtomicUsize::new(0));
-    let base = start_metrics_stub(hits.clone()).await;
+    // The two ranks share one metrics endpoint without the internal @rank suffix (#1993).
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let metrics = move |uri: http::Uri| {
+        let _ = sent.send(uri);
+        async { STUB_METRICS }
+    };
+    let app = axum::Router::new().route("/prefix/metrics", axum::routing::get(metrics));
+    let base = format!("{}/prefix?token=v", serve_stub(app).await);
 
     let registry = WorkerRegistry::new();
     registry.register(make_dp_worker(&base, 0, 2)).unwrap();
@@ -1881,15 +1884,10 @@ async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
 
     let result = WorkerManager::get_engine_metrics(&registry).await;
 
-    assert!(
-        matches!(result, EngineMetricsResult::Ok(_)),
-        "expected metrics scrape to succeed"
-    );
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "base worker must be scraped once, not per DP rank"
-    );
+    assert!(matches!(result, EngineMetricsResult::Ok(_)));
+    assert_eq!(requests.len(), 1);
+    let target = requests.try_recv().expect("one scrape");
+    assert_eq!(target.query(), Some("token=v"));
 }
 
 #[tokio::test]

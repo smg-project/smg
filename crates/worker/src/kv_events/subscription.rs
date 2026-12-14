@@ -518,6 +518,12 @@ impl Rounds {
         };
 
         let start_seq = sub.role.resume_sequence();
+        // Enable the load transition timeline before opening a load-carrying
+        // stream so even the first pushed record (backdated by the one-way
+        // latency margin) reconciles against retained history.
+        if sub.load_sink.and_then(Weak::upgrade).is_some() {
+            sub.worker.enable_load_timeline();
+        }
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.

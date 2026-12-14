@@ -63,7 +63,7 @@ use crate::{
         SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
     },
     unigram::UnigramEncoder,
-    word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, TokenizerOf},
+    word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
 
@@ -578,10 +578,23 @@ impl DirectEncoders {
     /// Reads the vocabulary into the direct encoder's seed: an entry's ids
     /// from the path's own tables, the model asked only where the path has
     /// none (see `NativeEncoder::seed_vocabulary`).
-    fn seed_native(&mut self, model: &ModelWrapper, listing: Option<&Listing>) {
+    fn seed_native(
+        &mut self,
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        walk: Option<&[[u32; 3]]>,
+    ) {
         if let Some(native) = &mut self.native {
-            native.seed_vocabulary(model, listing);
+            native.seed_vocabulary(model, listing, walk);
         }
+    }
+
+    /// Whether the direct encoder's seed walks the file's merges (see
+    /// `NativeEncoder::walks_merges`), asked while the read is at hand.
+    fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|native| native.walks_merges(read))
     }
 }
 
@@ -964,6 +977,12 @@ enum MisplacedToken {
 }
 
 impl HuggingFaceTokenizer {
+    /// The direct encoder, for the crate's tests of what a load built.
+    #[cfg(all(test, not(feature = "tokenizers-v1")))]
+    pub(crate) fn native_encoder(&self) -> Option<&NativeEncoder> {
+        self.core.native.as_ref()
+    }
+
     /// The path this tokenizer's encodes take, chosen at load (see
     /// [`EncodePath`]).
     pub fn encode_path(&self) -> EncodePath {
@@ -1604,6 +1623,9 @@ impl HuggingFaceTokenizer {
             .get_model()
             .read()
             .and_then(|read| read.tokens.clone());
+        // Asked while the read's merges are at hand: the read goes with the
+        // file's model.
+        let walk = encoders.walks_merges(tokenizer.get_model().read());
         // The ids by their text where the section read listed the vocabulary
         // and built no model (`word_cache`). A path other than the
         // sentencepiece one runs the model: it is built here, of the listing
@@ -1612,6 +1634,7 @@ impl HuggingFaceTokenizer {
             .get_model()
             .read()
             .and_then(|read| read.index.clone());
+        let mut walked = None;
         let sentencepiece = encoders
             .native
             .as_ref()
@@ -1621,7 +1644,11 @@ impl HuggingFaceTokenizer {
             let built = match (
                 model.wrapper(),
                 listing.as_deref(),
-                model.read().and_then(|read| read.pairs.as_deref()),
+                model
+                    .read()
+                    .map(|read| read.pairs.get())
+                    .as_deref()
+                    .and_then(Option::as_deref),
             ) {
                 (ModelWrapper::BPE(settings), Some(listing), Some(pairs)) => bpe_of(
                     settings,
@@ -1632,6 +1659,10 @@ impl HuggingFaceTokenizer {
                 _ => None,
             };
             let built = built.ok_or_else(|| anyhow::anyhow!("the model does not build"))?;
+            // The seed's walk reads the merges after the read is gone.
+            walked = walk
+                .then(|| model.read().and_then(|read| read.pairs.take()))
+                .flatten();
             tokenizer.with_model(LateBoundModel::from(ModelWrapper::BPE(built)));
             unbuilt = None;
         }
@@ -1653,8 +1684,15 @@ impl HuggingFaceTokenizer {
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
         tokenizer.get_model().bound(encoders.bpe_words_cached());
+        if walk && walked.is_none() {
+            walked = tokenizer
+                .get_model()
+                .read()
+                .and_then(|read| read.pairs.take());
+        }
         let tokenizer = HfTokenizer::from(tokenizer);
-        encoders.seed_native(tokenizer.get_model(), listing.as_deref());
+        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked.as_deref());
+        drop(walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
         let renderer = glm
             .as_ref()
@@ -2443,7 +2481,7 @@ impl HuggingFaceTokenizer {
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
         let mut encoders = DirectEncoders::choose(&tokenizer);
         Self::bound_bpe_cache(&mut tokenizer, encoders.bpe_words_cached());
-        encoders.seed_native(tokenizer.get_model(), None);
+        encoders.seed_native(tokenizer.get_model(), None, None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
         let byte_fallback_values = byte_fallback_values(
