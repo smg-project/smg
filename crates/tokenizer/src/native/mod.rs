@@ -4798,8 +4798,9 @@ impl NativeEncoder {
 
     /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the
     /// key is read from the text around the piece (`ShortPieceKey::at`), and
-    /// the piece is cut out of the text only off the hot path. The chain,
-    /// cased and sentencepiece walks and the out-of-line paths call it;
+    /// the piece is cut out of the text only off the hot path. The cased
+    /// block walk and the out-of-line paths ([`Self::tokenize_gap`], and
+    /// [`Self::tokenize_missed_piece`] for the chain's misses) call it;
     /// [`Self::encode_single_stage`] and the uncased block walk call
     /// [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
@@ -4849,8 +4850,9 @@ impl NativeEncoder {
     /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
     /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
     /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
-    /// cased and sentencepiece walks keep [`Self::tokenize_piece_at`], whose
-    /// forms their loops were laid out around. It and
+    /// cased block and sentencepiece walks keep the key read by
+    /// `ShortPieceKey::at` (in the chain's loop, `in_window`) and the masked
+    /// compare, the forms their loops were laid out around. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
     /// a token on short warm texts (counted).
