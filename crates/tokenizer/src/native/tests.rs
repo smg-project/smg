@@ -8665,3 +8665,105 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
         }
     }
 }
+
+/// Which walks ask by the folded key read and compare, counted where they
+/// run (`ShortPieceKey::at_folded`, `Entry::holds`): over every shape, on
+/// an all-ASCII text and on one whose units go by blocks, each encoded
+/// twice, with the thread's table as it grows and again past
+/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage` and the uncased block walk
+/// read by the folded form and, on a text they have encoded before,
+/// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
+/// folded form and compares by the masked compare; the cased block walk,
+/// the cased walk that asks ahead, the chain and every walk not tagged do
+/// neither. Every tagged walk is reached.
+#[test]
+fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
+    let mut state = 0x5C0F_E000_0000_0001u64;
+    // Stretches of ASCII, so a unit is cut by blocks; not all ASCII, so
+    // the lean scan does not take it.
+    let mixed: String = (0..600u32)
+        .map(|item| {
+            let head = if item.is_multiple_of(20) {
+                "Caf\u{e9} "
+            } else {
+                ""
+            };
+            format!("{head}Item {item} costs {}, ", item * 37 % 1000)
+        })
+        .collect();
+    let ascii = "Plain words, then more words: 12345 and Words In Capitals. ".repeat(40);
+    let mut total = Walks::NONE_YET;
+    // The compares of second encodes alone: a text's words are in the
+    // thread's table by then, so a probe that finds one compares.
+    let mut again = [0usize; Walks::COUNT];
+    for shape in shapes() {
+        let tokenizer = tokenizer_of(&shape, &mut state);
+        let native = seeded(&tokenizer);
+        Walks::reset();
+        for asked_ahead in [false, true] {
+            if asked_ahead {
+                let mut cache = native.thread_piece_cache().borrow_mut();
+                cache.packed = ShortPieceTable::for_entries(ASK_AHEAD_SLOTS);
+                assert!(cache.packed.slots() > ASK_AHEAD_SLOTS);
+            }
+            for text in [&mixed, &ascii] {
+                for second in [false, true] {
+                    let before = Walks::counted();
+                    assert!(native
+                        .encode_with(Some(tokenizer.get_model()), text, false, false)
+                        .is_ok());
+                    if second {
+                        let after = Walks::counted();
+                        for (walk, compares) in again.iter_mut().enumerate() {
+                            *compares += after.folded_compares[walk] - before.folded_compares[walk];
+                        }
+                    }
+                }
+            }
+        }
+        let counted = Walks::counted();
+        for (walk, name) in [
+            (Walks::NONE, "a walk not tagged"),
+            (Walks::CASED_BLOCKS, "the cased block walk"),
+            (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
+            (Walks::CHAIN, "the chain"),
+        ] {
+            assert_eq!(
+                (counted.folded_reads[walk], counted.folded_compares[walk]),
+                (0, 0),
+                "{}: {name} asked by the folded forms",
+                shape.name
+            );
+        }
+        assert_eq!(
+            counted.folded_compares[Walks::UNCASED_ASKED_AHEAD],
+            0,
+            "{}: the uncased walk that asks ahead compared by the folded compare",
+            shape.name
+        );
+        for walk in 0..Walks::COUNT {
+            total.units[walk] += counted.units[walk];
+            total.folded_reads[walk] += counted.folded_reads[walk];
+            total.folded_compares[walk] += counted.folded_compares[walk];
+        }
+    }
+    assert!(
+        total.units[1..].iter().all(|&units| units > 0),
+        "every tagged walk is reached: {:?}",
+        total.units
+    );
+    for (walk, name) in [
+        (Walks::SINGLE_STAGE, "encode_single_stage"),
+        (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+    ] {
+        assert!(
+            total.folded_reads[walk] > 0 && again[walk] > 0,
+            "{name} reads by the folded form and compares by it on a text encoded before: \
+             {total:?}, second encodes {again:?}"
+        );
+    }
+    assert!(
+        total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
+        "the uncased walk that asks ahead reads by the folded form: {total:?}"
+    );
+}

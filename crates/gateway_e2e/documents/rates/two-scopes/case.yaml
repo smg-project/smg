@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.rate_limits[0]"
+  - "a rate limit cannot set both `shared` and `by`"
