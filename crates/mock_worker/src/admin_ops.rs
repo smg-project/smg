@@ -7,12 +7,12 @@
 //! name, so `GET /admin/ops/{worker}` reports what the fan-out reached.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs, io,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config::Role,
-    engine::{Engine, RECORD_CAPACITY},
+    engine::{Engine, EngineParams, RECORD_CAPACITY},
 };
 
 /// The options of a profiling run, as the gateway sends them: the JSON body
@@ -91,6 +91,57 @@ struct Aborts {
     request_ids: VecDeque<String>,
 }
 
+#[derive(Default)]
+struct HttpListeners {
+    current: Option<Arc<HttpConcurrency>>,
+    // The fleet still exposes the earlier engines' caches after a port is reused.
+    engines: Vec<Engine>,
+}
+
+#[derive(Default)]
+pub(crate) struct HttpConcurrency {
+    // Reset and admission must agree on both counts. The low half counts live requests.
+    counts: AtomicU64,
+}
+
+impl HttpConcurrency {
+    fn unpack(word: u64) -> (u32, u32) {
+        (word as u32, (word >> u32::BITS) as u32)
+    }
+
+    fn read(&self) -> (u32, u32) {
+        Self::unpack(self.counts.load(Ordering::Acquire))
+    }
+
+    fn update(&self, change: impl Fn(u32, u32) -> (u32, u32)) {
+        self.counts
+            .update(Ordering::Release, Ordering::Relaxed, |word| {
+                let (current, peak) = Self::unpack(word);
+                let (current, peak) = change(current, peak);
+                u64::from(current) | (u64::from(peak) << u32::BITS)
+            });
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.read().0 as usize
+    }
+
+    pub(crate) fn admit(&self) {
+        self.update(|current, peak| {
+            let next = current + 1;
+            (next, peak.max(next))
+        });
+    }
+
+    pub(crate) fn finish(&self) {
+        self.counts.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn reset_peak(&self) {
+        self.update(|current, _| (current, current));
+    }
+}
+
 /// Appends `entry`; a list that is full drops its oldest entry first.
 fn keep_latest<T>(entries: &mut VecDeque<T>, entry: T, capacity: usize) {
     if entries.len() == capacity {
@@ -107,6 +158,7 @@ fn keep_latest<T>(entries: &mut VecDeque<T>, entry: T, capacity: usize) {
 pub struct AdminOps {
     name: String,
     requests: AtomicU64,
+    http: Mutex<HttpListeners>,
     aborts: Mutex<Aborts>,
     flushes: AtomicU64,
     profiles_started: AtomicU64,
@@ -118,10 +170,45 @@ pub struct AdminOps {
     last_trace: Mutex<Option<PathBuf>>,
 }
 
-static OPS: OnceLock<Mutex<Vec<Arc<AdminOps>>>> = OnceLock::new();
+#[derive(Default)]
+struct Registry {
+    workers: Vec<Arc<AdminOps>>,
+    by_name: HashMap<String, usize>,
+}
 
-fn registry() -> &'static Mutex<Vec<Arc<AdminOps>>> {
-    OPS.get_or_init(|| Mutex::new(Vec::new()))
+impl Registry {
+    fn find(&self, name: &str) -> Option<Arc<AdminOps>> {
+        self.by_name
+            .get(name)
+            .map(|&i| Arc::clone(&self.workers[i]))
+    }
+
+    fn register(&mut self, name: &str) -> Arc<AdminOps> {
+        if let Some(ops) = self.find(name) {
+            return ops;
+        }
+        let ops = Arc::new(AdminOps {
+            name: name.to_string(),
+            requests: AtomicU64::new(0),
+            http: Mutex::default(),
+            aborts: Mutex::default(),
+            flushes: AtomicU64::new(0),
+            profiles_started: AtomicU64::new(0),
+            profiles_stopped: AtomicU64::new(0),
+            encodes: AtomicU64::new(0),
+            encoded: Default::default(),
+            running: Mutex::new(None),
+            last_trace: Mutex::new(None),
+        });
+        self.by_name.insert(name.to_string(), self.workers.len());
+        self.workers.push(Arc::clone(&ops));
+        ops
+    }
+}
+
+fn registry() -> MutexGuard<'static, Registry> {
+    static OPS: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+    OPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn since_epoch() -> Duration {
@@ -132,48 +219,60 @@ fn since_epoch() -> Duration {
 
 impl AdminOps {
     /// The operations of the worker called `name`, registered in the process
-    /// (a worker restarted under the same name keeps its counts).
+    /// (a worker restarted under the same name keeps its cumulative counts).
     pub fn register(name: &str) -> Arc<Self> {
-        let mut all = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ops) = all.iter().find(|ops| ops.name == name) {
-            return Arc::clone(ops);
-        }
-        let ops = Arc::new(Self {
-            name: name.to_string(),
-            requests: AtomicU64::new(0),
-            aborts: Mutex::default(),
-            flushes: AtomicU64::new(0),
-            profiles_started: AtomicU64::new(0),
-            profiles_stopped: AtomicU64::new(0),
-            encodes: AtomicU64::new(0),
-            encoded: Default::default(),
-            running: Mutex::new(None),
-            last_trace: Mutex::new(None),
-        });
-        all.push(Arc::clone(&ops));
-        ops
+        registry().register(name)
+    }
+
+    // Publish the new listener's counters with its name. An old listener may still drain.
+    pub(crate) fn register_http(name: &str) -> (Arc<Self>, Arc<HttpConcurrency>) {
+        let concurrency = Arc::new(HttpConcurrency::default());
+        let mut all = registry();
+        let ops = all.register(name);
+        ops.listeners().current = Some(Arc::clone(&concurrency));
+        (ops, concurrency)
     }
 
     /// The worker called `name`, if the process has one.
     pub fn find(name: &str) -> Option<Arc<Self>> {
-        registry()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|ops| ops.name == name)
-            .cloned()
+        registry().find(name)
     }
 
     /// Every worker of the process.
     pub fn all() -> Vec<Arc<Self>> {
-        registry()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        registry().workers.clone()
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    fn listeners(&self) -> MutexGuard<'_, HttpListeners> {
+        self.http.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn start_http_engine(&self, params: EngineParams) -> Engine {
+        let mut listeners = self.listeners();
+        let engine = Engine::spawn_named(params, self.name.clone(), true);
+        listeners.engines.push(engine.clone());
+        engine
+    }
+
+    pub(crate) fn reset_http_peak(&self) -> Option<&str> {
+        self.listeners().current.as_ref()?.reset_peak();
+        Some(self.name())
+    }
+
+    pub(crate) fn reset_http(&self) -> bool {
+        let listeners = self.listeners();
+        let Some(concurrency) = &listeners.current else {
+            return false;
+        };
+        for engine in &listeners.engines {
+            engine.reset();
+        }
+        concurrency.reset_peak();
+        true
     }
 
     /// One generation request the worker received (`requests` in the status
@@ -364,9 +463,8 @@ impl AdminOps {
             .last_trace
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        json!({
+        let mut status = json!({
             "worker": self.name,
-            "requests": self.requests(),
             "aborts": *self.aborts.lock().unwrap_or_else(PoisonError::into_inner),
             "flushes": self.flushes.load(Ordering::Relaxed),
             "profiles_started": self.profiles_started.load(Ordering::Relaxed),
@@ -379,7 +477,19 @@ impl AdminOps {
             },
             "profiling": running.is_some(),
             "last_trace": last_trace.as_ref().map(|p| p.display().to_string()),
-        })
+        });
+        // Admission publishes its arrival. Read the peak first so it cannot exceed the total.
+        let counts = self
+            .listeners()
+            .current
+            .as_deref()
+            .map(HttpConcurrency::read);
+        status["requests"] = json!(self.requests());
+        if let Some((current, peak)) = counts {
+            status["in_flight"] = json!(current);
+            status["peak_in_flight"] = json!(peak);
+        }
+        status
     }
 }
 

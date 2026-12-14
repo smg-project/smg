@@ -31,6 +31,8 @@
 //!   the worker: its flushes, its profiling runs and the last trace written,
 //!   and the generation requests the worker received or was told to stop
 //!   (`all`: every worker).
+//!   HTTP rows report `in_flight` and `peak_in_flight`. A reset sets the peak to `in_flight`.
+//! - `GET` and `POST /admin/serving/{port}` read and set the HTTP or gRPC probe's `serving` flag.
 //! - `POST /admin/load/{worker}` with the fields of a load report: what the
 //!   worker states in every load report from then on, in the place of its
 //!   own counts (`all`: every worker); `GET` reads what is stated and
@@ -58,7 +60,7 @@
 //! addresses every worker on the routes that take it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
     time::{Duration, Instant},
@@ -127,10 +129,6 @@ fn router(state: Arc<AdminState>) -> Router {
             "/admin/script/{worker}",
             get(script_status).post(script_enqueue).delete(script_clear),
         )
-        // What a gRPC worker reports about itself, by port: whether its
-        // health check answers serving, and the info the gateway turns into
-        // labels. For beds that change an engine's reported settings between
-        // two health transitions.
         .route("/admin/serving/{port}", get(serving_get).post(serving_set))
         .route("/admin/zmq/{worker}", get(zmq_rank))
         .route("/admin/info/{port}", get(info_get).post(info_patch))
@@ -141,8 +139,6 @@ async fn serving_get(Path(port): Path<u16>) -> Json<Value> {
     Json(json!({ "port": port, "serving": for_port(port).serving() }))
 }
 
-/// Body `{"serving": true|false}`: whether the worker's gRPC health check
-/// answers healthy from now on.
 async fn serving_set(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.get("serving").and_then(Value::as_bool) {
         Some(serving) => {
@@ -631,18 +627,25 @@ async fn cache(Path(worker): Path<String>) -> Response {
     }
 }
 
+fn reset_engines(engines: &[Engine]) -> Vec<&str> {
+    engines
+        .iter()
+        .map(|engine| {
+            engine.reset();
+            engine.name()
+        })
+        .collect()
+}
+
 async fn reset_one(Path(worker): Path<String>) -> Response {
+    if worker == "all" {
+        return reset_all().await.into_response();
+    }
+    if AdminOps::find(&worker).is_some_and(|ops| ops.reset_http()) {
+        return Json(json!({ "reset": [worker] })).into_response();
+    }
     match select(&worker) {
-        Ok(engines) => {
-            let names: Vec<String> = engines
-                .iter()
-                .map(|e| {
-                    e.reset();
-                    e.name().to_string()
-                })
-                .collect();
-            Json(json!({ "reset": names })).into_response()
-        }
+        Ok(engines) => Json(json!({ "reset": reset_engines(&engines) })).into_response(),
         Err(response) => response,
     }
 }
@@ -660,13 +663,12 @@ async fn ops_status(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_all() -> Json<Value> {
-    let names: Vec<String> = engine::fleet_engines()
-        .iter()
-        .map(|e| {
-            e.reset();
-            e.name().to_string()
-        })
-        .collect();
+    let engines = engine::fleet_engines();
+    let workers = AdminOps::all();
+    let mut names = reset_engines(&engines);
+    names.extend(workers.iter().filter_map(|ops| ops.reset_http_peak()));
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(*name));
     Json(json!({ "reset": names }))
 }
 

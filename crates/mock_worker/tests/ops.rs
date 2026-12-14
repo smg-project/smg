@@ -1,0 +1,270 @@
+//! Per-worker concurrency and health through the mock's admin API.
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context as _;
+use futures::future::try_join_all;
+use mock_worker::{
+    admin_ops::AdminOps,
+    config::{Config, Role},
+    http::serve_with_listener,
+};
+use reqwest::{Client, Response};
+use serde_json::{json, Value};
+use tokio::{net::TcpListener, sync::Mutex, time::timeout};
+
+mod common;
+use common::{get_json, http_client, start_admin, start_http};
+
+// A fleet reset in another test would also clear the old listener's cache.
+static FLEET_RESET: Mutex<()> = Mutex::const_new(());
+
+async fn admin_url() -> anyhow::Result<String> {
+    let port = start_admin(Config::default()).await?;
+    Ok(format!("http://127.0.0.1:{port}/admin"))
+}
+
+async fn post(http: &Client, url: String) -> anyhow::Result<Value> {
+    let response = http.post(url).send().await?.error_for_status()?;
+    Ok(response.json().await?)
+}
+
+async fn set_serving(http: &Client, url: &str, serving: bool) -> anyhow::Result<()> {
+    http.post(url)
+        .json(&json!({"serving": serving}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(get_json(http, url).await?["serving"], serving);
+    Ok(())
+}
+
+async fn open_stream(http: &Client, base: &str) -> reqwest::Result<Response> {
+    // Messages sends its opening events before the engine produces a token.
+    http.post(format!("{base}/v1/messages"))
+        .json(&json!({"stream": true, "max_tokens": 1}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()
+}
+
+async fn cached_tokens(http: &Client, base: &str) -> anyhow::Result<u64> {
+    let answer: Value = http
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({"prompt": "cache ".repeat(32), "max_tokens": 1}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    answer["usage"]["cached_tokens"]
+        .as_u64()
+        .context("cached tokens")
+}
+
+fn assert_concurrency(report: &Value, current: u64, peak: u64) {
+    assert_eq!(report["in_flight"], current, "{report}");
+    assert_eq!(report["peak_in_flight"], peak, "{report}");
+}
+
+async fn serve_on_canned_prefill(http: &Client, admin: &str) -> anyhow::Result<String> {
+    let (base, worker) = start_http(Config {
+        role: Some(Role::Prefill),
+        ..Config::default()
+    })
+    .await?;
+    let ops = format!("{admin}/ops/{worker}");
+    let refused = http
+        .post(format!("{base}/generate"))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), 400);
+    assert_concurrency(&get_json(http, &ops).await?, 0, 0);
+    http.post(format!("{base}/generate"))
+        .json(&json!({"bootstrap_room": 1}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_concurrency(&get_json(http, &ops).await?, 0, 1);
+    Ok(worker)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eight_open_answers_leave_a_peak_of_eight_after_they_finish() -> anyhow::Result<()> {
+    let (base, worker) = start_http(Config {
+        realistic: true,
+        ..Config::default()
+    })
+    .await?;
+    let admin = admin_url().await?;
+    let ops = format!("{admin}/ops/{worker}");
+    let fault = format!("{admin}/fault/{worker}");
+    let http = http_client();
+    let second = http_client();
+    let initial = get_json(&http, &ops).await?;
+    assert_concurrency(&initial, 0, 0);
+    let before = initial["requests"].as_u64().context("arrivals")?;
+
+    post(&http, format!("{fault}/pause")).await?;
+    let clients = [&http, &second].into_iter().cycle().take(8);
+    let streams = try_join_all(clients.map(|client| open_stream(client, &base))).await?;
+    assert_concurrency(&get_json(&http, &ops).await?, 8, 8);
+    let neighbour = serve_on_canned_prefill(&http, &admin).await?;
+    post(&http, format!("{fault}/fail?status=503&count=1")).await?;
+    let refused = http
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), 503);
+    let after_refusal = get_json(&http, &ops).await?;
+    assert_eq!(after_refusal["requests"], before + 9);
+    assert_concurrency(&after_refusal, 8, 8);
+
+    post(&http, format!("{fault}/resume")).await?;
+    for stream in streams {
+        assert!(stream.text().await?.contains("event: message_stop"));
+    }
+    let done = get_json(&http, &ops).await?;
+    assert_concurrency(&done, 0, 8);
+
+    let neighbour_ops = format!("{admin}/ops/{neighbour}");
+    let served = get_json(&http, &neighbour_ops).await?;
+    let names = post(&http, format!("{admin}/reset/{neighbour}")).await?;
+    assert_eq!(names["reset"], json!([neighbour]));
+    let reset = get_json(&http, &neighbour_ops).await?;
+    assert_concurrency(&reset, 0, 0);
+    assert_eq!(reset["requests"], served["requests"]);
+    assert_eq!(get_json(&http, &ops).await?, done);
+    let all = get_json(&http, &format!("{admin}/ops/all")).await?;
+    let workers = all["workers"].as_array().context("workers")?;
+    assert!(workers.contains(&done));
+    assert!(workers.contains(&reset));
+
+    let unknown = http.post(format!("{admin}/reset/unknown")).send().await?;
+    assert_eq!(unknown.status(), 404);
+
+    let _reset = FLEET_RESET.lock().await;
+    post(&http, format!("{fault}/pause")).await?;
+    let first = open_stream(&http, &base).await?;
+    let names = post(&http, format!("{admin}/reset")).await?;
+    let reset_workers = names["reset"].as_array().context("reset workers")?;
+    for name in [&worker, &neighbour] {
+        let matches = reset_workers.iter().filter(|&item| item == name).count();
+        assert_eq!(matches, 1, "{name}");
+    }
+    assert_concurrency(&get_json(&http, &ops).await?, 1, 1);
+    let next = open_stream(&second, &base).await?;
+    assert_concurrency(&get_json(&http, &ops).await?, 2, 2);
+    post(&http, format!("{fault}/resume")).await?;
+    assert!(first.text().await?.contains("event: message_stop"));
+    assert!(next.text().await?.contains("event: message_stop"));
+    assert_concurrency(&get_json(&http, &ops).await?, 0, 2);
+
+    assert_eq!(cached_tokens(&http, &base).await?, 0);
+    assert!(cached_tokens(&http, &base).await? > 0);
+    let names = post(&http, format!("{admin}/reset/{worker}")).await?;
+    assert_eq!(names["reset"], json!([worker]));
+    assert_concurrency(&get_json(&http, &ops).await?, 0, 0);
+    assert_eq!(cached_tokens(&http, &base).await?, 0);
+    post(&http, format!("{admin}/reset/all")).await?;
+    assert_concurrency(&get_json(&http, &ops).await?, 0, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_starts_idle_while_the_previous_worker_drains() -> anyhow::Result<()> {
+    let _no_fleet_reset = FLEET_RESET.lock().await;
+    // The cache route reads the first engine registered under this name.
+    let (socket, port) = loop {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        if AdminOps::find(&format!("http:{port}")).is_none() {
+            break (listener.into_std()?, port);
+        }
+    };
+    let base = format!("http://127.0.0.1:{port}");
+    let admin = admin_url().await?;
+    let ops = format!("{admin}/ops/http:{port}");
+    let cache = format!("{admin}/cache/http:{port}");
+    let fault = format!("{admin}/fault/http:{port}");
+    let switch = format!("{admin}/serving/{port}");
+    let http = http_client();
+    let first = TcpListener::from_std(socket.try_clone()?)?;
+    let cfg = Config {
+        realistic: true,
+        ..Config::default()
+    };
+    let hold = async {
+        assert_eq!(cached_tokens(&http, &base).await?, 0);
+        post(&http, format!("{fault}/pause")).await?;
+        open_stream(&http, &base)
+            .await
+            .context("open the first response")
+    };
+    let held = tokio::select! {
+        () = serve_with_listener(Arc::new(cfg), first) => anyhow::bail!("first worker stopped"),
+        stream = hold => stream?,
+    };
+    assert_concurrency(&get_json(&http, &ops).await?, 1, 1);
+    set_serving(&http, &switch, false).await?;
+
+    let next = TcpListener::from_std(socket)?;
+    let check = async {
+        let replacement = http_client();
+        let health = replacement.get(format!("{base}/health")).send().await?;
+        assert_eq!(health.status(), 200);
+        let loads = get_json(&replacement, &format!("{base}/v1/loads")).await?;
+        assert_eq!(loads["loads"][0]["num_running_reqs"], 0);
+        assert_concurrency(&get_json(&http, &ops).await?, 0, 0);
+        let warm = get_json(&http, &cache).await?;
+        let blocks = warm["blocks"].as_array().context("cached blocks")?;
+        assert!(!blocks.is_empty());
+        let names = post(&http, format!("{admin}/reset/http:{port}")).await?;
+        assert_eq!(names["reset"], json!([format!("http:{port}")]));
+        post(&http, format!("{fault}/resume")).await?;
+        assert!(held.text().await?.contains("event: message_stop"));
+        assert_concurrency(&get_json(&http, &ops).await?, 0, 0);
+        timeout(Duration::from_secs(5), async {
+            while get_json(&http, &cache).await?["blocks"] != json!([]) {}
+            anyhow::Ok(())
+        })
+        .await
+        .context("the named reset clears the previous engine's cache")??;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        () = serve_with_listener(Arc::new(Config::default()), next) => anyhow::bail!("replacement stopped"),
+        result = check => result,
+    }
+}
+
+#[tokio::test]
+async fn serving_switches_only_the_named_http_workers_health() -> anyhow::Result<()> {
+    let (base, worker) = start_http(Config::default()).await?;
+    let (other, _) = start_http(Config::default()).await?;
+    let port = worker.strip_prefix("http:").context("HTTP worker port")?;
+    let admin = admin_url().await?;
+    let switch = format!("{admin}/serving/{port}");
+    let ops = format!("{admin}/ops/{worker}");
+    let http = http_client();
+    let before = get_json(&http, &ops).await?;
+    assert_eq!(
+        http.get(format!("{base}/health")).send().await?.status(),
+        200
+    );
+    for (serving, expected) in [(false, 503), (true, 200)] {
+        set_serving(&http, &switch, serving).await?;
+        for path in ["health", "health_generate"] {
+            let answer = http.get(format!("{base}/{path}")).send().await?;
+            assert_eq!(answer.status(), expected, "{path}");
+        }
+        let unaffected = http.get(format!("{other}/health")).send().await?;
+        assert_eq!(unaffected.status(), 200);
+    }
+    assert_eq!(get_json(&http, &ops).await?, before);
+    Ok(())
+}
