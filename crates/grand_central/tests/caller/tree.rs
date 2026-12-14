@@ -6,6 +6,7 @@
 //!
 //! The program owns removal and size limits. The gateway's `CacheAwarePolicy` removes a
 //! departing worker from every tree and runs eviction on a timer.
+//! The gateway's `select_worker_with_tokens` uses a tree match above `cache_threshold`.
 
 use kv_index::TenantId;
 use smg_grand_central::document::PolicySettings;
@@ -53,8 +54,7 @@ fn holders(program: &Program, said: &[u32]) -> Vec<String> {
     holders
 }
 
-/// With a tree index, no lent tree and no cache-event block, no holder guides the next turn.
-/// The gateway's `select_worker_with_tokens` uses a tree match above `cache_threshold`.
+/// Without the lent tree, a tree index with no cache-event block would name no holder.
 #[test]
 fn a_conversation_goes_back_to_the_worker_it_was_sent_to() {
     let fleet = workers(8);

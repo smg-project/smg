@@ -1,8 +1,8 @@
 //! The first attempt demands no wire. The retained request was built for its first worker's
 //! runtime and transport, encoded together in one ID. Before any stage, retries narrow the
-//! current generation to that ID. As in the gateway's round-robin `select_pass`, tried workers
-//! step aside only while an eligible untried worker remains on that wire. An empty wire leaves
-//! no endpoint.
+//! current generation to that ID. As in the gateway's `select_pass` without a strict target,
+//! tried workers step aside only while an eligible untried worker remains on that wire.
+//! An empty wire leaves no endpoint.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
