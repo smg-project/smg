@@ -15,48 +15,34 @@ use openssl::{
 };
 use tempfile::TempDir;
 
-/// Container for generated test certificates.
+/// The `*_str` accessors expose paths for `RouterConfig` builders.
 pub struct TestCertificates {
     /// Temporary directory containing the certificate files.
     pub temp_dir: TempDir,
-    /// Path to CA certificate.
     pub ca_cert_path: PathBuf,
-    /// Path to CA private key.
     pub ca_key_path: PathBuf,
-    /// Path to server certificate.
     pub server_cert_path: PathBuf,
-    /// Path to server private key.
     pub server_key_path: PathBuf,
-    /// Path to client certificate.
     pub client_cert_path: PathBuf,
-    /// Path to client private key.
     pub client_key_path: PathBuf,
 }
 
 impl TestCertificates {
-    /// Generate a complete set of test certificates for mTLS testing.
-    ///
-    /// Creates:
-    /// - CA certificate and key (self-signed root CA)
-    /// - Server certificate and key (signed by CA, for localhost)
-    /// - Client certificate and key (signed by CA, for client authentication)
+    /// Generate mTLS keys and a self-signed root CA that signs the localhost server certificate
+    /// and the client authentication certificate.
     pub fn generate() -> Result<Self, Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
         let base_path = temp_dir.path();
 
-        // Generate CA key pair
         let ca_key = generate_rsa_key()?;
         let ca_cert = generate_ca_certificate(&ca_key)?;
 
-        // Generate server key pair and certificate
         let server_key = generate_rsa_key()?;
         let server_cert = generate_server_certificate(&server_key, &ca_cert, &ca_key)?;
 
-        // Generate client key pair and certificate
         let client_key = generate_rsa_key()?;
         let client_cert = generate_client_certificate(&client_key, &ca_cert, &ca_key)?;
 
-        // Write all files
         let ca_cert_path = base_path.join("ca_cert.pem");
         let ca_key_path = base_path.join("ca_key.pem");
         let server_cert_path = base_path.join("server_cert.pem");
@@ -82,10 +68,8 @@ impl TestCertificates {
         })
     }
 
-    /// A mesh node's identity, written next to the other files: a certificate
-    /// signed by the CA that serves (the node's listener) and dials (the node
-    /// as a client of its peers), with the loopback names and addresses as
-    /// SANs, and its PKCS#8 key. Returns the (certificate, key) paths.
+    /// Write a CA-signed mesh certificate with loopback DNS and IP SANs for both listening and
+    /// dialing peers. Return the certificate and PKCS#8 key paths in `temp_dir`, in that order.
     pub fn node_identity(
         &self,
         name: &str,
@@ -101,7 +85,6 @@ impl TestCertificates {
         Ok((cert_path, key_path))
     }
 
-    /// Get CA certificate path as a string slice for use with `RouterConfig` builders.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -110,7 +93,6 @@ impl TestCertificates {
         self.ca_cert_path.to_str().unwrap()
     }
 
-    /// Get server certificate path as a string slice for use with `RouterConfig` builders.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -119,7 +101,6 @@ impl TestCertificates {
         self.server_cert_path.to_str().unwrap()
     }
 
-    /// Get server private key path as a string slice for use with `RouterConfig` builders.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -128,7 +109,6 @@ impl TestCertificates {
         self.server_key_path.to_str().unwrap()
     }
 
-    /// Get client certificate path as a string slice for use with `RouterConfig` builders.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -137,7 +117,6 @@ impl TestCertificates {
         self.client_cert_path.to_str().unwrap()
     }
 
-    /// Get client private key path as a string slice for use with `RouterConfig` builders.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -147,13 +126,11 @@ impl TestCertificates {
     }
 }
 
-/// Generate a 2048-bit RSA key pair.
 fn generate_rsa_key() -> Result<PKey<Private>, Box<dyn std::error::Error>> {
     let rsa = Rsa::generate(2048)?;
     Ok(PKey::from_rsa(rsa)?)
 }
 
-/// Generate a self-signed CA certificate.
 fn generate_ca_certificate(key: &PKey<Private>) -> Result<X509, Box<dyn std::error::Error>> {
     let mut name_builder = X509NameBuilder::new()?;
     name_builder.append_entry_by_text("C", "US")?;
@@ -166,7 +143,6 @@ fn generate_ca_certificate(key: &PKey<Private>) -> Result<X509, Box<dyn std::err
     let mut cert_builder = X509Builder::new()?;
     cert_builder.set_version(2)?; // X509 v3
 
-    // Serial number
     let serial = {
         let mut bn = BigNum::new()?;
         bn.rand(128, MsbOption::MAYBE_ZERO, false)?;
@@ -178,13 +154,11 @@ fn generate_ca_certificate(key: &PKey<Private>) -> Result<X509, Box<dyn std::err
     cert_builder.set_issuer_name(&name)?; // Self-signed
     cert_builder.set_pubkey(key)?;
 
-    // Validity: 1 year from now
     let not_before = Asn1Time::days_from_now(0)?;
     let not_after = Asn1Time::days_from_now(365)?;
     cert_builder.set_not_before(&not_before)?;
     cert_builder.set_not_after(&not_after)?;
 
-    // Extensions for CA
     let basic_constraints = BasicConstraints::new().critical().ca().build()?;
     cert_builder.append_extension(basic_constraints)?;
 
@@ -200,7 +174,6 @@ fn generate_ca_certificate(key: &PKey<Private>) -> Result<X509, Box<dyn std::err
     Ok(cert_builder.build())
 }
 
-/// Generate a server certificate signed by the CA.
 fn generate_server_certificate(
     key: &PKey<Private>,
     ca_cert: &X509,
@@ -209,9 +182,7 @@ fn generate_server_certificate(
     generate_leaf_certificate("localhost", false, key, ca_cert, ca_key)
 }
 
-/// Generate a certificate signed by the CA for `common_name`, valid for the
-/// loopback names and addresses, as a server and, with `client_auth`, as a
-/// client too (a mesh node is both: it listens and dials its peers).
+/// `client_auth` adds client use to the loopback server certificate for mesh nodes.
 fn generate_leaf_certificate(
     common_name: &str,
     client_auth: bool,
@@ -246,7 +217,6 @@ fn generate_leaf_certificate(
     cert_builder.set_not_before(&not_before)?;
     cert_builder.set_not_after(&not_after)?;
 
-    // Extensions for server certificate
     let basic_constraints = BasicConstraints::new().build()?;
     cert_builder.append_extension(basic_constraints)?;
 
@@ -264,7 +234,6 @@ fn generate_leaf_certificate(
     }
     cert_builder.append_extension(ext_key_usage.build()?)?;
 
-    // Subject Alternative Names for localhost
     let san = SubjectAlternativeName::new()
         .dns("localhost")
         .ip("127.0.0.1")
@@ -277,7 +246,6 @@ fn generate_leaf_certificate(
     Ok(cert_builder.build())
 }
 
-/// Generate a client certificate signed by the CA.
 fn generate_client_certificate(
     key: &PKey<Private>,
     ca_cert: &X509,
@@ -310,7 +278,6 @@ fn generate_client_certificate(
     cert_builder.set_not_before(&not_before)?;
     cert_builder.set_not_after(&not_after)?;
 
-    // Extensions for client certificate
     let basic_constraints = BasicConstraints::new().build()?;
     cert_builder.append_extension(basic_constraints)?;
 
