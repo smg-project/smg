@@ -313,16 +313,22 @@ impl CharSymbols {
     /// symbols as the model's `merge_word` makes them, a character's token,
     /// else its bytes' tokens, written into `symbols` (a scratch list of the
     /// thread), then merged over the table. Out of line: the load's seed
-    /// calls it in a closure every family runs, whose code stays as it is
-    /// without the body.
+    /// calls it from a closure that every family's load runs, and the body
+    /// is not compiled into that closure.
     #[inline(never)]
     pub(super) fn merge(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
         self.merge_chars(piece.chars(), symbols, ids);
     }
 
-    /// [`Self::merge`] of a raw piece, read in the vocabulary's form as it
-    /// goes: a space is the word marker. No copy of the piece in that form
-    /// is written.
+    /// [`Self::merge`] of a raw piece. A space is mapped to the word marker
+    /// here, as the merge reads each character, so the merge sees the piece
+    /// in the vocabulary's form and no copy of it is written. A space is the
+    /// only character mapped, as [`Self::bridge_raw_text`] maps only a space
+    /// for the cut, so the cut and the merge read one text: a marker already
+    /// in the text is read as itself by both; a token that holds a literal
+    /// space is never reached, since no space reaches the merge; and where
+    /// the vocabulary has no token for the bare marker, the marker falls
+    /// back to its bytes' tokens, as it does in the vocabulary's form.
     pub(super) fn merge_raw(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
         let chars = piece
             .chars()
