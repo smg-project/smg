@@ -509,6 +509,13 @@ impl RouterConfig {
     /// request name its profile, and under no other. A document's
     /// `override: allowed` is checked over the word.
     ///
+    /// When deciding in its own process (`grand_central_address` unset),
+    /// every route holds a worker load guard for the life of each request,
+    /// so the table also says [`StageRegistry::counting_worker_load`],
+    /// opening `sent.in_flight` in `single` admission load limits. Under a
+    /// controller address it clears the capability via
+    /// [`StageRegistry::counting_no_worker_load`].
+    ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). A
     /// document's `match.tenant`, a canary's `tenants` and the tenants its
@@ -537,6 +544,11 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
+        let stages = if self.grand_central_address.is_none() {
+            stages.counting_worker_load()
+        } else {
+            stages.counting_no_worker_load()
+        };
         let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {
