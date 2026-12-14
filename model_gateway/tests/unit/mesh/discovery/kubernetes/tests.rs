@@ -195,12 +195,12 @@ fn test_apply_router_event_brackets_ipv6_addresses() {
 }
 
 #[test]
-fn an_unparsable_pod_ip_supplies_no_ready_address() {
+fn an_unparsable_pod_ip_supplies_no_socket() {
     let (config, mut pod) = router_config_and_pod();
     if let Some(status) = pod.status.as_mut() {
         status.pod_ip = Some("not-an-ip".to_string());
     }
-    assert!(ready_address(&pod, "r1", &config, 7000).is_none());
+    assert!(pod_socket(&pod, "r1", &config, 7000).is_none());
 }
 
 #[traced_test]
@@ -948,8 +948,20 @@ fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone
     let (config, blue, green) = router_namesakes();
     let mut blue_again = blue.clone();
     blue_again.metadata.uid = Some("uid-blue-again".into());
+    let mut green_before = green.clone();
+    green_before.metadata.uid = Some("uid-green-before".into());
     let (at_blue, at_green) = ("10.1.0.1:7100", "10.1.0.2:7100");
     let rows = [
+        (
+            "green replaced, then its old pod's late delete",
+            vec![
+                Apply(green_before.clone()),
+                Apply(green.clone()),
+                Delete(green_before),
+                Delete(blue.clone()),
+            ],
+            (Alive, at_green),
+        ),
         (
             "blue deleted",
             vec![Apply(green.clone()), Delete(blue.clone())],
@@ -1022,4 +1034,37 @@ fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// This gateway's own pod is never written, so it holds no name a namesake waits for.
+#[test]
+fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
+    use Event::{Apply, Delete};
+    use NodeStatus::Alive;
+
+    let (config, blue, green) = router_namesakes();
+    let at_green = Some((Alive, "10.1.0.2:7100".to_owned()));
+    for own in [blue.clone(), not_ready(blue)] {
+        let state = ClusterState::default();
+        let this_gateway = NodeState {
+            name: "this-gateway".into(),
+            address: "10.1.0.1:7100".into(),
+            status: Alive as i32,
+            version: 1,
+            ..NodeState::default()
+        };
+        state
+            .write()
+            .insert(this_gateway.name.clone(), this_gateway);
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        routers.apply_router_event(&Apply(own.clone()), &config, &table, 7000);
+        let mut held = Vec::new();
+        for event in [Apply(green.clone()), Delete(own)] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+            let r1 = state.read().get("r1").cloned();
+            held.push(r1.map(|r1| (status_of(&r1), r1.address)));
+        }
+        assert_eq!(held, [at_green.clone(), at_green.clone()]);
+    }
 }

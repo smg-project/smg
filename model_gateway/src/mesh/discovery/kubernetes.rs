@@ -84,17 +84,19 @@ impl MeshDiscoveryConfig {
     }
 }
 
-fn ready_address(
+fn is_serving(pod: &Pod) -> bool {
+    pod.status.as_ref().is_some_and(|status| {
+        status.phase.as_deref() == Some("Running") && pod_is_ready(status.conditions.as_deref())
+    })
+}
+
+fn pod_socket(
     pod: &Pod,
     name: &str,
     config: &MeshDiscoveryConfig,
     default_mesh_port: u16,
 ) -> Option<SocketAddr> {
-    let status = pod.status.as_ref()?;
-    if status.phase.as_deref() != Some("Running") || !pod_is_ready(status.conditions.as_deref()) {
-        return None;
-    }
-    let ip = pod_ip(name, status.pod_ip.as_deref()?)?;
+    let ip = pod_ip(name, pod.status.as_ref()?.pod_ip.as_deref()?)?;
     let port = pod
         .metadata
         .annotations
@@ -225,12 +227,23 @@ impl RouterPods {
             warn!("Router pod {name} has no UID, skipping");
             return;
         };
+        let socket = pod_socket(pod, name, config, default_mesh_port);
+        // This gateway's own pod is never written, so it holds no name.
+        if socket.is_some_and(|socket| members.is_own_address(&socket.to_string())) {
+            return;
+        }
         let namespace = &pod.metadata.namespace;
         if let Some(holder) = self
             .by_name
             .get_mut(name)
             .filter(|held| held.namespace != *namespace)
         {
+            if matches!(event, Event::Delete(_)) {
+                holder
+                    .namesakes
+                    .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
+                return;
+            }
             warn!(
                 "Router pod {name} in namespace {} waits: mesh discovery follows the pod \
                  of that name in namespace {} until it is gone",
@@ -240,9 +253,7 @@ impl RouterPods {
             holder
                 .namesakes
                 .retain(|seen| seen.metadata.namespace != *namespace);
-            if !matches!(event, Event::Delete(_)) {
-                holder.namesakes.push(pod.clone());
-            }
+            holder.namesakes.push(pod.clone());
             return;
         }
         let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);
@@ -284,7 +295,7 @@ impl RouterPods {
         held.uid.clone_from(uid);
         held.listed = true;
         held.terminating = false;
-        let written = match ready_address(pod, name, config, default_mesh_port) {
+        let written = match socket.filter(|_| is_serving(pod)) {
             Some(address) => members.pod_ready(name, address.to_string()),
             None => members.pod_not_ready(name),
         };

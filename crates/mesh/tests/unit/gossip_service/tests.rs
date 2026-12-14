@@ -1089,6 +1089,26 @@ mod membership_rule {
             GossipController::probe_verdict(&probed, &probed).expect("a verdict")
         };
         let members = |state: &ClusterState| MemberTable::new(Arc::clone(state), "m");
+        let seen_ready_at = |address: &'static str| {
+            move |state: &ClusterState, held: Option<&NodeState>| {
+                members(state).pod_ready("r1", address.to_string());
+                let mut table = state.write();
+                match held {
+                    Some(held) => table.insert("r1".to_string(), held.clone()),
+                    None => table.remove("r1"),
+                };
+            }
+        };
+        let ended = |seen: Option<&'static str>, end: fn(&MemberTable)| {
+            move |state: &ClusterState, held: Option<&NodeState>| {
+                if let Some(address) = seen {
+                    seen_ready_at(address)(state, held);
+                }
+                end(&members(state));
+            }
+        };
+        let deleted: fn(&MemberTable) = |members| drop(members.pod_deleted("r1"));
+        let replaced: fn(&MemberTable) = |members| members.pod_replaced("r1");
         let peers_ready = |address: &'static str| {
             peers_entry(|peer, _| {
                 MemberTable::new(Arc::clone(peer), "p").pod_ready("r1", address.to_string());
@@ -1175,19 +1195,26 @@ mod membership_rule {
                 }),
                 "---wwwwww",
             ),
+            ("a deleted pod", Box::new(ended(None, deleted)), "ww--ww-w-"),
             (
-                "a deleted pod",
-                Box::new(|state: &ClusterState, _: Option<&NodeState>| {
-                    members(state).pod_deleted("r1");
-                }),
+                "a deleted pod seen ready here",
+                Box::new(ended(Some(POD), deleted)),
                 "ww--ww-w-",
             ),
             (
+                "a deleted pod seen ready elsewhere",
+                Box::new(ended(Some(ELSEWHERE), deleted)),
+                "ww-------",
+            ),
+            (
                 "a replacement pod",
-                Box::new(|state: &ClusterState, _: Option<&NodeState>| {
-                    members(state).pod_replaced("r1");
-                }),
-                "----wwww-",
+                Box::new(ended(None, replaced)),
+                "----ww-w-",
+            ),
+            (
+                "a replacement pod seen ready elsewhere",
+                Box::new(ended(Some(ELSEWHERE), replaced)),
+                "---------",
             ),
             (
                 "a pod not ready",
@@ -1312,9 +1339,85 @@ mod membership_rule {
         }
     }
 
-    /// Gossip carries no pod UID: a peer's alias stands only where it is the one held.
+    /// Whatever the new pod shows, no late reply of the old pod ends the member.
     #[test]
-    fn a_peers_alias_stands_only_where_it_matches_the_one_held() {
+    fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {
+        use NodeStatus::{Alive, Down, Leaving, Suspected};
+
+        type Sight = fn(&MemberTable);
+        let ready: Sight = |members| drop(members.pod_ready("r1", POD.into()));
+        let not_ready: Sight = |members| drop(members.pod_not_ready("r1"));
+        let mut wrong = Vec::new();
+        for (answered, (shows, sight), expected) in [
+            (false, ("not ready", not_ready), Down),
+            (false, ("ready", ready), Alive),
+            (true, ("not ready", not_ready), Suspected),
+            (true, ("ready", ready), Alive),
+        ] {
+            let (state, members, pod) = watched_pod();
+            if answered {
+                confirm(&state, &pod, "r1", POD);
+            }
+            let held = state.read()["r1"].clone();
+            let pending = Probe::start(&held, &state.read(), "m");
+            members.pod_replaced("r1");
+            sight(&members);
+            let late = answer("r1", POD, Leaving);
+            let recorded = GossipController::record_in_table(&state, "m", &pending, &late);
+            let status = state.read()["r1"].status();
+            if recorded.is_some() || status != expected {
+                wrong.push(format!("answered {answered}, new pod {shows}: {status:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Under any name and at the final removal too.
+    #[test]
+    fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
+        use NodeStatus::{Alive, Leaving};
+
+        type End = fn(&MemberTable);
+        let deleted: End = |members| drop(members.pod_deleted("r1"));
+        let replaced: End = |members| members.pod_replaced("r1");
+        let leave = NodeState {
+            version: 6,
+            ..entry("Mesh_a", ELSEWHERE, Leaving, None)
+        };
+        let mut wrong = Vec::new();
+        for (case, ends) in [
+            ("deleted", &[deleted][..]),
+            ("removed after it terminated", &[deleted, deleted][..]),
+            ("replaced", &[replaced][..]),
+        ] {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "Mesh_a", ELSEWHERE);
+            gossip(&state, "m").merge_state(vec![leave.clone()]);
+            let (last, earlier) = ends.split_last().expect("an end");
+            for end in earlier {
+                end(&members);
+            }
+            gossip(&state, "m").merge_state(vec![entry("Mesh_a", POD, Alive, None)]);
+            let target = restart_targets(&state.read(), "m")
+                .find(|(held, _)| held.name == "Mesh_a")
+                .map(|(held, address)| NodeState {
+                    address: address.to_string(),
+                    ..held.clone()
+                })
+                .expect("a peer's report of a restart at the pod's socket");
+            let pending = Probe::start(&target, &state.read(), "m");
+            last(&members);
+            let late = answer("Mesh_a", POD, Alive);
+            if GossipController::record_in_table(&state, "m", &pending, &late).is_some() {
+                wrong.push(case);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Gossip carries no pod UID, so only this node's own probe binds an alias.
+    #[test]
+    fn a_peers_verdict_keeps_the_alias_held_at_its_socket() {
         use NodeStatus::{Alive, Down};
 
         let own = entry("m", OWN, Alive, None);
@@ -1323,7 +1426,7 @@ mod membership_rule {
             ("nothing", table(&[&own]), Some("")),
             ("a ready pod", holding(Alive, Some("")), Some("")),
             ("the same alias", holding(Down, Some("old")), Some("old")),
-            ("another alias", holding(Down, Some("new")), Some("")),
+            ("another alias", holding(Down, Some("new")), Some("new")),
             ("a member's word", holding(Alive, None), None),
         ];
         let stale = NodeState {
