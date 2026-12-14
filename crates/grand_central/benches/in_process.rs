@@ -45,12 +45,10 @@
 //! its thresholds under a binding that sheds such a list: each request is
 //! then shed as saturated. `--refused outage` takes its every decode out of
 //! service under such a binding: each request is then shed with no
-//! endpoint. `--no-room N` leaves the last `N` decodes of a pair's cell
-//! with no room at their host's gate (or `half`, `all-but-one`): each pair
-//! then goes to a decode that has one. `--live-gates 1` has a pair's host
-//! read each place's worker at every answer of its gate, `--refused-set 1`
-//! keep its refused places too. `--classes 2` pairs each prefill of a pair's
-//! cell with the decodes of its own parity: two partner classes a side.
+//! endpoint. `--no-room N` closes the last N decodes (`half` or `all-but-one` also work).
+//! `--live-gates 1` checks worker limits. `--refused-set 1` also tracks refusals.
+//! With one caller, `--flips 1` times two prefill bit changes per decision.
+//! `--classes 2` pairs prefills and decodes of the same parity, two classes per side.
 //! `--shadow twin` names a copy of the cell's profile as its binding's
 //! shadow, so each decision is followed by its shadow profile's. On a
 //! pair's cell and on an encode request's it names a copy of each side's
@@ -2475,8 +2473,6 @@ struct Run {
     /// Whether each request of the keyed placing call states a key of its
     /// own, its seed's digits: each is then its session's first request.
     new_keys: bool,
-    /// Which decodes at the end of a pair's cell have no room at their
-    /// host's gate: the bench's `pair` file reads it.
     no_room: pair::NoRoom,
     /// How many other models the document states, each bound to a copy of
     /// the cell's profile under a name of its own.
@@ -2489,7 +2485,6 @@ struct Run {
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
     refused: pair::Refused,
-    /// The bench's `pair` file reads both.
     refused_set: bool,
     flips: bool,
     /// The requests that the load limit of a run of `enforced-queue`
@@ -2962,16 +2957,7 @@ fn main() {
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
-    if pair::runs(&run) {
-        return;
-    }
-    let open =
-        run.refused == pair::Refused::No && run.no_room == pair::NoRoom::Last(0) && !run.live_gates;
-    assert!(
-        open && run.classes == 1,
-        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
-    );
-    if encode::runs(&run) {
+    if pair::runs(&run) || encode::runs(&run) {
         return;
     }
     let Cell {

@@ -244,6 +244,30 @@ fn every_switch_of_a_line_is_one_its_bench_program_reads() {
     }
 }
 
+#[test]
+fn gate_flip_times_both_updates_even_below_the_draw_floor() {
+    let table = Table::builtin().expect("the built-in table");
+    let control = table.cell("pair-two").expect("the control");
+    let flips = table.cell("gate-flip").expect("the two flips");
+    for workers in [4, 8, 64, 512] {
+        let mut expected = control.line(workers, 100);
+        expected.extend(["--flips".to_owned(), "1".to_owned()]);
+        assert_eq!(flips.line(workers, 100), expected);
+    }
+    // At four workers the engine never asks for the sets. The timed call must flip them itself.
+    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
+    let mut updates = bench.split("measure(").skip(1).filter_map(|call| {
+        let (call, _) = call.split_once("});")?;
+        let (_, turn) = call.split_once("|seed| {")?;
+        let (before_placement, _) = turn.split_once("decide(seed)")?;
+        before_placement.split_once(".refuse(")
+    });
+    assert!(
+        updates.any(|(_, rest)| rest.contains(".open(")),
+        "a measured turn must refuse and reopen before placing"
+    );
+}
+
 /// The bench's mix of a turn's number into its seed, letter for letter.
 fn mix(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

@@ -86,9 +86,9 @@
 //! endpoint, by either entry too. `--no-room N` leaves the last `N`
 //! decodes of the cell with no room at their host's gate ([`Rooms`]): every
 //! other place stays open, and each pair goes to a decode that has one.
-//! `--live-gates 1` gives the cell a host that reads each place's worker at
-//! every answer of its gate ([`Gates`]), with `--no-room N` or without it,
-//! and `--refused-set 1` one that keeps its refused places too ([`KeptGates`]).
+//! `--live-gates 1` checks workers for prefills and decodes outside the closed range
+//! ([`Gates`]). `--refused-set 1` also tracks refusals ([`KeptGates`]).
+//! With one caller, `--flips 1` marks the last prefill refused and then open before each decision.
 //! `--classes 2` pairs each prefill with the decodes of its own parity:
 //! two partner classes a side, where every other run holds one.
 //! The result's `conversions=` counts the two lists together.
@@ -124,10 +124,10 @@ use smg_worker::{
     test_support::no_health_check,
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Runtime};
 
 use super::{
-    conversations, encode, end_tokens, handed, labelled, lend, measure, mix, place, plain, preset,
+    conversations, encode, end_tokens, handed, labelled, lend, mix, place, plain, preset,
     published, reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM,
     MODEL, RING,
 };
@@ -414,27 +414,21 @@ impl PairAdmission for Gates {
     }
 }
 
-/// [`Gates`] keeping each list's refused places: a side whose set holds
-/// none is open. `flips` flips a prefill twice at each read of the sets.
+/// [`Gates`] keeping each list's refused places. A side whose set holds none is open.
 #[derive(Debug)]
 struct KeptGates {
     gates: Gates,
     refused: [RefusedPlaces; 2],
-    flips: bool,
 }
 
 impl KeptGates {
-    fn new(gates: Gates, flips: bool) -> Self {
+    fn new(gates: Gates) -> Self {
         let full = RefusedPlaces::new(gates.decodes.len());
         for place in gates.rooms..gates.decodes.len() {
             full.refuse(place);
         }
         let refused = [RefusedPlaces::new(gates.prefills.len()), full];
-        Self {
-            gates,
-            refused,
-            flips,
-        }
+        Self { gates, refused }
     }
 }
 
@@ -454,11 +448,6 @@ impl PairAdmission for KeptGates {
 
     fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
         let [prefills, decodes] = &self.refused;
-        if self.flips {
-            let last = self.gates.prefills.len() - 1;
-            black_box(prefills.refuse(last));
-            black_box(prefills.open(last));
-        }
         (Some(prefills), Some(decodes))
     }
 }
@@ -925,6 +914,28 @@ pub(super) fn shadow_each_side(document: &mut PolicySpec) {
     document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
 }
 
+/// The engine can skip the set callback. Time both transitions in the caller instead.
+fn measure_pair(
+    run: &Run,
+    host: &Host,
+    upkeep: Runtime,
+    publish: impl Fn() + Sync,
+    converted: impl Fn() -> u64,
+    flip: Option<&RefusedPlaces>,
+    decide: impl Fn(u64) -> Option<u32> + Sync,
+) {
+    if let Some(prefills) = flip {
+        let last = run.workers - 1;
+        super::measure(run, host, upkeep, publish, converted, |seed| {
+            assert!(prefills.refuse(last));
+            assert!(prefills.open(last));
+            decide(seed)
+        });
+    } else {
+        super::measure(run, host, upkeep, publish, converted, decide);
+    }
+}
+
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
 /// says whether it did. What the cell asks of a run is asked first, as of a
 /// single request's cell. The cell's request reads nothing the cell makes
@@ -940,6 +951,15 @@ pub(super) fn runs(run: &Run) -> bool {
         ..
     } = run.cell;
     if !name.starts_with("pair_") {
+        assert!(
+            run.refused == Refused::No
+                && run.no_room == NoRoom::Last(0)
+                && run.classes == 1
+                && !run.live_gates
+                && !run.refused_set
+                && !run.flips,
+            "refusals, admission gates, --refused-set, --flips and partner classes need a pair"
+        );
         return false;
     }
     fits(run);
@@ -1067,6 +1087,7 @@ pub(super) fn runs(run: &Run) -> bool {
         run.live_gates || !(run.refused_set || run.flips),
         "--refused-set and --flips: a host with live gates (--live-gates 1)"
     );
+    let mut flip = None;
     let decode_side = Decodes {
         classes: PartnerClasses::number(decodes.len(), every),
         list: published(&decodes),
@@ -1082,7 +1103,9 @@ pub(super) fn runs(run: &Run) -> bool {
                 rooms,
             };
             if run.refused_set {
-                Box::leak(Box::new(KeptGates::new(gates, run.flips)))
+                let kept: &'static KeptGates = Box::leak(Box::new(KeptGates::new(gates)));
+                flip = run.flips.then_some(&kept.refused[0]);
+                kept
             } else if run.live_gates {
                 Box::leak(Box::new(gates))
             } else {
@@ -1101,6 +1124,10 @@ pub(super) fn runs(run: &Run) -> bool {
         kept: ruled::kept(run),
         ring,
     };
+    assert!(
+        !run.flips || (flip.is_some() && run.callers == 1 && run.cell.caller.is_none()),
+        "--flips needs a refused set and one caller making individual decisions"
+    );
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
     let mut loads = reports(&prefills);
@@ -1132,12 +1159,13 @@ pub(super) fn runs(run: &Run) -> bool {
         assert!(CONVERSE.set(decodes).is_ok(), "one run a process");
         let converted = || host.conversions() + engine.conversions(decodes.list.lent());
         let decide = |seed| decodes.place::<false>(&host, seed);
-        measure(
+        measure_pair(
             run,
             &host,
             upkeep,
             || feed.publish(&loads),
             converted,
+            flip,
             decide,
         );
         return true;
@@ -1164,18 +1192,18 @@ pub(super) fn runs(run: &Run) -> bool {
                 !handed::stated(run),
                 "the cell beside a decode ring takes no handed entry"
             );
-            measure(run, &host, upkeep, publish, converted, |_| {
+            measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
                 decode_side.called::<false, true>(&host, rule, named)
             });
             return true;
         }
         if handed::stated(run) {
-            measure(run, &host, upkeep, publish, converted, |_| {
+            measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
                 decode_side.called::<true, false>(&host, rule, named)
             });
             return true;
         }
-        measure(run, &host, upkeep, publish, converted, |_| {
+        measure_pair(run, &host, upkeep, publish, converted, flip, |_| {
             decode_side.called::<false, false>(&host, rule, named)
         });
         return true;
@@ -1183,10 +1211,10 @@ pub(super) fn runs(run: &Run) -> bool {
     let publish = || feed.publish(&loads);
     if name == DEFAULT {
         let decide = |seed| decode_side.place::<true>(&host, seed);
-        measure(run, &host, upkeep, publish, converted, decide);
+        measure_pair(run, &host, upkeep, publish, converted, flip, decide);
         return true;
     }
     let decide = |seed| decode_side.place::<false>(&host, seed);
-    measure(run, &host, upkeep, publish, converted, decide);
+    measure_pair(run, &host, upkeep, publish, converted, flip, decide);
     true
 }

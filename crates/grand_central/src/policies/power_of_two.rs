@@ -6,7 +6,8 @@ use crate::{
     engine::{
         decision::Targets,
         framework::{DrawUnit, Picker, Shortlist, TieBand, DRAW_BOUND, DRAW_FROM},
-        view::{Candidate, PoolFacts, RefusedPlaces, RequestFacts},
+        view::{Candidate, PoolFacts, RequestFacts},
+        RefusedPlaces,
     },
     policies::standard_filters,
     stages::{
@@ -84,48 +85,38 @@ const SMALL_POOL_BOUND: u32 = 1;
 // The small pool's bound is counted against the pickers' own.
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 
-/// The two rows the two-draw pickers compare, drawn first: two distinct
-/// uniform draws over the rows the whole pass keeps, each drawn again while
-/// its row is refused. `false` once [`DRAW_BOUND`] rows were refused before
-/// both were held, a pool with one row kept among them, or
-/// [`SMALL_POOL_BOUND`] row of a pool under [`DRAW_FROM`] rows: the whole
-/// pass decides.
+/// Both pickers draw distinct rows and return the number of retries. A missing
+/// rank spends a draw just as a refused row does. At the bound the pass decides.
 ///
-/// A pool under [`DRAW_FROM`] rows is drawn from a copy of `draw`, which
-/// leaves the caller's stream where it stood: the whole pass decided such a
-/// pool before a draw did, and orders two rows that tie by the request's own
-/// seed ([`push_two`]). A stream left as it came orders the two drawn rows by
-/// that seed too, so with every row kept the pick of a seed is the pass's;
-/// and the pass behind a refused row reads the stream as if nothing had been
-/// drawn, so its pick of the seed is the one it makes with no draw before it.
+/// Under [`DRAW_FROM`], draw from a copy so [`push_two`] breaks ties as the
+/// whole pass does. A single's fallback also keeps that stream. A pair's
+/// fallback masks the seed after a refusal or a lost rank.
 fn draw_two_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    held: Option<&RefusedPlaces>,
-) -> bool {
+    held: Option<(&RefusedPlaces, usize)>,
+) -> Option<u32> {
     // A small pool's count starts as far over zero as its bound stands
     // under the one `draw_kept` counts against: its first refused row ends
     // the draw.
     let mut own;
-    let (draw, mut refused) = if candidates.len() < DRAW_FROM {
+    let (draw, start) = if candidates.len() < DRAW_FROM {
         own = *draw;
         (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
     } else {
         (draw, 0)
     };
-    if let Some(held) = held {
-        return draw_two_open(draw, candidates, keep, kept, &mut refused, held);
+    let mut refused = start;
+    if let Some((held, open)) = held {
+        draw_two_open(draw, candidates, keep, kept, &mut refused, held, open)?;
+    } else {
+        let first = draw_kept(draw, candidates, None, keep, &mut refused)?;
+        let second = draw_kept(draw, candidates, Some(first), keep, &mut refused)?;
+        kept.extend([first as u32, second as u32]);
     }
-    let Some(first) = draw_kept(draw, candidates, None, keep, &mut refused) else {
-        return false;
-    };
-    let Some(second) = draw_kept(draw, candidates, Some(first), keep, &mut refused) else {
-        return false;
-    };
-    kept.extend([first as u32, second as u32]);
-    true
+    Some(refused - start)
 }
 
 /// [`draw_two_kept`] by uniform ranks among the places `held` leaves open:
@@ -138,30 +129,25 @@ fn draw_two_open(
     kept: &mut Vec<u32>,
     refused: &mut u32,
     held: &RefusedPlaces,
-) -> bool {
-    let open = candidates.len().saturating_sub(held.count() as usize);
-    let Some(first) = draw_open(draw, candidates, None, open, keep, refused, held) else {
-        return false;
-    };
+    open: usize,
+) -> Option<()> {
+    let first = draw_open(draw, candidates, None, open, keep, refused, held)?;
     if open == 1 {
         kept.push(first as u32);
-        return true;
+        return Some(());
     }
-    let Some(second) = draw_open(draw, candidates, Some(first), open - 1, keep, refused, held)
-    else {
-        return false;
-    };
+    let second = draw_open(draw, candidates, Some(first), open - 1, keep, refused, held)?;
     // The pass hands out two rows in place order.
     if open == 2 {
         kept.extend([first.min(second) as u32, first.max(second) as u32]);
     } else {
         kept.extend([first as u32, second as u32]);
     }
-    true
+    Some(())
 }
 
-/// [`draw_kept`] over the `open` places `held` leaves open: a rank past
-/// them, where the set moved, counts as a refused row.
+/// A rank lost to a concurrent update spends the same retry budget and
+/// stream value as a row rejected by the gate.
 fn draw_open(
     draw: &mut Draw,
     candidates: &[Candidate],
@@ -175,8 +161,8 @@ fn draw_open(
         return None;
     }
     while *refused < DRAW_BOUND {
-        let place = held.open_at(candidates.len(), except, draw.below(open));
-        if let Some(place) = place.filter(|&place| keep(&candidates[place])) {
+        let place = held.open_at(except, draw.below(open));
+        if let Some(place) = place.filter(|&at| candidates.get(at).is_some_and(&mut *keep)) {
             return Some(place);
         }
         *refused += 1;
@@ -323,21 +309,20 @@ impl Picker for PowerOfTwo {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept, None)
+        draw_two_kept(draw, candidates, keep, kept, None).is_some()
     }
 
     #[cfg(feature = "in-process")]
     fn draw_first_open(
         &self,
-        _: &RequestFacts<'_>,
-        _: &PoolFacts<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
         kept: &mut Vec<u32>,
         draw: &mut Draw,
         refused: &RefusedPlaces,
-    ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept, Some(refused))
+        open: usize,
+    ) -> Option<u32> {
+        draw_two_kept(draw, candidates, keep, kept, Some((refused, open)))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {
@@ -395,21 +380,20 @@ impl Picker for PowerOfTwoCountFirst {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept, None)
+        draw_two_kept(draw, candidates, keep, kept, None).is_some()
     }
 
     #[cfg(feature = "in-process")]
     fn draw_first_open(
         &self,
-        _: &RequestFacts<'_>,
-        _: &PoolFacts<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
         kept: &mut Vec<u32>,
         draw: &mut Draw,
         refused: &RefusedPlaces,
-    ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept, Some(refused))
+        open: usize,
+    ) -> Option<u32> {
+        draw_two_kept(draw, candidates, keep, kept, Some((refused, open)))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {

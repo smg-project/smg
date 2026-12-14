@@ -112,6 +112,32 @@ impl Pair {
     }
 }
 
+/// After either side retries, the whole pass needs its own stream.
+/// Only a failed draw with a gate refusal pauses later draws.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) enum PairFallback {
+    #[default]
+    NoRetry,
+    Retried,
+    GateRefused,
+}
+
+#[cfg(feature = "in-process")]
+impl PairFallback {
+    pub(crate) fn retry(&mut self, gate_refused: bool) {
+        if gate_refused {
+            *self = Self::GateRefused;
+        } else if !self.retried() {
+            *self = Self::Retried;
+        }
+    }
+
+    pub(crate) const fn retried(&self) -> bool {
+        !matches!(self, Self::NoRetry)
+    }
+}
+
 /// One side of a pair decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -625,8 +651,7 @@ impl Trace {
     /// ([`Engine::decide_keyed`](crate::engine::Engine::decide_keyed)): no
     /// pass ran for it either, and `top` is of the rows it hands out. A
     /// pair decided by each side's draw carries it only where its prefill
-    /// draw refused a row or drew among the places its host holds open;
-    /// otherwise its trace counts its prefill list.
+    /// draw retried or excluded a place. Otherwise it counts all prefills.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }

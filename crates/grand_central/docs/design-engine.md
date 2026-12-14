@@ -839,24 +839,42 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under 16 it draws only where no filter refuses a worker: the request names no worker tried or excluded, is held to no places and stands under no veto of its host, and every worker of the list publishes its routing state available; a request with a session key is not drawn under 16, and neither is a list that holds the ranks of a data-parallel engine.
    Every other decision under 16 has every record written and is the whole pass's.
    The two workers such a draw hands out are the two the whole pass hands out for that seed, in that order; a worker whose state moved since the list said so ends the draw at once where the draw asks about it, and the whole pass decides as if nothing had been drawn.
-   A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written.
+
+   When both sides use power of two, each compares at most two candidates and writes a record for each place it tries.
    A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object.
-   A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
-   Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
-   A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
+
+   A drawn pair asks the host's gate only for the places it tries, once per place.
+   With no refusals at the gates or in the sets, the targets and trace match the whole pass for that seed.
+   Without a set, a draw can miss a refusal and pick a different pair from the whole pass.
+   The trace counts every prefill unless the prefill draw excludes a place or retries.
+
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
-   The trace of a pair whose prefill draw went past a refused place counts no survivors.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
-   A host may keep each list's refused places as a set (`PairAdmission::refused_places`): a pick of two then draws among the other places, and still asks the host of each place it draws.
-   Where the set matches the host's answers, the pair is the one the whole pass names for that seed, and a side with no open place goes to the whole pass.
+
+   Only an eligible power-of-two pair asks for the host's sets of refused places (`PairAdmission::refused_places`).
+   Each set must match its list in size and order.
+   Prefills use theirs only with `has-capacity`, decodes only with `has-room`.
+   Each side draws among the places left open and still checks each drawn place at the gate.
+
+   If the sets match the gates and no other filter rejects a row, the draws match the whole pass for that seed.
+   One open place goes alone, and a side with none sends the pair to the whole pass.
    With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
-   Where the draws give up, the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
-   That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
-   The trace of that decision keeps the request's seed, from which the whole decision replays.
+
+   Prefills draw from the request seed and decodes from a stream seeded by its first value.
+   A rank lost to a concurrent update uses the same retry budget as a refused draw.
+   After a retry, ties use the side's stream past the draws.
+
+   If the draws give up, the whole pass reuses the gate answers and checks the remaining places.
+   After a filter rejects a place or a draw loses a rank, that pass masks the seed so spent values cannot bias the pick.
+   The trace keeps the original seed.
+
    A drawn pair of either kind asks both lists again behind its draws, whose host's answers take their own time: a worker that turned not available meanwhile leaves the pair to the whole pass.
    A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the draws do not give up behind a place the host's admission refuses; and where the document names no shadow and reads neither signal cells nor affinity.
    Every other pair has every record of both lists written.
-   Where the draws give up behind a place the host's admission refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
+
+   If a draw fails after either side's gate filter rejects a place, the prefill list uses the whole pass for a tenth of a second.
+   Losing a rank alone or discarding a completed pick after availability changes leaves later draws enabled.
+
    A request whose session key holds no pin is decided on a draw too, where its sessions rule leaves a new key to a profile whose picker takes turns and whose filters are one test of a worker's record.
    The worker the list's counter points at has its record written first, with no turn taken.
    Where the filters keep that worker, the workers the draw then takes have theirs written, and so has a worker that another request claimed for the key meanwhile.

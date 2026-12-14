@@ -31,11 +31,11 @@ use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
 use super::{
+    decision::PairFallback,
     demands::Demands,
     records::{PoolRecords, RowWords},
+    RefusedPlaces,
 };
-#[cfg(feature = "in-process")]
-use crate::engine::view::RefusedPlaces;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -962,24 +962,19 @@ pub trait Picker: Lifecycle + Debug {
         false
     }
 
-    /// [`Picker::draw_first`] where the host holds the places of `refused`
-    /// refused, which a picker may leave undrawn. The default ignores them.
+    /// [`Picker::draw_first`] by rank among `open` places. Return the number of
+    /// retries, including ranks lost to a concurrent update, or `None` to run the pass.
     #[cfg(feature = "in-process")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the draw's own arguments and the host's set"
-    )]
     fn draw_first_open(
         &self,
-        facts: &RequestFacts<'_>,
-        pool: &PoolFacts<'_>,
-        candidates: &[Candidate],
-        keep: &mut dyn FnMut(&Candidate) -> bool,
-        kept: &mut Vec<u32>,
-        draw: &mut Draw,
+        _candidates: &[Candidate],
+        _keep: &mut dyn FnMut(&Candidate) -> bool,
+        _kept: &mut Vec<u32>,
+        _draw: &mut Draw,
         _refused: &RefusedPlaces,
-    ) -> bool {
-        self.draw_first(facts, pool, candidates, keep, kept, draw)
+        _open: usize,
+    ) -> Option<u32> {
+        None
     }
 
     /// Orders the rows [`Picker::draw_first`] left in `kept`; `scores[i]`
@@ -6256,16 +6251,12 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
     from != usize::MAX && DRAWS_ITS_PASS.contains(&profile.picker.name())
 }
 
-/// One side of a pair asked by its draw: the
-/// fixed rows of its list, the buffer a record is written into, the
-/// writer of one record, which stamps the pair's host's answer of the
-/// record's place, and the host's refused places.
+/// Fixed rows, their buffer and a writer that stamps the host's gate answer at each drawn place.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
     &'a mut [Candidate],
     &'a mut dyn FnMut(&Candidate, &mut Candidate),
-    Option<&'a RefusedPlaces>,
 );
 
 /// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
@@ -6806,51 +6797,35 @@ fn pick_drawn_admitted(
     targets.as_slice().first().copied()
 }
 
-/// One side of a pair by its draw ([`Engine::decide_pair_drawn`]): the two
-/// rows the seed's stream draws over `fixed`, each written at its place
-/// (`write`) and put to the profile's tests, then scored and ordered as
-/// [`run_drawn_written`] orders a single's.
+/// Draw, test and order one side in `room` to avoid copying targets. Read it only on success.
+/// From [`DRAW_FROM`] rows a pick of two retries a refused row or a lost rank.
+/// Exact draws tie as in the pass. A retry advances the stream even if availability changes later.
 ///
-/// Where no row is refused, two rows that tie are ordered by the seed as
-/// it came, as the whole pass orders them. From [`DRAW_FROM`] rows a pick
-/// of two draws again past a refused row, as a single's draw does, and
-/// orders a tie by its stream past the draws. A side whose draw is its
-/// pass's would hand out fewer alternates behind a refused row, so a
-/// refused row leaves it no pick. `None` where the draw names no pick: the
-/// caller decides the pair whole, by a stream nothing was drawn from.
-///
-/// The pick is made in `room`, which the caller lends, and answered where
-/// it stands there: the picker pushes its targets there and the trace is
-/// written there, as a side's run makes its pick ([`score_side`]).
-/// Answered as a value, the pick's targets were copied into it. A draw
-/// that names no pick leaves `room` with nothing a caller reads.
-///
-/// One copy a kind of side, chosen where the side is entered: a pick of
-/// two's holds no test of the other kinds. `PASS` is a side whose draw is
-/// its whole pass's ([`draws_its_pass`]): its trace is the pass's
-/// own, the list's first rows. `ONE` is such a side that hands out one
-/// target, a pair's prefill: the join takes its first target and drops
-/// the rest ([`Targets::pair_under`]). Behind the first row it keeps, the
-/// draw is told yes of a row nobody writes or tests, and the rows kept
-/// are cut to that first one before any is read.
+/// Specialize by side so a pick of two pays no test for the other kinds.
+/// Under `PASS` the draw has the whole pass's trace and would lose alternates
+/// on a refusal, so it gives up. For a `ONE` prefill [`Targets::pair_under`]
+/// takes only the first target. Accept later rows without writing or testing
+/// them and drop them before any read.
 #[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the draw's inputs, the host's two halves of a row (the fixed rows, the buffer and the write) and the room"
+    reason = "the draw's inputs, the side, its refused places, scratch and both outputs"
 )]
 #[inline(never)]
 fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     engine: &Engine,
-    index: u16,
+    (index, tests_gate): (u16, bool),
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
-    (fixed, rows, write, refused_places): DrawnSide<'_>,
+    (fixed, rows, write): DrawnSide<'_>,
+    refused_places: Option<(&RefusedPlaces, usize)>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
+    fallback: &mut PairFallback,
 ) -> Option<&'r mut Pick> {
     let at = usize::from(index);
-    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
+    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]?);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     #[cfg(debug_assertions)]
     for (row, fixed) in rows.iter_mut().zip(fixed) {
@@ -6861,55 +6836,53 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     buf.reserve_empty(fixed.len());
-    // One read of the set's count: with none refused, no set is drawn by.
-    let taken_out = refused_places.filter(|set| !PASS && set.count() != 0);
-    let masked = tests.is_some_and(|tests| tests.masked(cx));
-    let mut refused = false;
-    // The row a draw lands on, written at its place with its host's answer:
-    // the written record is the one the tests are asked about, as in the pass.
+    let masked = tests.masked(cx);
+    let (mut retried, mut gate_refused) = (false, false);
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
             write(fixed, row);
-            let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            if tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)) {
+                return true;
             }
+            let admitted = match facts.phase {
+                Phase::Prefill => row.has_capacity,
+                Phase::Decode => row.has_room,
+                Phase::Single | Phase::Encode => true,
+            };
+            gate_refused |= tests_gate && !admitted;
+            false
         });
-        refused |= !kept;
+        retried |= !kept;
         kept
     };
-    // The stream is the draw's own: the order below reads the seed of
-    // `facts` unless a row was refused.
     let mut draw = Draw::new(facts.seed);
     let picker = &*profile.picker;
     let drew = if ONE {
-        // Behind the first row the side keeps, its draw is told yes of a
-        // row nobody writes or tests. The flag is this closure's own: a
-        // side of another kind builds neither.
         let mut held = false;
         let mut first = |fixed: &Candidate| {
-            held || {
-                held = ask(fixed);
-                held
-            }
+            held = held || ask(fixed);
+            held
         };
         buf.draw_first(picker, facts, pool, fixed, &mut first, &mut draw)
-    } else if let Some(set) = taken_out {
-        let kept = &mut buf.kept;
-        picker.draw_first_open(facts, pool, fixed, &mut ask, kept, &mut draw, set)
+    } else if let Some((set, open)) = refused_places {
+        let retries = picker.draw_first_open(fixed, &mut ask, &mut buf.kept, &mut draw, set, open);
+        retried |= retries != Some(0);
+        retries.is_some()
     } else {
         buf.draw_first(picker, facts, pool, fixed, &mut ask, &mut draw)
     };
-    if !drew || (PASS && refused) {
+    if retried {
+        fallback.retry(gate_refused);
+    }
+    if !drew || (PASS && retried) {
         return None;
     }
     if ONE {
         buf.keep_front(1);
     }
-    // Behind a refused row the draws read the values the pass's order reads.
+    // Any retry can spend the value the pass would use for a tie.
     let resumed;
-    let order = if refused {
+    let order = if retried {
         resumed = RequestFacts {
             seed: draw.state(),
             ..*facts
@@ -6949,8 +6922,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
     };
-    // A draw that refused no row and took no place out counts every row.
-    pick.trace.survivors = if refused || taken_out.is_some() {
+    pick.trace.survivors = if retried || refused_places.is_some() {
         Survivors::NOT_COUNTED
     } else {
         Survivors::counted(fixed.len() as u32)
