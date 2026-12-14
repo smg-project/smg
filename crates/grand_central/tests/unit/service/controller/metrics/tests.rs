@@ -436,8 +436,6 @@ fn the_probes_series_reads_as_the_worker_crates_own_write() {
 
 #[test]
 fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
-    use std::sync::atomic::Ordering;
-
     let metrics = Metrics::new();
     let counts = DecideStats::default();
     let rendered = metrics.render(
@@ -486,30 +484,7 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
     }
 
     // Each count under its own series and label, none under another's.
-    let all = counts.busy.iter().chain([
-        &counts.faults,
-        &counts.pair_sides,
-        &counts.texts,
-        &counts.gone,
-        &counts.dropped_full,
-        &counts.dropped_gone,
-        &counts.outlasted,
-        &counts.unleased,
-        &counts.awaited,
-        &counts.again[0],
-        &counts.again[1],
-        &counts.no_member,
-    ]);
-    for (count, value) in all.zip(1..) {
-        count.store(value, Ordering::Relaxed);
-    }
-    // The two counts kept in parts are read as the sums of their
-    // deciders' parts.
-    let (first, fourth) = (counts.part(0), counts.part(3));
-    first.undialed.store(14, Ordering::Relaxed);
-    fourth.undialed.store(17, Ordering::Relaxed);
-    first.hashes_cut.store(20, Ordering::Relaxed);
-    fourth.hashes_cut.store(22, Ordering::Relaxed);
+    counts.set_distinct_counts();
     let rendered = metrics.render(
         || State::Starting,
         &LoadTotals::default(),

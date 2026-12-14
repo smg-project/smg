@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use smg_worker::{
-    identity::{basic::Worker, endpoint::Endpoint, metadata::check_worker_key},
+    identity::{basic::Worker, endpoint::Endpoint},
     registry::WorkerId,
     workflow::find_workers_by_url,
 };
@@ -12,7 +12,7 @@ use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    routers::common::snapshot::WorkerRegistry,
+    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
@@ -45,14 +45,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
 
         // The admin check read the workers when the request arrived; one may
         // have changed transport since, so a key is checked again here.
-        if context.data.config.api_key.is_some() {
+        if let Some(key) = context.data.config.api_key.as_deref() {
             for worker in &workers_to_update {
-                check_worker_key(worker.url(), Some(*worker.connection_mode()), true).map_err(
-                    |why| WorkflowError::StepFailed {
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key).map_err(|why| {
+                    WorkflowError::StepFailed {
                         step_id: StepId::new("find_worker_to_update"),
                         message: format!("{}: {why}", worker.redacted_url()),
-                    },
-                )?;
+                    }
+                })?;
             }
         }
 

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{base, NotRegistrant, WorkerFactsChange, HALF};
+use super::{base, life, NotRegistrant, WorkerFactsChange, COUNT_BITS, HALF};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -199,6 +199,66 @@ fn a_changed_vision_changes_the_row_in_place() {
         seeing(true).compare_to_standing(&seeing(true)),
         WorkerFactsChange::Unmoved
     );
+}
+
+#[test]
+fn a_life_number_holds_31_bits_of_term_over_33_of_count_at_the_top_of_both() {
+    use crate::tracking::LeaseId;
+
+    assert_eq!((LeaseId::TERM_BITS, COUNT_BITS), (31, 33));
+    let last = (1 << LeaseId::TERM_BITS) - 1;
+    let number = life(last, HALF - 1, HALF - 1);
+    assert_eq!(number >> COUNT_BITS, last);
+    assert_eq!(number & ((1 << COUNT_BITS) - 1), (1 << COUNT_BITS) - 1);
+    assert_eq!(life(last, 0, 0), (last << COUNT_BITS) | 1);
+    assert!(life(last - 1, HALF - 1, HALF - 1) < life(last, 0, 0));
+}
+
+#[test]
+fn a_life_uses_the_remaining_count_bits_without_ever_wrapping() {
+    let last = (1 << 33) - 1;
+    for base in [0, 1, HALF - 1] {
+        let full = last - base;
+        for (used, expected) in [
+            (full - 2, (7 << 33) | (last - 1)),
+            (full - 1, (7 << 33) | last),
+            (full, 0),
+            (full + 1, 0),
+            (u64::MAX, 0),
+        ] {
+            assert_eq!(life(7, base, used), expected, "base {base}, used {used}");
+        }
+    }
+}
+
+#[test]
+fn only_a_higher_term_can_reset_an_incarnation_count() {
+    use super::Incarnations;
+
+    let term = (1 << 31) - 1;
+    let base = HALF - 1;
+    for room in 0..=3 {
+        let lives = Incarnations::after(u64::MAX - room);
+        for needed in 0..=4 {
+            assert_eq!(lives.fits(term, base, needed), needed <= room);
+        }
+        assert_eq!(lives.next(term - 1, base), None);
+        for left in (0..room).rev() {
+            assert_eq!(lives.next(term, base), Some(u64::MAX - left));
+        }
+        assert_eq!(lives.next(term, base), None);
+        assert_eq!(lives.next(term + 1, base), None);
+    }
+    for next in [2, 1 << 24, term] {
+        let lives = Incarnations::after((next << COUNT_BITS) - 1);
+        assert!(lives.fits(next - 1, base, 0));
+        assert!(!lives.fits(next - 1, base, 1));
+        assert_eq!(lives.next(next - 1, base), None);
+        assert!(lives.fits(next, base, HALF));
+        assert!(!lives.fits(next, base, HALF + 1));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 0)));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 1)));
+    }
 }
 
 #[test]

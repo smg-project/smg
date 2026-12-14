@@ -51,7 +51,7 @@ pub(crate) fn name_of(generation: u64, form: &str) -> String {
 fn a_persisted_generation_is_one_whole_file_under_its_number() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut store = SpecStore::open(dir.path().to_owned()).expect("an empty directory");
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
 
     store.persist(at(42, YAML), b"first").expect("it persists");
     store
@@ -61,7 +61,7 @@ fn a_persisted_generation_is_one_whole_file_under_its_number() {
     // write was in flight under.
     let on_file = BTreeSet::from([name_of(42, "yaml"), name_of(43, "json")]);
     assert_eq!(names(dir.path()), on_file);
-    assert_eq!(store.kept(), [at(42, YAML), at(43, Format::Json)]);
+    assert_eq!(store.kept, [at(42, YAML), at(43, Format::Json)]);
     assert_eq!(store.read(at(42, YAML)).expect("it reads"), b"first");
     assert_eq!(store.read(at(43, Format::Json)).expect("it reads"), b"{}");
 }
@@ -87,7 +87,7 @@ fn a_start_reads_the_generations_on_file_and_removes_a_write_that_never_ended() 
     let store = SpecStore::open(dir.path().to_owned()).expect("it opens");
     // Ascending, whatever order the directory lists them in; a name
     // that is no generation's is no generation, and stays.
-    assert_eq!(store.kept(), [at(3, YAML), at(10, Format::Json)]);
+    assert_eq!(store.kept, [at(3, YAML), at(10, Format::Json)]);
     let left = names(dir.path());
     assert!(!left.contains(&unended), "{left:?}");
     for name in others {
@@ -145,7 +145,7 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
     fs::write(&lock, "a note").expect("the file");
     drop(first);
     let second = open(Duration::from_secs(30)).expect("the directory is free");
-    assert_eq!(second.kept(), []);
+    assert_eq!(second.kept, []);
     assert_eq!(fs::read(&lock).expect("the lock file"), b"a note");
 }
 
@@ -220,7 +220,7 @@ fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
         .join()
         .expect("the waiter's thread")
         .expect("the directory is free");
-    assert_eq!(second.kept(), [at(1, YAML)]);
+    assert_eq!(second.kept, [at(1, YAML)]);
     assert_eq!(Waiter::said(&waiter.lines), 1, "one line for the wait");
 }
 
@@ -389,7 +389,7 @@ fn a_link_turned_under_a_waiting_start_leaves_it_the_directory_it_locked() {
         .expect("the waiter")
         .expect("the directory is taken");
     assert_eq!(store.dir(), fs::canonicalize(&first).expect("its path"));
-    assert_eq!(store.kept(), [at(1, YAML)], "the directory it locked");
+    assert_eq!(store.kept, [at(1, YAML)], "the directory it locked");
     store.persist(at(2, YAML), b"two").expect("a write");
     let both = BTreeSet::from([name_of(1, "yaml"), name_of(2, "yaml")]);
     assert_eq!(names(&first), both);
@@ -498,7 +498,7 @@ fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
         .open(&other)
         .and_then(|file| file.set_modified(apart))
         .expect("the other's time");
-    assert_eq!(store.kept(), [at(1, YAML)], "the directory it holds");
+    assert_eq!(store.kept, [at(1, YAML)], "the directory it holds");
     assert_eq!(store.read(at(1, YAML)).expect("it reads"), b"held");
     let held = fs::metadata(moved.join(name_of(1, "yaml")))
         .and_then(|file| file.modified())
@@ -538,7 +538,7 @@ fn a_directory_replaced_under_a_waiting_start_refuses_that_start() {
         .expect_err("the directory moved under the wait");
     assert_eq!(refused, StoreRefused::Moved);
     let store = SpecStore::open(dir.clone()).expect("a new start");
-    assert_eq!(store.kept(), [at(1, YAML), at(2, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML), at(2, YAML)]);
     assert_eq!(store.read(at(2, YAML)).expect("it reads"), b"newer");
     assert_eq!(names(&moved), BTreeSet::from([name_of(1, "yaml")]));
 }
@@ -682,7 +682,7 @@ fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
     assert_eq!(refused.to_string(), "the directory did not sync");
     assert_eq!(names(&dir), BTreeSet::from([name_of(2, "yaml")]));
     assert_eq!(names(&moved), BTreeSet::from([name_of(1, "yaml")]));
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 }
 
 /// A pipe its user may write under the lock file's name takes no lock:
@@ -731,7 +731,7 @@ fn a_temporary_name_a_start_may_not_remove_is_left_in_place() {
     let opened = SpecStore::open(dir.path().to_owned());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("its bits");
     let store = opened.expect("the start goes on");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
     assert!(left.is_file(), "the name is left in place");
 }
 
@@ -829,7 +829,7 @@ fn a_store_keeps_the_newest_generations_and_removes_the_ones_under_them() {
             .expect("it persists");
         let pruned = store.prune();
         assert!(pruned.iter().all(|(_, removed)| removed.is_ok()));
-        assert!(store.kept().len() <= RETAINED, "{:?}", store.kept());
+        assert!(store.kept.len() <= RETAINED, "{:?}", store.kept);
         assert!(names(dir.path()).len() <= RETAINED);
         // One apply removes one generation at most, the oldest.
         let oldest = generation.checked_sub(last - 3);
@@ -842,7 +842,7 @@ fn a_store_keeps_the_newest_generations_and_removes_the_ones_under_them() {
                 .collect::<Vec<_>>()
         );
     }
-    let kept: Vec<u64> = store.kept().iter().map(|kept| kept.generation).collect();
+    let kept: Vec<u64> = store.kept.iter().map(|kept| kept.generation).collect();
     assert_eq!(kept, (4..=last).collect::<Vec<_>>());
     let on_file = (4..=last).map(|number| name_of(number, "yaml")).collect();
     assert_eq!(names(dir.path()), on_file);
@@ -864,7 +864,7 @@ fn a_number_on_file_is_not_written_over() {
     }
     assert_eq!(names(dir.path()), BTreeSet::from([name_of(1, "yaml")]));
     assert_eq!(store.read(at(1, YAML)).expect("it reads"), b"one");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 }
 
 /// Two stores on one directory, as two processes hold one, write one
@@ -929,7 +929,7 @@ fn a_write_the_directory_does_not_sync_leaves_no_name_behind() {
     assert_eq!(refused.to_string(), "the directory did not sync");
     assert_eq!(syncs, 2, "the removal is synced as the link was");
     assert_eq!(names(dir.path()), BTreeSet::new());
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
     store
         .persist(at(1, YAML), b"one")
         .expect("the number is free");
@@ -963,7 +963,7 @@ fn a_refused_generation_that_stays_on_file_is_told() {
         ),
         "{told}"
     );
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
 }
 
 /// The second try of a refused generation's removal is answered by no
@@ -1041,7 +1041,7 @@ fn a_back_out_whose_linked_name_is_gone_says_the_writes_own_failure() {
         .persist_synced(at(1, YAML), b"one", taken)
         .expect_err("no sync");
     assert_eq!(refused.to_string(), "the directory did not sync");
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
     assert!(!name.exists(), "the linked name is gone");
 }
 
@@ -1067,12 +1067,12 @@ fn a_write_that_backs_out_is_told_so_and_its_next_write_lands() {
         "generation 1 was written in the other form as this write was: this write backs out"
     );
     assert_eq!(names(dir.path()), BTreeSet::from([name_of(1, "json")]));
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
     fs::remove_file(&other).expect("the other writer backed out too");
     store
         .persist(at(1, YAML), b"one")
         .expect("the number is free");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 }
 
 /// A back-out whose name comes off file where the directory does not
@@ -1095,7 +1095,7 @@ fn a_back_out_whose_removal_does_not_sync_is_told_so() {
              (the directory did not sync): a crash may bring its name back"
     );
     assert_eq!(names(dir.path()), BTreeSet::from([name_of(1, "json")]));
-    assert_eq!(store.kept(), []);
+    assert_eq!(store.kept, []);
 }
 
 /// Two stores on one directory, as two processes hold one, write one
@@ -1145,7 +1145,7 @@ fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
     // No number holds two names, and no temporary name is left.
     let left = names(dir.path());
     let beside = SpecStore::open_beside(dir.path().to_owned()).expect("it opens");
-    assert_eq!(left.len(), beside.kept().len());
+    assert_eq!(left.len(), beside.kept.len());
 }
 
 /// A pipe under a generation's name, with no writer, is refused by its
@@ -1158,7 +1158,7 @@ fn a_pipe_under_a_generations_name_is_refused_unread() {
     let dir = tempfile::tempdir().expect("a temp dir");
     pipe_at(&dir.path().join(name_of(1, "yaml")));
     let store = SpecStore::open(dir.path().to_owned()).expect("a generation's name");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 
     let (answer, answered) = mpsc::channel();
     thread::spawn(move || {
@@ -1184,7 +1184,7 @@ fn only_a_regular_file_under_a_generations_name_is_read() {
     pipe_at(&dir.path().join(name_of(2, "yaml")));
     fs::create_dir(dir.path().join(name_of(3, "yaml"))).expect("a directory");
     let store = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
-    assert_eq!(store.kept(), [at(1, YAML), at(2, YAML), at(3, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML), at(2, YAML), at(3, YAML)]);
 
     for (generation, kind) in [(1, LINK_NOT_FOLLOWED), (2, NOT_A_FILE), (3, NOT_A_FILE)] {
         let read = store
@@ -1210,7 +1210,7 @@ fn a_refused_generation_goes_off_file_again() {
             .expect("it persists");
     }
     store.forget().expect("the newest is removed");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
     assert_eq!(names(dir.path()), BTreeSet::from([name_of(1, "yaml")]));
 }
 
@@ -1227,7 +1227,7 @@ fn a_refused_generation_gone_from_file_is_taken_as_removed() {
     }
     fs::remove_file(dir.path().join(name_of(2, "yaml"))).expect("another hand");
     store.forget().expect("the newest is gone already");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 }
 
 /// A generation under the retained ones whose file is gone already is
@@ -1247,7 +1247,7 @@ fn a_generation_gone_from_file_under_the_retained_ones_is_not_tried_again() {
     let pruned = store.prune();
     assert!(matches!(pruned.as_slice(), [(1, Ok(()))]), "{pruned:?}");
     assert!(store.prune().is_empty(), "nothing is tried again");
-    assert_eq!(store.kept().len(), RETAINED);
+    assert_eq!(store.kept.len(), RETAINED);
 }
 
 #[test]
@@ -1262,7 +1262,7 @@ fn a_write_the_directory_does_not_take_leaves_no_generation_behind() {
     store
         .persist(at(2, YAML), b"two")
         .expect_err("no directory takes the write");
-    assert_eq!(store.kept(), [at(1, YAML)]);
+    assert_eq!(store.kept, [at(1, YAML)]);
 }
 
 #[test]
