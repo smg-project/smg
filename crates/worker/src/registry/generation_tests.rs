@@ -202,9 +202,8 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// The fleet's count is the published fleet's models, plus the index's while
-/// a batch holds back a model that fleet does not show; the index's count is
-/// its keys.
+/// The fleet's count is the models of the published fleet and of the workers
+/// a batch holds back from it, as is a body edit; the index's count is its keys.
 #[test]
 fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
@@ -213,14 +212,15 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
 
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
     // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
-    // case states (fleet, index) inside the batch and after it.
-    let cases: [(&str, Write, [(usize, usize); 2]); 7] = [
+    // case states (fleet's models, index's models, a held-back body edit)
+    // inside the batch and after it.
+    let cases: [(&str, Write, [(usize, usize, bool); 2]); 8] = [
         (
             "a model's last worker leaving",
             |registry, ids| {
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(2, 1), (1, 1)],
+            [(2, 1, false), (1, 1, false)],
         ),
         (
             "another worker of a model the fleet shows",
@@ -228,7 +228,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let replica = ready_worker("http://d:8000", "m");
                 registry.register(replica).expect("registered");
             },
-            [(2, 2), (2, 2)],
+            [(2, 2, false), (2, 2, false)],
         ),
         (
             "a model emptied and served again",
@@ -237,7 +237,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let again = ready_worker("http://d:8000", "n");
                 registry.register(again).expect("registered");
             },
-            [(2, 2), (2, 2)],
+            [(2, 2, false), (2, 2, false)],
         ),
         (
             "another writer emptying a model the batch left",
@@ -256,7 +256,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
                 });
             },
-            [(2, 1), (1, 1)],
+            [(2, 1, false), (1, 1, false)],
         ),
         (
             "a new model's first worker entering",
@@ -264,7 +264,20 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let new = ready_worker("http://d:8000", "o");
                 registry.register(new).expect("registered");
             },
-            [(5, 3), (3, 3)],
+            [(3, 3, false), (3, 3, false)],
+        ),
+        (
+            "a worker that edits the body beside workers that edit none",
+            |registry, _| {
+                let rank = crate::test_support::BasicWorkerBuilder::new("http://d:8000")
+                    .dp_config(0, 2)
+                    .model(ModelCard::new("m"))
+                    .health_config(crate::test_support::no_health_check())
+                    .build();
+                rank.set_status(WorkerStatus::Ready);
+                registry.register(Arc::new(rank)).expect("registered");
+            },
+            [(2, 2, true), (2, 2, false)],
         ),
         (
             "a worker whose refreshed cards left out its model leaving",
@@ -273,7 +286,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 registry.refresh_models(&c, vec![ModelCard::new("m")]);
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(2, 1), (1, 1)],
+            [(2, 1, false), (1, 1, false)],
         ),
         (
             "an untagged worker whose refreshed cards name a model",
@@ -284,7 +297,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     .expect("registered");
                 registry.refresh_models(&untagged, vec![ModelCard::new("m")]);
             },
-            [(3, 3), (3, 3)],
+            [(3, 3, false), (3, 3, false)],
         ),
     ];
     let mut wrong = Vec::new();
@@ -302,7 +315,13 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 .expect("standing")
         })
         .collect();
-        let counts = || (registry.model_count(), registry.indexed_model_count());
+        let counts = || {
+            (
+                registry.model_count(),
+                registry.indexed_model_count(),
+                registry.unpublished_worker_edits_body(),
+            )
+        };
         let inside = registry.batch_membership(2, || {
             write(&registry, &ids);
             counts()
@@ -313,6 +332,33 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A refresh writes a worker's cards under the publication lock, so a fleet
+/// build that holds it reads one list for its count and its value.
+#[test]
+fn a_refresh_writes_the_cards_under_the_publication_lock() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let worker = ready_worker("http://a:8000", "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let before = worker.models();
+    let unchanged = thread::scope(|threads| {
+        let publication = registry.global_routing_update.lock();
+        let refresh = threads.spawn(|| registry.refresh_models(&worker, vec![ModelCard::new("n")]));
+        // The refresh holds the overload edge while it waits for the lock.
+        while registry.overload_transitions.try_lock().is_some() && worker.models() == before {
+            thread::yield_now();
+        }
+        let unchanged = worker.models() == before;
+        drop(publication);
+        assert!(refresh.join().expect("the refresh ends"));
+        unchanged
+    });
+    assert!(unchanged);
 }
 
 #[test]

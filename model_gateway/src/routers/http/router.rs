@@ -3738,10 +3738,11 @@ impl Router {
                     Some(facts) => facts.aliased,
                     None => live().iter().any(names_an_alias),
                 },
-            worker_mutates_body: match kept {
-                Some(facts) => facts.mutates,
-                None => live().iter().any(|worker| worker.mutates_request()),
-            },
+            worker_mutates_body: self.worker_registry.unpublished_worker_edits_body()
+                || match kept {
+                    Some(facts) => facts.mutates,
+                    None => live().iter().any(|worker| worker.mutates_request()),
+                },
             wasm_request_hooks,
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry
@@ -7216,6 +7217,24 @@ mod tests {
             );
         }
         assert_eq!(counted.asked.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// A worker a batch holds back from the fleet is routable already, so a
+    /// body edit of its own buffers the body before the fleet shows it.
+    #[test]
+    fn the_body_decision_counts_the_body_edit_of_a_worker_a_batch_holds_back() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        registry.register_or_replace(Arc::new(Wrapper::around("http://worker1:8080")));
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+
+        let path = registry.batch_membership(2, || {
+            registry.register_or_replace(editing);
+            router.request_body_path(&headers, false)
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }
 
     #[test]

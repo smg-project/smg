@@ -174,7 +174,8 @@ type RemovalCondition<'a> = &'a mut dyn FnMut(&Arc<dyn Worker>) -> bool;
 struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
-    /// The models the published fleet shows.
+    /// The models the published fleet shows, and those of the workers a
+    /// batch holds back from it.
     shown: FxHashSet<String>,
     events: Vec<WorkerEvent>,
     /// New aliases of the batch's workers, each with its canonical model.
@@ -241,9 +242,9 @@ pub struct WorkerRegistry<G> {
     /// The models the published fleet shows ([`Self::model_count`]), set
     /// with that fleet.
     fleet_models: AtomicUsize,
-    /// Set while a batch holds back a worker of a model the published fleet
-    /// does not show.
-    fleet_held_back: AtomicBool,
+    /// Set while a batch holds back a worker that edits the HTTP body
+    /// ([`Self::unpublished_worker_edits_body`]).
+    unpublished_body_edit: AtomicBool,
 
     /// The worker map and its published list advance in one writer order.
     /// Readers take the last complete generation without the writer lock.
@@ -391,7 +392,7 @@ impl<G: Generation> WorkerRegistry<G> {
             )),
             indexed_models: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
-            fleet_held_back: AtomicBool::new(false),
+            unpublished_body_edit: AtomicBool::new(false),
             global_routing_update: parking_lot::Mutex::default(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
@@ -1046,17 +1047,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// shows: each worker's cards and its primary model, `unknown` once for
     /// untagged workers. The count rises before that fleet is published and
     /// falls after, so a reader of the fleet that reads the count next is
-    /// never told fewer models than the fleet shows. While a batch holds back
-    /// a worker of a model that fleet does not show, the index may route that
-    /// model, and the index's models are added: a bound, never below either.
+    /// never told fewer models than the fleet shows. A worker that a batch
+    /// holds back from the fleet, and that the index may route to already,
+    /// adds its models when it enters ([`Self::batch_membership`]).
     pub fn model_count(&self) -> usize {
-        let held_back = self.fleet_held_back.load(Ordering::SeqCst);
-        let fleet = self.fleet_models.load(Ordering::Relaxed);
-        if held_back {
-            fleet + self.indexed_model_count()
-        } else {
-            fleet
-        }
+        self.fleet_models.load(Ordering::Relaxed)
+    }
+
+    /// Whether a batch holds back from the published fleet a regular HTTP
+    /// worker that edits the body it is sent. The index may route to it
+    /// already, so a body decision that reads the fleet adds this.
+    pub fn unpublished_worker_edits_body(&self) -> bool {
+        self.unpublished_body_edit.load(Ordering::SeqCst)
     }
 
     /// Counts the keys of the model index that hold a worker, as
@@ -2721,6 +2723,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // mesh-imported (peer state could mutate a local worker's status).
         self.worker_origins.insert(worker_id.clone(), origin);
 
+        // Read before the worker is current, so no refresh of its cards
+        // falls between the fleet's read of them and the index's.
+        let model_ids = worker_model_ids(&worker);
         let update = self.global_routing_update.lock();
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         self.membership_changed(update, Some(worker.as_ref()), left.is_some());
@@ -2739,7 +2744,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
         // Update model index for O(1) lookups using copy-on-write.
-        for model_id in worker_model_ids(&worker) {
+        for model_id in model_ids {
             self.add_worker_to_model_index(&model_id, worker.clone(), origin);
             // Run after the model index so `add_model_alias` below sees the
             // model IDs this worker just contributed, and never while an index
@@ -2822,9 +2827,12 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Group synchronous writes on this thread, so a pass that adds or
     /// removes several workers builds the fleet once. The batch ends before
-    /// the caller can yield. Its new aliases wait for that fleet too. A
-    /// replacement, whose retired handle shares the entering one's runtime,
-    /// or a competing writer publishes the changes so far.
+    /// the caller can yield. Its new aliases wait for that fleet too. Until
+    /// then, what a held-back worker adds to [`Self::model_count`] and
+    /// [`Self::unpublished_worker_edits_body`] is counted when it enters,
+    /// as the index may route to it. A replacement, whose retired handle
+    /// shares the entering one's runtime, or a competing writer publishes
+    /// the changes so far.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2847,10 +2855,13 @@ impl<G: Generation> WorkerRegistry<G> {
         update.changed = true;
         if replaced || !update.batching_here() {
             self.publish_global(update);
-        } else if entering.is_some_and(|worker| {
-            snapshot::any_model_shown(worker, &mut |model_id| !update.shown.contains(model_id))
-        }) {
-            self.fleet_held_back.store(true, Ordering::SeqCst);
+        } else if let Some(worker) = entering {
+            add_models_shown(worker, &mut update.shown);
+            self.fleet_models
+                .fetch_max(update.shown.len(), Ordering::Relaxed);
+            if RoutingPool::HttpRegular.matches(worker) && worker.mutates_request() {
+                self.unpublished_body_edit.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2868,7 +2879,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         self.fleet_models.store(models, Ordering::Relaxed);
-        self.fleet_held_back.store(false, Ordering::SeqCst);
+        self.unpublished_body_edit.store(false, Ordering::SeqCst);
         update.changed = false;
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -3676,18 +3687,23 @@ pub fn worker_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
     model_ids
 }
 
-/// The distinct models `members` show, as `snapshot::any_model_shown` reads them.
+/// The distinct models `members` show.
 fn models_shown_by(members: &[Arc<dyn Worker>]) -> FxHashSet<String> {
     let mut models = FxHashSet::<String>::default();
     for worker in members {
-        snapshot::any_model_shown(worker.as_ref(), &mut |model_id| {
-            if !models.contains(model_id) {
-                models.insert(model_id.to_owned());
-            }
-            false
-        });
+        add_models_shown(worker.as_ref(), &mut models);
     }
     models
+}
+
+/// Adds the models `worker` shows, as `snapshot::any_model_shown` reads them.
+fn add_models_shown(worker: &dyn Worker, models: &mut FxHashSet<String>) {
+    snapshot::any_model_shown(worker, &mut |model_id| {
+        if !models.contains(model_id) {
+            models.insert(model_id.to_owned());
+        }
+        false
+    });
 }
 
 /// Statistics for the worker registry
