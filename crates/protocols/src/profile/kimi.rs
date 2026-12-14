@@ -9,6 +9,7 @@
 use std::{
     borrow::Cow,
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    ptr::from_ref,
     rc::Rc,
 };
 
@@ -266,77 +267,54 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
     Ok(())
 }
 
-/// A strict tool is refused if it declares a schema that requires values to
-/// nest without end through a required property or array entry. Other schema
-/// conflicts are left to the engine. Tools on requests and on system or
-/// developer messages follow the same rule.
+/// Only required cycles are protocol errors. Other conflicts stay with the engine.
 fn validate_strict_tool_schemas(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
-    for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
-        validate_strict_tool_schema(tool, || format!("tools[{index}]"))?;
-    }
-    for (at, message) in req.messages.iter().enumerate() {
-        for (index, tool) in message_tools(message).iter().enumerate() {
-            validate_strict_tool_schema(tool, || format!("messages[{at}].tools[{index}]"))?;
+    let root = (None, req.tools.as_deref().unwrap_or_default());
+    let messages = req.messages.iter().enumerate();
+    let messages = messages.map(|(i, msg)| (Some(i), message_tools(msg)));
+    for (message, tools) in std::iter::once(root).chain(messages) {
+        for (index, tool) in tools.iter().enumerate() {
+            let function = &tool.function;
+            let (Some(true), Some(parameters)) = (function.strict, &function.parameters) else {
+                continue;
+            };
+            if SchemaGraph::read(parameters).has_endless_schema() {
+                let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
+                let field = format!("{prefix}tools[{index}].function.parameters");
+                let message = format!(
+                    "Invalid schema for function '{}' ({field}): a schema it declares recurses without \
+                     end, so no finite value satisfies it", function.name
+                );
+                return Err(invalid_at(field, "invalid_function_parameters", message));
+            }
         }
     }
     Ok(())
 }
 
-/// Refuses `tool` when it is strict and its parameters declare a schema no
-/// finite value satisfies; `place` names where the request holds the tool.
-fn validate_strict_tool_schema(
-    tool: &Tool,
-    place: impl FnOnce() -> String,
-) -> Result<(), validator::ValidationError> {
-    if tool.function.strict != Some(true) {
-        return Ok(());
-    }
-    let Some(parameters) = &tool.function.parameters else {
-        return Ok(());
-    };
-    if !SchemaGraph::read(parameters).has_endless_schema() {
-        return Ok(());
-    }
-    let field = format!("{}.function.parameters", place());
-    let message = format!(
-        "Invalid schema for function '{}' ({field}): a schema it declares recurses without \
-         end, so no finite value satisfies it",
-        tool.function.name
-    );
-    Err(invalid_at(field, "invalid_function_parameters", message))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Dialect {
     Draft4,
     Draft6Or7,
     Draft2019,
+    #[default]
     Draft2020,
 }
 
 impl Dialect {
     fn declared(root: &Value) -> Self {
-        let uri = root
-            .get("$schema")
-            .and_then(Value::as_str)
-            .map(without_empty_fragment)
-            .and_then(|uri| {
-                uri.strip_prefix("https://")
-                    .or_else(|| uri.strip_prefix("http://"))
-            });
-        match uri {
-            Some("json-schema.org/draft-04/schema") => Self::Draft4,
-            Some("json-schema.org/draft-06/schema" | "json-schema.org/draft-07/schema") => {
-                Self::Draft6Or7
-            }
-            Some("json-schema.org/draft/2019-09/schema") => Self::Draft2019,
+        let uri = root.get("$schema").and_then(Value::as_str).unwrap_or("");
+        match without_empty_fragment(uri).split_once("://json-schema.org/") {
+            Some(("http" | "https", "draft-04/schema")) => Self::Draft4,
+            Some(("http" | "https", "draft-06/schema" | "draft-07/schema")) => Self::Draft6Or7,
+            Some(("http" | "https", "draft/2019-09/schema")) => Self::Draft2019,
             _ => Self::Draft2020,
         }
     }
 
-    fn resource_id(self, schema: &Map<String, Value>) -> Option<&str> {
+    fn resource_id(self, schema: &Keywords) -> Option<&str> {
         let key = if self == Self::Draft4 { "id" } else { "$id" };
         self.local_keywords(schema)?.get(key)?.as_str()
     }
@@ -345,123 +323,40 @@ impl Dialect {
         matches!(self, Self::Draft4 | Self::Draft6Or7)
     }
 
-    fn reference_keys(self) -> &'static [&'static str] {
-        match self {
-            Self::Draft4 | Self::Draft6Or7 => &["$ref"],
-            Self::Draft2019 => &["$ref", "$recursiveRef"],
-            Self::Draft2020 => &["$ref", "$dynamicRef"],
-        }
-    }
-
     /// Ignored siblings cannot introduce resources or constrain a value.
-    fn local_keywords(self, schema: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    fn local_keywords(self, schema: &Keywords) -> Option<&Keywords> {
         let ignore =
             self.ignores_ref_siblings() && schema.get("$ref").is_some_and(Value::is_string);
         (!ignore).then_some(schema)
     }
 
-    fn array_schemas(self, part: &Map<String, Value>) -> (Option<&[Value]>, Option<&Value>) {
+    fn array_schemas(self, part: &Keywords) -> (&[Value], Option<&Value>) {
         let items = part.get("items");
         if self == Self::Draft2020 {
-            let prefix = part.get("prefixItems").and_then(Value::as_array);
-            (
-                prefix.map(Vec::as_slice),
-                items.filter(|items| !items.is_array()),
-            )
-        } else if let Some(tuple) = items.and_then(Value::as_array) {
-            (Some(tuple), part.get("additionalItems"))
+            (list(part, "prefixItems"), items.filter(|v| !v.is_array()))
+        } else if let Some(Value::Array(tuple)) = items {
+            (tuple, part.get("additionalItems"))
         } else {
-            (None, items)
+            (&[], items)
         }
     }
 
-    fn required_match(self, part: &Map<String, Value>) -> Option<(u64, &Value)> {
+    fn contains(self, part: &Keywords) -> Option<(u64, u64, &Value)> {
         let schema = part.get("contains")?;
-        let count = match self {
-            Self::Draft4 => return None,
-            Self::Draft6Or7 => 1,
-            Self::Draft2019 | Self::Draft2020 => {
-                part.get("minContains").and_then(count_of).unwrap_or(1)
-            }
-        };
-        (count > 0).then_some((count, schema))
+        match self {
+            Self::Draft4 => None,
+            Self::Draft6Or7 => Some((1, u64::MAX, schema)),
+            _ => Some((
+                limit(part, "minContains", 1),
+                limit(part, "maxContains", u64::MAX),
+                schema,
+            )),
+        }
     }
 }
 
-type Anchors<'a> = IndexMap<&'a str, Option<&'a Value>>;
-type EmbeddedSchemas = HashSet<*const Map<String, Value>>;
-type ReferenceAndKeywords<'a> = (Vec<Option<&'a Value>>, Option<&'a Map<String, Value>>);
-
-/// A nested resource can change both the base URI and the dialect. Leave it
-/// to the engine without losing the rest of the root resource.
-fn index_resources(parameters: &Value, dialect: Dialect) -> (Anchors<'_>, EmbeddedSchemas) {
-    let supports_anchors = !dialect.ignores_ref_siblings();
-    let mut anchors = Anchors::new();
-    let mut embedded = EmbeddedSchemas::new();
-    let mut pending = vec![parameters];
-    while let Some(value) = pending.pop() {
-        let Some(schema) = value.as_object() else {
-            continue;
-        };
-        if !std::ptr::eq(value, parameters) && dialect.resource_id(schema).is_some() {
-            embedded.extend(
-                values_in(value)
-                    .filter_map(Value::as_object)
-                    .map(std::ptr::from_ref),
-            );
-            continue;
-        }
-        if supports_anchors {
-            let keywords = if dialect == Dialect::Draft2020 {
-                &["$anchor", "$dynamicAnchor"][..]
-            } else {
-                &["$anchor"][..]
-            };
-            for name in keywords
-                .iter()
-                .filter_map(|key| schema.get(*key).and_then(Value::as_str))
-            {
-                anchors
-                    .entry(name)
-                    .and_modify(|initial| *initial = None)
-                    .or_insert(Some(value));
-            }
-        }
-        // A pointer can name a definition inside an ignored sibling. Its own
-        // resource boundary still applies when reached through that pointer.
-        let (prefix, items) = dialect.array_schemas(schema);
-        pending.extend(prefix.into_iter().flatten().chain(items));
-        for (keyword, child) in schema {
-            match keyword.as_str() {
-                "properties" | "patternProperties" | "definitions" => {
-                    pending.extend(child.as_object().into_iter().flat_map(Map::values));
-                }
-                "$defs" | "dependentSchemas" if supports_anchors => {
-                    pending.extend(child.as_object().into_iter().flat_map(Map::values));
-                }
-                "dependencies" if dialect != Dialect::Draft2020 => {
-                    pending.extend(child.as_object().into_iter().flat_map(Map::values));
-                }
-                "allOf" | "anyOf" | "oneOf" => {
-                    pending.extend(child.as_array().into_iter().flatten());
-                }
-                "additionalProperties" | "not" => pending.push(child),
-                "contains" | "propertyNames" | "if" | "then" | "else"
-                    if dialect != Dialect::Draft4 =>
-                {
-                    pending.push(child);
-                }
-                "unevaluatedItems" | "unevaluatedProperties" | "contentSchema"
-                    if supports_anchors =>
-                {
-                    pending.push(child);
-                }
-                _ => {}
-            }
-        }
-    }
-    (anchors, embedded)
-}
+type Keywords = Map<String, Value>;
+type ReferenceAndKeywords<'a> = (Vec<Option<&'a Value>>, Option<&'a Keywords>);
 
 fn values_in(value: &Value) -> impl Iterator<Item = &Value> {
     let mut pending = vec![value];
@@ -476,94 +371,72 @@ fn values_in(value: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
-/// One reference with only metadata has the same identity as its target.
-const ANNOTATIONS: &[&str] = &[
-    "$ref",
-    "$dynamicRef",
-    "$recursiveRef",
-    "$recursiveAnchor",
-    "$schema",
-    "$id",
-    "$anchor",
-    "$dynamicAnchor",
-    "$comment",
-    "$defs",
-    "definitions",
-    "title",
-    "description",
-    "default",
-    "example",
-    "examples",
-    "deprecated",
-    "readOnly",
-    "writeOnly",
-];
+fn annotation(key: &str) -> bool {
+    matches!(key, "$schema" | "$id" | "$anchor")
+        || matches!(key, "$dynamicAnchor" | "$recursiveAnchor")
+        || matches!(key, "$defs" | "definitions" | "$comment")
+        || matches!(key, "title" | "description" | "default")
+        || matches!(key, "example" | "examples")
+        || matches!(key, "deprecated" | "readOnly" | "writeOnly")
+}
 
-/// The steps the walk may take for each value of the parameters. Some shapes
-/// make many values read the same large parts together.
+fn reference_or_annotation(key: &str) -> bool {
+    matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef") || annotation(key)
+}
+
+/// Shared schemas can otherwise be expanded once for every combination of branches.
 const WORK_PER_VALUE: usize = 32;
 const BYTES_PER_STEP: usize = 64;
 
-/// Each value must satisfy every applicable schema together. A minimum counts
-/// only distinct names or reachable positions that admit compatible children.
-/// Container rules apply only to their kind. Keywords outside the walk can
-/// still rule out possible exits.
+/// Intersect all constraints on one value before expanding its container kind.
+/// Unsupported assertions may hide a cycle but cannot prove one.
+#[derive(Default)]
 struct SchemaGraph<'a> {
     root: &'a Value,
     root_id: Option<Url>,
     local_bases: HashMap<&'a str, bool>,
     dialect: Dialect,
-    anchors: Anchors<'a>,
-    embedded: EmbeddedSchemas,
-    /// The same schemas can describe different children when a parent
-    /// restricts their kind or fixes their literal value.
+    anchors: IndexMap<&'a str, Option<&'a Value>>,
+    schema_objects: HashSet<*const Value>,
+    embedded: HashSet<*const Value>,
     ids: HashMap<IdKey, usize>,
-    schema_order: HashMap<*const Value, usize>,
     property_names: IndexSet<&'a str>,
     property_ids: HashMap<*const str, usize>,
     nodes: Vec<SchemaNode>,
     named: HashMap<*const Value, ValueBounds>,
+    unchecked: HashMap<*const Keywords, Kinds>,
     literals: IndexMap<LiteralKey<'a>, &'a Value>,
     literal_ids: HashMap<*const Value, Literal>,
     targets: HashMap<*const str, Option<&'a Value>>,
-    branches_by_list: HashMap<*const [Value], Rc<Branches<'a>>>,
+    branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
+    required: VecDeque<NodeToRead<'a>>,
+    choices: VecDeque<Deferred<'a>>,
+    optional: VecDeque<Deferred<'a>>,
     left: usize,
     stopped: bool,
 }
 
 type Branches<'a> = IndexMap<*const Value, &'a Value>;
-type IdKey = (Vec<usize>, Kinds, Option<Literal>);
+type IdKey = (Vec<*const Value>, Kinds, Vec<*const Value>);
 
 struct NodeToRead<'a> {
     index: usize,
     schemas: Vec<&'a Value>,
     named: Kinds,
-    literal: Option<Literal>,
-    candidates: Option<Rc<LiteralBounds>>,
-}
-
-#[derive(Default)]
-struct Pending<'a> {
-    required: VecDeque<NodeToRead<'a>>,
-    choices: VecDeque<Deferred<'a>>,
-    optional: VecDeque<Deferred<'a>>,
+    excluded: Vec<&'a Value>,
 }
 
 enum Deferred<'a> {
     Branches(NodeToRead<'a>, Vec<Rc<Branches<'a>>>),
-    Properties {
-        owner: usize,
-        fields: IndexMap<usize, Vec<&'a Value>>,
-        rules: Vec<PropertyRule<'a>>,
-        requirement: Option<Requirement>,
-    },
-    Array(usize, Positions<'a>, Option<&'a [Value]>),
+    Properties(usize, ObjectFields<'a>),
+    Array(usize, Positions<'a>),
 }
 
 #[derive(Debug)]
 struct WorkLimit;
 
-/// One value of a [`SchemaGraph`], by the ids of the values it names.
+type WalkResult<T = ()> = Result<T, WorkLimit>;
+
 #[derive(Default)]
 struct SchemaNode {
     impossible: bool,
@@ -572,33 +445,54 @@ struct SchemaNode {
     optional: Vec<usize>,
 }
 
-/// A tail or an unnamed property can supply many interchangeable values.
-/// Its capacity is a weight, so a large minimum never expands the graph.
-struct Requirement {
+/// A weight counts interchangeable positions without expanding a large minimum.
+type Requirement = (u64, Vec<(usize, u64)>);
+
+enum LiteralCheck<'a> {
+    Apply(&'a Value, Literal),
+    Count(usize, Join),
+    Finish(usize, (*const Value, Literal)),
+}
+
+type Dependencies = IndexMap<usize, Vec<usize>>;
+
+#[derive(Default)]
+struct ObjectFields<'a> {
+    required: IndexSet<usize>,
+    dependencies: Dependencies,
+    fields: IndexMap<Property, Vec<&'a Value>>,
+    rules: Vec<&'a Keywords>,
     minimum: u64,
-    choices: Vec<(usize, u64)>,
+    maximum: u64,
 }
 
-impl Requirement {
-    fn one(choices: Vec<usize>) -> Self {
-        Self {
-            minimum: 1,
-            choices: choices.into_iter().map(|id| (id, 1)).collect(),
-        }
-    }
+fn patterns(part: &Keywords) -> Option<&Keywords> {
+    part.get("patternProperties")?
+        .as_object()
+        .filter(|map| !map.is_empty())
 }
 
-struct PropertyRule<'a> {
-    declared: HashSet<usize>,
-    patterns: Option<&'a Map<String, Value>>,
-    additional: Option<&'a Value>,
+fn additional(part: &Keywords) -> Option<&Value> {
+    part.get("additionalProperties")
+        .filter(|v| !matches!(v, Value::Bool(true)))
 }
 
+/// The last slot covers the interchangeable tail.
+#[derive(Default)]
 struct Positions<'a> {
     minimum: u64,
     maximum: u64,
     entries: Vec<ArrayEntry<'a>>,
-    matches: Vec<(&'a Value, Requirement)>,
+    matches: Vec<(u64, u64, &'a Value)>,
+    excluded: Vec<&'a Value>,
+}
+
+#[derive(Clone, Default)]
+struct SlotMatch<'a> {
+    kinds: Kinds,
+    schemas: Vec<&'a Value>,
+    hits: Vec<usize>,
+    excluded: Vec<&'a Value>,
 }
 
 #[derive(Default)]
@@ -607,682 +501,773 @@ struct ArrayEntry<'a> {
     items_starting_here: Vec<&'a Value>,
 }
 
-/// Only literal patterns with optional anchors are decided here. An unknown
-/// match cannot prove that additionalProperties governs the name.
-fn property_matches(pattern: &str, name: &str) -> Option<bool> {
-    let start = pattern.starts_with('^');
-    let end = pattern.ends_with('$');
-    let text = pattern.strip_prefix('^').unwrap_or(pattern);
-    let text = text.strip_suffix('$').unwrap_or(text);
-    if text.contains([
-        '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\',
-    ]) {
-        return None;
-    }
-    Some(match (start, end) {
-        (true, true) => name == text,
-        (true, false) => name.starts_with(text),
-        (false, true) => name.ends_with(text),
-        (false, false) => name.contains(text),
-    })
+#[derive(Eq, Hash, PartialEq)]
+enum Property {
+    Named(usize),
+    Other(String),
 }
 
-/// The `allOf` branches of `schema`; an `anyOf` or `oneOf` of one branch is an
-/// `allOf` of it.
-fn branches_of(schema: &Map<String, Value>) -> impl Iterator<Item = &Value> {
-    let all = schema.get("allOf").and_then(Value::as_array);
-    let alone = ["anyOf", "oneOf"].into_iter().filter_map(move |key| {
-        let list = schema.get(key)?.as_array()?;
-        list.first().filter(|_| list.len() == 1)
-    });
-    all.into_iter().flatten().chain(alone)
+/// An unknown pattern cannot prove that additionalProperties governs the name.
+fn literal_pattern(pattern: &str) -> Option<(&str, bool, bool)> {
+    let text = pattern.strip_prefix('^').unwrap_or(pattern);
+    let text = text.strip_suffix('$').unwrap_or(text);
+    (!text.contains([
+        '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\',
+    ]))
+    .then_some((text, pattern.starts_with('^'), pattern.ends_with('$')))
+}
+
+/// A single alternative constrains the same value just like an allOf branch.
+fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
+    use Join::{All, Any, One};
+    [("allOf", All), ("anyOf", Any), ("oneOf", One)]
+        .into_iter()
+        .filter_map(move |(key, join)| {
+            let branches = schema.get(key)?.as_array()?.as_slice();
+            Some((if branches.len() == 1 { All } else { join }, branches))
+        })
 }
 
 impl<'a> SchemaGraph<'a> {
     fn read(root: &'a Value) -> Self {
         let dialect = Dialect::declared(root);
-        let (anchors, embedded) = index_resources(root, dialect);
         let mut graph = Self {
             root,
             root_id: root
                 .as_object()
                 .and_then(|map| dialect.resource_id(map))
                 .and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
-            local_bases: HashMap::new(),
             dialect,
-            anchors,
-            embedded,
-            ids: HashMap::new(),
-            schema_order: HashMap::new(),
-            property_names: IndexSet::new(),
-            property_ids: HashMap::new(),
-            nodes: Vec::new(),
-            named: HashMap::new(),
-            literals: IndexMap::new(),
-            literal_ids: HashMap::new(),
-            targets: HashMap::new(),
-            branches_by_list: HashMap::new(),
             left: WORK_PER_VALUE * values_in(root).count(),
-            stopped: false,
+            ..Self::default()
         };
+        graph.index_resources();
         graph.stopped = graph.read_nodes().is_err();
         graph
     }
 
-    /// Finish unconditional descendants before expanding choices, then check
-    /// optional declarations. A wide choice can spend the entire budget.
-    fn read_nodes(&mut self) -> Result<(), WorkLimit> {
-        let mut pending = Pending::default();
-        self.id(&[self.root], ANY, None, &mut pending)?;
-        loop {
-            while let Some(next) = pending.required.pop_front() {
-                self.read_node(next, &mut pending)?;
-            }
-            let Some(next) = pending
-                .choices
-                .pop_front()
-                .or_else(|| pending.optional.pop_front())
-            else {
-                return Ok(());
+    /// A nested resource can change both the base URI and the dialect. Leave it
+    /// to the engine without losing the rest of the root resource.
+    fn index_resources(&mut self) {
+        let dialect = self.dialect;
+        let modern = !dialect.ignores_ref_siblings();
+        let mut pending = vec![self.root];
+        while let Some(value) = pending.pop() {
+            let Value::Object(schema) = value else {
+                continue;
             };
-            match next {
-                Deferred::Branches(node, lists) => self.alternatives(node, lists, &mut pending)?,
-                Deferred::Properties {
-                    owner,
-                    fields,
-                    rules,
-                    mut requirement,
-                } => {
-                    for (name, mut schemas) in fields {
-                        self.apply_rules(name, &mut schemas, &rules)?;
-                        let child = self.id(&schemas, ANY, None, &mut pending)?;
-                        self.nodes[owner].optional.push(child);
-                        if let Some(group) = &mut requirement {
-                            group.choices.push((child, 1));
+            if !std::ptr::eq(value, self.root) && dialect.resource_id(schema).is_some() {
+                let nested = values_in(value).filter(|v| v.is_object());
+                self.embedded.extend(nested.map(from_ref));
+                continue;
+            }
+            self.schema_objects.insert(from_ref(value));
+            // A pointer can still reach a resource inside an ignored sibling.
+            let (prefix, items) = dialect.array_schemas(schema);
+            pending.extend(prefix.iter().chain(items));
+            for (keyword, child) in schema {
+                match keyword.as_str() {
+                    "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
+                    "$anchor" | "$dynamicAnchor" if modern => {
+                        if let Some(name) = child.as_str() {
+                            let entry = self.anchors.entry(name);
+                            entry.and_modify(|slot| *slot = None).or_insert(Some(value));
                         }
                     }
-                    self.nodes[owner].alternatives.extend(requirement);
-                }
-                Deferred::Array(owner, positions, value) => {
-                    self.array_choices(owner, positions, value, &mut pending)?;
+                    "$defs" | "dependentSchemas" if !modern => {}
+                    "dependencies" if dialect == Dialect::Draft2020 => {}
+                    "properties" | "patternProperties" | "definitions" | "$defs"
+                    | "dependentSchemas" | "dependencies" => {
+                        pending.extend(child.as_object().into_iter().flat_map(Map::values));
+                    }
+                    "allOf" | "anyOf" | "oneOf" => {
+                        pending.extend(child.as_array().into_iter().flatten());
+                    }
+                    "additionalProperties" | "not" => pending.push(child),
+                    "contains" | "propertyNames" | "if" | "then" | "else"
+                        if dialect != Dialect::Draft4 =>
+                    {
+                        pending.push(child);
+                    }
+                    "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
+                        pending.push(child);
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    fn spend(&mut self, steps: usize) -> Result<(), WorkLimit> {
+    fn defer(&mut self, task: Deferred<'a>, required: bool) {
+        if required {
+            self.choices.push_back(task);
+        } else {
+            self.optional.push_back(task);
+        }
+    }
+
+    /// A wide choice can spend the entire budget. Finish mandatory descendants first.
+    fn read_nodes(&mut self) -> WalkResult {
+        self.id(&[self.root], ANY, &[])?;
+        loop {
+            while let Some(next) = self.required.pop_front() {
+                self.read_node(next)?;
+            }
+            let choice = self.choices.pop_front();
+            match choice.or_else(|| self.optional.pop_front()) {
+                None => return Ok(()),
+                Some(Deferred::Branches(node, lists)) => self.alternatives(node, lists),
+                Some(Deferred::Properties(id, fields)) => self.property_choices(id, fields),
+                Some(Deferred::Array(id, slots)) => self.array_choices(id, slots),
+            }?;
+        }
+    }
+
+    fn spend(&mut self, steps: usize) -> WalkResult {
         self.left = self.left.checked_sub(steps).ok_or(WorkLimit)?;
         Ok(())
     }
 
-    /// A selected literal stays fixed through every branch and child.
-    fn id(
-        &mut self,
-        schemas: &[&'a Value],
-        outer: Kinds,
-        literal: Option<Literal>,
-        pending: &mut Pending<'a>,
-    ) -> Result<usize, WorkLimit> {
-        self.spend(sort_cost(schemas.len()))?;
-        let mut ordered = Vec::with_capacity(schemas.len());
-        for schema in schemas {
-            let schema = self.resolved(schema)?;
-            let next = self.schema_order.len();
-            let order = *self
-                .schema_order
-                .entry(std::ptr::from_ref(schema))
-                .or_insert(next);
-            ordered.push((order, schema));
-        }
-        ordered.sort_unstable_by_key(|&(order, _)| order);
-        ordered.dedup_by_key(|(order, _)| *order);
-        let (places, schemas): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
-        let mut bounds = Vec::with_capacity(schemas.len());
-        for schema in &schemas {
-            bounds.push(self.named_bounds(schema)?);
-        }
-        let (named, candidates) = if let Some(key) = literal {
-            let named = bounds
-                .iter()
-                .fold(outer & key.0, |kinds, part| kinds & part.at(key).possible);
-            (named, None)
-        } else {
-            let combined = self.combine(Join::All, &bounds)?;
-            let named = outer & combined.kinds.possible;
-            let candidates = combined
-                .literals
-                .filter(|_| named & combined.other.possible == 0);
-            (named, candidates)
-        };
-        let key = (places, named, literal);
-        if let Some(&index) = self.ids.get(&key) {
-            return Ok(index);
-        }
-        let index = self.nodes.len();
-        self.nodes.push(SchemaNode::default());
-        self.ids.insert(key, index);
-        pending.required.push_back(NodeToRead {
-            index,
-            schemas,
-            named,
-            literal,
-            candidates,
-        });
-        Ok(index)
-    }
-
-    /// Keep each required edge as soon as it is known, but publish a choice
-    /// only after reading every branch. An unread branch could end a cycle.
-    fn read_node(
-        &mut self,
-        next: NodeToRead<'a>,
-        pending: &mut Pending<'a>,
-    ) -> Result<(), WorkLimit> {
-        let NodeToRead {
-            index,
-            ref schemas,
-            named,
-            literal,
-            ..
-        } = next;
-        self.spend(1 + schemas.len())?;
-        if named == 0 {
-            self.nodes[index].impossible = true;
-            return Ok(());
-        }
-        // Scalars need no children. Objects and arrays may need different branches.
-        if named & SCALARS != 0 {
-            return Ok(());
-        }
-        if named == OBJECT_OR_ARRAY || next.candidates.is_some() {
-            pending
-                .choices
-                .push_back(Deferred::Branches(next, Vec::new()));
-            return Ok(());
-        }
-        let mut parts = Vec::new();
-        let mut seen = HashSet::new();
-        for own in schemas.iter().copied().filter_map(Value::as_object) {
-            self.add_parts(own, &mut seen, &mut parts)?;
-        }
-        let value = literal.map(|(_, id)| self.literals[id]);
-        if named == OBJECT {
-            self.properties(index, &parts, value.and_then(Value::as_object), pending)?;
-        } else {
-            self.array(
-                index,
-                &parts,
-                value.and_then(Value::as_array).map(Vec::as_slice),
-                pending,
-            )?;
-        }
-        let mut lists = Vec::new();
-        for part in parts {
-            for key in ["anyOf", "oneOf"] {
-                if let Some(list) = part
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .filter(|l| l.len() > 1)
-                {
-                    let key = std::ptr::from_ref(list.as_slice());
-                    lists.push(Rc::clone(&self.branches_by_list[&key]));
-                }
-            }
-        }
-        if !lists.is_empty() {
-            pending.choices.push_back(Deferred::Branches(next, lists));
-        }
-        Ok(())
-    }
-
-    fn array(
-        &mut self,
-        owner: usize,
-        parts: &[&'a Map<String, Value>],
-        literal: Option<&'a [Value]>,
-        pending: &mut Pending<'a>,
-    ) -> Result<(), WorkLimit> {
-        let positions = self.entries(parts, literal.map(<[Value]>::len))?;
-        if positions.minimum > positions.maximum {
-            self.nodes[owner].impossible = true;
-            return Ok(());
-        }
-        let mut active = Vec::new();
-        let minimum = usize::try_from(positions.minimum).unwrap_or(usize::MAX);
-        for (at, entry) in positions.entries.iter().take(minimum).enumerate() {
-            let schemas = self.at_position(&mut active, entry)?;
-            if !schemas.is_empty() {
-                let value = literal.map(|values| self.literal(&values[at]));
-                let child = self.id(&schemas, ANY, value, pending)?;
-                self.nodes[owner].needs.push(child);
-            }
-        }
-        if !positions.matches.is_empty() {
-            pending
-                .choices
-                .push_back(Deferred::Array(owner, positions, literal));
-        } else if minimum < positions.entries.len() {
-            pending
-                .optional
-                .push_back(Deferred::Array(owner, positions, literal));
-        }
-        Ok(())
-    }
-
-    fn array_choices(
-        &mut self,
-        owner: usize,
-        positions: Positions<'a>,
-        literal: Option<&'a [Value]>,
-        pending: &mut Pending<'a>,
-    ) -> Result<(), WorkLimit> {
-        let Positions {
-            minimum,
-            maximum,
-            entries,
-            mut matches,
-        } = positions;
-        let mut active = Vec::new();
-        let mut prefix = None;
-        for (at, entry) in entries.iter().enumerate() {
-            let mut schemas = self.at_position(&mut active, entry)?;
-            let mut through = prefix;
-            if (at as u64) >= minimum && !schemas.is_empty() {
-                let child = self.id(&schemas, ANY, None, pending)?;
-                self.nodes[owner].optional.push(child);
-                if !matches.is_empty() && at + 1 < entries.len() {
-                    through = Some(self.after_prefix(prefix, child));
-                }
-            }
-            let capacity = if at + 1 < entries.len() {
-                1
-            } else if maximum == u64::MAX {
-                u64::MAX
-            } else {
-                maximum - at as u64
-            };
-            let value = literal.map(|values| self.literal(&values[at]));
-            for (schema, group) in &mut matches {
-                schemas.push(*schema);
-                let child = self.id(&schemas, ANY, value, pending)?;
-                schemas.pop();
-                group
-                    .choices
-                    .push((self.after_prefix(prefix, child), capacity));
-            }
-            prefix = through;
-        }
-        self.nodes[owner]
-            .alternatives
-            .extend(matches.into_iter().map(|(_, group)| group));
-        Ok(())
-    }
-
-    /// A match at a later position has to be reachable through every earlier one.
-    fn after_prefix(&mut self, prefix: Option<usize>, child: usize) -> usize {
-        let Some(previous) = prefix.filter(|&id| id != child) else {
-            return child;
-        };
+    fn new_node(&mut self) -> usize {
         let id = self.nodes.len();
-        self.nodes.push(SchemaNode {
-            needs: vec![previous, child],
-            ..SchemaNode::default()
-        });
+        self.nodes.push(SchemaNode::default());
         id
     }
 
-    fn property_id(&mut self, name: &'a str) -> usize {
-        *self
-            .property_ids
-            .entry(std::ptr::from_ref(name))
-            .or_insert_with(|| self.property_names.insert_full(name).0)
-    }
-
-    fn properties(
+    /// A literal must satisfy the same constraints across every branch that uses it.
+    fn id(
         &mut self,
-        owner: usize,
-        parts: &[&'a Map<String, Value>],
-        literal: Option<&'a Map<String, Value>>,
-        pending: &mut Pending<'a>,
-    ) -> Result<(), WorkLimit> {
-        let mut required = IndexSet::new();
-        let mut fields: IndexMap<usize, Vec<&Value>> = IndexMap::new();
-        let mut rules = Vec::new();
-        let mut minimum = 0;
-        let mut maximum = u64::MAX;
-        for part in parts {
-            minimum = minimum.max(part.get("minProperties").and_then(count_of).unwrap_or(0));
-            maximum = maximum.min(
-                part.get("maxProperties")
-                    .and_then(count_of)
-                    .unwrap_or(u64::MAX),
-            );
-            let names = part.get("required").and_then(Value::as_array);
-            let properties = part.get("properties").and_then(Value::as_object);
-            let patterns = part
-                .get("patternProperties")
-                .and_then(Value::as_object)
-                .filter(|map| !map.is_empty());
-            let additional = part
-                .get("additionalProperties")
-                .filter(|value| !matches!(value, Value::Bool(true)));
-            self.spend(1 + names.map_or(0, Vec::len) + properties.map_or(0, Map::len))?;
-            required.extend(
-                names
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|name| self.property_id(name)),
-            );
-            let mut declared = HashSet::new();
-            for (name, schema) in properties.into_iter().flatten() {
-                let id = self.property_id(name);
-                fields.entry(id).or_default().push(schema);
-                if additional.is_some() {
-                    declared.insert(id);
+        schemas: &[&'a Value],
+        mut outer: Kinds,
+        excluded: &[&'a Value],
+    ) -> WalkResult<usize> {
+        self.spend(sort_cost(schemas.len()) + sort_cost(excluded.len()))?;
+        let mut distinct = IndexMap::with_capacity(schemas.len());
+        for &schema in schemas {
+            let target = self.resolved(schema)?;
+            distinct.insert(from_ref(target), target);
+        }
+        let (mut places, schemas): (Vec<_>, Vec<_>) = distinct.into_iter().unzip();
+        places.sort_unstable();
+        let mut exclusions = Vec::with_capacity(excluded.len());
+        let mut uncounted_scalars = SCALARS;
+        for &schema in excluded {
+            let kinds = self.named_bounds(schema)?.kinds;
+            outer &= !kinds.guaranteed;
+            uncounted_scalars &= !kinds.possible;
+            exclusions.push(from_ref(schema));
+        }
+        exclusions.sort_unstable();
+        let bounds = schemas.iter().map(|&schema| self.named_bounds(schema));
+        let bounds = bounds.collect::<WalkResult<Vec<_>>>()?;
+        let combined = self.combine(Join::All, &bounds)?;
+        let named = outer & combined.other.possible;
+        let key = (places, outer & combined.kinds.possible, exclusions);
+        if let Some(&index) = self.ids.get(&key) {
+            return Ok(index);
+        }
+        let index = self.new_node();
+        self.ids.insert(key, index);
+        if named & uncounted_scalars != 0 {
+            return Ok(index);
+        }
+        if let Some(values) = combined.literals {
+            for (&literal, bounds) in values.as_ref() {
+                self.spend(1)?;
+                if bounds.possible & outer != 0
+                    && (bounds.guaranteed != 0 && excluded.is_empty()
+                        || self.accepts_literal(&schemas, excluded, literal)?)
+                {
+                    return Ok(index);
                 }
             }
-            if patterns.is_some() || additional.is_some() {
-                rules.push(PropertyRule {
-                    declared,
-                    patterns,
-                    additional,
-                });
-            }
         }
-        if let Some(value) = literal {
-            self.spend(value.len() + required.len())?;
-            if (value.len() as u64) < minimum
-                || required
-                    .iter()
-                    .any(|&id| !value.contains_key(self.property_names[id]))
-            {
-                self.nodes[owner].impossible = true;
-                return Ok(());
-            }
-            required.extend(value.keys().map(|name| self.property_id(name)));
-        }
-        if maximum < minimum.max(required.len() as u64) {
-            self.nodes[owner].impossible = true;
-            return Ok(());
-        }
-        let extra = minimum.saturating_sub(required.len() as u64);
-        let mut defaults = Vec::new();
-        if extra > 0 {
-            for rule in &rules {
-                let mut fallback = rule.additional;
-                for (pattern, schema) in rule.patterns.into_iter().flatten() {
-                    self.spend(1 + pattern.len() / BYTES_PER_STEP)?;
-                    let exact = pattern.strip_prefix('^').and_then(|p| p.strip_suffix('$'));
-                    if let Some(name) =
-                        exact.filter(|name| property_matches(pattern, name) == Some(true))
-                    {
-                        fields.entry(self.property_id(name)).or_default();
-                    } else {
-                        // A pattern may cover other names in this part only.
-                        fallback = None;
-                        if matches!(pattern.as_str(), "" | "^" | "$") {
-                            defaults.push(schema);
-                        }
-                    }
-                }
-                defaults.extend(fallback);
-            }
-        }
-        // Visit narrow requirements before expensive merges, in a stable order.
-        self.spend(sort_cost(required.len()))?;
-        required.sort_by_cached_key(|&id| {
-            (fields.get(&id).map_or(0, Vec::len), self.property_names[id])
-        });
-        let has_patterns = rules.iter().any(|rule| rule.patterns.is_some());
-        let mut read_default = false;
-        for id in required {
-            let mut schemas = fields.swap_remove(&id).unwrap_or_default();
-            if schemas.is_empty()
-                && !has_patterns
-                && literal.is_none()
-                && std::mem::replace(&mut read_default, true)
-            {
-                continue;
-            }
-            self.apply_rules(id, &mut schemas, &rules)?;
-            if !schemas.is_empty() {
-                let value = literal
-                    .and_then(|map| map.get(self.property_names[id]))
-                    .map(|value| self.literal(value));
-                let child = self.id(&schemas, ANY, value, pending)?;
-                self.nodes[owner].needs.push(child);
-            }
-        }
-        if literal.is_some() {
-            return Ok(());
-        }
-        let mut requirement = None;
-        if !read_default && !defaults.is_empty() {
-            let other = self.id(&defaults, ANY, None, pending)?;
-            if extra > fields.len() as u64 {
-                self.nodes[owner].needs.push(other);
-            } else {
-                requirement = Some(Requirement {
-                    minimum: extra,
-                    choices: vec![(other, extra)],
-                });
-            }
-        }
-        if !fields.is_empty() {
-            let jobs = if requirement.is_some() {
-                &mut pending.choices
-            } else {
-                &mut pending.optional
-            };
-            jobs.push_back(Deferred::Properties {
-                owner,
-                fields,
-                rules,
-                requirement,
+        if named == 0 {
+            self.nodes[index].impossible = true;
+        } else {
+            self.required.push_back(NodeToRead {
+                index,
+                schemas,
+                named,
+                excluded: excluded.to_vec(),
             });
         }
-        Ok(())
+        Ok(index)
     }
 
-    /// Required and optional names share the same rules. Only a declaration
-    /// or a matching pattern in this part exempts a name from its fallback.
-    fn apply_rules(
-        &mut self,
-        id: usize,
-        schemas: &mut Vec<&'a Value>,
-        rules: &[PropertyRule<'a>],
-    ) -> Result<(), WorkLimit> {
-        self.spend(rules.len())?;
-        for rule in rules {
-            let mut covered = rule.declared.contains(&id);
-            for (pattern, schema) in rule.patterns.into_iter().flatten() {
-                let name = self.property_names[id];
-                self.spend(1 + (name.len() + pattern.len()) / BYTES_PER_STEP)?;
-                match property_matches(pattern, name) {
-                    Some(true) => schemas.push(schema),
-                    Some(false) => continue,
-                    None => {}
-                }
-                covered = true;
-            }
-            if !covered {
-                schemas.extend(rule.additional);
-            }
+    /// Follow references and conjunctions once per value, even in a cycle.
+    fn read_node(&mut self, next: NodeToRead<'a>) -> WalkResult {
+        let (index, named) = (next.index, next.named);
+        self.spend(1 + next.schemas.len())?;
+        if named == OBJECT_OR_ARRAY {
+            self.choices.push_back(Deferred::Branches(next, Vec::new()));
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// A branch already selected is a conjunct. Test its identity without
-    /// scanning the whole list again for every branch.
-    fn alternatives(
-        &mut self,
-        node: NodeToRead<'a>,
-        lists: Vec<Rc<Branches<'a>>>,
-        pending: &mut Pending<'a>,
-    ) -> Result<(), WorkLimit> {
-        let NodeToRead {
-            index,
-            schemas,
-            named,
-            literal,
-            candidates,
-        } = node;
-        if let Some(values) = candidates {
-            self.spend(values.len())?;
-            let mut taken = Vec::new();
-            for (&key, bounds) in values.as_ref() {
-                if named & bounds.possible != 0 {
-                    taken.push(self.id(&schemas, named, Some(key), pending)?);
-                }
-            }
-            self.nodes[index].alternatives.push(Requirement::one(taken));
-        } else if named == OBJECT_OR_ARRAY {
-            let object = self.id(&schemas, OBJECT, None, pending)?;
-            let array = self.id(&schemas, ARRAY, None, pending)?;
-            self.nodes[index]
-                .alternatives
-                .push(Requirement::one(vec![object, array]));
+        // A position that must miss a contains clause cannot require that same schema.
+        let (mut seen, mut forbidden) = (HashSet::new(), HashSet::new());
+        for &schema in &next.excluded {
+            let target = self.resolved(schema)?;
+            forbidden.insert(self.index_literal(target)?);
         }
-        for list in lists {
-            self.spend(schemas.len())?;
-            if schemas
-                .iter()
-                .any(|schema| list.contains_key(&std::ptr::from_ref(*schema)))
-            {
+        let mut pending: Vec<_> = next.schemas.iter().rev().copied().collect();
+        let (mut parts, mut lists) = (Vec::new(), Vec::new());
+        while let Some(schema) = pending.pop() {
+            self.spend(1)?;
+            if !seen.insert(from_ref(schema)) {
                 continue;
             }
-            let mut taken = Vec::new();
-            for &branch in list.values() {
-                self.spend(1)?;
-                if named & self.bounds_of(branch).kinds.possible != 0 {
-                    self.spend(schemas.len())?;
-                    let mut together = Vec::with_capacity(schemas.len() + 1);
-                    together.extend_from_slice(&schemas);
-                    together.push(branch);
-                    taken.push(self.id(&together, named, literal, pending)?);
-                }
+            if !forbidden.is_empty() && forbidden.contains(&self.index_literal(schema)?) {
+                self.nodes[index].impossible = true;
+                return Ok(());
             }
-            self.nodes[index].alternatives.push(Requirement::one(taken));
+            let (targets, local) = self.reference_and_keywords(schema)?;
+            pending.extend(targets.into_iter().flatten());
+            let Some(part) = local else { continue };
+            parts.push(part);
+            if let Some(choices) = self.branches.get(&from_ref(part)) {
+                lists.extend_from_slice(choices);
+            }
+            for (_, list) in joins(part).filter(|(join, _)| matches!(join, Join::All)) {
+                self.spend(list.len())?;
+                pending.extend(list);
+            }
+        }
+        match named {
+            OBJECT => self.properties(index, &parts)?,
+            ARRAY => self.array(index, &parts)?,
+            _ => {}
+        }
+        if !lists.is_empty() {
+            self.choices.push_back(Deferred::Branches(next, lists));
         }
         Ok(())
     }
 
-    /// A fixed array has one slot per value. Otherwise the last slot stands
-    /// for every position after the longest prefix.
-    fn entries(
-        &mut self,
-        parts: &[&'a Map<String, Value>],
-        length: Option<usize>,
-    ) -> Result<Positions<'a>, WorkLimit> {
-        let mut entries = vec![ArrayEntry::default()];
-        let mut minimum = length.unwrap_or(0) as u64;
-        let mut maximum = length.map_or(u64::MAX, |len| len as u64);
-        if let Some(length) = length {
-            self.spend(length)?;
-            entries.resize_with(length.max(1), ArrayEntry::default);
-        }
+    fn array(&mut self, owner: usize, parts: &[&'a Keywords]) -> WalkResult {
+        let mut slots = Positions {
+            maximum: u64::MAX,
+            ..Positions::default()
+        };
+        let entries = &mut slots.entries;
         for part in parts {
             let (prefix, items) = self.dialect.array_schemas(part);
-            let past_prefix = prefix.map_or(0, <[Value]>::len);
-            self.spend(1 + past_prefix)?;
-            if entries.len() <= past_prefix {
-                entries.resize_with(past_prefix + 1, ArrayEntry::default);
-            }
-            for (slot, entry) in entries.iter_mut().zip(prefix.into_iter().flatten()) {
+            self.spend(1 + prefix.len())?;
+            entries.resize_with(entries.len().max(prefix.len() + 1), ArrayEntry::default);
+            for (slot, entry) in entries.iter_mut().zip(prefix) {
                 slot.prefix.push(entry);
             }
             if let Some(items) = items {
                 if matches!(items, Value::Bool(false)) {
-                    maximum = maximum.min(past_prefix as u64);
+                    slots.maximum = slots.maximum.min(prefix.len() as u64);
                 }
-                entries[past_prefix].items_starting_here.push(items);
+                entries[prefix.len()].items_starting_here.push(items);
             }
-            minimum = minimum.max(part.get("minItems").and_then(count_of).unwrap_or(0));
-            maximum = maximum.min(part.get("maxItems").and_then(count_of).unwrap_or(u64::MAX));
+            slots.minimum = slots.minimum.max(limit(part, "minItems", 0));
+            slots.maximum = slots.maximum.min(limit(part, "maxItems", u64::MAX));
         }
-        let mut matches = Vec::new();
-        for (count, schema) in parts
-            .iter()
-            .filter_map(|part| self.dialect.required_match(part))
-        {
-            minimum = minimum.max(count);
-            if maximum == count && maximum != u64::MAX {
+        for (min, max, schema) in parts.iter().filter_map(|part| self.dialect.contains(part)) {
+            slots.minimum = slots.minimum.max(min);
+            if min > max || matches!(schema, Value::Bool(true)) {
+                slots.maximum = slots.maximum.min(max);
+            } else if max == 0 {
+                slots.excluded.push(schema);
+            } else if slots.maximum == min && slots.maximum != u64::MAX {
                 entries[0].items_starting_here.push(schema);
-            } else if !matches!(schema, Value::Bool(true)) {
-                matches.push((
-                    schema,
-                    Requirement {
-                        minimum: count,
-                        choices: Vec::new(),
-                    },
-                ));
+            } else if min > 0 || max < slots.maximum {
+                slots.matches.push((min, max, schema));
             }
         }
-        entries.truncate(usize::try_from(maximum).unwrap_or(usize::MAX));
-        Ok(Positions {
-            minimum,
-            maximum,
-            entries,
-            matches,
-        })
+        if slots.matches.len() > 1 {
+            let mut counts = HashMap::from([(0_u16, 0_u64)]);
+            for &(count, _, schema) in &slots.matches {
+                if slots.minimum >= entries.len() as u64 {
+                    break;
+                }
+                let kinds = self.named_bounds(schema)?.kinds.possible;
+                self.spend(counts.len())?;
+                for (used, previous) in counts.clone() {
+                    if used & kinds == 0 {
+                        let needed = counts.entry(used | kinds).or_default();
+                        *needed = (*needed).max(previous.saturating_add(count));
+                        slots.minimum = slots.minimum.max(*needed);
+                    }
+                }
+            }
+        }
+        if slots.minimum > slots.maximum {
+            self.nodes[owner].impossible = true;
+            return Ok(());
+        }
+        entries.truncate(usize::try_from(slots.maximum).unwrap_or(usize::MAX));
+        let required = usize::try_from(slots.minimum).unwrap_or(usize::MAX);
+        let mut active = Vec::new();
+        for entry in entries.iter().take(required) {
+            let schemas = self.at_position(&mut active, entry)?;
+            if !schemas.is_empty() || !slots.excluded.is_empty() {
+                let child = self.id(&schemas, ANY, &slots.excluded)?;
+                self.nodes[owner].needs.push(child);
+            }
+        }
+        let has_matches = !slots.matches.is_empty();
+        if has_matches || required < entries.len() {
+            self.defer(Deferred::Array(owner, slots), has_matches);
+        }
+        Ok(())
     }
 
     fn at_position(
         &mut self,
         active: &mut Vec<&'a Value>,
         position: &ArrayEntry<'a>,
-    ) -> Result<Vec<&'a Value>, WorkLimit> {
+    ) -> WalkResult<Vec<&'a Value>> {
         let count = active.len() + position.items_starting_here.len() + position.prefix.len();
         self.spend(1 + count)?;
         active.extend_from_slice(&position.items_starting_here);
-        let mut schemas = Vec::with_capacity(count);
-        schemas.extend_from_slice(active);
-        schemas.extend_from_slice(&position.prefix);
-        Ok(schemas)
+        Ok(active.iter().chain(&position.prefix).copied().collect())
     }
 
-    /// Adds to `parts` `schema` and the `allOf` branches and `$ref` targets
-    /// inside it at any depth that `seen` does not hold yet, `schema` first.
-    fn add_parts(
-        &mut self,
-        schema: &'a Map<String, Value>,
-        seen: &mut HashSet<*const Map<String, Value>>,
-        parts: &mut Vec<&'a Map<String, Value>>,
-    ) -> Result<(), WorkLimit> {
-        let mut pending = vec![schema];
-        while let Some(part) = pending.pop() {
-            self.spend(1)?;
-            if seen.insert(std::ptr::from_ref(part)) {
-                let (targets, local) = self.reference_and_keywords(part)?;
-                pending.extend(targets.into_iter().flatten().filter_map(Value::as_object));
-                if let Some(keywords) = local {
-                    parts.push(keywords);
-                    for branch in branches_of(keywords) {
-                        self.spend(1)?;
-                        pending.extend(branch.as_object());
-                    }
+    /// One value must witness every match credited to a position. Prefixes
+    /// that leave the same counts outstanding share the rest of the walk.
+    fn array_choices(&mut self, owner: usize, positions: Positions<'a>) -> WalkResult {
+        let clauses = &positions.matches;
+        let counts: Vec<_> = clauses.iter().map(|&(min, max, _)| (min, max)).collect();
+        let minima = counts.iter().map(|&(min, _)| min);
+        let total = minima.fold(0, u64::saturating_add);
+        let bounded = counts.iter().any(|&(_, max)| max < positions.maximum);
+        let mut states = IndexMap::new();
+        if clauses.len() > 1 && total.max(positions.minimum) > 0 {
+            states.insert(counts, owner);
+        }
+        let mut active = Vec::new();
+        let mut options = Vec::new();
+        let mut prefix = None;
+        let single = clauses.len() == 1;
+        let (mut hits, mut misses) = (Vec::new(), Vec::new());
+        let mut excluded = positions.excluded;
+        for (at, entry) in positions.entries.iter().enumerate() {
+            let mut schemas = self.at_position(&mut active, entry)?;
+            let before = prefix;
+            let last = at + 1 == positions.entries.len();
+            let required = positions.minimum.saturating_sub(at as u64);
+            if required == 0 && !schemas.is_empty() {
+                let child = self.id(&schemas, ANY, &excluded)?;
+                self.nodes[owner].optional.push(child);
+                if single && !last {
+                    prefix = Some(self.require_both(prefix, child));
                 }
             }
+            let capacity = match (last, positions.maximum) {
+                (false, _) => 1,
+                (true, u64::MAX) => u64::MAX,
+                (true, max) => max - at as u64,
+            };
+            if !single && states.is_empty() {
+                continue;
+            }
+            if single || last {
+                // Interchangeable tail slots can supply independent matches.
+                for (index, &(min, max, schema)) in clauses.iter().enumerate() {
+                    if single && max < positions.minimum && required > 0 {
+                        excluded.push(schema);
+                        let child = self.id(&schemas, ANY, &excluded)?;
+                        excluded.pop();
+                        misses.push((child, capacity.min(required)));
+                    }
+                    if min == 0 {
+                        continue;
+                    }
+                    self.spend(states.len())?;
+                    let bounds = self.named_bounds(schema)?.kinds;
+                    let start = schemas.len();
+                    if bounds.possible != bounds.guaranteed {
+                        schemas.push(schema);
+                    }
+                    let child = self.id(&schemas, bounds.possible, &excluded)?;
+                    schemas.truncate(start);
+                    if single {
+                        hits.push((self.require_both(before, child), capacity));
+                    }
+                    for (remaining, &parent) in &states {
+                        if remaining[index].0 > 0 {
+                            self.nodes[parent].needs.push(child);
+                        }
+                    }
+                }
+                if single {
+                    continue;
+                }
+                if !bounded && capacity >= total {
+                    return Ok(());
+                }
+            }
+            if options.is_empty() {
+                options = self.match_options(clauses, &excluded)?;
+            }
+            let mut children = Vec::new();
+            for option in &options {
+                self.spend(1 + option.schemas.len())?;
+                let start = schemas.len();
+                schemas.extend_from_slice(&option.schemas);
+                let child = self.id(&schemas, option.kinds, &option.excluded)?;
+                schemas.truncate(start);
+                if !self.nodes[child].impossible {
+                    children.push((child, &option.hits));
+                }
+            }
+            let slots = capacity.min(total.max(required));
+            self.spend(usize::try_from(slots).map_err(|_| WorkLimit)?)?;
+            for step in 0..slots {
+                let mut next = IndexMap::new();
+                for (remaining, parent) in states {
+                    let mut choices = Vec::new();
+                    for &(child, hits) in &children {
+                        self.spend(2 * remaining.len() + hits.len())?;
+                        if hits.iter().any(|&hit| remaining[hit].1 == 0) {
+                            continue;
+                        }
+                        let mut need = remaining.clone();
+                        for &hit in hits {
+                            let (min, max) = &mut need[hit];
+                            *min = min.saturating_sub(1);
+                            if *max != u64::MAX {
+                                *max -= 1;
+                            }
+                        }
+                        let more =
+                            bounded && step + 1 < required || need.iter().any(|&(min, _)| min > 0);
+                        let rest =
+                            more.then(|| *next.entry(need).or_insert_with(|| self.new_node()));
+                        choices.push((self.require_both(rest, child), 1));
+                    }
+                    self.nodes[parent].alternatives.push((1, choices));
+                }
+                states = next;
+                if states.is_empty() {
+                    break;
+                }
+            }
+        }
+        if let &[(min, max, _)] = clauses.as_slice() {
+            for (count, choices) in [(min, hits), (positions.minimum.saturating_sub(max), misses)] {
+                if count > 0 {
+                    self.nodes[owner].alternatives.push((count, choices));
+                }
+            }
+        }
+        for parent in states.into_values() {
+            self.nodes[parent].impossible = true;
         }
         Ok(())
     }
 
-    /// `schema`, or the schema it points at where it is a `$ref` and nothing
-    /// else, as far as such references go: every reference shares the target.
-    fn resolved(&mut self, schema: &'a Value) -> Result<&'a Value, WorkLimit> {
-        let mut at = schema;
+    fn match_options(
+        &mut self,
+        clauses: &[(u64, u64, &'a Value)],
+        excluded: &[&'a Value],
+    ) -> WalkResult<Vec<SlotMatch<'a>>> {
+        let mut options = vec![SlotMatch {
+            kinds: ANY,
+            excluded: excluded.to_vec(),
+            ..SlotMatch::default()
+        }];
+        for (index, &(_, max, schema)) in clauses.iter().enumerate() {
+            let bounds = self.named_bounds(schema)?.kinds;
+            self.spend(options.len())?;
+            for i in 0..options.len() {
+                let common = options[i].kinds & bounds.possible;
+                if common == 0 {
+                    continue;
+                }
+                options[i].kinds &= !bounds.guaranteed;
+                if options[i].kinds != 0 {
+                    self.spend(options[i].hits.len() + options[i].excluded.len())?;
+                    let mut miss = options[i].clone();
+                    if max != u64::MAX && common & !bounds.guaranteed != 0 {
+                        miss.excluded.push(schema);
+                    }
+                    options.push(miss);
+                }
+                let matched = &mut options[i];
+                matched.kinds = common;
+                matched.hits.push(index);
+                if common & !bounds.guaranteed != 0 {
+                    matched.schemas.push(schema);
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    /// A match and the positions needed to reach the other matches must all be finite.
+    fn require_both(&mut self, prefix: Option<usize>, child: usize) -> usize {
+        let Some(previous) = prefix.filter(|&id| id != child) else {
+            return child;
+        };
+        let id = self.new_node();
+        self.nodes[id].needs = vec![previous, child];
+        id
+    }
+
+    fn property_id(&mut self, name: &'a str) -> usize {
+        *self
+            .property_ids
+            .entry(from_ref(name))
+            .or_insert_with(|| self.property_names.insert_full(name).0)
+    }
+
+    fn object_fields(
+        &mut self,
+        parts: &[&'a Keywords],
+        required: IndexSet<usize>,
+    ) -> WalkResult<ObjectFields<'a>> {
+        let keyword = match self.dialect {
+            Dialect::Draft4 | Dialect::Draft6Or7 => "dependencies",
+            _ => "dependentRequired",
+        };
+        let mut object = ObjectFields {
+            required,
+            maximum: u64::MAX,
+            ..ObjectFields::default()
+        };
+        for part in parts {
+            object.minimum = object.minimum.max(limit(part, "minProperties", 0));
+            object.maximum = object.maximum.min(limit(part, "maxProperties", u64::MAX));
+            let names = list(part, "required");
+            let properties = part.get("properties").and_then(Value::as_object);
+            self.spend(1 + names.len() + properties.map_or(0, Map::len))?;
+            for name in names.iter().filter_map(Value::as_str) {
+                object.required.insert(self.property_id(name));
+            }
+            let rules_by_name = part.get(keyword).and_then(Value::as_object);
+            for (trigger, rule) in rules_by_name.into_iter().flatten() {
+                self.spend(1)?;
+                if let Value::Array(names) = rule {
+                    self.spend(names.len())?;
+                    let id = self.property_id(trigger);
+                    let active = object.dependencies.entry(id).or_default();
+                    let keys = names.iter().filter_map(Value::as_str);
+                    active.extend(keys.map(|name| self.property_id(name)));
+                }
+            }
+            for (name, schema) in properties.into_iter().flatten() {
+                let field = Property::Named(self.property_id(name));
+                object.fields.entry(field).or_default().push(schema);
+            }
+            if patterns(part).is_some() || additional(part).is_some() {
+                object.rules.push(part);
+            }
+        }
+        self.expand_names(&mut object.required, &object.dependencies)?;
+        Ok(object)
+    }
+
+    /// A dependency requires another name in the same object, even in a cycle.
+    fn expand_names(&mut self, names: &mut IndexSet<usize>, rules: &Dependencies) -> WalkResult {
+        let mut at = 0;
+        while let Some(trigger) = names.get_index(at) {
+            if let Some(more) = rules.get(trigger) {
+                self.spend(more.len())?;
+                names.extend(more.iter().copied());
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+
+    fn properties(&mut self, owner: usize, parts: &[&'a Keywords]) -> WalkResult {
+        let mut object = self.object_fields(parts, IndexSet::new())?;
+        let (fields, rules) = (&mut object.fields, &object.rules);
+        if object.maximum < object.minimum.max(object.required.len() as u64) {
+            self.nodes[owner].impossible = true;
+            return Ok(());
+        }
+        // Visit narrow requirements before expensive merges, in a stable order.
+        self.spend(sort_cost(object.required.len()))?;
+        object.required.sort_by_cached_key(|&id| {
+            let count = fields.get(&Property::Named(id)).map_or(0, Vec::len);
+            (count, self.property_names[id])
+        });
+        let has_patterns = rules.iter().any(|rule| patterns(rule).is_some());
+        let mut read_default = false;
+        let required = &object.required;
+        for &id in required {
+            let name = Property::Named(id);
+            let mut schemas = fields.swap_remove(&name).unwrap_or_default();
+            if schemas.is_empty() && !has_patterns && std::mem::replace(&mut read_default, true) {
+                continue;
+            }
+            self.apply_rules(&name, &mut schemas, rules)?;
+            if !schemas.is_empty() {
+                let child = self.id(&schemas, ANY, &[])?;
+                self.nodes[owner].needs.push(child);
+            }
+        }
+        let mut extra = object.minimum.saturating_sub(required.len() as u64);
+        if read_default || rules.is_empty() {
+            extra = 0;
+        } else if !has_patterns && extra > fields.len() as u64 {
+            let defaults: Vec<_> = rules.iter().filter_map(|rule| additional(rule)).collect();
+            let child = self.id(&defaults, ANY, &[])?;
+            self.nodes[owner].needs.push(child);
+            extra = 0;
+        } else if extra > 0 {
+            // A dot cannot occur in a literal pattern. Separate the longest
+            // prefix and suffix and any matching substrings to avoid extra hits.
+            let mut open = vec![".".to_owned()];
+            let mut seen = HashSet::new();
+            for (pattern, _) in rules.iter().filter_map(|rule| patterns(rule)).flatten() {
+                self.spend(1 + pattern.len() / BYTES_PER_STEP)?;
+                let Some((text, start, end)) = literal_pattern(pattern) else {
+                    continue;
+                };
+                if start && end {
+                    let id = self.property_id(text);
+                    if !required.contains(&id) {
+                        fields.entry(Property::Named(id)).or_default();
+                    }
+                } else if !text.is_empty() && seen.insert(pattern) {
+                    for i in 0..open.len() {
+                        let key = &open[i];
+                        self.spend(1 + (key.len() + text.len()) / BYTES_PER_STEP)?;
+                        let next = match (start, end) {
+                            (true, _) if key.starts_with('.') => format!("{text}{key}"),
+                            (_, true) if key.ends_with('.') => format!("{key}{text}"),
+                            (false, false) => key.replacen('.', &format!(".{text}."), 1),
+                            _ => continue,
+                        };
+                        open.push(next);
+                    }
+                }
+            }
+            for key in open {
+                fields.insert(Property::Other(key), Vec::new());
+            }
+            for &id in object.dependencies.values().flatten() {
+                if !required.contains(&id) {
+                    fields.entry(Property::Named(id)).or_default();
+                }
+            }
+        }
+        if !fields.is_empty() {
+            object.minimum = extra;
+            object.maximum -= required.len() as u64;
+            self.defer(Deferred::Properties(owner, object), extra > 0);
+        }
+        Ok(())
+    }
+
+    fn property_choices(&mut self, owner: usize, object: ObjectFields<'a>) -> WalkResult {
+        let minimum = object.minimum;
+        let mut named = IndexMap::new();
+        let mut choices = Vec::new();
+        for (name, mut schemas) in object.fields {
+            let declared = !schemas.is_empty();
+            self.apply_rules(&name, &mut schemas, &object.rules)?;
+            if let Property::Named(id) = name {
+                let child = self.id(&schemas, ANY, &[])?;
+                if declared {
+                    self.nodes[owner].optional.push(child);
+                }
+                if minimum > 0 {
+                    named.insert(id, child);
+                }
+            } else if !schemas.iter().any(|s| matches!(s, Value::Bool(false))) {
+                choices.push((self.id(&schemas, ANY, &[])?, minimum));
+            }
+        }
+        for (&id, &node) in &named {
+            let mut child = node;
+            if object.dependencies.contains_key(&id) {
+                let mut active = IndexSet::from([id]);
+                self.expand_names(&mut active, &object.dependencies)?;
+                active.retain(|name| !object.required.contains(name));
+                if active.len() as u64 > object.maximum {
+                    continue;
+                }
+                for name in active.into_iter().skip(1) {
+                    child = self.require_both(Some(child), named[&name]);
+                }
+            }
+            choices.push((child, 1));
+        }
+        if minimum > 0 {
+            self.nodes[owner].alternatives.push((minimum, choices));
+        }
+        Ok(())
+    }
+
+    /// Only declarations and patterns in this part exempt a name from its fallback.
+    fn apply_rules(
+        &mut self,
+        name: &Property,
+        schemas: &mut Vec<&'a Value>,
+        rules: &[&'a Keywords],
+    ) -> WalkResult<bool> {
+        let mut certain = true;
+        let candidate = match name {
+            Property::Named(id) => self.property_names[*id],
+            Property::Other(key) => key.as_str(),
+        };
+        for rule in rules {
+            self.spend(1 + candidate.len() / BYTES_PER_STEP)?;
+            let declared = rule.get("properties").and_then(|p| p.get(candidate));
+            let mut covered = matches!(name, Property::Named(_)) && declared.is_some();
+            for (pattern, schema) in patterns(rule).into_iter().flatten() {
+                self.spend(1 + (pattern.len() + candidate.len()) / BYTES_PER_STEP)?;
+                match literal_pattern(pattern) {
+                    Some((text, true, true)) if candidate != text => continue,
+                    Some((text, true, false)) if !candidate.starts_with(text) => continue,
+                    Some((text, false, true)) if !candidate.ends_with(text) => continue,
+                    Some((text, false, false)) if !candidate.contains(text) => continue,
+                    Some(_) => schemas.push(schema),
+                    None => certain = false,
+                }
+                covered = true;
+            }
+            if !covered {
+                schemas.extend(additional(rule));
+            }
+        }
+        Ok(certain)
+    }
+
+    /// Index branches to avoid rescans. An unread branch could still end a cycle.
+    fn alternatives(&mut self, node: NodeToRead<'a>, lists: Vec<Rc<Branches<'a>>>) -> WalkResult {
+        let (index, mut schemas, named) = (node.index, node.schemas, node.named);
+        if named == OBJECT_OR_ARRAY {
+            let object = self.id(&schemas, OBJECT, &node.excluded)?;
+            let array = self.id(&schemas, ARRAY, &node.excluded)?;
+            let kinds = vec![(object, 1), (array, 1)];
+            self.nodes[index].alternatives.push((1, kinds));
+        }
+        for list in lists {
+            self.spend(schemas.len())?;
+            if schemas.iter().any(|&s| list.contains_key(&from_ref(s))) {
+                continue;
+            }
+            let mut taken = Vec::new();
+            for &branch in list.values() {
+                self.spend(1)?;
+                if named & self.bounds_of(branch).kinds.possible != 0 {
+                    schemas.push(branch);
+                    taken.push((self.id(&schemas, named, &node.excluded)?, 1));
+                    schemas.pop();
+                }
+            }
+            self.nodes[index].alternatives.push((1, taken));
+        }
+        Ok(())
+    }
+
+    /// Only references without sibling constraints share their target's identity.
+    fn resolved(&mut self, mut at: &'a Value) -> WalkResult<&'a Value> {
         let mut seen = HashSet::new();
-        while let Some(own) = at.as_object() {
-            let (targets, local) = self.reference_and_keywords(own)?;
+        while seen.insert(from_ref(at)) {
+            let (targets, local) = self.reference_and_keywords(at)?;
             let &[Some(target)] = targets.as_slice() else {
                 break;
             };
-            if local.is_some_and(|map| {
-                map.len() > ANNOTATIONS.len()
-                    || map.keys().any(|key| !ANNOTATIONS.contains(&key.as_str()))
-            }) || !seen.insert(std::ptr::from_ref(at))
-            {
+            if local.is_some_and(|map| map.keys().any(|key| !reference_or_annotation(key))) {
                 break;
             }
             self.spend(1)?;
@@ -1291,47 +1276,46 @@ impl<'a> SchemaGraph<'a> {
         Ok(at)
     }
 
-    /// The walk stays in the root resource, so dynamic scope has just one
-    /// resource. Every applicable reference constrains the same value.
-    fn reference_and_keywords(
-        &mut self,
-        schema: &'a Map<String, Value>,
-    ) -> Result<ReferenceAndKeywords<'a>, WorkLimit> {
-        if self.embedded.contains(&std::ptr::from_ref(schema)) {
+    /// Only the root resource participates in dynamic scope here.
+    fn reference_and_keywords(&mut self, value: &'a Value) -> WalkResult<ReferenceAndKeywords<'a>> {
+        let map = value.as_object();
+        let local = !self.embedded.contains(&from_ref(value));
+        let Some(schema) = map.filter(|_| local) else {
             return Ok((Vec::new(), None));
-        }
+        };
         let mut targets = Vec::new();
-        for &key in self.dialect.reference_keys() {
-            if let Some(reference) = schema.get(key).and_then(Value::as_str) {
+        let keys: &[&str] = match self.dialect {
+            Dialect::Draft2019 => &["$ref", "$recursiveRef"],
+            Dialect::Draft2020 => &["$ref", "$dynamicRef"],
+            _ => &["$ref"],
+        };
+        for &key in keys {
+            if let Some(Value::String(reference)) = schema.get(key) {
                 targets.push(self.target(reference)?);
             }
         }
         Ok((targets, self.dialect.local_keywords(schema)))
     }
 
-    fn target(&mut self, reference: &'a str) -> Result<Option<&'a Value>, WorkLimit> {
-        let key = std::ptr::from_ref(reference);
+    fn target(&mut self, reference: &'a str) -> WalkResult<Option<&'a Value>> {
+        let key = from_ref(reference);
         if let Some(&target) = self.targets.get(&key) {
             return Ok(target);
         }
         let (base, fragment) = reference.split_once('#').unwrap_or((reference, ""));
-        let target = if self.resolves_to_root(base)? {
-            percent_decoded(fragment).and_then(|fragment| {
-                if fragment.is_empty() || fragment.starts_with('/') {
-                    self.root.pointer(&fragment)
-                } else {
-                    self.anchors.get(fragment.as_ref()).copied().flatten()
-                }
-            })
-        } else {
-            None
+        let local = self.resolves_to_root(base)?;
+        let fragment = local.then(|| percent_decoded(fragment)).flatten();
+        let target = match fragment.as_deref() {
+            Some(f) if f.is_empty() || f.starts_with('/') => self.root.pointer(f),
+            Some(name) => self.anchors.get(name).copied().flatten(),
+            None => None,
         };
         self.targets.insert(key, target);
         Ok(target)
     }
 
     /// Joining a short relative path can copy the entire root URI.
-    fn resolves_to_root(&mut self, base: &'a str) -> Result<bool, WorkLimit> {
+    fn resolves_to_root(&mut self, base: &'a str) -> WalkResult<bool> {
         if base.is_empty() {
             return Ok(true);
         }
@@ -1347,32 +1331,25 @@ impl<'a> SchemaGraph<'a> {
         Ok(local)
     }
 
-    /// A reference back to a schema still being read cannot rule out or
-    /// guarantee any kind. Completed bounds are shared by all its referrers.
-    fn named_bounds(&mut self, schema: &'a Value) -> Result<ValueBounds, WorkLimit> {
+    /// Share completed bounds. Back edges to unfinished schemas guarantee nothing.
+    fn named_bounds(&mut self, schema: &'a Value) -> WalkResult<ValueBounds> {
         let mut pending = vec![(schema, false)];
         while let Some((schema, read)) = pending.pop() {
             self.spend(1)?;
-            let key = std::ptr::from_ref(schema);
+            let key = from_ref(schema);
             if read {
                 let named = self.read_named(schema)?;
                 self.named.insert(key, named);
             } else if let Entry::Vacant(unread) = self.named.entry(key) {
                 unread.insert(ValueBounds::default());
                 pending.push((schema, true));
-                let Some(map) = schema.as_object() else {
-                    continue;
-                };
-                let (targets, local) = self.reference_and_keywords(map)?;
+                let (targets, local) = self.reference_and_keywords(schema)?;
                 pending.extend(targets.into_iter().flatten().map(|target| (target, false)));
                 if let Some(map) = local {
-                    for key in ["allOf", "anyOf", "oneOf", "type", "enum"] {
-                        if let Some(list) = map.get(key).and_then(Value::as_array) {
-                            self.spend(list.len())?;
-                            if key != "type" && key != "enum" {
-                                pending.extend(list.iter().map(|branch| (branch, false)));
-                            }
-                        }
+                    self.spend(list(map, "type").len() + list(map, "enum").len())?;
+                    for (_, branches) in joins(map) {
+                        self.spend(branches.len())?;
+                        pending.extend(branches.iter().map(|branch| (branch, false)));
                     }
                 }
             }
@@ -1381,32 +1358,29 @@ impl<'a> SchemaGraph<'a> {
     }
 
     fn bounds_of(&self, schema: &Value) -> ValueBounds {
-        self.named
-            .get(&std::ptr::from_ref(schema))
-            .cloned()
-            .unwrap_or_default()
+        self.named[&from_ref(schema)].clone()
     }
 
-    fn read_named(&mut self, schema: &'a Value) -> Result<ValueBounds, WorkLimit> {
-        let map = match schema {
-            Value::Object(map) => map,
-            Value::Bool(false) => return Ok(KindBounds::exactly(0).into()),
-            Value::Bool(true) => return Ok(KindBounds::EVERY.into()),
-            _ => return Ok(ValueBounds::default()),
-        };
-        let (targets, local) = self.reference_and_keywords(map)?;
-        let mut all: Vec<_> = targets
-            .into_iter()
-            .map(|target| {
-                target
-                    .map(|value| self.bounds_of(value))
-                    .unwrap_or_default()
-            })
-            .collect();
+    fn read_named(&mut self, schema: &'a Value) -> WalkResult<ValueBounds> {
+        if let Value::Bool(accepted) = schema {
+            return Ok(KindBounds::exactly(if *accepted { ANY } else { 0 }).into());
+        }
+        let (targets, local) = self.reference_and_keywords(schema)?;
+        let bound = |target: Option<&Value>| target.map(|v| self.bounds_of(v)).unwrap_or_default();
+        let mut all: Vec<_> = targets.into_iter().map(bound).collect();
         let Some(map) = local else {
             return Ok(all.pop().unwrap_or_default());
         };
-        let kinds = kinds_named(map, self.dialect);
+        let mut kinds = type_bounds(map.get("type"), self.dialect);
+        let mut checked = kinds.guaranteed;
+        for key in map.keys() {
+            kinds.guaranteed &= unaffected(key, false);
+            checked &= unaffected(key, true);
+        }
+        let unknown = kinds.possible & !checked;
+        if unknown != 0 {
+            self.unchecked.insert(from_ref(map), unknown);
+        }
         if kinds != KindBounds::EVERY {
             all.push(kinds.into());
         }
@@ -1416,79 +1390,187 @@ impl<'a> SchemaGraph<'a> {
         if let Some(list) = map.get("enum").and_then(Value::as_array) {
             all.push(self.literal_bounds(list)?);
         }
-        let branches = map.get("allOf").and_then(Value::as_array);
-        for branch in branches.into_iter().flatten() {
-            all.push(self.bounds_of(branch));
-        }
-        for (key, join) in [("anyOf", Join::Any), ("oneOf", Join::One)] {
-            let Some(list) = map
-                .get(key)
-                .and_then(Value::as_array)
-                .filter(|list| !list.is_empty())
-            else {
+        for (join, list) in joins(map) {
+            if matches!(join, Join::All) {
+                all.extend(list.iter().map(|v| self.bounds_of(v)));
                 continue;
-            };
+            }
             let choices: Vec<_> = list.iter().map(|branch| self.bounds_of(branch)).collect();
             all.push(self.combine(join, &choices)?);
-            if list.len() > 1 {
-                let mut members = Branches::new();
-                let mut repeated = HashSet::new();
-                for branch in list {
-                    let id = std::ptr::from_ref(self.resolved(branch)?);
-                    if members.insert(id, branch).is_some() && matches!(join, Join::One) {
-                        repeated.insert(id);
+            let mut members = Branches::new();
+            let mut seen = HashMap::new();
+            for branch in list {
+                let target = self.resolved(branch)?;
+                let id = from_ref(target);
+                if matches!(join, Join::One) {
+                    if let Some(first) = seen.insert(self.index_literal(target)?, id) {
+                        members.swap_remove(&first);
+                        continue;
                     }
                 }
-                // Repeated targets still count against other oneOf matches,
-                // but none can be the unique match, even for a single value.
-                if !repeated.is_empty() {
-                    members.retain(|id, _| !repeated.contains(id));
-                    let eligible: Vec<_> = members.values().map(|v| self.bounds_of(v)).collect();
-                    all.push(self.combine(Join::Any, &eligible)?);
-                }
-                self.branches_by_list
-                    .insert(std::ptr::from_ref(list.as_slice()), Rc::new(members));
+                members.insert(id, branch);
             }
+            // Equal branches count against other matches but cannot win oneOf.
+            if matches!(join, Join::One) && members.len() < list.len() {
+                let eligible: Vec<_> = members.values().map(|v| self.bounds_of(v)).collect();
+                all.push(self.combine(Join::Any, &eligible)?);
+            }
+            let lists = self.branches.entry(from_ref(map)).or_default();
+            lists.push(Rc::new(members));
         }
         self.combine(Join::All, &all)
     }
 
-    fn literal(&self, value: &Value) -> Literal {
-        self.literal_ids[&std::ptr::from_ref(value)]
+    /// A fixed value can turn a possible match into a certain one, even through a reference.
+    fn accepts_literal(
+        &mut self,
+        schemas: &[&'a Value],
+        excluded: &[&'a Value],
+        key: Literal,
+    ) -> WalkResult<bool> {
+        use LiteralCheck::{Apply, Count, Finish};
+
+        let inputs = schemas.iter().chain(excluded);
+        let mut work: Vec<_> = inputs.map(|&s| Apply(s, key)).collect();
+        let mut results: Vec<KindBounds> = Vec::new();
+        let mut known = HashMap::new();
+        while let Some(check) = work.pop() {
+            self.spend(1)?;
+            let (schema, key) = match check {
+                Count(len, join) => {
+                    let mut count = Matches::default();
+                    for bounds in results.drain(results.len() - len..) {
+                        count.add(bounds, ANY, 1);
+                    }
+                    results.push(count.bounds(join, len, ANY));
+                    continue;
+                }
+                Finish(start, id) => {
+                    let parts = results.drain(start..);
+                    let result = parts.fold(KindBounds::EVERY, KindBounds::and);
+                    known.insert(id, result);
+                    results.push(result);
+                    continue;
+                }
+                Apply(schema, key) => (schema, key),
+            };
+            let id = (from_ref(schema), key);
+            if let Some(&bounds) = known.get(&id) {
+                results.push(bounds);
+                continue;
+            }
+            let bounds = self.named_bounds(schema)?.at(key);
+            if bounds.possible & key.0 == 0 || bounds.guaranteed & key.0 != 0 {
+                let matched = bounds.guaranteed & key.0 != 0;
+                results.push(KindBounds::exactly(if matched { ANY } else { 0 }));
+                continue;
+            }
+            known.insert(id, KindBounds::default());
+            work.push(Finish(results.len(), id));
+            let (targets, local) = self.reference_and_keywords(schema)?;
+            if targets.iter().any(Option::is_none) || targets.is_empty() && local.is_none() {
+                results.push(KindBounds::default());
+            }
+            work.extend(targets.into_iter().flatten().map(|v| Apply(v, key)));
+            let Some(part) = local else { continue };
+            for (join, branches) in joins(part) {
+                self.spend(branches.len())?;
+                work.push(Count(branches.len(), join));
+                work.extend(branches.iter().map(|branch| Apply(branch, key)));
+            }
+            let value = self.literals[key.1];
+            let unchecked = self.unchecked.get(&from_ref(part)).copied().unwrap_or(0);
+            let mut certain = unchecked & key.0 == 0;
+            let possible = match value {
+                Value::Object(map) => {
+                    self.spend(map.len())?;
+                    let names = map.keys().map(|name| self.property_id(name)).collect();
+                    let mut object = self.object_fields(&[part], names)?;
+                    for (name, child) in map {
+                        let field = Property::Named(self.property_id(name));
+                        let mut schemas = object.fields.swap_remove(&field).unwrap_or_default();
+                        certain &= self.apply_rules(&field, &mut schemas, &object.rules)?;
+                        work.extend(schemas.into_iter().map(|s| Apply(s, self.literal(child))));
+                    }
+                    object.required.len() == map.len()
+                        && (object.minimum..=object.maximum).contains(&(map.len() as u64))
+                }
+                Value::Array(list) => {
+                    self.spend(list.len())?;
+                    let (prefix, items) = self.dialect.array_schemas(part);
+                    for (index, child) in list.iter().enumerate() {
+                        if let Some(rule) = prefix.get(index).or(items) {
+                            work.push(Apply(rule, self.literal(child)));
+                        }
+                    }
+                    if let Some((min, max, rule)) = self.dialect.contains(part) {
+                        work.push(Count(list.len(), Join::Contains(min, max)));
+                        work.extend(list.iter().map(|v| Apply(rule, self.literal(v))));
+                    }
+                    size_allowed(part, "minItems", "maxItems", list.len())
+                }
+                Value::String(text) => {
+                    self.spend(text.len() / BYTES_PER_STEP)?;
+                    size_allowed(part, "minLength", "maxLength", text.chars().count())
+                }
+                _ => true,
+            };
+            results.push(KindBounds {
+                possible: if possible { ANY } else { 0 },
+                guaranteed: if possible && certain { ANY } else { 0 },
+            });
+        }
+        let (negative, positive) = results.split_at(excluded.len());
+        Ok(positive.iter().all(|b| b.possible != 0) && negative.iter().all(|b| b.guaranteed == 0))
     }
 
-    /// Store children before parents. An enclosing literal holds their ids
-    /// so nested data is never cloned or hashed once per ancestor.
-    fn index_literal(&mut self, root: &'a Value) -> Result<Literal, WorkLimit> {
-        let mut pending = Vec::new();
-        for value in values_in(root) {
-            self.spend(1)?;
-            pending.push(value);
+    fn literal(&self, value: &Value) -> Literal {
+        self.literal_ids[&from_ref(value)]
+    }
+
+    /// Intern children first so an ancestor never hashes the whole subtree again.
+    /// Only schema objects omit annotations. Literal data and property maps keep every key.
+    fn index_literal(&mut self, root: &'a Value) -> WalkResult<Literal> {
+        let mut pending = vec![root];
+        let mut ordered = Vec::new();
+        while let Some(value) = pending.pop() {
+            if self.literal_ids.contains_key(&from_ref(value)) {
+                continue;
+            }
+            let list = value.as_array();
+            let map = value.as_object();
+            self.spend(1 + list.map_or(0, Vec::len) + sort_cost(map.map_or(0, Map::len)))?;
+            pending.extend(list.into_iter().flatten());
+            pending.extend(map.into_iter().flat_map(Map::values));
+            ordered.push(value);
         }
-        for value in pending.into_iter().rev() {
+        for value in ordered.into_iter().rev() {
+            let address = from_ref(value);
             let key = match value {
+                _ if self.embedded.contains(&address) => LiteralKey::Embedded(address),
                 Value::Array(list) => {
                     LiteralKey::Array(list.iter().map(|v| self.literal(v)).collect())
                 }
                 Value::Object(map) => {
-                    self.spend(sort_cost(map.len()))?;
+                    let schema = self.schema_objects.contains(&address);
                     let mut fields = Vec::with_capacity(map.len());
                     for (name, child) in map {
-                        fields.push((self.property_id(name), self.literal(child)));
+                        if !schema || !annotation(name) {
+                            fields.push((self.property_id(name), self.literal(child)));
+                        }
                     }
                     fields.sort_unstable();
-                    LiteralKey::Object(fields)
+                    LiteralKey::Object(schema, fields)
                 }
                 _ => LiteralKey::Scalar(literal_key(value)),
             };
             let id = self.literals.insert_full(key, value).0;
-            self.literal_ids
-                .insert(std::ptr::from_ref(value), (kind_of(value), id));
+            self.literal_ids.insert(address, (kind_of(value), id));
         }
         Ok(self.literal(root))
     }
 
-    fn literal_bounds(&mut self, list: &'a [Value]) -> Result<ValueBounds, WorkLimit> {
+    fn literal_bounds(&mut self, list: &'a [Value]) -> WalkResult<ValueBounds> {
         let mut singletons = 0;
         let mut values = LiteralBounds::new();
         for value in list {
@@ -1502,17 +1584,14 @@ impl<'a> SchemaGraph<'a> {
         Ok(ValueBounds::new(KindBounds::exactly(singletons), values))
     }
 
-    /// Count matches for whole kinds once. Each named literal changes only
-    /// the counts of branches where it differs from the rest of its kind.
-    fn combine(&mut self, join: Join, parts: &[ValueBounds]) -> Result<ValueBounds, WorkLimit> {
+    /// A literal changes only the counts where it differs from the rest of its kind.
+    fn combine(&mut self, join: Join, parts: &[ValueBounds]) -> WalkResult<ValueBounds> {
         if let [only] = parts {
             return Ok(only.clone());
         }
-        if matches!(join, Join::All) && parts.iter().all(|part| part.literals.is_none()) {
-            return Ok(parts
-                .iter()
-                .fold(KindBounds::EVERY, |all, part| all.and(part.kinds))
-                .into());
+        if matches!(join, Join::All) && parts.iter().all(|p| p.literals.is_none()) {
+            let kinds = parts.iter().map(|p| p.kinds);
+            return Ok(kinds.fold(KindBounds::EVERY, KindBounds::and).into());
         }
         let mut counts = [Matches::default(); ANY.count_ones() as usize];
         let mut overrides = IndexMap::new();
@@ -1521,12 +1600,9 @@ impl<'a> SchemaGraph<'a> {
                 count.add(part.other, 1 << index, 1);
             }
             if let Some(literals) = &part.literals {
-                let (_, _, copies) = overrides.entry(Rc::as_ptr(literals)).or_insert((
-                    part.other,
-                    literals.as_ref(),
-                    0_isize,
-                ));
-                *copies += 1;
+                let key = Rc::as_ptr(literals);
+                let base = (part.other, literals.as_ref(), 0_isize);
+                overrides.entry(key).or_insert(base).2 += 1;
             }
         }
         let mut changes: IndexMap<Literal, Matches> = IndexMap::new();
@@ -1560,52 +1636,40 @@ impl<'a> SchemaGraph<'a> {
     /// Only cycles are errors. An impossible child rules out its branch.
     /// An unread node has no dependencies, so it cannot prove a cycle.
     fn has_endless_schema(&self) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let count = self.nodes.len();
-        let mut gates: Vec<Gate> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                let needs = (node.needs.len() + node.alternatives.len()) as u64;
-                Gate {
-                    needed: needs + u64::from(node.impossible),
-                    available: u128::from(needs),
-                }
-            })
-            .collect();
-        let mut owners = vec![Vec::new(); count];
+        let mut gates = vec![Gate::default(); self.nodes.len()];
+        let mut owners = vec![Vec::new(); gates.len()];
         for (index, node) in self.nodes.iter().enumerate() {
+            let count = (node.needs.len() + node.alternatives.len()) as u64;
+            let needed = count + u64::from(node.impossible);
+            let available = u128::from(count);
+            gates[index] = Gate { needed, available };
             for &need in &node.needs {
                 owners[need].push((index, 1));
             }
-            for requirement in &node.alternatives {
+            for (minimum, choices) in &node.alternatives {
+                let needed = *minimum;
                 let mut available = 0;
-                for &(branch, weight) in &requirement.choices {
+                for &(branch, weight) in choices {
                     owners[branch].push((gates.len(), weight));
                     available += u128::from(weight);
                 }
-                gates.push(Gate {
-                    needed: requirement.minimum,
-                    available,
-                });
+                gates.push(Gate { needed, available });
                 owners.push(vec![(index, 1)]);
             }
         }
         let mut settled: Vec<_> = (0..gates.len())
-            .filter(|&index| gates[index].outcome() != Outcome::Unresolved)
+            .filter(|&index| gates[index].outcome().is_some())
             .collect();
         while let Some(index) = settled.pop() {
             let outcome = gates[index].outcome();
             for &(owner, weight) in &owners[index] {
                 let gate = &mut gates[owner];
-                if gate.outcome() == Outcome::Unresolved {
+                if gate.outcome().is_none() {
                     gate.available -= u128::from(weight);
-                    if outcome == Outcome::Finite {
+                    if outcome == Some(true) {
                         gate.needed = gate.needed.saturating_sub(weight);
                     }
-                    if gate.outcome() != Outcome::Unresolved {
+                    if gate.outcome().is_some() {
                         settled.push(owner);
                     }
                 }
@@ -1613,36 +1677,30 @@ impl<'a> SchemaGraph<'a> {
         }
         // A partial set of optional declarations would depend on key order.
         if self.stopped {
-            return gates[0].outcome() == Outcome::Unresolved;
+            return gates.first().is_some_and(|gate| gate.outcome().is_none());
         }
-        let mut seen = vec![false; count];
-        seen[0] = true;
+        let mut seen = vec![false; self.nodes.len()];
         let mut declared = vec![0];
         while let Some(index) = declared.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
             match gates[index].outcome() {
-                Outcome::Unresolved => return true,
-                Outcome::Impossible => continue,
-                Outcome::Finite => {}
+                None => return true,
+                Some(false) => continue,
+                Some(true) => {}
             }
             let node = &self.nodes[index];
-            let mut visit = |next: usize| {
-                if !std::mem::replace(&mut seen[next], true) {
-                    declared.push(next);
-                }
-            };
-            for &next in node.needs.iter().chain(&node.optional) {
-                visit(next);
-            }
-            for group in &node.alternatives {
-                let possible = group
-                    .choices
+            declared.extend(node.needs.iter().chain(&node.optional).copied());
+            for (minimum, choices) in &node.alternatives {
+                let possible = choices
                     .iter()
                     .copied()
-                    .filter(|&(id, _)| gates[id].outcome() != Outcome::Impossible);
+                    .filter(|&(id, _)| gates[id].outcome() != Some(false));
                 let available: u128 = possible.clone().map(|(_, weight)| u128::from(weight)).sum();
                 for (id, weight) in possible {
-                    if available - u128::from(weight) < u128::from(group.minimum) {
-                        visit(id);
+                    if available - u128::from(weight) < u128::from(*minimum) {
+                        declared.push(id);
                     }
                 }
             }
@@ -1651,32 +1709,21 @@ impl<'a> SchemaGraph<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Unresolved,
-    Impossible,
-    Finite,
-}
-
-/// A gate settles when enough children are finite or too few remain possible.
+/// Enough finite children settle a gate true, too few possible ones settle
+/// it false. Only a dependency cycle can keep a gate unresolved.
+#[derive(Clone, Copy, Default)]
 struct Gate {
     needed: u64,
     available: u128,
 }
 
 impl Gate {
-    fn outcome(&self) -> Outcome {
-        if self.needed == 0 {
-            Outcome::Finite
-        } else if self.available < u128::from(self.needed) {
-            Outcome::Impossible
-        } else {
-            Outcome::Unresolved
-        }
+    fn outcome(&self) -> Option<bool> {
+        (self.needed == 0 || self.available < u128::from(self.needed)).then_some(self.needed == 0)
     }
 }
 
-/// The kinds of value a schema allows, one bit each: two sets meet in one step.
+/// One bit per distinct kind makes intersections constant time.
 type Kinds = u16;
 const OBJECT: Kinds = 1;
 const ARRAY: Kinds = 1 << 1;
@@ -1730,16 +1777,16 @@ impl KindBounds {
 
 #[derive(PartialEq, Eq, Hash)]
 enum LiteralKey<'a> {
+    Embedded(*const Value),
     Scalar(Cow<'a, Value>),
     Array(Vec<Literal>),
-    Object(Vec<(usize, Literal)>),
+    Object(bool, Vec<(usize, Literal)>),
 }
 
 type Literal = (Kinds, usize);
 type LiteralBounds = IndexMap<Literal, KindBounds>;
 
-/// The summary drives container dispatch. For conjunctions and choices the
-/// exact named values override the bounds for other values of their kind.
+/// Named values override the default for their kind.
 #[derive(Clone, Default)]
 struct ValueBounds {
     kinds: KindBounds,
@@ -1749,11 +1796,7 @@ struct ValueBounds {
 
 impl From<KindBounds> for ValueBounds {
     fn from(kinds: KindBounds) -> Self {
-        Self {
-            kinds,
-            other: kinds,
-            literals: None,
-        }
+        Self::new(kinds, LiteralBounds::new())
     }
 }
 
@@ -1785,6 +1828,7 @@ enum Join {
     All,
     Any,
     One,
+    Contains(u64, u64),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1804,67 +1848,62 @@ impl Matches {
     }
 
     fn bounds(self, join: Join, total: usize, kind: Kinds) -> KindBounds {
-        let (possible, guaranteed) = match join {
-            Join::All => (
-                self.possible == total as isize,
-                self.guaranteed == total as isize,
-            ),
-            Join::Any => (self.possible > 0, self.guaranteed > 0),
-            Join::One => (
-                self.possible > 0 && self.guaranteed <= 1,
-                self.possible == 1 && self.guaranteed == 1,
-            ),
+        let (min, max) = match join {
+            Join::All => (total as u64, total as u64),
+            Join::Any => (1, u64::MAX),
+            Join::One => (1, 1),
+            Join::Contains(min, max) => (min, max),
         };
+        let (least, most) = (self.guaranteed as u64, self.possible as u64);
+        let overlaps = min.max(least) <= max.min(most);
         KindBounds {
-            possible: if possible { kind } else { 0 },
-            guaranteed: if guaranteed { kind } else { 0 },
+            possible: if overlaps { kind } else { 0 },
+            guaranteed: if min <= least && most <= max { kind } else { 0 },
         }
     }
 }
 
-fn kinds_named(schema: &Map<String, Value>, dialect: Dialect) -> KindBounds {
-    let mut bounds = schema
-        .get("type")
-        .map_or(KindBounds::EVERY, |of_type| type_bounds(of_type, dialect));
-    for key in schema.keys() {
-        bounds.guaranteed &= match key.as_str() {
-            "type" | "const" | "enum" | "allOf" | "anyOf" | "oneOf" => ANY,
-            "properties"
-            | "required"
-            | "additionalProperties"
-            | "patternProperties"
-            | "minProperties"
-            | "maxProperties"
-            | "dependentRequired"
-            | "dependentSchemas"
-            | "dependencies"
-            | "propertyNames"
-            | "unevaluatedProperties" => ANY & !OBJECT,
-            "items" | "prefixItems" | "additionalItems" | "contains" | "minItems" | "maxItems"
-            | "minContains" | "maxContains" | "uniqueItems" | "unevaluatedItems" => ANY & !ARRAY,
-            "minLength" | "maxLength" | "pattern" => ANY & !STRING,
-            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
-                ANY & !NUMBER
-            }
-            annotation if ANNOTATIONS.contains(&annotation) => ANY,
-            _ => 0,
-        };
+/// Only assertions decided for the concrete value can guarantee a match.
+fn unaffected(key: &str, concrete: bool) -> Kinds {
+    let unchecked = |kind: Kinds| if concrete { ANY } else { ANY & !kind };
+    match key {
+        "type" | "const" | "enum" | "allOf" | "anyOf" | "oneOf" => ANY,
+        "properties" | "additionalProperties" | "patternProperties" => unchecked(OBJECT),
+        "required" | "minProperties" | "maxProperties" | "dependentRequired" => unchecked(OBJECT),
+        "items" | "prefixItems" | "additionalItems" | "minItems" | "maxItems" => unchecked(ARRAY),
+        "contains" | "minContains" | "maxContains" => unchecked(ARRAY),
+        "minLength" | "maxLength" => unchecked(STRING),
+        "dependentSchemas" | "dependencies" => ANY & !OBJECT,
+        "propertyNames" | "unevaluatedProperties" => ANY & !OBJECT,
+        "uniqueItems" | "unevaluatedItems" => ANY & !ARRAY,
+        "pattern" => ANY & !STRING,
+        "minimum" | "maximum" | "multipleOf" => ANY & !NUMBER,
+        "exclusiveMinimum" | "exclusiveMaximum" => ANY & !NUMBER,
+        key if reference_or_annotation(key) => ANY,
+        _ => 0,
     }
-    bounds
 }
 
 /// An unknown type cannot rule out a real kind or guarantee a match.
-fn type_bounds(of_type: &Value, dialect: Dialect) -> KindBounds {
+fn type_bounds(of_type: Option<&Value>, dialect: Dialect) -> KindBounds {
     let names = match of_type {
-        Value::Array(list) => list.as_slice(),
-        name => std::slice::from_ref(name),
+        None => return KindBounds::EVERY,
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(name) => std::slice::from_ref(name),
     };
-    let kinds = names
-        .iter()
-        .try_fold(0, |kinds, name| Some(kinds | kind_named(name.as_str()?)?));
-    let Some(kinds) = kinds else {
-        return KindBounds::default();
-    };
+    let mut kinds = 0;
+    for name in names {
+        kinds |= match name.as_str() {
+            Some("object") => OBJECT,
+            Some("array") => ARRAY,
+            Some("string") => STRING,
+            Some("boolean") => BOOLEAN,
+            Some("null") => NULL,
+            Some("integer") => INTEGER,
+            Some("number") => NUMBER,
+            _ => return KindBounds::default(),
+        };
+    }
     let mut bounds = KindBounds::exactly(kinds);
     if dialect == Dialect::Draft4 && kinds & NUMBER == INTEGER {
         bounds.guaranteed &= !INTEGER;
@@ -1875,36 +1914,35 @@ fn type_bounds(of_type: &Value, dialect: Dialect) -> KindBounds {
 /// JSON Schema equates 1 and 1.0. Converting the integer to a float would
 /// also equate distinct integers above 2^53.
 fn literal_key(value: &Value) -> Cow<'_, Value> {
-    match value {
-        Value::Number(number) if number.is_f64() => number
-            .as_f64()
-            .filter(|float| float.fract() == 0.0)
-            .and_then(|float| Number::from_i128(float as i128))
-            .map_or(Cow::Borrowed(value), |integer| {
-                Cow::Owned(Value::Number(integer))
-            }),
-        _ => Cow::Borrowed(value),
+    let float = value.as_f64().filter(|_| value.is_f64());
+    if let Some(n) = float.filter(|n| n.fract() == 0.0) {
+        if let Some(integer) = Number::from_i128(n as i128) {
+            return Cow::Owned(Value::Number(integer));
+        }
+    }
+    Cow::Borrowed(value)
+}
+
+fn list<'a>(part: &'a Keywords, key: &str) -> &'a [Value] {
+    match part.get(key) {
+        Some(Value::Array(values)) => values,
+        _ => &[],
     }
 }
 
-/// The whole number `value` is, as `1` and `1.0` are.
-fn count_of(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        let float = value.as_f64()?;
-        (float >= 0.0 && float.fract() == 0.0).then_some(float as u64)
-    })
+fn size_allowed(part: &Keywords, min: &str, max: &str, size: usize) -> bool {
+    (limit(part, min, 0)..=limit(part, max, u64::MAX)).contains(&(size as u64))
 }
 
-fn kind_named(name: &str) -> Option<Kinds> {
-    match name {
-        "object" => Some(OBJECT),
-        "array" => Some(ARRAY),
-        "string" => Some(STRING),
-        "boolean" => Some(BOOLEAN),
-        "null" => Some(NULL),
-        "integer" => Some(INTEGER),
-        "number" => Some(NUMBER),
-        _ => None,
+/// A whole number can also be written as 1.0.
+fn limit(part: &Keywords, key: &str, default: u64) -> u64 {
+    match part.get(key) {
+        Some(n) if n.is_u64() => n.as_u64().unwrap_or(default),
+        Some(n) => n
+            .as_f64()
+            .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+            .map_or(default, |x| x as u64),
+        None => default,
     }
 }
 
@@ -1916,16 +1954,8 @@ fn kind_of(value: &Value) -> Kinds {
         Value::Bool(false) => FALSE,
         Value::Bool(true) => TRUE,
         Value::Null => NULL,
-        Value::Number(number) => {
-            let whole = number.is_i64()
-                || number.is_u64()
-                || number.as_f64().is_some_and(|float| float.fract() == 0.0);
-            if whole {
-                INTEGER
-            } else {
-                NUMBER & !INTEGER
-            }
-        }
+        Value::Number(n) if n.as_f64().is_some_and(|x| x.fract() != 0.0) => NUMBER & !INTEGER,
+        Value::Number(_) => INTEGER,
     }
 }
 
@@ -1937,8 +1967,7 @@ fn without_empty_fragment(uri: &str) -> &str {
     uri.strip_suffix('#').unwrap_or(uri)
 }
 
-/// The fragment of a URI reference with each `%XX` read as the byte it stands
-/// for, the form a JSON pointer takes there; `None` where that is no text.
+/// Decode URI bytes before reading a pointer, rejecting malformed escapes and non-UTF-8.
 fn percent_decoded(fragment: &str) -> Option<Cow<'_, str>> {
     if !fragment.contains('%') {
         return Some(Cow::Borrowed(fragment));
@@ -1947,12 +1976,10 @@ fn percent_decoded(fragment: &str) -> Option<Cow<'_, str>> {
     let mut bytes = fragment.bytes();
     let mut decoded = Vec::with_capacity(fragment.len());
     while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let value = digit(bytes.next()?)? * 16 + digit(bytes.next()?)?;
-            decoded.push(u8::try_from(value).ok()?);
-        } else {
-            decoded.push(byte);
-        }
+        decoded.push(match byte {
+            b'%' => (digit(bytes.next()?)? * 16 + digit(bytes.next()?)?) as u8,
+            _ => byte,
+        });
     }
     String::from_utf8(decoded).ok().map(Cow::Owned)
 }
@@ -1969,5 +1996,4 @@ fn pinned(code: &'static str, field: &str, allowed: &str) -> validator::Validati
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/kimi.rs"]
 mod tests;
