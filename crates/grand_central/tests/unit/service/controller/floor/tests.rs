@@ -74,14 +74,16 @@ async fn only_a_lone_controller_rejects_floors_until_their_second_passes() {
         let floors = Floors::default();
         floors.open(running.door());
         for (at, floor, lone, shared) in [
-            (47_999, 48, Told::Kept, Told::Said),
-            (47_999, 47, Told::Kept, Told::Kept),
+            (47_999, 48, Told::Ahead { first: true }, Told::Said),
+            (47_999, 48, Told::Ahead { first: false }, Told::Kept),
+            (47_999, 47, Told::Ahead { first: false }, Told::Kept),
+            (47_999, 49, Told::Ahead { first: true }, Told::Said),
             (47_999, 46, Told::Said, Told::Kept),
             (48_000, 47, Told::Said, Told::Kept),
         ] {
             millis.store(at, Ordering::Relaxed);
             assert_eq!(floors.say(floor, 40), if alone { lone } else { shared });
-            if alone && lone == Told::Kept {
+            if alone && matches!(lone, Told::Ahead { .. }) {
                 assert_eq!(floors.spent(), 0);
             }
         }

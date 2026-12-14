@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-use super::replication::election::ElectionNotifier;
+use super::replication::election::{ElectionNotifier, FloorDelivery};
 use crate::service::elector::{term_said, TERM_CEILING};
 
 /// How far above the term a gateway's floor is believed. A process starts
@@ -78,8 +78,10 @@ const _: () = assert!(FLOOR_REACH < TERM_CEILING - 1);
 pub(crate) enum Told {
     /// Said to the election.
     Said,
-    /// A duplicate or lower floor, a second a lone replica has yet to pass, or no election.
+    /// A duplicate or lower floor, or no election.
     Kept,
+    /// The lone leader's clock has not passed this floor. Only a new high warrants a warning.
+    Ahead { first: bool },
     /// Not said: the budget has too few terms left for it. `first` at the
     /// first floor it could not hold.
     Spent { first: bool },
@@ -99,6 +101,7 @@ struct Words {
     out: bool,
     /// Whether a floor was refused its word for the reach.
     past: bool,
+    highest_refused: u64,
 }
 
 /// The floors said to the election. The election keeps a term it was told,
@@ -142,9 +145,15 @@ impl Floors {
             words.out = true;
             return Told::Spent { first };
         }
-        let Ok(true) = door.saw(floor) else {
-            return Told::Kept;
-        };
+        match door.saw(floor) {
+            Ok(FloorDelivery::Sent) => {}
+            Ok(FloorDelivery::Ahead) => {
+                let first = floor > words.highest_refused;
+                words.highest_refused = words.highest_refused.max(floor);
+                return Told::Ahead { first };
+            }
+            Ok(FloorDelivery::Stopped) | Err(_) => return Told::Kept,
+        }
         words.spent += moved;
         words.said = floor;
         Told::Said

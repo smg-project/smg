@@ -356,16 +356,10 @@ impl Cli {
         self.config_with(|name| std::env::var_os(name))
     }
 
-    /// [`Cli::config`] over `env`, the read of one environment variable.
-    /// The worker key of a selected discovery provider alone is read so.
-    #[cfg_attr(
-        not(feature = "discovery"),
-        expect(
-            unused_variables,
-            reason = "only the discovery flags read the environment"
-        )
-    )]
+    /// [`Cli::config`] with the caller's environment for election and discovery.
     fn config_with(&self, env: impl Fn(&str) -> Option<OsString>) -> Result<Config, ConfigError> {
+        use crate::service::elector::TERM_CEILING;
+
         let identity = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some((cert, key)),
             (None, None) => None,
@@ -427,6 +421,17 @@ impl Cli {
             Some(every) => every,
             None => Duration::from_secs(self.load_monitor_interval),
         };
+        let last_shared_term = env("SMG_GRAND_CENTRAL_LAST_SHARED_TERM")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&term| term < TERM_CEILING)
+                    .ok_or(ConfigError::ElectionSettings(
+                        "SMG_GRAND_CENTRAL_LAST_SHARED_TERM must be a decimal 31-bit term",
+                    ))
+            })
+            .transpose()?;
         Ok(Config {
             controller_id: self.controller_id.clone(),
             listeners,
@@ -447,6 +452,7 @@ impl Cli {
                     renew_deadline: Duration::from_millis(self.lease_renew_deadline_ms),
                 },
                 advertise: self.advertise_address.clone(),
+                last_shared_term,
             },
             #[cfg(feature = "discovery")]
             discovery: self.discovery.configured(env)?,

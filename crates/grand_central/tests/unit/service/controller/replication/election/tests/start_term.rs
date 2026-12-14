@@ -1,43 +1,68 @@
 //! The clock, stored terms and accepted gateway floors bound each new take.
 
 use std::{
+    fs,
     sync::atomic::AtomicU64,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use super::*;
+use crate::service::elector::FileLease;
 
 #[test]
-fn a_lone_start_must_pass_the_final_shared_term_even_before_a_gateway_connects() {
+fn every_start_must_pass_the_saved_term_even_before_a_gateway_connects() {
     let at = UNIX_EPOCH + TERMS_FROM + Duration::from_millis(100_000_999);
-    for (last, allowed) in [
-        (None, true),
-        (Some("99999"), true),
-        (Some("100000"), false),
-        (Some("100001"), false),
-        (Some("2147483647"), false),
-        (Some("18446744073709551615"), false),
-        (Some(""), false),
-        (Some("-1"), false),
+    for (last, alone, shared) in [
+        (None, Some(100_000), Some(100_000)),
+        (Some(99_999), Some(100_000), Some(100_000)),
+        (Some(100_000), None, Some(100_001)),
+        (Some(100_001), None, Some(100_002)),
+        (Some(TERM_CEILING - 2), None, Some(TERM_CEILING - 1)),
+        (Some(TERM_CEILING - 1), None, None),
+        (Some(TERM_CEILING), None, None),
+        (Some(u64::MAX), None, None),
     ] {
-        let term = start_term(at, last.map(Into::into));
-        assert_eq!(term.ok(), allowed.then_some(100_000), "after {last:?}");
+        for (lease, expected) in [
+            (LeasePlace::Process, alone),
+            (LeasePlace::File("lease".into()), shared),
+            #[cfg(feature = "kubernetes")]
+            (
+                LeasePlace::Kubernetes {
+                    namespace: None,
+                    name: "lease".into(),
+                },
+                shared,
+            ),
+        ] {
+            let config = ElectionConfig {
+                lease,
+                last_shared_term: last,
+                ..ElectionConfig::default()
+            };
+            assert_eq!(
+                start_term(at, &config).ok(),
+                expected,
+                "{} after {last:?}",
+                config.lease
+            );
+        }
     }
 }
 
 #[test]
 fn a_clock_past_the_last_term_or_before_the_date_refuses_the_start() {
+    let config = ElectionConfig::default();
     let last = UNIX_EPOCH + TERMS_FROM + Duration::from_secs(TERM_CEILING - 1);
     assert_eq!(
-        start_term(last, None).expect("the last term"),
+        start_term(last, &config).expect("the last term"),
         TERM_CEILING - 1
     );
-    let past = start_term(last + Duration::from_secs(1), None);
+    let past = start_term(last + Duration::from_secs(1), &config);
     assert!(
         matches!(past, Err(LeaseError::ClockPastLastTerm(term)) if term == TERM_CEILING),
         "{past:?}"
     );
-    let before = start_term(UNIX_EPOCH + TERMS_FROM - Duration::from_secs(1), None);
+    let before = start_term(UNIX_EPOCH + TERMS_FROM - Duration::from_secs(1), &config);
     assert!(
         matches!(before, Err(LeaseError::ClockBeforeTerms)),
         "{before:?}"
@@ -259,6 +284,283 @@ fn a_fresh_candidate_cannot_repeat_a_take_lost_in_the_same_second() -> Result<()
             let opens = lost + settings.renew_deadline;
             assert_eq!(first.fence().leader_term(opens), None);
             assert_eq!(fresh.fence().leader_term(opens), Some(second + 1));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restoring_a_release_cannot_repeat_an_issued_id() -> Result<(), LeaseError> {
+    use crate::{service::controller::gateways::tests::lease, store::GatewayId, tracking::LeaseId};
+
+    let dir = tempfile::tempdir().expect("a lease directory");
+    let path = dir.path().join("lease");
+    let config = ElectionConfig {
+        lease: LeasePlace::File(path.clone()),
+        ..ElectionConfig::default()
+    };
+    let mut file = FileLease::new(path);
+    let now = Instant::now() + Duration::from_secs(3_600);
+    let released = LeaseRecord {
+        term: 40,
+        ..LeaseRecord::default()
+    };
+    for (start, millis, floor, expected) in [
+        (99, 100_000, None, 100),
+        (100, 100_500, None, 101),
+        (99, 101_100, None, 102),
+        (99, 101_200, Some(159), 160),
+        (101, 101_300, None, 161),
+    ] {
+        let current = file.read()?;
+        assert_eq!(
+            file.write(current.as_ref(), &released)?,
+            ConditionalWriteOutcome::Done
+        );
+        let mut candidate = elector(&config, "replica".to_owned()).await?;
+        candidate.starts_at(start, set_wall(millis).1)?;
+        if floor.is_some() {
+            candidate.step_down(floor, now)?;
+        }
+        let store = MemoryStore::new();
+        let step = candidate.tick_taking(now, |term| super::super::taken(&store, term))?;
+        assert_eq!(taken(step), Some(expected), "start {start}, at {millis} ms");
+        assert_eq!(candidate.waits_to_lead(), expected > 100);
+        let opens = now + config.settings.renew_deadline;
+        assert_eq!(
+            candidate.tick(opens)?,
+            TickOutcome::Renewed { term: expected }
+        );
+        let mut request = lease(GatewayId(1), 1, opens);
+        request.term = candidate.fence().leader_term(opens).expect("the leader");
+        let id = store.issue_decided(request, |_| {}).expect("a lease").id;
+        assert_eq!(id, LeaseId(expected << LeaseId::MINTED_UNDER | 1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_or_exhausted_term_file_never_opens_the_fence() -> Result<(), LeaseError> {
+    let dir = tempfile::tempdir().expect("a lease directory");
+    let config = ElectionConfig {
+        lease: LeasePlace::File(dir.path().join("lease")),
+        ..ElectionConfig::default()
+    };
+    let last = LeaseRecord {
+        term: TERM_CEILING - 1,
+        ..LeaseRecord::default()
+    };
+    let foreign = LeaseRecord {
+        term: 80,
+        holder: "another lease".to_owned(),
+        ..LeaseRecord::default()
+    };
+    for (contents, exhausted) in [
+        (b"bad".to_vec(), false),
+        (Vec::new(), false),
+        (
+            serde_json::to_vec(&foreign).expect("a different lease"),
+            false,
+        ),
+        (serde_json::to_vec(&last).expect("a term record"), true),
+    ] {
+        fs::write(dir.path().join("lease.term"), contents).expect("a saved term");
+        let mut candidate = elector(&config, "replica".to_owned()).await?;
+        candidate.starts_at(99, set_wall(100_000).1)?;
+        let error = candidate
+            .tick(Instant::now())
+            .expect_err("no safe term to issue");
+        assert!(
+            matches!(
+                (exhausted, &error),
+                (false, ElectError::Malformed { .. }) | (true, ElectError::Term(TERM_CEILING))
+            ),
+            "{error}"
+        );
+        assert!(!candidate.is_holder());
+        assert!(!dir.path().join("lease").exists());
+    }
+    Ok(())
+}
+
+fn one_step(candidate: &mut Elector, store: &Arc<MemoryStore>) -> ElectionObservation {
+    let (standing, _) = watch::channel(ElectionObservation::default());
+    let (stop, words) = mpsc::channel();
+    stop.send(Word::Stop).expect("stop after the first look");
+    run_loop(candidate, store, &standing, &words)
+}
+
+#[test]
+fn a_bad_term_never_reaches_a_gateway_and_repair_needs_no_restart() -> Result<(), ElectError> {
+    for (name, holder, term) in [
+        ("lease.term", "", TERM_CEILING),
+        ("lease.term", "", u64::MAX),
+        ("lease.term", "", 0),
+        ("lease", "", TERM_CEILING),
+        ("lease", "other", u64::MAX),
+    ] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let mut file = FileLease::new(dir.path().join(name));
+        let bad = LeaseRecord {
+            term,
+            holder: holder.to_owned(),
+            duration_ms: if holder.is_empty() { 0 } else { 3_000 },
+            ..LeaseRecord::default()
+        };
+        assert_eq!(file.write(None, &bad)?, ConditionalWriteOutcome::Done);
+        let mut candidate = Elector::on_file(
+            FileLease::new(dir.path().join("lease")),
+            "replica".to_owned(),
+            unhurried(),
+        )?;
+        candidate.starts_at(99, set_wall(100_000).1)?;
+        let store = Arc::new(MemoryStore::new());
+        assert_eq!(
+            one_step(&mut candidate, &store),
+            ElectionObservation::default(),
+            "{name} at {term}"
+        );
+        assert_eq!(store.term(), 0);
+        let repaired = LeaseRecord {
+            term: 120,
+            ..LeaseRecord::default()
+        };
+        assert_eq!(
+            file.write(Some(&bad), &repaired)?,
+            ConditionalWriteOutcome::Done
+        );
+        let seen = one_step(&mut candidate, &store);
+        assert!(seen.looked);
+        assert_eq!((seen.term, store.term()), (121, 121));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_take_retries_its_unsaved_term_without_following_itself() -> Result<(), ElectError> {
+    let dir = tempfile::tempdir().expect("a lease directory");
+    let term = dir.path().join("lease.term.tmp");
+    let lease = dir.path().join("lease.tmp");
+    let mut candidate = Elector::on_file(
+        FileLease::new(dir.path().join("lease")),
+        "replica".to_owned(),
+        unhurried(),
+    )?;
+    candidate.starts_at(99, set_wall(100_000).1)?;
+    let store = Arc::new(MemoryStore::new());
+    for blocked in [&term, &term, &lease, &lease, &term] {
+        fs::create_dir(blocked).expect("block the write before rename");
+        let seen = one_step(&mut candidate, &store);
+        fs::remove_dir(blocked).expect("allow the next write");
+        assert_eq!(seen.term, 101, "the election write landed");
+        assert!(
+            !seen.looked && seen.holder.is_empty(),
+            "{blocked:?} gave {seen:?}"
+        );
+        assert_eq!((store.term(), candidate.fence().term()), (0, 0));
+        assert!(!candidate.is_holder());
+    }
+    let seen = one_step(&mut candidate, &store);
+    assert!(seen.looked && candidate.is_holder(), "{seen:?}");
+    assert_eq!((seen.term, store.term()), (101, 101));
+    let mut saved = FileLease::new(dir.path().join("lease.term"));
+    assert_eq!(saved.read()?.expect("a durable term").term, 101);
+    assert!(candidate.waits_to_lead(), "the original take owed a wait");
+    Ok(())
+}
+
+#[test]
+fn a_restored_holder_cannot_renew_over_a_newer_saved_term() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + Duration::from_secs(3_600);
+    let now = start + settings.renew_deadline;
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut file = FileLease::new(&path);
+        let mut first = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
+        let mut next = Elector::on_file(FileLease::new(&path), "b".to_owned(), settings)?;
+        assert_eq!(taken(first.tick(start)?), Some(1));
+        assert_eq!(taken(first.tick(now)?), Some(1));
+        assert_eq!(first.fence().leader_term(now), Some(1));
+        let snapshot = file.read()?.expect("the first holder");
+        assert!(matches!(
+            next.tick(now)?,
+            TickOutcome::Following { term: 1, .. }
+        ));
+        let later = now + settings.duration;
+        if replaced {
+            assert_eq!(taken(next.tick(later)?), Some(2));
+            let held = file.read()?.expect("the second holder");
+            assert_eq!(
+                file.write(Some(&held), &snapshot)?,
+                ConditionalWriteOutcome::Done
+            );
+        }
+        assert_eq!(first.fence().leader_term(later), None);
+        let step = first.tick(later)?;
+        if replaced {
+            assert!(
+                matches!(step, TickOutcome::Lost { term: 1, .. }),
+                "{step:?}"
+            );
+            assert!(!first.is_holder());
+            assert_eq!(first.highest_term(), 2);
+            assert_eq!(first.fence().leader_term(later), None);
+            assert_eq!(next.fence().leader_term(later), Some(2));
+        } else {
+            assert_eq!(step, TickOutcome::Renewed { term: 1 });
+            assert_eq!(first.fence().leader_term(later), Some(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_startup_clock_wait_longer_than_one_second_warns_once() -> Result<(), ElectError> {
+    use super::super::{report, Streak};
+    use crate::tests::logs::CapturedLogs;
+
+    for (millis, warned) in [
+        (10_000_999, 0),
+        (10_000_000, 0),
+        (9_999_999, 1),
+        (6_400_000, 1),
+    ] {
+        let logs = CapturedLogs::start();
+        let mut elector = Elector::alone("a", unhurried())?;
+        let (at, wall) = set_wall(millis);
+        elector.starts_at(10_000, wall)?;
+        let _ = elector.begin_serving()?;
+        let mut streak = Streak::default();
+        let mut following = String::new();
+        let mut leading = false;
+        let store = MemoryStore::new();
+        for _ in 0..2 {
+            at.store(millis, Ordering::Relaxed);
+            let step = elector.tick(Instant::now())?;
+            assert_eq!(step, TickOutcome::Waiting { term: 0 });
+            at.store(10_000_000, Ordering::Relaxed);
+            assert_eq!(
+                report(
+                    &elector,
+                    &step,
+                    &store,
+                    &mut following,
+                    &mut streak,
+                    &mut leading
+                ),
+                None
+            );
+        }
+        let lines = logs.text();
+        assert_eq!(
+            lines.matches("waiting for the clock").count(),
+            warned,
+            "{lines}"
+        );
+        if warned > 0 {
+            assert!(lines.contains("next_term=10000"), "{lines}");
         }
     }
     Ok(())

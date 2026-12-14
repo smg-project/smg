@@ -807,6 +807,22 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
             term,
             "a gateway's term floor is above this controller's term; the election is told to leave the lease"
         ),
+        Told::Ahead { first } => {
+            let retry_second = floor + 1;
+            if first {
+                warn!(
+                    gateway = %subject,
+                    floor,
+                    term,
+                    retry_second,
+                    "the lone controller's clock has not passed the gateway's term floor"
+                );
+            }
+            return Some(Status::failed_precondition(format!(
+                "the gateway's term floor {floor} is above this controller's term {term}. \
+                 Retry when the controller's clock reaches second {retry_second} since 2026-01-01 UTC"
+            )));
+        }
         Told::Spent { first: true } => warn!(
             gateway = %subject,
             floor,

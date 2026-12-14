@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Barrier,
@@ -17,6 +18,90 @@ const S: Duration = Duration::from_secs(1);
 /// instant and its own clock, and an instant the real clock overtakes
 /// moves the wait.
 const AHEAD: Duration = S.saturating_mul(3_600);
+
+type AtSync = Box<dyn FnOnce() -> io::Result<()>>;
+
+thread_local! {
+    static AT_SYNC: Cell<Option<(usize, AtSync)>> = const { Cell::new(None) };
+}
+
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
+    if let Some((remaining, action)) = AT_SYNC.take() {
+        if remaining == 1 {
+            action()?;
+        } else {
+            AT_SYNC.set(Some((remaining - 1, action)));
+        }
+    }
+    directory.sync_all()
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn neither_rename_commits_a_take_without_its_directory_sync() -> Result<(), ElectError> {
+    for (fail_at, retry) in [(1, 160), (2, 161)] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut candidate = Elector::on_file(
+            FileLease::new(&path),
+            "a".to_owned(),
+            ElectionSettings::default(),
+        )?;
+        let now = Instant::now() + AHEAD;
+        candidate.step_down(Some(159), now)?;
+        let fail = || Err(io::Error::other("directory sync failed after rename"));
+        AT_SYNC.set(Some((fail_at, Box::new(fail))));
+        let failed = candidate.tick_taking(now, |_| panic!("the store started before sync"));
+        assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
+        assert_eq!(candidate.fence().term(), 0);
+        assert!(!candidate.is_holder());
+        let mut saved = FileLease::new(dir.path().join("lease.term"));
+        assert_eq!(FileLease::new(&path).read()?.expect("renamed").term, 160);
+        assert_eq!(saved.read()?.is_some(), fail_at == 2);
+        assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: retry });
+        assert_eq!(saved.read()?.expect("saved before use").term, retry);
+        assert!(candidate.waits_to_lead());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_conflicting_record_during_either_write_cannot_open_the_fence() -> Result<(), ElectError> {
+    for (renew, at, other) in [
+        (false, 1, "lease.term"),
+        (false, 2, "lease"),
+        (true, 1, "lease.term"),
+    ] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let mut file = FileLease::new(dir.path().join("lease"));
+        file.write(None, &LeaseRecord::term_only(40))?;
+        let mut candidate = Elector::on_file(file, "a".to_owned(), ElectionSettings::default())?;
+        let start = Instant::now() + AHEAD;
+        if renew {
+            assert_eq!(candidate.tick(start)?, TickOutcome::Acquired { term: 41 });
+        }
+        let other = dir.path().join(other);
+        let newer = serde_json::to_vec(&LeaseRecord::term_only(42)).expect("a term");
+        AT_SYNC.set(Some((at, Box::new(move || fs::write(other, newer)))));
+        let now = start + 4 * S;
+        let step = candidate.tick_taking(now, |_| panic!("the store started after a conflict"));
+        assert!(!candidate.is_holder());
+        assert_eq!(candidate.fence().leader_term(now), None);
+        if renew {
+            assert!(matches!(step?, TickOutcome::Lost { term: 41, .. }));
+        } else if at == 1 {
+            assert!(matches!(step, Err(ElectError::Io { .. })), "{step:?}");
+            assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: 43 });
+            assert!(candidate.waits_to_lead());
+            continue;
+        } else {
+            assert_eq!(step?, TickOutcome::Raced);
+        }
+        assert_eq!(candidate.highest_term(), 42);
+    }
+    Ok(())
+}
 
 fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
     LeaseRecord {

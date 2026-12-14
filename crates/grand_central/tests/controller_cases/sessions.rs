@@ -201,7 +201,11 @@ async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_rai
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert_eq!(
             refused.message(),
-            format!("the gateway's term floor {high} is above this controller's term {start}")
+            format!(
+                "the gateway's term floor {high} is above this controller's term {start}. \
+                 Retry when the controller's clock reaches second {} since 2026-01-01 UTC",
+                high + 1
+            )
         );
         let still = client
             .clone()

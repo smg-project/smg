@@ -80,7 +80,6 @@
 //! comes behind the last read is read behind that step.
 
 use std::{
-    ffi::OsString,
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -100,8 +99,8 @@ use crate::service::elector::KubernetesLease;
 use crate::{
     service::{
         elector::{
-            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Pace,
-            Take, TickOutcome, TERMS_FROM, TERM_CEILING,
+            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, Pace, Take,
+            TickOutcome, TERMS_FROM, TERM_CEILING,
         },
         replication::{Log, NotLeading},
     },
@@ -176,6 +175,9 @@ pub struct ElectionConfig {
     /// takes the gateway listener's own address when it binds one; a shared
     /// lease behind a wildcard listener needs it set.
     pub advertise: Option<String>,
+    /// The highest term saved before a restore or a switch to one controller.
+    /// The binary reads `SMG_GRAND_CENTRAL_LAST_SHARED_TERM`. A lone controller's clock must pass it.
+    pub last_shared_term: Option<u64>,
 }
 
 /// The holder identity: `controller-id@host:port`, dialable
@@ -226,8 +228,10 @@ pub enum LeaseError {
         last = TERM_CEILING - 1
     )]
     ClockPastLastTerm(u64),
-    #[error("{LAST_SHARED_TERM} must be a decimal term below {TERM_CEILING}")]
+    /// The saved term does not fit in a lease id.
+    #[error("the last shared term must be below {TERM_CEILING}")]
     InvalidSharedTerm,
+    /// A lone controller would start at or below the last shared term.
     #[error("the clock term {term} must pass the last shared term {last} before starting alone")]
     ClockBehindLease { term: u64, last: u64 },
 }
@@ -235,10 +239,7 @@ pub enum LeaseError {
 /// The date a controller's start term counts its seconds from, as [`TERMS_FROM`] is.
 const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
 
-/// Disabling election can delete the Lease before the lone controller starts.
-const LAST_SHARED_TERM: &str = "SMG_GRAND_CENTRAL_LAST_SHARED_TERM";
-
-fn start_term(at: SystemTime, previous: Option<OsString>) -> Result<u64, LeaseError> {
+fn start_term(at: SystemTime, election: &ElectionConfig) -> Result<u64, LeaseError> {
     let term = at
         .duration_since(UNIX_EPOCH + TERMS_FROM)
         .map_err(|_| LeaseError::ClockBeforeTerms)?
@@ -246,12 +247,14 @@ fn start_term(at: SystemTime, previous: Option<OsString>) -> Result<u64, LeaseEr
     if term >= TERM_CEILING {
         return Err(LeaseError::ClockPastLastTerm(term));
     }
-    if let Some(previous) = previous {
-        let last = previous
-            .to_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|&last| last < TERM_CEILING)
-            .ok_or(LeaseError::InvalidSharedTerm)?;
+    if let Some(last) = election.last_shared_term {
+        if last >= TERM_CEILING {
+            return Err(LeaseError::InvalidSharedTerm);
+        }
+        if election.lease.is_shared() {
+            term_said(Some(last))?;
+            return Ok(term.max(last + 1));
+        }
         if term <= last {
             return Err(LeaseError::ClockBehindLease { term, last });
         }
@@ -267,22 +270,17 @@ pub(crate) async fn elector(
     identity: String,
 ) -> Result<Elector, LeaseError> {
     let mut elector = opened(election, identity).await?;
-    let previous = if elector.is_alone() {
-        std::env::var_os(LAST_SHARED_TERM)
-    } else {
-        None
-    };
-    let start = start_term(SystemTime::now(), previous)?;
+    let start = start_term(SystemTime::now(), election)?;
     elector.starts_at(start, SystemTime::now)?;
     Ok(elector)
 }
 
 /// [`elector`] before its start term.
 async fn opened(election: &ElectionConfig, identity: String) -> Result<Elector, LeaseError> {
-    let backend: Box<dyn LeaseBackend> = match &election.lease {
+    match &election.lease {
         // The elector makes this place's store itself and hands it to
         // nobody: no other holder can be, and its take leads at once.
-        LeasePlace::Process => return Ok(Elector::alone(identity, election.settings)?),
+        LeasePlace::Process => Ok(Elector::alone(identity, election.settings)?),
         LeasePlace::File(path) => {
             let directory = match path.parent() {
                 Some(directory) if !directory.as_os_str().is_empty() => directory,
@@ -298,22 +296,30 @@ async fn opened(election: &ElectionConfig, identity: String) -> Result<Elector, 
             if !metadata.is_dir() {
                 return Err(LeaseError::NotADirectory(directory.to_owned()));
             }
-            Box::new(FileLease::new(path))
+            Ok(Elector::on_file(
+                FileLease::new(path),
+                identity,
+                election.settings,
+            )?)
         }
         #[cfg(feature = "kubernetes")]
         LeasePlace::Kubernetes { namespace, name } => {
             let inferred = kube::Config::infer()
                 .await
                 .map_err(|error| LeaseError::Client(error.to_string()))?;
-            Box::new(kubernetes_lease(
+            let backend = kubernetes_lease(
                 inferred,
                 namespace.as_deref(),
                 name,
                 election.settings.renew_deadline,
+            )?;
+            Ok(Elector::new(
+                Box::new(backend),
+                identity,
+                election.settings,
             )?)
         }
-    };
-    Ok(Elector::new(backend, identity, election.settings)?)
+    }
 }
 
 /// The `Lease` object `name` as a lease's backend, on the client
@@ -642,22 +648,27 @@ pub(crate) struct ElectionNotifier {
 }
 
 impl ElectionNotifier {
-    /// Whether the election heard this floor. A floor must leave a term to take.
+    /// A floor must leave a term to take.
     /// A lone leader keeps serving until the floor's second has passed, so
     /// waiting for the next term costs at most the rest of the current second.
-    pub(crate) fn saw(&self, above: u64) -> Result<bool, ElectError> {
+    pub(crate) fn saw(&self, above: u64) -> Result<FloorDelivery, ElectError> {
         term_said(Some(above))?;
         if self
             .lone_pace
             .as_ref()
             .is_some_and(|pace| pace.wait_for(above).is_some())
         {
-            return Ok(false);
+            return Ok(FloorDelivery::Ahead);
         }
-        Ok(self
+        let sent = self
             .words
             .upgrade()
-            .is_some_and(|words| words.send(Word::StepDown(Some(above))).is_ok()))
+            .is_some_and(|words| words.send(Word::StepDown(Some(above))).is_ok());
+        Ok(if sent {
+            FloorDelivery::Sent
+        } else {
+            FloorDelivery::Stopped
+        })
     }
 
     /// The planned hand-over of the lease held under the term `under`: its
@@ -704,6 +715,13 @@ impl ElectionNotifier {
             let _ = words.send(Word::Named(own, under, take));
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum FloorDelivery {
+    Sent,
+    Ahead,
+    Stopped,
 }
 
 /// Starts the election thread over `elector`: the term goes to `store` at
@@ -1117,13 +1135,15 @@ fn report(
     streak: &mut Streak,
     leading: &mut bool,
 ) -> Option<u64> {
+    let clock_wait = elector.clock_wait();
     let now = match tick {
         TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
         TickOutcome::Gone { .. } => Streak::Gone,
-        TickOutcome::Waiting { term: 0 } if elector.clock_wait().is_some() => Streak::None,
-        TickOutcome::Waiting { .. } => elector
-            .clock_wait()
-            .map_or(Streak::Waiting, |(term, _)| Streak::Clock(term)),
+        TickOutcome::Waiting { term } => match clock_wait {
+            None => Streak::Waiting,
+            Some((_, wait)) if *term == 0 && wait <= Duration::from_secs(1) => Streak::None,
+            Some((term, _)) => Streak::Clock(term),
+        },
         _ => Streak::None,
     };
     let was = std::mem::replace(streak, now);
@@ -1182,18 +1202,19 @@ fn report(
         }
         TickOutcome::Waiting { term } => {
             following.clear();
-            if now != was {
-                if let Streak::Clock(next_term) = now {
-                    warn!(
-                        identity = elector.identity(),
-                        next_term, "waiting for the clock to pass the next term's second"
-                    );
-                } else {
-                    info!(
-                        identity = elector.identity(),
-                        term, "the lease stands free and this replica waits its turn"
-                    );
-                }
+            match (now, clock_wait) {
+                _ if now == was => {}
+                (Streak::Clock(_), Some((next_term, wait))) => warn!(
+                    identity = elector.identity(),
+                    next_term,
+                    ?wait,
+                    "waiting for the clock to pass the next term's second"
+                ),
+                (Streak::Waiting, _) => info!(
+                    identity = elector.identity(),
+                    term, "the lease stands free and this replica waits its turn"
+                ),
+                _ => {}
             }
         }
         TickOutcome::Renewed { .. } | TickOutcome::Raced => {

@@ -117,13 +117,14 @@ impl LeaseBackend for FileLease {
         tmp.sync_all().map_err(|err| self.io(err))?;
         drop(tmp);
         fs::rename(&self.tmp, &self.path).map_err(|err| self.io(err))?;
-        // The record is written once renamed. The directory sync makes the
-        // rename durable across a crash (a crash before it surfaces the old
-        // record, never an empty file); it is best effort, because the write
-        // has landed whatever it answers, and a filesystem that refuses to
-        // sync a directory would otherwise report every landed write as
-        // failed.
-        let _ = File::open(directory_of(&self.path)).and_then(|dir| dir.sync_all());
+        // A rename can be visible before it survives a crash. The elector retries a landed write.
+        #[cfg(not(test))]
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = tests::sync_directory;
+        File::open(directory_of(&self.path))
+            .and_then(|dir| sync(&dir))
+            .map_err(|err| self.io(err))?;
         Ok(ConditionalWriteOutcome::Done)
     }
 

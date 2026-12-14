@@ -47,7 +47,10 @@ use std::{
 use net::http_get;
 use replicas::{Lease, Record, Replica, ROOM};
 use smg_grand_central::service::{
-    elector::{ConditionalWriteOutcome, ElectionSettings, FileLease, LeaseBackend, LeaseRecord},
+    elector::{
+        ConditionalWriteOutcome, ElectionSettings, FileLease, LeaseBackend, LeaseRecord,
+        TERM_CEILING,
+    },
     proto::{grand_central_client::GrandCentralClient, GetPolicySpecRequest, SnapshotRequest},
 };
 use tonic::Code;
@@ -462,15 +465,42 @@ async fn a_gateway_from_a_lone_controller_is_welcomed_over_an_old_lease_file() {
     record.check().expect("one leader per term");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_process_passes_the_last_take_after_a_release_is_restored() {
+    let dir = replicas::lease_dir();
+    let path = dir.path().join("lease");
+    let mut file = FileLease::new(&path);
+    let mut release = LeaseRecord::default();
+    release.term = TERM_CEILING - 4;
+    for expected in [release.term + 1, release.term + 2] {
+        let prior = file.read().expect("the last record");
+        assert_eq!(
+            file.write(prior.as_ref(), &release)
+                .expect("restore the release"),
+            ConditionalWriteOutcome::Done
+        );
+        let mut replicas = [start("replica", &path, short())];
+        let (_, term) = agreed(&mut Record::default(), &mut replicas).await;
+        assert_eq!(term, expected);
+        assert_eq!(replicas[0].hello("gateway-a").await, Ok(expected));
+        replicas[0].kill().expect("SIGKILL");
+        let _ = replicas[0].exited().expect("the controller stopped");
+    }
+}
+
 #[test]
 fn a_lone_start_checks_the_final_shared_term_before_opening_its_spec() {
     use std::process::Command;
 
+    const SETTING: &str = "SMG_GRAND_CENTRAL_LAST_SHARED_TERM";
     let dir = replicas::lease_dir();
-    for (last, expected) in [
-        ("2147483646", "last shared term 2147483646"),
-        ("invalid", "SMG_GRAND_CENTRAL_LAST_SHARED_TERM"),
-        ("1", "missing.yaml"),
+    for (last, stage, expected) in [
+        ("2147483646", "start refused", "last shared term 2147483646"),
+        ("2147483648", "configuration refused", SETTING),
+        ("-1", "configuration refused", SETTING),
+        ("", "configuration refused", SETTING),
+        ("invalid", "configuration refused", SETTING),
+        ("1", "start refused", "missing.yaml"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_smg-grand-central"))
             .args(["--controller-id", "lone", "--runtime-worker-threads", "1"])
@@ -489,14 +519,40 @@ fn a_lone_start_checks_the_final_shared_term_before_opening_its_spec() {
             .arg("--spec-file")
             .arg(dir.path().join("missing.yaml"))
             .env_remove("RUST_LOG")
-            .env("SMG_GRAND_CENTRAL_LAST_SHARED_TERM", last)
+            .env(SETTING, last)
             .output()
             .expect("the controller runs");
         let log = [output.stdout, output.stderr].concat();
         let log = String::from_utf8_lossy(&log);
         assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(log.contains(stage), "last term {last} led to {log}");
         assert!(log.contains(expected), "last term {last} led to {log}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_leader_logs_the_retry_second_once_per_rising_floor() {
+    let mut replicas = [Replica::start("lone", Lease::Own, short(), 0).expect("a controller")];
+    let (_, term) = agreed(&mut Record::default(), &mut replicas).await;
+    let [mut leader] = replicas;
+    let high = term + 65_535;
+    for floor in [high, high, high - 1, high + 1] {
+        assert_eq!(
+            leader.hello_under("gateway-b", floor).await,
+            Err("FailedPrecondition".to_owned())
+        );
+    }
+    assert_eq!(leader.hello("gateway-a").await, Ok(term));
+    leader.terminate().expect("SIGTERM");
+    assert!(leader.exited().expect("a clean stop").success());
+    let log = leader.log();
+    let retries: Vec<_> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["level"] == "WARN" && line["fields"]["gateway"] == "gateway-b")
+        .filter_map(|line| line["fields"]["retry_second"].as_u64())
+        .collect();
+    assert_eq!(retries, [high + 1, high + 2], "{log}");
 }
 
 /// A gateway's term floor above the leader's term (design 10.1), over two

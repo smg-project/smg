@@ -527,17 +527,18 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- The starting term counts whole seconds since 2026-01-01 at midnight UTC.
-  Each take reaches at least the starting second and exceeds every term the controller has seen or accepted as a floor.
+- The clock counts whole seconds since 2026-01-01 at midnight UTC.
+  Each take reaches at least the starting second and exceeds every term the controller has seen, saved or accepted as a floor.
+  A controller cannot start past the last 31-bit term.
 
-- A lone controller rechecks its clock when serving starts, after locking any spec store.
-  It takes each term after that second passes.
+- A lone controller rechecks its clock after locking any spec store and waits out each term's second before taking it.
   Successive runs get distinct terms while the clock advances.
-  A warning names the next term if a retake must wait.
+  An initial wait of up to one second is silent.
+  Longer waits and retake waits warn once per term.
 
-- A lone controller refuses a gateway floor at or above the current clock second and keeps leading.
-  The refusal spends no terms.
-  A retry can raise the term once the clock passes that floor, subject to the usual limits.
+- All controllers reject floors more than 65,536 above their term.
+  A lone leader also refuses a floor at or above its clock second without stepping down or spending any terms.
+  Each higher floor refused for this reason logs one warning with the first second to retry.
 
 - A standby can follow a lower term and take over without waiting for its clock.
   Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
@@ -545,6 +546,18 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
   It still waits for any holder to expire.
   Preserve the record because the clock cannot recover a lost term ahead of it.
+
+- An election never publishes a stored term outside the 31-bit range.
+  A file election commits a take only after syncing both the lease and `<lease-file>.term` and checking that the lease still matches.
+  A failed save stays pending while the lease matches the attempt.
+
+- Keep `<lease-file>.term` when restoring the lease.
+  A renewal can open the fence only under the saved term.
+  A release below that term cannot prove that the previous holder stopped, so the new holder waits one renewal deadline before leading.
+
+- Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
+  Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.
+  Each new take exceeds the saved term even if the clock lags.
 
 - Upgrade all controllers and gateways together.
   A controller with 24 term bits cannot lead at term 16,777,216 or higher.
@@ -559,11 +572,11 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Save the final term from the Lease's `smg.policy/term` annotation.
   The `leaseTransitions` field counts acquisitions after the first, regardless of term jumps.
 
-- For a lease file, stop all replicas and save the file's `term`.
+- For a lease file, stop all replicas and save the higher `term` from the lease and its `.term` file.
 
 - When disabling election, set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on the lone controller to that saved decimal term.
   In Helm, pass it as a string through `grandCentral.extraEnv`.
-  The controller refuses to start until its clock passes that term.
+  A lone controller refuses to start until its clock passes that term.
 
 - A lone controller without that setting cannot detect the switch.
   Skipping the handoff can reuse an id a gateway still holds.

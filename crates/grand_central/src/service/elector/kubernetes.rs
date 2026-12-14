@@ -6,11 +6,11 @@
 //! timestamps in `acquireTime` and `renewTime` (a `MicroTime`, exact to the
 //! microsecond), and the duration in `leaseDurationSeconds`. A release
 //! clears `holderIdentity` and records the acquisition in an annotation.
-//! The term lives in [`TERM_ANNOTATION`]. `leaseTransitions` records one
-//! less than the term, counting a restart under the same identity as a
-//! change of holder. The spec stores whole seconds, so an election duration
-//! with a fraction of a second is refused at the first write, and the wait
-//! a release hands on is rounded up to them.
+//! The term lives in [`TERM_ANNOTATION`]. After the first acquisition,
+//! each new `acquireTime` on a held record increments `leaseTransitions`,
+//! even for the same holder. Renewals and releases keep the count.
+//! The spec stores whole seconds. The first write rejects a fractional
+//! election duration and a release rounds its remaining wait up.
 //!
 //! A write replaces the object under the resource version of the object
 //! read last; the server refuses a replace over a version that moved. An

@@ -43,6 +43,34 @@ fn a_lease_names_its_place() {
 }
 
 #[tokio::test]
+async fn an_embedded_controller_uses_only_its_configured_last_shared_term() {
+    use std::{env, process::Command};
+
+    const SETTING: &str = "SMG_GRAND_CENTRAL_LAST_SHARED_TERM";
+    const NAME: &str = "an_embedded_controller_uses_only_its_configured_last_shared_term";
+    if env::var(SETTING).ok().as_deref() != Some("invalid") {
+        let output = Command::new(env::current_exe().expect("the test binary"))
+            .arg(NAME)
+            .env(SETTING, "invalid")
+            .output()
+            .expect("an isolated process");
+        let lines = [output.stdout, output.stderr].concat();
+        let log = String::from_utf8_lossy(&lines);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    let mut config = ElectionConfig::default();
+    elector(&config, "embedded".to_owned())
+        .await
+        .expect("the environment belongs to the binary");
+    config.last_shared_term = Some(TERM_CEILING);
+    assert!(matches!(
+        elector(&config, "embedded".to_owned()).await,
+        Err(LeaseError::InvalidSharedTerm)
+    ));
+}
+
+#[tokio::test]
 async fn the_process_place_makes_an_elector_alone_that_leads_at_its_take() {
     use std::time::UNIX_EPOCH;
 
