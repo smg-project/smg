@@ -274,25 +274,49 @@ fn validate_strict_tool_schemas(
     let root = (None, req.tools.as_deref().unwrap_or_default());
     let messages = req.messages.iter().enumerate();
     let messages = messages.map(|(i, msg)| (Some(i), message_tools(msg)));
-    let mut work = WORK_PER_REQUEST;
+    let mut strict = Vec::new();
     for (message, tools) in std::iter::once(root).chain(messages) {
         for (index, tool) in tools.iter().enumerate() {
             let function = &tool.function;
-            let (Some(true), Some(parameters)) = (function.strict, &function.parameters) else {
-                continue;
-            };
-            if SchemaGraph::read(parameters, &mut work).has_endless_schema() {
-                let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
-                let field = format!("{prefix}tools[{index}].function.parameters");
-                let message = format!(
-                    "Invalid schema for function '{}' ({field}): a schema it declares recurses without \
-                     end, so no finite value satisfies it", function.name
-                );
-                return Err(invalid_at(field, "invalid_function_parameters", message));
+            if let (Some(true), Some(parameters)) = (function.strict, &function.parameters) {
+                strict.push((message, index, &function.name, parameters));
             }
         }
     }
+    let demands: Vec<_> = strict
+        .iter()
+        .map(|&(.., parameters)| WORK_PER_VALUE * values_in(parameters).count())
+        .collect();
+    let level = work_level(&demands);
+    for ((message, index, name, parameters), demand) in strict.into_iter().zip(demands) {
+        if SchemaGraph::read(parameters, demand.min(level)).has_endless_schema() {
+            let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
+            let field = format!("{prefix}tools[{index}].function.parameters");
+            let message = format!(
+                "Invalid schema for function '{name}' ({field}): a schema it declares recurses without \
+                 end, so no finite value satisfies it"
+            );
+            return Err(invalid_at(field, "invalid_function_parameters", message));
+        }
+    }
     Ok(())
+}
+
+/// Each strict tool's work is fixed before any is read, so no verdict depends
+/// on the order of tools: what a tool's own values buy, cut to an equal share
+/// of what the smaller tools leave of the request's work.
+fn work_level(demands: &[usize]) -> usize {
+    let mut demands = demands.to_vec();
+    demands.sort_unstable();
+    let mut left = WORK_PER_REQUEST;
+    for (at, &demand) in demands.iter().enumerate() {
+        let share = left / (demands.len() - at);
+        if demand > share {
+            return share;
+        }
+        left -= demand;
+    }
+    usize::MAX
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -414,6 +438,7 @@ struct SchemaGraph<'a> {
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     required: VecDeque<NodeToRead<'a>>,
     choices: VecDeque<Deferred<'a>>,
+    expansions: VecDeque<Deferred<'a>>,
     optional: VecDeque<Deferred<'a>>,
     left: usize,
     stopped: bool,
@@ -427,6 +452,7 @@ struct NodeToRead<'a> {
     schemas: Vec<&'a Value>,
     named: Kinds,
     excluded: Vec<&'a Value>,
+    nonempty: Kinds,
 }
 
 enum Deferred<'a> {
@@ -488,6 +514,7 @@ struct Positions<'a> {
     entries: Vec<ArrayEntry<'a>>,
     matches: Vec<(u64, u64, &'a Value)>,
     excluded: Vec<&'a Value>,
+    counted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -532,9 +559,8 @@ fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
 }
 
 impl<'a> SchemaGraph<'a> {
-    fn read(root: &'a Value, work: &mut usize) -> Self {
+    fn read(root: &'a Value, budget: usize) -> Self {
         let dialect = Dialect::declared(root);
-        let budget = (*work).min(WORK_PER_VALUE * values_in(root).count());
         let mut graph = Self {
             root,
             root_id: root
@@ -547,7 +573,6 @@ impl<'a> SchemaGraph<'a> {
         };
         graph.index_resources();
         graph.stopped = graph.read_nodes().is_err();
-        *work -= budget - graph.left;
         graph
     }
 
@@ -611,14 +636,18 @@ impl<'a> SchemaGraph<'a> {
         }
     }
 
-    /// A wide choice can spend the entire budget. Finish mandatory descendants first.
+    /// A wide choice can spend the entire budget. Finish mandatory descendants
+    /// first, and expand counts position by position only after every choice.
     fn read_nodes(&mut self) -> WalkResult {
         self.id(&[self.root], ANY, &[])?;
         loop {
             while let Some(next) = self.required.pop_front() {
                 self.read_node(next)?;
             }
-            let choice = self.choices.pop_front();
+            let choice = self
+                .choices
+                .pop_front()
+                .or_else(|| self.expansions.pop_front());
             match choice.or_else(|| self.optional.pop_front()) {
                 None => return Ok(()),
                 Some(Deferred::Branches(node, lists)) => self.alternatives(node, lists),
@@ -676,15 +705,18 @@ impl<'a> SchemaGraph<'a> {
         if named & uncounted_scalars != 0 {
             return Ok(index);
         }
-        if let Some(values) = combined.literals {
-            for (&literal, bounds) in values.as_ref() {
-                self.spend(1)?;
-                if bounds.possible & outer != 0
-                    && (bounds.guaranteed != 0 && excluded.is_empty()
-                        || self.accepts_literal(&schemas, excluded, literal)?)
-                {
-                    return Ok(index);
-                }
+        // A size of zero leaves the empty object or array as an exit.
+        let mut nonempty = 0;
+        for (&literal, bounds) in combined.literals.iter().flat_map(|values| values.iter()) {
+            self.spend(1)?;
+            if bounds.possible & outer != 0
+                && (bounds.guaranteed != 0 && excluded.is_empty()
+                    || self.accepts_literal(&schemas, excluded, literal)?)
+            {
+                return Ok(index);
+            }
+            if bounds.possible == 0 && is_empty_container(self.literals[literal.1]) {
+                nonempty |= literal.0;
             }
         }
         if named == 0 {
@@ -695,6 +727,7 @@ impl<'a> SchemaGraph<'a> {
                 schemas,
                 named,
                 excluded: excluded.to_vec(),
+                nonempty,
             });
         }
         Ok(index)
@@ -737,9 +770,10 @@ impl<'a> SchemaGraph<'a> {
                 pending.extend(list);
             }
         }
+        let nonempty = u64::from(next.nonempty & named != 0);
         match named {
-            OBJECT => self.properties(index, &parts)?,
-            ARRAY => self.array(index, &parts)?,
+            OBJECT => self.properties(index, &parts, nonempty)?,
+            ARRAY => self.array(index, &parts, nonempty)?,
             _ => {}
         }
         if !lists.is_empty() {
@@ -748,8 +782,9 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    fn array(&mut self, owner: usize, parts: &[&'a Keywords]) -> WalkResult {
+    fn array(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
         let mut slots = Positions {
+            minimum,
             maximum: u64::MAX,
             ..Positions::default()
         };
@@ -833,14 +868,26 @@ impl<'a> SchemaGraph<'a> {
 
     /// One value must witness every match credited to a position. Prefixes
     /// that leave the same counts outstanding share the rest of the walk.
-    fn array_choices(&mut self, owner: usize, positions: Positions<'a>) -> WalkResult {
+    fn array_choices(&mut self, owner: usize, mut positions: Positions<'a>) -> WalkResult {
         let clauses = &positions.matches;
         let counts: Vec<_> = clauses.iter().map(|&(min, max, _)| (min, max)).collect();
         let minima = counts.iter().map(|&(min, _)| min);
         let total = minima.fold(0, u64::saturating_add);
         let bounded = counts.iter().any(|&(_, max)| max < positions.maximum);
+        let before = positions.entries.len().saturating_sub(1) as u64;
+        let room = match positions.maximum {
+            u64::MAX => u64::MAX,
+            max => max - before,
+        };
+        let expands = clauses.len() > 1 && total.max(positions.minimum) > 0;
+        if expands && (bounded || room < total) && !positions.counted {
+            positions.counted = true;
+            self.tail_counts(owner, &positions, before, room)?;
+            self.expansions.push_back(Deferred::Array(owner, positions));
+            return Ok(());
+        }
         let mut states = IndexMap::new();
-        if clauses.len() > 1 && total.max(positions.minimum) > 0 {
+        if expands {
             states.insert(counts, owner);
         }
         let mut active = Vec::new();
@@ -965,6 +1012,55 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
+    /// Tail positions are interchangeable: every minimum they must still meet
+    /// is counted by weight, each match capped by the clauses it adds to.
+    fn tail_counts(
+        &mut self,
+        owner: usize,
+        positions: &Positions<'a>,
+        before: u64,
+        room: u64,
+    ) -> WalkResult {
+        let (clauses, entries) = (&positions.matches, &positions.entries);
+        let mut schemas = Vec::new();
+        for entry in entries {
+            self.spend(1 + entry.items_starting_here.len())?;
+            schemas.extend_from_slice(&entry.items_starting_here);
+        }
+        schemas.extend(entries.last().into_iter().flat_map(|e| &e.prefix));
+        let options = self.match_options(clauses, &positions.excluded)?;
+        let mut weighted = Vec::with_capacity(options.len());
+        for option in &options {
+            self.spend(1 + option.schemas.len() + option.hits.len())?;
+            let start = schemas.len();
+            schemas.extend_from_slice(&option.schemas);
+            let child = self.id(&schemas, option.kinds, &option.excluded)?;
+            schemas.truncate(start);
+            let weight = option
+                .hits
+                .iter()
+                .map(|&hit| clauses[hit].1)
+                .fold(room, u64::min);
+            weighted.push((child, weight, &option.hits));
+        }
+        let minima = clauses
+            .iter()
+            .map(|&(min, ..)| min)
+            .chain([positions.minimum]);
+        for (index, minimum) in minima.enumerate() {
+            let needed = minimum.saturating_sub(before);
+            if needed > 0 {
+                self.spend(weighted.len())?;
+                let counted = weighted
+                    .iter()
+                    .filter(|(.., hits)| index == clauses.len() || hits.contains(&index));
+                let choices = counted.map(|&(child, weight, _)| (child, weight)).collect();
+                self.nodes[owner].alternatives.push((needed, choices));
+            }
+        }
+        Ok(())
+    }
+
     fn match_options(
         &mut self,
         clauses: &[(u64, u64, &'a Value)],
@@ -1079,8 +1175,9 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    fn properties(&mut self, owner: usize, parts: &[&'a Keywords]) -> WalkResult {
+    fn properties(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
         let mut object = self.object_fields(parts, IndexSet::new())?;
+        object.minimum = object.minimum.max(minimum);
         let (fields, rules) = (&mut object.fields, &object.rules);
         if object.maximum < object.minimum.max(object.required.len() as u64) {
             self.nodes[owner].impossible = true;
@@ -1116,45 +1213,8 @@ impl<'a> SchemaGraph<'a> {
             let child = self.id(&defaults, ANY, &[])?;
             self.nodes[owner].needs.push(child);
             extra = 0;
-        } else if extra > 0 {
-            // A dot cannot occur in a literal pattern. Separate the longest
-            // prefix and suffix and any matching substrings to avoid extra hits.
-            let mut open = vec![".".to_owned()];
-            let mut seen = HashSet::new();
-            for (pattern, _) in rules.iter().filter_map(|rule| patterns(rule)).flatten() {
-                self.spend(1 + pattern.len() / BYTES_PER_STEP)?;
-                let Some((text, start, end)) = literal_pattern(pattern) else {
-                    continue;
-                };
-                if start && end {
-                    let id = self.property_id(text);
-                    if !required.contains(&id) {
-                        fields.entry(Property::Named(id)).or_default();
-                    }
-                } else if !text.is_empty() && seen.insert(pattern) {
-                    for i in 0..open.len() {
-                        let key = &open[i];
-                        self.spend(1 + (key.len() + text.len()) / BYTES_PER_STEP)?;
-                        let next = match (start, end) {
-                            (true, _) if key.starts_with('.') => format!("{text}{key}"),
-                            (_, true) if key.ends_with('.') => format!("{key}{text}"),
-                            (false, false) => key.replacen('.', &format!(".{text}."), 1),
-                            _ => continue,
-                        };
-                        open.push(next);
-                    }
-                }
-            }
-            for key in open {
-                fields.insert(Property::Other(key), Vec::new());
-            }
-            for &id in object.dependencies.values().flatten() {
-                if !required.contains(&id) {
-                    fields.entry(Property::Named(id)).or_default();
-                }
-            }
         }
-        if !fields.is_empty() {
+        if extra > 0 || !fields.is_empty() {
             object.minimum = extra;
             object.maximum -= required.len() as u64;
             self.defer(Deferred::Properties(owner, object), extra > 0);
@@ -1162,8 +1222,57 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    fn property_choices(&mut self, owner: usize, object: ObjectFields<'a>) -> WalkResult {
+    /// The names a size minimum may add beside the declared ones. A dot cannot
+    /// occur in a literal pattern. Separate the longest prefix and suffix and
+    /// any matching substrings to avoid extra hits.
+    fn candidate_names(&mut self, object: &mut ObjectFields<'a>) -> WalkResult {
+        let mut open = vec![".".to_owned()];
+        let mut seen = HashSet::new();
+        for (pattern, _) in object
+            .rules
+            .iter()
+            .filter_map(|rule| patterns(rule))
+            .flatten()
+        {
+            self.spend(1 + pattern.len() / BYTES_PER_STEP)?;
+            let Some((text, start, end)) = literal_pattern(pattern) else {
+                continue;
+            };
+            if start && end {
+                let id = self.property_id(text);
+                if !object.required.contains(&id) {
+                    object.fields.entry(Property::Named(id)).or_default();
+                }
+            } else if !text.is_empty() && seen.insert(pattern) {
+                for i in 0..open.len() {
+                    let key = &open[i];
+                    self.spend(1 + (key.len() + text.len()) / BYTES_PER_STEP)?;
+                    let next = match (start, end) {
+                        (true, _) if key.starts_with('.') => format!("{text}{key}"),
+                        (_, true) if key.ends_with('.') => format!("{key}{text}"),
+                        (false, false) => key.replacen('.', &format!(".{text}."), 1),
+                        _ => continue,
+                    };
+                    open.push(next);
+                }
+            }
+        }
+        for key in open {
+            object.fields.insert(Property::Other(key), Vec::new());
+        }
+        for &id in object.dependencies.values().flatten() {
+            if !object.required.contains(&id) {
+                object.fields.entry(Property::Named(id)).or_default();
+            }
+        }
+        Ok(())
+    }
+
+    fn property_choices(&mut self, owner: usize, mut object: ObjectFields<'a>) -> WalkResult {
         let minimum = object.minimum;
+        if minimum > 0 {
+            self.candidate_names(&mut object)?;
+        }
         let mut named = IndexMap::new();
         let mut choices = Vec::new();
         for (name, mut schemas) in object.fields {
@@ -1949,6 +2058,14 @@ fn limit(part: &Keywords, key: &str, default: u64) -> u64 {
             .filter(|x| *x >= 0.0 && x.fract() == 0.0)
             .map_or(default, |x| x as u64),
         None => default,
+    }
+}
+
+fn is_empty_container(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.is_empty(),
+        Value::Array(list) => list.is_empty(),
+        _ => false,
     }
 }
 

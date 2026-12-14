@@ -4,8 +4,8 @@ use super::*;
 
 /// Reads a schema as the only strict tool of its request.
 fn read(schema: &Value) -> SchemaGraph<'_> {
-    let mut work = WORK_PER_REQUEST;
-    SchemaGraph::read(schema, &mut work)
+    let demand = WORK_PER_VALUE * values_in(schema).count();
+    SchemaGraph::read(schema, demand.min(work_level(&[demand])))
 }
 
 #[test]
@@ -497,21 +497,45 @@ fn a_definition_many_branches_point_at_is_read_once() {
     assert!(!read(&schema).stopped);
 }
 
-/// Inert data raises a schema's budget only up to what its request has left.
+/// Inert data buys a tool at most an equal share of what the smaller tools leave.
 #[test]
-fn padding_buys_a_schema_no_more_work_than_its_request_has_left() {
+fn padding_buys_a_tool_none_of_the_work_a_smaller_tool_needs() {
+    let (small, padded) = (WORK_PER_VALUE * 7, usize::MAX / 2);
+    assert_eq!(work_level(&[small, small]), usize::MAX);
+    assert_eq!(work_level(&[padded]), WORK_PER_REQUEST);
+    assert_eq!(work_level(&[padded, small]), WORK_PER_REQUEST - small);
+    assert_eq!(work_level(&[padded; 4]), WORK_PER_REQUEST / 4);
     let letters: Map<String, Value> = ('a'..='z').map(|c| (c.to_string(), json!({}))).collect();
     let padded = json!({"type": "object", "minProperties": 1, "patternProperties": letters,
                         "examples": vec![0; WORK_PER_REQUEST]});
-    let cycle = json!({"type": "object", "required": ["next"],
-                       "properties": {"next": {"$ref": "#"}}});
-    for left in [WORK_PER_REQUEST, 1_000] {
-        let mut work = left;
-        assert!(SchemaGraph::read(&padded, &mut work).stopped, "{left}");
-        assert!(work < WORK_PER_VALUE, "{work} of {left} steps left");
-        assert!(SchemaGraph::read(&cycle, &mut work).stopped, "{left}");
+    let graph = read(&padded);
+    assert!(graph.stopped);
+    assert!(!graph.has_endless_schema());
+}
+
+/// A choice that outgrows the work is expanded only after the requirements it could hide.
+#[test]
+fn a_cycle_outlasts_a_choice_that_spends_the_work() {
+    let digits: Map<String, Value> = (0..10).map(|d| (d.to_string(), json!({}))).collect();
+    let nullable = json!({"anyOf": [{"$ref": "#"}, {"type": "null"}]});
+    for (shape, schema) in [
+        (
+            "names that ten patterns multiply",
+            json!({"type": "object", "minProperties": 2, "required": ["next"], "properties": {
+                       "next": {"type": "array", "minItems": 1, "items": {"$ref": "#"}}},
+                   "patternProperties": digits}),
+        ),
+        (
+            "a thousand positions that a bounded match would expand",
+            json!({"type": "array", "items": nullable, "contains": {"type": "null"},
+                   "minContains": 0, "maxContains": 1,
+                   "allOf": [{"contains": {"type": ["array", "null"]}, "minContains": 1_000}]}),
+        ),
+    ] {
+        let graph = read(&schema);
+        assert!(graph.stopped, "{shape}");
+        assert!(graph.has_endless_schema(), "{shape}");
     }
-    assert!(read(&cycle).has_endless_schema());
 }
 
 /// Comparing the two names would read a megabyte at every branch.
@@ -525,5 +549,51 @@ fn long_required_names_under_many_branches_are_ordered_without_reading_them() {
         let graph = read(&schema);
         assert!(!graph.stopped, "{endless}");
         assert_eq!(graph.has_endless_schema(), endless);
+    }
+}
+
+/// A literal ruled out of an object or array leaves the empty one no exit.
+#[test]
+fn a_ruled_out_empty_container_needs_one_entry() {
+    for (kind, child, empty, other) in [
+        (
+            "object",
+            "additionalProperties",
+            json!({}),
+            json!({"next": {}}),
+        ),
+        ("array", "items", json!([]), json!([[]])),
+    ] {
+        for (literal, endless) in [(empty, true), (other, false)] {
+            let schema = json!({"type": kind, "oneOf": [true, {"const": literal}],
+                                (child): {"$ref": "#"}});
+            assert_eq!(read(&schema).has_endless_schema(), endless, "{schema}");
+        }
+    }
+}
+
+/// Each strict tool keeps the work its own size buys, whatever the tools before it spend.
+#[test]
+fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
+    let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
+    let cycle = json!({"type": "object", "required": ["next"],
+                       "properties": {"next": {"$ref": "#"}}});
+    for (tools, field) in [
+        ([&heavy, &cycle], "tools[1].function.parameters"),
+        ([&cycle, &heavy], "tools[0].function.parameters"),
+    ] {
+        let tools: Vec<_> = tools
+            .iter()
+            .zip(["first", "second"])
+            .map(|(parameters, name)| {
+                json!({"type": "function", "function": {
+                "name": name, "strict": true, "parameters": parameters}})
+            })
+            .collect();
+        let request: ChatCompletionRequest = serde_json::from_value(json!({"model": "kimi-k3",
+            "tools": tools, "messages": [{"role": "user", "content": "hi"}]}))
+        .unwrap();
+        let error = validate_strict_tool_schemas(&request).unwrap_err();
+        assert_eq!(error.params["field"], field);
     }
 }
