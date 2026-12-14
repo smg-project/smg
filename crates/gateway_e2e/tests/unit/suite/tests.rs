@@ -137,16 +137,17 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
 
     // The default stands under the system's temporary folder, and two runs
     // get two folders.
-    let (one, _) = new_run_folder().unwrap();
-    let (other, _) = new_run_folder().unwrap();
-    assert_ne!(one, other);
-    for dir in [one, other] {
+    let one = new_run_folder().unwrap();
+    let other = new_run_folder().unwrap();
+    assert_ne!(one.0, other.0);
+    for (dir, folder) in [one, other] {
         assert!(
             dir.starts_with(std::env::temp_dir()) && dir.is_dir(),
             "{}",
             dir.display()
         );
-        fs::remove_dir(&dir).unwrap();
+        folder.remove(&whole(&dir).unwrap()).unwrap();
+        assert!(!dir.try_exists().unwrap());
     }
 }
 
