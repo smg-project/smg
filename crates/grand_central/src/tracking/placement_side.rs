@@ -24,12 +24,12 @@
 //! send, the call that takes its decode again, or its own end. It is then
 //! said as it stood when held, so the span a stage reads is the prefill's.
 
-use std::{fmt, sync::Arc, time::Instant};
+use std::{any::Any, fmt, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{GuardKept, Worker};
 #[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
@@ -39,7 +39,11 @@ use super::{
 };
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
-    fingerprint, PlaceRequest, Unplaced,
+    fingerprint,
+    framework::admission::booked,
+    in_process::InProcess,
+    view::WorkerId,
+    PlaceRequest, Unplaced,
 };
 #[cfg(feature = "follower")]
 use crate::{
@@ -57,6 +61,11 @@ use crate::{
 /// for it); a pair's prefill side may say its word later (the module's order).
 pub struct PlacementSide {
     side: Side,
+    /// When set on an unlisted single placement under `sent.in_flight`, a drop
+    /// that does not itself end the lease or send (a retained [`SideEnd`]
+    /// handle, or an unleased placement that reports no end) rejudges the
+    /// worker's live `sent.in_flight` members behind `worker.decrement_load()`.
+    recheck_in_flight: bool,
     /// The label of the profile that picked this side.
     profile: &'static str,
     kept: Kept,
@@ -247,6 +256,22 @@ impl Of {
         }
     }
 
+    /// [`PlacementSide::in_flight_target`].
+    fn in_flight_target(&self) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        match self {
+            Self::Whole(placement) => placement.in_flight_target(),
+            Self::Shared(_) => None,
+        }
+    }
+
+    /// [`PlacementSide::in_flight_booking_key`].
+    fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+        match self {
+            Self::Whole(placement) => placement.in_flight_booking_key(),
+            Self::Shared(_) => None,
+        }
+    }
+
     /// `side`'s end, as `end` states it.
     fn ended(&mut self, side: Side, end: End) {
         match self {
@@ -302,6 +327,7 @@ impl Placement<'static> {
             // copied at each step on the way.
             let whole = PlacementSide {
                 side: Side::Single,
+                recheck_in_flight: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -347,11 +373,13 @@ impl Placement<'static> {
             // the decode worker moved from the pair's placement to its own.
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
+                recheck_in_flight: false,
                 profile: decode_profile,
                 kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
             });
             let prefill = PlacementSide {
                 side: Side::Prefill,
+                recheck_in_flight: false,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -370,11 +398,13 @@ impl Placement<'static> {
             return (
                 PlacementSide {
                     side: Side::Prefill,
+                    recheck_in_flight: false,
                     profile,
                     kept: Kept::Own(Of::Shared(shared)),
                 },
                 Some(PlacementSide {
                     side: Side::Decode,
+                    recheck_in_flight: false,
                     profile: decode_profile,
                     kept: Kept::Own(Of::Shared(pair)),
                 }),
@@ -404,9 +434,19 @@ impl PlacementSide {
         }));
         Self {
             side,
+            recheck_in_flight: false,
             profile,
             kept: Kept::Told(handles),
         }
+    }
+
+    /// Marks this unlisted single side to rejudge its worker's live
+    /// `sent.in_flight` members on drop whenever dropping this side does not
+    /// itself trigger a lease or owed-send end (such as when a [`SideEnd`]
+    /// handle outlives the guard, or on an unleased placement that sends no
+    /// end).
+    pub(super) fn recheck_in_flight_on_drop(&mut self) {
+        self.recheck_in_flight = true;
     }
 
     /// The label of the profile that picked this side, as its placement
@@ -433,6 +473,33 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(_) => SideEnd(None),
             Kept::Told(told) => SideEnd(Some(Arc::clone(told))),
+        }
+    }
+
+    /// For a single request placed by an in-process engine, returns its door
+    /// and `(worker, dp_rank)` so extra load guards on the same `Placed` can
+    /// notify `sent.in_flight` admission limits without duplicating the
+    /// request's dispatch or booking transfer.
+    pub(super) fn in_flight_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        if self.side != Side::Single {
+            return None;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.in_flight_target(),
+            Kept::Told(told) => told.lock().of.in_flight_target(),
+        }
+    }
+
+    /// [`Placement::in_flight_booking_key`], for an unsent single placement.
+    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+        if self.side != Side::Single {
+            return None;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.in_flight_booking_key(),
+            Kept::Told(told) => told.lock().of.in_flight_booking_key(),
         }
     }
 
@@ -631,6 +698,12 @@ impl PlacementSide {
     }
 }
 
+impl GuardKept for PlacementSide {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
 impl Drop for PlacementSide {
     /// The side's end, with no outcome, of a side that keeps its placement
     /// by itself. A single request's placement says its own at its drop.
@@ -639,7 +712,13 @@ impl Drop for PlacementSide {
     /// where none is left.
     fn drop(&mut self) {
         match &mut self.kept {
-            Kept::Own(Of::Whole(_)) => {}
+            Kept::Own(Of::Whole(placement)) => {
+                if self.recheck_in_flight {
+                    if let Some((door, (worker, rank))) = placement.in_flight_unreported_target() {
+                        InProcess::in_flight_guard_dropped(door, worker, rank);
+                    }
+                }
+            }
             Kept::Own(Of::Shared(pair)) => {
                 let mut pair = pair.lock();
                 // The common drop of a side that ended: nothing is owed on
@@ -650,9 +729,24 @@ impl Drop for PlacementSide {
                 }
             }
             Kept::Told(told) => {
-                let mut told = told.lock();
-                if told.of.owes() {
-                    told.dropped = Some(Instant::now());
+                let target = {
+                    let mut locked = told.lock();
+                    let owes = locked.of.owes();
+                    if owes {
+                        locked.dropped = Some(Instant::now());
+                    }
+                    // When another handle (`SideEnd` / `RequestEnd`) still
+                    // holds `told`, `Told::drop` does not run here; rejudge
+                    // live `sent.in_flight` now behind `worker.decrement_load()`
+                    // instead of waiting for that handle. Otherwise
+                    // `Told::drop` runs immediately and `DecisionEngine::say`
+                    // rejudges once with no extra work.
+                    (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1))
+                        .then(|| locked.of.in_flight_target())
+                        .flatten()
+                };
+                if let Some((door, (worker, rank), _)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank);
                 }
             }
         }
