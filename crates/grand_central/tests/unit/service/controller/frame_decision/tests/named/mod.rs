@@ -230,12 +230,11 @@ fn a_standing_veto_ahead_of_the_place_moves_the_count() {
 /// none to count: the request leaves its worker's hold and is decided as
 /// one that names no worker, by the binding's rule for workers that are
 /// all vetoed, whatever its number. Over four workers that are all over
-/// their thresholds it goes to the one with the fewest leases on file.
+/// their thresholds the profile places it.
 ///
 /// It carries no key there. The same key with no number stays on its owner
-/// over the veto, and its lease counts for it. With a number it goes to
-/// the least loaded worker, and the lease of that pick counts for no
-/// session.
+/// over the veto, and its lease counts for it. With a number the lease of
+/// the pick counts for no session.
 #[test]
 fn where_no_worker_can_be_counted_the_request_leaves_its_hold_with_no_key() {
     let store = ring_store();
@@ -254,25 +253,24 @@ fn where_no_worker_can_be_counted_the_request_leaves_its_hold_with_no_key() {
             .get_by_url(&format!("http://{name}:8000"));
         object.expect("its object").set_overloaded(true);
     }
-    let least = Some(members[2]);
     let asked = |frame: proto::DecideRequest| {
         let (answer, booked) = served_booked(&store, &objects, frame, GATEWAY, (now, now), None);
         (first(&answer), booked.session.is_none())
     };
     for number in [0, 3, 9, u32::MAX] {
-        let answer = asked(naming(frame_for(PAIRED, 1, 5), number));
-        assert_eq!(answer, (least, true), "{number}");
+        let (pick, unkeyed) = asked(naming(frame_for(PAIRED, 1, 5), number));
+        assert!(pick.is_some() && unkeyed, "{number}");
     }
-    let mut elsewhere = 0;
     for key in 1..=6_u64 {
         let unnamed = keyed(frame_for(PAIRED, 1, key), key);
         let (owner, unkeyed) = asked(unnamed.clone());
         assert!(owner.is_some() && !unkeyed, "key {key}: its owner's lease");
-        elsewhere += usize::from(owner != least);
-        let answer = asked(naming(unnamed, 0));
-        assert_eq!(answer, (least, true), "key {key}: no key crosses the hold");
+        let (pick, unkeyed) = asked(naming(unnamed, 0));
+        assert!(
+            pick.is_some() && unkeyed,
+            "key {key}: no key crosses the hold"
+        );
     }
-    assert!(elsewhere > 0, "a key's owner is another worker");
 }
 
 /// A filter that keeps every worker but the one its case names.

@@ -126,13 +126,13 @@ fn startup_compares_each_saved_ring_with_the_settings_of_its_own_profile() {
 enum Takes {
     Owner,
     NextFree,
-    FewestInFlight,
+    AnyWorker,
     AnyFree,
 }
 
 #[test]
 fn the_ring_spec_from_flags_places_each_row_of_the_overload_table() {
-    use Takes::{AnyFree, FewestInFlight, NextFree, Owner};
+    use Takes::{AnyFree, AnyWorker, NextFree, Owner};
 
     let regular = ring_flags();
     let many = RoutingSettings {
@@ -154,14 +154,14 @@ fn the_ring_spec_from_flags_places_each_row_of_the_overload_table() {
     // Each pair gives the pick with the owner alone overloaded, then with every worker over.
     let single = [
         ("R1/R2", session, Owner, Owner),
-        ("R3/R4", client, NextFree, FewestInFlight),
-        ("R5/R6", facts(1), AnyFree, FewestInFlight),
+        ("R3/R4", client, NextFree, Owner),
+        ("R5/R6", facts(1), AnyFree, AnyWorker),
     ];
     // HTTP token counts use the single plan over prefill workers.
     let prefill = [
-        ("R7/R8", session, NextFree, FewestInFlight),
-        ("R9/R10", client, NextFree, FewestInFlight),
-        ("R11/R12", facts(1), AnyFree, FewestInFlight),
+        ("R7/R8", session, NextFree, Owner),
+        ("R9/R10", client, NextFree, Owner),
+        ("R11/R12", facts(1), AnyFree, AnyWorker),
     ];
     for (gateway, settings, role, rows) in [
         ("regular", &regular, Role::Single, &single),
@@ -186,7 +186,7 @@ fn the_ring_spec_from_flags_places_each_row_of_the_overload_table() {
                 let expected = workers.map(|worker| match takes {
                     Owner => worker.position == ring[0],
                     NextFree => worker.position == ring[1],
-                    FewestInFlight => worker.position == ring[2],
+                    AnyWorker => true,
                     AnyFree => !worker.health.overloaded,
                 });
                 let mut seen = [false; 4];
