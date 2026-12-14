@@ -650,6 +650,51 @@ fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
     check(&config, "ipc:///tmp/kv-events.sock", "", told_not).unwrap();
 }
 
+/// Told not to bind with several ranks, SGLang is not sent to an `ipc://`
+/// path: that reaches the first rank alone, and the next launch would be
+/// refused for it. The refusal names the one address left, a loopback
+/// `tcp://` address SGLang is told to bind, and a launch that follows it
+/// passes.
+#[test]
+fn a_publisher_told_not_to_bind_is_told_what_works_for_several_ranks() {
+    const SAID: &str = "kv_events_endpoint cannot go with \"bind\": false when the servicer \
+                        serves under TLS: SGLang's publisher (0.5.23 and later) then connects \
+                        to its endpoint, an ipc:// path too, and binds nothing there, so no KV \
+                        event would reach the servicer; with 2 data-parallel ranks, say \
+                        \"bind\": true with a loopback tcp:// address: each rank takes the \
+                        next port";
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |endpoint, told| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint: "",
+            ranks: 2,
+            one_address: OneAddress::BindsWhenTold { told },
+            binds_ipv6: false,
+        })
+    };
+
+    for endpoint in ["ipc:///tmp/kv-events.sock", "tcp://127.0.0.1:5557"] {
+        match check(endpoint, Some(false)) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, SAID),
+            other => panic!("{endpoint}: {other:?}"),
+        }
+    }
+    // What the refusal names passes. What the refusal for one rank names
+    // does not: the path, with "bind" left out or true.
+    check("tcp://127.0.0.1:5557", Some(true)).unwrap();
+    for told in [None, Some(true)] {
+        assert!(
+            check("ipc:///tmp/kv-events.sock", told).is_err(),
+            "{told:?}"
+        );
+    }
+}
+
 /// An engine's publisher connects to a `tcp://` address of one host, and
 /// binds nothing there. The servicer's relay connects too, so no event
 /// would flow, and nothing would say so. Under TLS such an `endpoint` is

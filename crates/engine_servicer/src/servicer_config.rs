@@ -332,11 +332,21 @@ impl Publisher<'_> {
         if self.one_address == (OneAddress::BindsWhenTold { told: Some(false) })
             && !self.endpoint.is_empty()
         {
+            // An `ipc://` path is refused below for several ranks: the
+            // address left for them is the one SGLang is told to bind.
+            let instead = if ranks < 2 {
+                "leave \"bind\" out for an ipc:// path, or say \"bind\": true".to_string()
+            } else {
+                format!(
+                    "with {ranks} data-parallel ranks, say \"bind\": true with a loopback \
+                     tcp:// address: each rank takes the next port"
+                )
+            };
             return Err(format!(
                 "kv_events_endpoint cannot go with \"bind\": false {UNDER_TLS}: SGLang's \
                  publisher (0.5.23 and later) then connects to its endpoint, an ipc:// path \
                  too, and binds nothing there, so no KV event would reach the servicer; \
-                 leave \"bind\" out for an ipc:// path, or say \"bind\": true"
+                 {instead}"
             ));
         }
         // The loopback address of IPv6 stays on this host, and a publisher
