@@ -135,6 +135,21 @@ fn a_tenants_copy_keeps_debt_and_blocks_unsafe_refunds_even_after_a_second_take(
 }
 
 #[test]
+fn a_tenant_passed_past_the_bound_blocks_refunds_in_its_shard_alone() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
+    for number in 0..TENANTS as u64 {
+        assert_eq!(limit.charge(tenant(number), 0, 0, |_| ()), Answer::Passed);
+    }
+    let shard = 5;
+    assert_eq!(
+        limit.charge((shard << 32) + 1, 0, 0, |_| ()),
+        Answer::PastBound
+    );
+    let (_, _, blocked, _) = sample(&limit, SECOND).expect("a full table");
+    assert_eq!(blocked, 1 << shard);
+}
+
+#[test]
 fn a_copy_keeps_the_configured_amounts_in_order_and_drops_a_refilled_tenant() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
         .with_kinds([Some(60), None, Some(60), Some(60)], 1.0);

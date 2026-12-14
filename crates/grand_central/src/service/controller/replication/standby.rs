@@ -985,7 +985,7 @@ const MOST: Duration = Duration::from_secs(5);
 /// How many of the leader's heartbeats a stream may bring no frame for
 /// before it is left. A leader that froze, or a host that is gone with no
 /// end of its connection, sends nothing and ends nothing.
-const QUIET_BEATS: u32 = 3;
+pub(super) const QUIET_BEATS: u32 = 3;
 
 /// How often a standby asks its leader to be restored at most. A cut holds
 /// the leader's writers for its length and nothing else paces the ask: a

@@ -93,6 +93,9 @@ const RECHECK: Duration = Duration::from_millis(20);
 /// of the stream's last frame.
 pub(crate) const BEAT: Duration = Duration::from_secs(1);
 
+/// A stream whose samples fail ends after this silence, inside its standby's quiet bound.
+const UNSAMPLED: Duration = BEAT.saturating_mul(standby::QUIET_BEATS - 1);
+
 /// The most bytes of one message a client reads, by the transport's own
 /// bound: a batch of events stops under it, and a snapshot's part under half
 /// of it ([`watch_workers::PAGE_BYTES`]).
@@ -498,8 +501,8 @@ impl Replication {
         // again, so a cut never goes out under limits other than its own.
         // The set the parts copy follows the policy in force: a cut that
         // found it behind a policy apply waits for no other stream's look.
-        // A transient sampling failure leaves the last set. The cut waits
-        // if that set no longer counts the policy. The number is read before the
+        // A transient sampling failure leaves the last set while it counts
+        // the policy, and else refuses the restore. The number is read before the
         // document, as an apply holds the door's lock across the store's
         // entry and the swap: a number seen here means the document read
         // below waits for that swap. A cut that is refused gives the room
@@ -514,14 +517,14 @@ impl Replication {
                 cut,
             )));
         }
-        let (cut, number, document, samples) = one_policy(
+        let (cut, pages) = one_policy(
             || self.store.snapshot().spec().generation(),
             || {
-                if let Err(status) = self.sample(term, now, false, &clock) {
-                    if status.code() != Code::Unavailable {
-                        return Err(status);
-                    }
-                }
+                let failed = match self.sample(term, now, false, &clock) {
+                    Ok(_) => None,
+                    Err(status) if status.code() == Code::Unavailable => Some(status),
+                    Err(status) => return Err(status),
+                };
                 let published = self.samples.lock();
                 let cut = self.cut(term)?;
                 between();
@@ -530,13 +533,14 @@ impl Replication {
                     .documents
                     .as_ref()
                     .and_then(|door| door.standing_sent());
-                let samples = published.as_ref().cloned();
-                Ok((cut, number, document, samples))
+                let Some(pages) = Pages::new(document, published.as_ref().cloned(), number) else {
+                    return Err(failed.unwrap_or_else(|| {
+                        Status::unavailable("no sample counts the policy the cut runs")
+                    }));
+                };
+                Ok((cut, pages))
             },
         )?;
-        let Some(pages) = Pages::new(document, samples, number) else {
-            return Ok(None);
-        };
         Ok(Some((room.fill(Arc::clone(&cut), now, pages), cut)))
     }
 
@@ -981,19 +985,19 @@ fn no_longer_leads(term: u64) -> Status {
     Status::aborted(format!("this replica no longer leads term {term}"))
 }
 
-/// Reads in `read` made under one policy: the store's generation stands
-/// the same before and after them. Policy applies are an operator's, so a
-/// few tries meet one; a store that moves under each of them refuses the
-/// restore, which its standby asks for again.
+/// Reads in `read` made again, failed or not, until the store's generation
+/// stands the same before and after them. Policy applies are an operator's,
+/// so a few tries meet one; a store that moves under each of them refuses
+/// the restore, which its standby asks for again.
 fn one_policy<T>(
     mut generation: impl FnMut() -> u64,
     mut read: impl FnMut() -> Result<T, Status>,
 ) -> Result<T, Status> {
     for _ in 0..POLICY_READS {
         let before = generation();
-        let value = read()?;
+        let found = read();
         if generation() == before {
-            return Ok(value);
+            return found;
         }
     }
     Err(Status::unavailable(format!(
@@ -1106,7 +1110,7 @@ struct Feed {
     said: Arc<AtomicU64>,
     /// Places sent and not yet shown to land, as (from, through). A copy
     /// sent as a pointer owes from its own place to its replacement's, and
-    /// the debt moves on where that replacement is itself a pointer: one
+    /// a debt moves on to each replacement of the place it waits for: one
     /// debt per replacement, from the earliest place that waits for it. A
     /// reconnect owes from each limit's first uncovered position. A restore
     /// owes from the place after the last one sent before it, or the
@@ -1208,35 +1212,49 @@ impl Feed {
             None
         };
         let place = self.place.seq;
-        for (limit, copy) in copies
+        let debts = copies
             .chain(boundary)
             .enumerate()
             .filter(|&(_, copy)| copy > place)
-        {
-            let start = match installed.get(limit) {
-                Some(&0) | None => from,
-                Some(&through) if through == place => continue,
-                Some(&through) => through + 1,
-            };
-            self.owe(start, copy);
-        }
+            .filter_map(|(limit, copy)| {
+                let start = match installed.get(limit) {
+                    Some(&0) | None => from,
+                    Some(&through) if through == place => return None,
+                    Some(&through) => through + 1,
+                };
+                Some((start, copy))
+            });
+        self.owe(from, debts);
     }
 
-    /// Spending sent at `at` that lands at `through` alone.
-    /// A debt that waited for the copy at `at` now waits for `through`:
-    /// that copy is itself a pointer. Debts that wait for one replacement
-    /// are one, from the earliest place among them, so a chain of pointers
-    /// holds one debt however long it runs.
-    fn owe(&mut self, at: u64, through: u64) {
-        let mut from = at;
-        self.owed.retain(|&(start, end)| {
-            let joins = end == at || end == through;
-            if joins {
-                from = from.min(start);
+    /// Spending sent at `at` lands only at the `through` of each debt, owed
+    /// from its `from`. Debts that waited for `at` wait for each, from their
+    /// earliest place; with no debt they stay. Debts that wait for one
+    /// replacement are one, so a chain of pointers holds one debt.
+    fn owe(&mut self, at: u64, debts: impl IntoIterator<Item = (u64, u64)>) {
+        let mut debts = debts.into_iter().peekable();
+        if debts.peek().is_none() {
+            return;
+        }
+        let mut waited = u64::MAX;
+        self.owed.retain(|&(from, through)| {
+            let moves = through == at;
+            if moves {
+                waited = waited.min(from);
             }
-            !joins
+            !moves
         });
-        self.owed.push((from, through));
+        for (start, through) in debts {
+            let mut from = start.min(waited);
+            self.owed.retain(|&(earlier, end)| {
+                let joins = end == through;
+                if joins {
+                    from = from.min(earlier);
+                }
+                !joins
+            });
+            self.owed.push((from, through));
+        }
     }
 
     /// The standby's place after a restore's last part, made at `now`: the
@@ -1296,6 +1314,17 @@ impl Feed {
     const fn idle_until(&mut self, at: Instant) -> Step {
         self.next_look = at;
         Step::Idle
+    }
+
+    /// A look whose sample failed with `status` sends nothing, and only its
+    /// clock wakes the next: a freed room is for full restores alone. After
+    /// [`UNSAMPLED`] of silence the stream ends with `status`.
+    fn unsampled(&mut self, status: Status, now: Instant) -> Step {
+        let ends = self.beat + UNSAMPLED;
+        if now >= ends {
+            return Step::Close(status);
+        }
+        self.idle_until((now + BEAT).min(ends))
     }
 
     /// During a restore the last place sent still counts. An unheld hello never does.
@@ -1477,13 +1506,15 @@ impl Feed {
         let (wake, now) = if self.rate_limit_copies {
             match self.source.sample(self.term, now, false, clock) {
                 Ok(samples) => (samples.wake(heartbeat), clock()),
+                // The word and an announced snapshot's parts need no new sample.
+                Err(status)
+                    if status.code() == Code::Unavailable
+                        && matches!(self.restore, Restore::Word(_) | Restore::Parts(_)) =>
+                {
+                    (heartbeat, clock())
+                }
                 Err(status) if status.code() == Code::Unavailable => {
-                    // An announced snapshot already has its counters. Replay can retry next beat.
-                    let now = clock();
-                    if matches!(self.restore, Restore::No) {
-                        return self.idle_until(now + BEAT);
-                    }
-                    (heartbeat, now)
+                    return self.unsampled(status, clock());
                 }
                 Err(status) => return Step::Close(status),
             }
@@ -1613,7 +1644,7 @@ impl Feed {
                 match &event.event {
                     Some(Sent::Generation(_)) => self.baseline(seq, set.positions(), &[]),
                     Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {
-                        self.owe(seq, copy.replacement_seq);
+                        self.owe(seq, [(seq, copy.replacement_seq)]);
                     }
                     _ => {}
                 }

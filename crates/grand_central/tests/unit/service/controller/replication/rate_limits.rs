@@ -1214,36 +1214,6 @@ fn an_empty_set_of_an_older_policy_waits_for_the_next_sample() {
 }
 
 #[test]
-fn each_pointer_lands_when_its_own_replacement_is_acknowledged() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
-    // The stream sent through 50: pointers at 10 and 30, replaced at 20 and 40.
-    feed.place.seq = 50;
-    feed.owe(10, 20);
-    feed.owe(30, 40);
-    feed.ack(20);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 20, "the first is paid");
-    feed.ack(35);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 29, "the second is owed");
-    feed.ack(40);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 40);
-}
-
-#[test]
-fn a_pointer_to_a_pointer_lands_with_the_last_replacement() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
-    // The copy at 20 replaces the pointer at 10, and was sent as a pointer to 30.
-    feed.place.seq = 40;
-    feed.owe(10, 20);
-    feed.owe(20, 30);
-    feed.ack(20);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 9, "the counts are at 30");
-    feed.ack(30);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 30);
-}
-
-#[test]
 fn a_stale_ack_after_a_restore_leaves_the_mark_until_the_restores_own() {
     let leader = Leader::leading();
     let _id = leader.writes(3);
@@ -1340,7 +1310,7 @@ fn a_pointer_owed_before_a_restore_holds_a_stale_ack_after_it() {
     drop(cut);
     assert!(at.seq >= 3);
     // A pointer at 1 sent before the restore; its replacement at 3 never landed.
-    feed.owe(1, 3);
+    feed.owe(1, [(1, 3)]);
     assert!(
         batch(feed.part(parts, leader.at))
             .snapshot
@@ -1372,8 +1342,8 @@ fn each_pointer_sent_before_a_restore_keeps_its_own_replacement() {
     assert!(at.seq > 161);
     // Sent through 161: eight pointers at 10, 30 and on, replaced at 20, 40 and on.
     feed.place.seq = 161;
-    for pair in 0..8 {
-        feed.owe(10 + 20 * pair, 20 + 20 * pair);
+    for at in (10..170).step_by(20) {
+        feed.owe(at, [(at, at + 10)]);
     }
     assert!(
         batch(feed.part(parts, leader.at))
@@ -1446,7 +1416,7 @@ fn a_pointer_settled_by_the_place_before_a_restore_lands_with_that_place() {
     let place = Position { seq: 2, term: 1 };
     let mut feed = leader.feed(place, RING);
     // A pointer at 1 whose replacement at 2 was sent before the restore.
-    feed.owe(1, 2);
+    feed.owe(1, [(1, 2)]);
     let (parts, cut) = feed
         .source
         .restore(leader.term, || leader.at, false)
@@ -1523,9 +1493,9 @@ fn a_long_chain_of_pointers_holds_one_debt() {
     feed.place.seq = 2_000;
     // Each replacement is itself a pointer to the next copy, and the
     // standby acknowledges each one in between.
-    for step in 1..=100 {
-        feed.owe(10 * step, 10 * (step + 1));
-        feed.ack(10 * step + 5);
+    for at in (10..=1_000).step_by(10) {
+        feed.owe(at, [(at, at + 10)]);
+        feed.ack(at + 5);
     }
     assert_eq!(feed.owed, vec![(10, 1_010)]);
     assert_eq!(feed.said.load(Ordering::Relaxed), 9);
@@ -1565,6 +1535,15 @@ fn a_restore_reads_its_limits_and_document_under_one_policy() {
     )
     .expect_err("no read under one policy");
     assert_eq!(refused.code(), Code::Unavailable);
+    // A read that failed while the policy moved under it is made again.
+    let moved = Cell::new(false);
+    let failed_once = || {
+        moved
+            .replace(true)
+            .then_some(())
+            .ok_or_else(|| Status::unavailable("a moved read"))
+    };
+    one_policy(|| u64::from(moved.get()), failed_once).expect("the read made again");
 }
 
 #[test]
@@ -1593,6 +1572,8 @@ enum Move {
     Sent(u64),
     /// A copy sent as a pointer at the first place to the second.
     Pointer(u64, u64),
+    /// The spending sent at the place lands at each of the others alone.
+    Moved(u64, &'static [u64]),
     /// A restore to this cut ended this many seconds into the row.
     Restore(u64, u64),
     /// The standby acknowledged the first place; the mark is the second.
@@ -1601,10 +1582,10 @@ enum Move {
 
 #[test]
 fn each_acknowledgement_raises_the_mark_as_far_as_its_spending_landed() {
-    use Move::{Ack, Pointer, Restore, Sent};
+    use Move::{Ack, Moved, Pointer, Restore, Sent};
     let pairs = |count: u64| (0..count).map(|pair| Pointer(10 + 20 * pair, 20 + 20 * pair));
     let wait = STEP_DOWN_WAIT.as_secs();
-    let rows: [(&str, Vec<Move>); 10] = [
+    let rows: [(&str, Vec<Move>); 12] = [
         (
             "each pointer lands with its own replacement",
             vec![
@@ -1624,6 +1605,27 @@ fn each_acknowledgement_raises_the_mark_as_far_as_its_spending_landed() {
                 Pointer(20, 30),
                 Ack(20, 9),
                 Ack(30, 30),
+            ],
+        ),
+        (
+            "a debt on a policy event waits for each copy of the limits that replace it",
+            vec![
+                Sent(14),
+                Moved(10, &[11]),
+                Moved(11, &[13, 14]),
+                Moved(12, &[13, 14]),
+                Ack(13, 9),
+                Ack(14, 14),
+            ],
+        ),
+        (
+            "a policy event that carries its own spending keeps the debts that wait for it",
+            vec![
+                Sent(12),
+                Moved(10, &[11]),
+                Moved(11, &[]),
+                Ack(10, 9),
+                Ack(11, 11),
             ],
         ),
         (
@@ -1712,7 +1714,8 @@ fn each_acknowledgement_raises_the_mark_as_far_as_its_spending_landed() {
         for step in moves {
             match step {
                 Sent(place) => feed.place.seq = place,
-                Pointer(at, replacement) => feed.owe(at, replacement),
+                Pointer(at, replacement) => feed.owe(at, [(at, replacement)]),
+                Moved(at, replacements) => feed.owe(at, replacements.iter().map(|&to| (at, to))),
                 Restore(cut, seconds) => {
                     let ended = leader.at + Duration::from_secs(seconds);
                     feed.restored_to(Position { seq: cut, term: 1 }, ended);
@@ -1875,7 +1878,7 @@ fn a_debt_waits_for_its_own_copy_wherever_pointers_move_it() {
         feed.takes_copies(copies.iter().copied(), &[]);
         feed.place.seq = 200;
         for &(at, replacement) in pointers {
-            feed.owe(at, replacement);
+            feed.owe(at, [(at, replacement)]);
         }
         feed.ack(acked);
         assert_eq!(

@@ -290,3 +290,45 @@ fn a_stream_ends_with_no_name_where_the_election_left_no_lease_at_the_word() {
     let status = end_of(&mut feed, past).expect("the stream's end");
     assert_eq!(successor(&status).as_deref(), Some(STANDBY));
 }
+
+/// The limits leave before any sample, and two return before the removal is sent.
+#[test]
+fn a_hand_off_behind_a_replaced_policy_waits_for_each_copy_that_replaces_it() {
+    use super::rate_limits::{follows_from, policies, PLAIN, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    let leader = Leader::leading();
+    let documents = policies(&leader.store);
+    let source = leader.replication().telling(Arc::clone(&documents));
+    let mut feed = follows_from(&source, &leader, leader.log.head(), true);
+    feed.backlog = 1;
+    let apply = |policy: &str| {
+        documents
+            .apply(policy.into(), Format::Yaml)
+            .expect("a policy");
+        leader.log.head().seq
+    };
+    let send = |feed: &mut Feed| {
+        let sent = batch(feed.look(leader.at));
+        assert_eq!(sent.events.len(), 1);
+        feed.ack(sent.first_seq);
+        sent.first_seq
+    };
+    let limited = apply(POLICY);
+    let removed = apply(PLAIN);
+    assert_eq!(send(&mut feed), limited);
+    let again = apply(POLICY);
+    assert_eq!(send(&mut feed), removed);
+    assert_eq!(send(&mut feed), again);
+    let (first, second) = (again + 1, again + 2);
+    assert_eq!(leader.log.head().seq, second, "a copy for each limit");
+    assert_eq!(send(&mut feed), first);
+    let said = |seq| source.standing.said(leader.term, STANDBY, seq);
+    assert_eq!(
+        said(limited),
+        Some(false),
+        "the second limit's copy is owed"
+    );
+    assert_eq!(send(&mut feed), second);
+    assert_eq!(said(second), Some(true));
+}

@@ -224,6 +224,57 @@ fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot(
     }
 }
 
+/// A feed at `place` that takes copies through a door ahead of the
+/// leader's policy: every sample of the leader's limits is refused.
+fn unsampled_from(leader: &Leader, place: Position) -> Feed {
+    use crate::service::controller::policy::generations::Format;
+
+    let ahead = Leader::leading();
+    let door = rate_limits::source(&ahead).documents.expect("the door");
+    door.apply(rate_limits::PLAIN.into(), Format::Yaml)
+        .expect("a later generation");
+    let mut feed = leader.feed(place, RING);
+    feed.source = rate_limits::source(leader).telling(door);
+    feed.rate_limit_copies = true;
+    feed
+}
+
+#[test]
+fn a_stream_whose_samples_fail_ends_with_why_before_its_standby_leaves_it() {
+    let leader = Leader::leading();
+    let mut feed = unsampled_from(&leader, leader.log.head());
+    // Each look sends nothing and looks again a beat later.
+    assert!(matches!(feed.look(leader.at), Step::Idle));
+    assert_eq!(feed.next_look, leader.at + BEAT);
+    assert!(matches!(feed.look(leader.at + BEAT), Step::Idle));
+    // Two silent beats, one short of the standby's quiet bound.
+    let ends = leader.at + 2 * BEAT;
+    assert_eq!(feed.next_look, ends);
+    match feed.look(ends) {
+        Step::Close(status) => assert_eq!(status.code(), Code::Unavailable, "{status:?}"),
+        other => panic!("the stream's end, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_cut_with_no_sample_of_its_policy_waits_on_its_clock_not_on_room() {
+    let leader = Leader::leading();
+    let lost = past_the_head(&leader);
+    let mut feed = unsampled_from(&leader, lost);
+    let refused = feed
+        .source
+        .restore(leader.term, || leader.at, true)
+        .expect_err("no set counts the policy");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    feed.restore = Restore::Word(Why::Place(lost));
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    assert!(matches!(feed.look(leader.at), Step::Idle));
+    assert!(feed.room.is_none(), "no restore holds the room");
+    assert_eq!(feed.next_look, leader.at + BEAT);
+    assert!(matches!(feed.look(leader.at + BEAT), Step::Idle));
+    assert!(matches!(feed.look(leader.at + 2 * BEAT), Step::Close(_)));
+}
+
 fn split_sample(source: &Replication, leader: &Leader, place: Position) -> Feed {
     let mut feed = rate_limits::follows_from(source, leader, place, true);
     feed.backlog = 1;
