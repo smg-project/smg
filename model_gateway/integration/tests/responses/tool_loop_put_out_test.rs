@@ -147,8 +147,8 @@ fn tool_loop(class: Option<&str>) -> Request<Body> {
     post("/v1/responses", class, &body)
 }
 
-/// A completion skips the chat template. A second loop's first prompt would overwrite the scripted
-/// tokenizer's shared tool-result count during the first loop's model call.
+/// A completion skips the chat template. Rendering a second loop's first prompt would clear the
+/// scripted tokenizer's shared final-answer flag during the first loop's second model call.
 fn completion() -> Request<Body> {
     let body = json!({ "model": MODEL, "prompt": "What is new in Rust?", "max_tokens": 16 });
     post("/v1/completions", None, &body)
