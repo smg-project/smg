@@ -1,5 +1,5 @@
-//! File discovery against a real registry and job queue: a manifest on disk,
-//! mock engines behind it, and the provider's loop rereading it.
+//! File discovery uses mock engines with the real registry and job queue. An empty worker list
+//! removes the file provider's workers. Missing or invalid files preserve its last good set.
 
 #![allow(clippy::unwrap_used, clippy::allow_attributes)]
 
@@ -14,10 +14,8 @@ use tokio::task::JoinHandle;
 
 use super::{start_mock_engine, test_context_with_drain};
 
-/// Short enough that a test sees several rereads a second.
 const REREAD: Duration = Duration::from_millis(200);
-/// Far longer than any test: the startup read is the only reread a tick
-/// gives, so anything read later was read because the watcher saw it change.
+/// Only the startup tick falls within the test, isolating watcher updates.
 const NO_REREAD: Duration = Duration::from_secs(3600);
 const CONVERGE: Duration = Duration::from_secs(15);
 
@@ -26,15 +24,13 @@ async fn test_context() -> Arc<AppContext> {
     test_context_with_drain(0).await
 }
 
-/// Replace the manifest as the provider asks writers to: write a temporary
-/// file beside it, then rename it over.
+/// Writers should stage the file beside the manifest, then rename it over the manifest.
 fn write_manifest(path: &Path, json: &str) {
     let staged = path.with_extension("staged");
     std::fs::write(&staged, json).unwrap();
     std::fs::rename(&staged, path).unwrap();
 }
 
-/// A manifest listing one regular worker per port, each with an explicit id.
 fn manifest(ports: &[u16]) -> String {
     let workers: Vec<String> = ports
         .iter()
@@ -62,7 +58,6 @@ async fn start_file_discovery_every(
     .unwrap()
 }
 
-/// Poll until the registry satisfies `predicate` or fail with its contents.
 async fn wait_for(app_context: &AppContext, what: &str, predicate: impl Fn(&[String]) -> bool) {
     let deadline = tokio::time::Instant::now() + CONVERGE;
     loop {
@@ -83,15 +78,11 @@ fn has_url(urls: &[String], port: u16) -> bool {
         .any(|url| url.ends_with(&format!("127.0.0.1:{port}")))
 }
 
-/// Several rereads, so a wrong reaction to the current file has had its
-/// chance to happen.
+/// Give an erroneous registry change time to surface before checking for its absence.
 async fn let_rereads_pass() {
     tokio::time::sleep(REREAD * 5).await;
 }
 
-/// The registry follows the manifest: listed workers register as the file
-/// provider's, and leave when it stops listing them, down to an intentionally
-/// empty fleet.
 #[tokio::test]
 async fn workers_follow_the_manifest() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,8 +132,6 @@ async fn workers_follow_the_manifest() {
     handle.abort();
 }
 
-/// A manifest that fails to parse is reported and changes nothing: the last
-/// good manifest's workers stay until a valid rewrite drops them.
 #[tokio::test]
 async fn an_invalid_manifest_keeps_the_last_good_workers() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,7 +147,6 @@ async fn an_invalid_manifest_keeps_the_last_good_workers() {
     .await;
 
     for broken in [
-        // A partial write.
         r#"{"version": 1, "workers": ["#,
         // A misspelled field, which a lenient parser would drop.
         r#"{"version": 1, "workers": [{"url": "127.0.0.1:1", "worker_typ": "regular"}]}"#,
@@ -180,9 +168,6 @@ async fn an_invalid_manifest_keeps_the_last_good_workers() {
     handle.abort();
 }
 
-/// An absent manifest is retried, never read as an empty fleet: discovery
-/// waits for a manifest that does not exist yet, and keeps its workers when
-/// the manifest disappears.
 #[tokio::test]
 async fn a_missing_manifest_is_retried_not_emptied() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,14 +217,8 @@ fn registrations_at(app_context: &AppContext, port: u16) -> Vec<(String, Option<
         .collect()
 }
 
-/// Editing a record but keeping its id changes its configuration, not its
-/// instance: the worker is updated to the new settings rather than left as it
-/// was registered. This is the common way to fix a manifest.
-///
-/// It must stay registered throughout. The drain window is real here and the
-/// worker is Ready before the edit: a removal submitted beside the update
-/// would drain the worker, then delete whatever sits at its URL once the drain
-/// ends, which by then is the updated worker.
+/// With the ID and URL unchanged, the Ready worker must stay registered through the edit and
+/// the drain window. A removal queued alongside the update could take effect after the drain.
 #[tokio::test]
 async fn an_in_place_edit_updates_the_worker_in_place() {
     const DRAIN: Duration = Duration::from_secs(2);
@@ -295,7 +274,6 @@ async fn an_in_place_edit_updates_the_worker_in_place() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Past the drain window and several rereads, it is still there.
     let settled = tokio::time::Instant::now() + DRAIN + Duration::from_secs(1);
     while tokio::time::Instant::now() < settled {
         assert_eq!(
@@ -309,8 +287,6 @@ async fn an_in_place_edit_updates_the_worker_in_place() {
     handle.abort();
 }
 
-/// A change is read as it happens, not on the next tick: with no tick due for
-/// an hour, an atomic replace and an in-place rewrite each apply at once.
 #[tokio::test]
 async fn a_change_is_read_without_waiting_for_the_reread() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,14 +302,12 @@ async fn a_change_is_read_without_waiting_for_the_reread() {
     })
     .await;
 
-    // A writer renaming a complete file over the manifest.
     write_manifest(&path, &manifest(&[port_a, port_b]));
     wait_for(&app_context, "the renamed manifest adding b", |urls| {
         has_url(urls, port_a) && has_url(urls, port_b)
     })
     .await;
 
-    // An editor writing the manifest in place.
     std::fs::write(&path, manifest(&[port_b])).unwrap();
     wait_for(&app_context, "the rewritten manifest removing a", |urls| {
         !has_url(urls, port_a) && has_url(urls, port_b)
@@ -343,8 +317,6 @@ async fn a_change_is_read_without_waiting_for_the_reread() {
     handle.abort();
 }
 
-/// A manifest that a writer creates after the gateway started is read when it
-/// appears, not a tick later.
 #[tokio::test]
 async fn a_manifest_created_after_startup_is_read_when_it_appears() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,10 +340,6 @@ async fn a_manifest_created_after_startup_is_read_when_it_appears() {
     handle.abort();
 }
 
-/// A directory removed and recreated under the manifest, as a deploy tool or
-/// a sidecar may do, is watched again: with no tick due for an hour, the
-/// manifest written into the new directory applies, and so does a later edit,
-/// which only the new watch can report.
 #[tokio::test]
 async fn a_recreated_directory_is_watched_again() {
     let root = tempfile::tempdir().unwrap();
@@ -390,13 +358,11 @@ async fn a_recreated_directory_is_watched_again() {
     .await;
 
     std::fs::remove_dir_all(&dir).unwrap();
-    // Gone for longer than the settle window, so the provider's first try to
-    // watch it again finds nothing, and it keeps retrying.
+    // Outlast the settle window so the first attempt to restore the watch fails and must retry.
     tokio::time::sleep(Duration::from_millis(500)).await;
     std::fs::create_dir(&dir).unwrap();
     write_manifest(&path, &manifest(&[port_a, port_b]));
-    // Usually written before a retry succeeds, and read by the read that
-    // follows it.
+    // The write usually precedes a successful retry, which triggers a reread.
     wait_for(
         &app_context,
         "the manifest in the new directory read",
@@ -404,8 +370,7 @@ async fn a_recreated_directory_is_watched_again() {
     )
     .await;
 
-    // The new watch is in place by now, and with no tick due, it is the only
-    // way this edit can arrive.
+    // Only the restored watch can report this later edit before the next tick.
     write_manifest(&path, &manifest(&[port_b]));
     wait_for(&app_context, "an edit the new watch reports", |urls| {
         !has_url(urls, port_a) && has_url(urls, port_b)
@@ -415,9 +380,7 @@ async fn a_recreated_directory_is_watched_again() {
     handle.abort();
 }
 
-/// The watch sees only the manifest's own directory. A manifest that is a
-/// symlink into another directory changes without an event there, and the
-/// tick still reads that change.
+/// Replacing the symlink target outside the watched directory produces no event inside it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_change_the_watch_cannot_see_is_read_on_the_next_tick() {
