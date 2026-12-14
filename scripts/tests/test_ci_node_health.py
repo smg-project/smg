@@ -210,7 +210,7 @@ def _rejected(body=None):
 
 
 class FailingBody(BytesIO):
-    """An error reply whose read times out or whose close fails."""
+    """An error reply whose read times out or is cut short, or whose close fails."""
 
     def __init__(self, fails: str) -> None:
         super().__init__(VALIDATION_FAILED)
@@ -219,6 +219,8 @@ class FailingBody(BytesIO):
     def read(self, size: int | None = -1) -> bytes:
         if self.fails == "read":
             raise TimeoutError("timed out")
+        if self.fails == "cut short":
+            raise http.client.IncompleteRead(b"")
         return super().read(size)
 
     def close(self) -> None:
@@ -254,10 +256,20 @@ TRANSPORT_FAILURES = {
         422,
         "Unprocessable Entity",
     ),
+    "rejected, reply cut short": (
+        lambda: _rejected(FailingBody("cut short")),
+        422,
+        "Unprocessable Entity",
+    ),
     "rejected, reply close fails": (
         lambda: _rejected(FailingBody("close")),
         422,
         VALIDATION_FAILED,
+    ),
+    "forbidden": (
+        lambda: urllib.error.HTTPError("https://api", 403, "Forbidden", {}, BytesIO(b"{}")),
+        403,
+        b"{}",
     ),
     "unavailable, body stalls": (
         lambda: urllib.error.HTTPError("https://api", 503, "Unavailable", {}, StalledBody()),
@@ -267,9 +279,13 @@ TRANSPORT_FAILURES = {
 }
 
 
-def _serve(mod, monkeypatch, failure: str) -> tuple[int | None, bytes | str | None]:
+def _serve(
+    mod, monkeypatch, failure: str, client: str = "github"
+) -> tuple[int | None, bytes | str | None]:
     make, status, quoted = TRANSPORT_FAILURES[failure]
     outcome = make()
+    if client == "prometheus" and isinstance(outcome, urllib.error.HTTPError):
+        outcome.read = Mock()
 
     def urlopen(request, timeout):
         if isinstance(outcome, Exception):
@@ -283,7 +299,7 @@ def _serve(mod, monkeypatch, failure: str) -> tuple[int | None, bytes | str | No
 @pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
 @pytest.mark.parametrize("client", ["prometheus", "github"])
 def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, client, failure):
-    status, quoted = _serve(mod, monkeypatch, failure)
+    status, quoted = _serve(mod, monkeypatch, failure, client)
     error, request = {
         "prometheus": (mod.PromError, lambda: mod.Prom("http://prometheus").query("up")),
         "github": (mod.GitHubError, lambda: mod.GitHub("x/y", None).get("issues")),
@@ -297,6 +313,8 @@ def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, clien
         # Prometheus shares a budget, so it quotes the reason phrase without reading the body.
         expected = quoted if client == "github" else reply.reason
         assert str(raised.value).endswith(f"-> {status}: {expected!r}")
+        if client == "prometheus":
+            reply.read.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
