@@ -88,42 +88,11 @@ impl StreamLogprobs<'_> {
 #[derive(Default)]
 pub(crate) struct PendingLogprobs {
     rows: Vec<(usize, ChatLogProbsContent)>,
-    /// The last score list: each row's token ID and logprob bits.
-    previous: Vec<(u32, u32)>,
-    cumulative: bool,
 }
 
 impl PendingLogprobs {
-    // A cumulative token count can come with per-chunk scores. Only a score
-    // list longer than its chunk proves the lists cumulative; each such list
-    // holds the last one in order, perhaps with earlier rows filled in. A
-    // chunk owns only rows after it that align with its IDs from the end.
-    // `None` when the last list is not in it, so none of the list can be placed.
-    fn first_new(
-        &mut self,
-        chunk: &ProtoGenerateStreamChunk,
-        scores: ProtoOutputLogProbs<'_>,
-    ) -> Option<usize> {
-        if chunk.chunk_semantics().is_delta() || scores.is_empty() {
-            return Some(0);
-        }
-        let ids = chunk.token_ids();
-        self.cumulative |= scores.len() > ids.len();
-        let rows = || {
-            scores
-                .positions()
-                .map(|row| (row.token_id, row.logprob.to_bits()))
-        };
-        let start = if self.cumulative {
-            end_of_subsequence(&self.previous, rows())
-        } else {
-            Some(0)
-        };
-        self.previous.clear();
-        self.previous.extend(rows());
-        Some(scores.len() - latest_score_positions(ids, scores, start?).count())
-    }
-
+    /// Each worker scores only its chunk's tokens: row `i` is token `i`, and
+    /// a shorter list omits rows. A chunk resolved whole keeps its list as sent.
     pub(crate) fn read<'a>(
         &mut self,
         chunk: &'a ProtoGenerateStreamChunk,
@@ -135,14 +104,11 @@ impl PendingLogprobs {
         let Some(view) = chunk.output_logprobs() else {
             return self.release(decoder);
         };
-        let Some(skip) = self.first_new(chunk, view) else {
-            return self.release(decoder);
-        };
         let ids = chunk.token_ids();
         let count = ids.len();
         let through = decoder.tokens_resolved();
         let whole_chunk = through >= prior + count;
-        if self.rows.is_empty() && skip == 0 && view.len() <= count && whole_chunk {
+        if self.rows.is_empty() && whole_chunk {
             return Some(StreamLogprobs::View(view));
         }
         let keep = if decoder.is_stopped() {
@@ -150,16 +116,15 @@ impl PendingLogprobs {
         } else {
             count
         };
-        let new_scores = view.len() - skip;
         let mut positions = Vec::new();
-        let take = if whole_chunk || new_scores == count {
-            keep.min(new_scores)
+        let take = if whole_chunk || view.len() >= count {
+            keep.min(view.len())
         } else {
-            positions.extend(latest_score_positions(ids, view, skip));
-            if positions.len() != new_scores {
+            positions.extend(latest_score_positions(ids, view));
+            if positions.len() != view.len() {
                 return self.release(decoder);
             }
-            new_scores - positions.partition_point(|&at| at >= keep)
+            view.len() - positions.partition_point(|&at| at >= keep)
         };
         if take == 0 {
             return self.release(decoder);
@@ -168,7 +133,7 @@ impl PendingLogprobs {
         logprobs::push_chat_rows(
             &mut rows,
             view,
-            skip..skip + take,
+            0..take,
             Some(requested_alternatives(top)),
             &token_decoder(tokenizer),
         );
@@ -201,28 +166,14 @@ impl PendingLogprobs {
     }
 }
 
-// Where the earliest match of `previous` as a subsequence of `rows` ends.
-fn end_of_subsequence(
-    previous: &[(u32, u32)],
-    rows: impl Iterator<Item = (u32, u32)>,
-) -> Option<usize> {
-    let mut rows = rows.enumerate();
-    let mut end = 0;
-    for row in previous {
-        end = rows.find(|(_, candidate)| candidate == row)?.0 + 1;
-    }
-    Some(end)
-}
-
 // A worker may omit any sampled score. Match backwards so a repeated ID
 // is safe to publish as soon as its last possible position is resolved.
 fn latest_score_positions<'a>(
     ids: &'a [u32],
     scores: ProtoOutputLogProbs<'a>,
-    skip: usize,
 ) -> impl Iterator<Item = usize> + 'a {
     let mut backward = ids.iter().copied().enumerate().rev();
-    (skip..scores.len()).rev().map_while(move |index| {
+    (0..scores.len()).rev().map_while(move |index| {
         let score = scores.position(index)?;
         backward
             .find(|&(_, id)| id == score.token_id)

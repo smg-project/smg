@@ -1067,52 +1067,7 @@ async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
 }
 
 #[tokio::test]
-async fn cumulative_scores_skip_only_rows_already_seen_by_that_choice() {
-    let frame = |index, text, completion_tokens, scores| {
-        let ids = marked_ids(scores);
-        sglang::GenerateResponse {
-            response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
-                index,
-                token_ids: marked_ids(text),
-                completion_tokens,
-                output_logprobs: Some(sglang::OutputLogProbs {
-                    token_logprobs: vec![-0.5; ids.len()],
-                    token_ids: ids,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-    };
-    for (scores, expected) in [
-        ("bcdef", "bcd"),
-        ("bdef", "bd"),
-        ("bcd", "bcd"),
-        ("b", "b"),
-        ("cdef", "bcd"),
-        ("def", "bd"),
-    ] {
-        let mut spec = streaming_spec("<|im_start|>assistant\n", "d", 0, 2);
-        spec.logprobs = true;
-        let frames = vec![
-            frame(0, "ab", 2, "b"),
-            frame(1, "ab", 2, "ab"),
-            frame(1, "c", 3, "abc"),
-            frame(1, "q", 4, ""),
-            frame(0, "cdef", 6, scores),
-            frame(1, "abcdef", 10, "abcdef"),
-        ];
-        let events = marked_stream(spec, scheduler_stream(frames).await).await;
-        for (index, text, rows) in [(0, "abc", expected), (1, "abcqabc", "abcd")] {
-            assert_eq!(chat_text(&events, index, "content"), text);
-            assert_eq!(scored_tokens(&events, index), rows, "{index} {scores}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
+async fn each_chunks_score_list_scores_its_own_tokens_alone() {
     let frame = |text, scores| {
         let ids = marked_ids(scores);
         sglang::GenerateResponse {
@@ -1128,21 +1083,17 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
             ..Default::default()
         }
     };
-    // A frame may send no scores. A later list may fill in earlier rows, so
-    // only rows after the whole previous list, in order, can be its chunk's.
-    for (chunks, expected) in [
-        (
-            &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abd")][..],
-            "abd",
-        ),
-        (&[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")], "abd"),
-        (&[("abc", "a"), ("d", "ad"), ("d!x", "abcd")], "ad"),
-        (&[("abc", "ac"), ("c", "acc"), ("c!x", "abcc")], "acc"),
-        (&[("ab", "b"), ("c", "abc")], "bc"),
-        (&[("ab", "a"), ("c", "abc")], "ac"),
-        (&[("a", "a"), ("b", "ab"), ("c", "xc")], "ab"),
+    // A list longer than its chunk is read from its first row, and one list
+    // never changes how a later chunk's list is read.
+    for (stop, chunks, expected) in [
+        ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "abcd"),
+        ("z", &[("ab", "ab"), ("c", "c")], "abc"),
+        ("z", &[("ab", "b"), ("c", "c")], "bc"),
+        ("z", &[("a", "a"), ("b", ""), ("c", "c")], "ac"),
+        ("!", &[("a", "a"), ("b!x", "b!xy")], "ab!"),
+        ("!", &[("a", "a"), ("b!x", "!x")], "a!"),
     ] {
-        let mut spec = streaming_spec("<|im_start|>assistant\n", "z", 0, 1);
+        let mut spec = streaming_spec("<|im_start|>assistant\n", stop, 0, 1);
         spec.logprobs = true;
         let frames = chunks.iter().map(|&(text, scores)| frame(text, scores));
         let events = marked_stream(spec, scheduler_stream(frames.collect()).await).await;
@@ -1573,7 +1524,7 @@ async fn the_last_local_string_stop_finishes_chat_before_a_worker_error() {
 }
 
 #[test]
-fn a_local_stop_limits_chunk_and_cumulative_logprob_rows() {
+fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let stop = StringOrArray::String("d".into());
     let mut decoder =
@@ -1603,10 +1554,9 @@ fn a_local_stop_limits_chunk_and_cumulative_logprob_rows() {
     let both = &["c", "d"][..];
     for (chunk, scored, expected) in [
         ("cdef", "cdef", both),
-        ("cdef", "abcdef", both),
-        ("cd", "abcd", both),
+        ("cdef", "cdefg", both),
         ("cdef", "def", &["d"]),
-        ("cdef", "abdef", &["d"]),
+        ("cdef", "cf", &["c"]),
     ] {
         let ids = marked_ids(scored);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
