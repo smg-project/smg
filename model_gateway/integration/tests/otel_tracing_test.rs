@@ -13,8 +13,6 @@ use tracing_subscriber::prelude::*;
 
 use crate::collector::start_collector;
 
-/// The collector is a target for the exporter here, nothing more: the span count is asserted
-/// by the `otel_router_export_test` binary, whose one test initializes the tracer itself.
 #[expect(
     dead_code,
     reason = "the count is read by the export binary; these tests need the collector as a target only"
@@ -22,34 +20,18 @@ use crate::collector::start_collector;
 #[path = "otel/collector.rs"]
 mod collector;
 
-// ============================================================================
-// gRPC Trace Context Injection Tests
-// ============================================================================
-
-/// Comprehensive test for gRPC trace context injection.
-///
-/// This test validates:
-/// 1. W3C trace context headers are properly injected into gRPC metadata
-/// 2. traceparent format is correct (version-traceid-spanid-flags)
-/// 3. All metadata keys are lowercase (gRPC requirement)
-///
-/// Note: This test handles the case where OTEL may already be initialized
-/// by a previous test (since tests run sequentially with #[serial]).
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 #[serial]
 async fn test_grpc_trace_context_injection() {
-    // 1. Start the OTLP collector (needed even if OTEL is already initialized,
-    //    as a target for any spans that might be exported)
+    // Start a collector for possible exports even if another test already enabled OTEL.
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (_collector, port) = start_collector(shutdown_rx)
         .await
         .expect("Failed to start collector");
     let collector_endpoint = format!("0.0.0.0:{port}");
 
-    // 2. Initialize OTEL if not already enabled
-    // Note: otel_tracing_init will fail if already initialized (OnceLock),
-    // but that's fine - we just need OTEL to be enabled
+    // Reinitializing the shared OTEL OnceLock fails. Leave the tracer running for other tests.
     let already_enabled = otel_trace::is_otel_enabled();
     if !already_enabled {
         let init_result = otel_trace::otel_tracing_init(true, Some(&collector_endpoint));
@@ -60,33 +42,25 @@ async fn test_grpc_trace_context_injection() {
         );
     }
 
-    // Verify OTEL is enabled (either from this test or a previous one)
     assert!(otel_trace::is_otel_enabled(), "OTEL should be enabled");
 
-    // 3. Set up tracing subscriber with OTEL layer
     let otel_layer = otel_trace::get_otel_layer().expect("Failed to get OTEL layer");
     let subscriber = tracing_subscriber::registry().with(otel_layer);
 
-    // 4. Test within a span context
     tracing::subscriber::with_default(subscriber, || {
-        // Create a span that will be exported to OTEL
         let span = info_span!(target: "smg::otel-trace", "test_grpc_span");
         let _guard = span.enter();
 
-        // Create empty gRPC metadata
         let mut metadata = MetadataMap::new();
 
-        // Inject trace context
         otel_trace::inject_trace_context_grpc(&mut metadata);
 
-        // === Test 1: Verify traceparent header was injected ===
         let traceparent = metadata.get("traceparent");
         assert!(
             traceparent.is_some(),
             "traceparent header should be present in gRPC metadata"
         );
 
-        // === Test 2: Verify traceparent format (version-traceid-spanid-flags) ===
         let traceparent_value = traceparent.unwrap().to_str().unwrap();
         let parts: Vec<&str> = traceparent_value.split('-').collect();
         assert_eq!(
@@ -100,7 +74,6 @@ async fn test_grpc_trace_context_injection() {
 
         println!("Successfully injected traceparent: {traceparent_value}");
 
-        // === Test 3: Verify all keys are lowercase (gRPC metadata requirement) ===
         for key_and_value in metadata.iter() {
             match key_and_value {
                 tonic::metadata::KeyAndValueRef::Ascii(key, _) => {
@@ -125,19 +98,11 @@ async fn test_grpc_trace_context_injection() {
         println!("All gRPC metadata keys are lowercase as required");
     });
 
-    // Cleanup - don't shutdown OTEL since tests share global state (OnceLock)
-    // and other tests may need to use the already-initialized OTEL
     let _ = shutdown_tx.send(());
 
     println!("test_grpc_trace_context_injection: All assertions passed!");
 }
 
-// ============================================================================
-// The engine clients the gateway connects carry the trace context
-// ============================================================================
-
-/// A TokenSpeed engine stub that records the `traceparent` of every generate
-/// call's metadata and answers nothing else.
 #[derive(Clone, Default)]
 struct MetadataStub {
     traceparents: Arc<Mutex<Vec<Option<String>>>>,
@@ -188,9 +153,7 @@ impl TokenSpeedAnswers for MetadataStub {
     reason = "test stub; the server lives for the test"
 )]
 async fn spawn_metadata_stub(stub: MetadataStub) -> u16 {
-    // Bound here, on a port of the system's choice, before the server is
-    // spawned: a call connects at once, and no other process can be handed
-    // the port between a pick and the bind.
+    // Bind before spawning so callers can connect immediately without racing another port user.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("a port for the metadata stub");
@@ -205,9 +168,7 @@ async fn spawn_metadata_stub(stub: MetadataStub) -> u16 {
     port
 }
 
-/// A generate call made under the gateway's upstream span carries that span's
-/// W3C trace context in its gRPC metadata: the client `GrpcClient::connect`
-/// builds injects it, so the engine side can continue the gateway's trace.
+/// A generate call under the upstream span must carry its W3C context so the engine can trace it.
 #[tokio::test]
 #[serial]
 async fn engine_calls_carry_the_current_span_trace_context() {
