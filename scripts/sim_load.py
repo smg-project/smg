@@ -194,7 +194,8 @@ def main() -> None:
         "label": args.label,
         "sent": submitted,
         "ok": len(ok),
-        "err": len(results) - len(ok),
+        # A request whose task raised has no result, so count from what was sent.
+        "err": submitted - len(ok),
         "elapsed_s": round(elapsed, 2),
         "achieved_rps": round(achieved_rps, 1),
         "output_tps": round(out_tps, 1),
