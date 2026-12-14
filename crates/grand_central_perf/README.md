@@ -101,13 +101,18 @@ Profiles that score `resident-work` get a resident token count for each worker.
 The engine takes the published worker reports before warm-up, even with `--upkeep-thread 0`.
 `--rebuild validate|apply|list` requires one caller counting decisions at `decide_at` with one list, one engine, no admission or limit, and no custom caller.
 Each rebuild uses a fresh list because a reused list would accumulate an entry per generation.
-The engine of a rebuild follows a registry of the run's workers, so `apply` joins each worker into the new document's stages.
 The conversion count belongs to a list, so rebuilds omit `conversions=`.
-Tickets, `--put-out 2` and `3`, and tenant or refusing limits need a single request's cell with no custom caller.
 
 The host registers its stages once per run.
+Only the generation changes in `spec-validate` and `spec-apply`.
+`spec-apply` reads the worker registry and reuses the unchanged profile's stages without new worker joins.
 Subtract `list-new` from `spec-validate` for validation and `spec-validate` from `spec-apply` for application.
 All three include the first decision on the new list.
+
+Tickets, `--put-out 2` and `3`, and tenant or refusing limits need a single request's cell with no custom caller.
+Every timed request must match the cell's first binding for limits there, implicit `--labels`, `--shadow twin` or `--canary`.
+Moving a limit elsewhere leaves those other requirements in force.
+`--refusal-block` requires a rate limit that refuses the request on its own binding, `enforced-issue` or `enforced-full`.
 
 Memory growth (`rss_anon_kb_per_10k_decisions`) measures a session in `sessions-first` and `sessions-million`, and a tenant counter in `tenants-new`.
 `tenants-new` keeps its 20,000 and 60,000 decisions under any `--counts` override.
@@ -128,8 +133,10 @@ Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
 `has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
-Both sides read a cell beside the control that the head's table names.
-Where the head's table drops the control of a cell it keeps, the base reads the cell beside its own still: the figure is then missing on the head, and a gate on it fails.
+
+Both sides use the head's control for a shared cell, even if the base led to that cell.
+If the head drops a cell or its control, the base still measures the original comparison.
+The missing figure on the head fails a gate that requires it.
 
 Every cell today is a line of the `in_process` bench: the engine in process, over a host's worker objects.
 Two parts have no cell yet: a controller round trip, whose bench is another program, and the speed bar's rates at 96 callers.
@@ -145,9 +152,10 @@ Newer cells run only on the head when the base has no table.
 A cell is the same cell on both sides by its name, and both sides run it by the head's two run lengths.
 The Numbers and the gate's page flag cells whose commands or programs differ between the two sides.
 Their results reflect both the benchmark change and the code change.
-A whole run reads on the base alone each pull-request cell that the head drops, or makes nightly and names as the control of none of its pull-request cells.
-The gate fails their gated ids as missing.
-Every other cell the run reads that the head keeps, a control included, runs on both sides.
+
+A whole run keeps dropped pull-request cells on the base alone.
+Cells moved to nightly also stay on the base alone unless a cell running on the head needs them as controls.
+Every other selected cell present in both tables runs on both sides.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.

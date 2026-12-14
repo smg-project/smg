@@ -126,24 +126,25 @@ pub struct Plan<'a> {
     pub cells: Vec<&'a Cell>,
     /// The base's cells, read on the base alone: their ids are missing on the head.
     pub gone: Vec<&'a Cell>,
+    head_controls: BTreeMap<&'a str, &'a str>,
+    base_controls: BTreeMap<&'a str, &'a str>,
+}
+
+impl Plan<'_> {
+    pub(crate) fn control(&self, name: &str, base: bool) -> Option<&str> {
+        let controls = if base {
+            &self.base_controls
+        } else {
+            &self.head_controls
+        };
+        controls.get(name).copied()
+    }
 }
 
 /// Whether no pool size stands twice: a size is one column of a cell, on both sides.
 pub fn distinct(sizes: &[u32]) -> bool {
     let seen: BTreeSet<&u32> = sizes.iter().collect();
     seen.len() == sizes.len()
-}
-
-/// Adds to `names` the cell each is read beside by `control`, and that cell's own: the
-/// walk ends where a cell names no control, or one it has met.
-fn with_controls<'a>(
-    names: &mut BTreeSet<&'a str>,
-    mut control: impl FnMut(&str) -> Option<&'a str>,
-) {
-    let mut walk: Vec<&str> = names.iter().copied().collect();
-    while let Some(name) = walk.pop() {
-        walk.extend(control(name).filter(|&control| names.insert(control)));
-    }
 }
 
 /// Whether a name is lower-case letters, digits and the marks of `also`.
@@ -224,49 +225,71 @@ impl Table {
         }
     }
 
-    /// The cells each side of a run reads, `self` being the head's table. A run reads its
-    /// named cells, or in a whole run each pull-request cell of either table, and the
-    /// control each is read beside: the head's, else the base's. Both sides read a cell the
-    /// head holds. The base alone reads one the head lacks and, in a whole run, each of its
-    /// pull-request cells that the head runs neither in that set nor as a control of one.
+    /// Every cell run on the head, even one found through the base, brings its head
+    /// control across set boundaries. Keep dropped comparisons on the base so gates
+    /// can report their missing values on the head.
     pub fn plan<'a>(&'a self, base: &'a Self, names: &[String]) -> Result<Plan<'a>> {
-        let head = self;
-        let whole = names.is_empty();
-        let mut head_run = head.selected(names)?;
-        with_controls(&mut head_run, |name| head.cell(name)?.control.as_deref());
-        let whole_run_takes = |cell: &Cell| whole && cell.set == CellSet::PullRequest;
-        let both_read = |name: &str| {
-            head_run.contains(name)
-                || (head.cell(name).is_some() && !base.cell(name).is_some_and(whole_run_takes))
-        };
-        let mut read = head_run.clone();
-        read.extend(
-            base.cells
-                .iter()
-                .filter(|&cell| whole_run_takes(cell))
-                .map(|cell| cell.name.as_str()),
-        );
-        with_controls(&mut read, |name| {
-            let base_control = || base.cell(name)?.control.as_deref();
-            match head.cell(name) {
-                Some(cell) if both_read(name) => cell.control.as_deref().or_else(base_control),
-                _ => base_control(),
+        let mut roots = self.selected(names)?;
+        let mut demoted = BTreeSet::new();
+        if names.is_empty() {
+            for name in base.selected(names)? {
+                if roots.insert(name) && self.cell(name).is_some() {
+                    demoted.insert(name);
+                }
             }
-        });
-        let is_read = |cell: &&Cell| read.contains(cell.name.as_str());
+        }
+        let mut base_only = demoted.clone();
+        let mut tried = BTreeSet::new();
+        // Start each pass at the roots because a newly shared cell can replace its base control.
+        let (read, head_controls, base_controls) = loop {
+            let mut read = roots.clone();
+            let mut pending: Vec<_> = roots.iter().copied().collect();
+            let mut head_controls = BTreeMap::new();
+            let mut base_controls = BTreeMap::new();
+            let mut next = demoted.clone();
+            while let Some(name) = pending.pop() {
+                let head = self.cell(name).filter(|_| !base_only.contains(name));
+                let own = head.and_then(|cell| cell.control.as_deref());
+                if let Some(control) = own {
+                    head_controls.insert(name, control);
+                    next.remove(control);
+                }
+                if let Some(control) = own.or_else(|| base.cell(name)?.control.as_deref()) {
+                    base_controls.insert(name, control);
+                    if read.insert(control) {
+                        pending.push(control);
+                    }
+                }
+            }
+            if next == base_only {
+                break (read, head_controls, base_controls);
+            }
+            // A changed control can lead back to the very cell it replaces. In
+            // that cycle keep the required head comparisons and drop the old ones.
+            if !tried.insert(base_only.clone()) {
+                demoted.retain(|name| base_only.contains(name) && next.contains(name));
+                next.clone_from(&demoted);
+                tried.clear();
+            }
+            base_only = next;
+        };
+        let selected = |cell: &&Cell| read.contains(cell.name.as_str());
+        let on_head = |name: &str| !base_only.contains(name) && self.cell(name).is_some();
         Ok(Plan {
-            cells: head
+            cells: self
                 .cells
                 .iter()
-                .filter(is_read)
-                .filter(|cell| both_read(&cell.name))
+                .filter(selected)
+                .filter(|cell| !base_only.contains(cell.name.as_str()))
                 .collect(),
             gone: base
                 .cells
                 .iter()
-                .filter(is_read)
-                .filter(|cell| !both_read(&cell.name))
+                .filter(selected)
+                .filter(|cell| !on_head(&cell.name))
                 .collect(),
+            head_controls,
+            base_controls,
         })
     }
 

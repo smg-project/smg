@@ -9,8 +9,8 @@
 # In a line, `{workers}` is the pool's size and `{count}` the run's length. A line names
 # each once, and no switch twice.
 #
-# A cell's `set` says when it runs: `pull-request`, the default, in a run that names no
-# cell, and `nightly` only under `run --set nightly` or by name.
+# A run starts with the named cells or the chosen set, `pull-request` by default.
+# Each cell brings its controls, even across the boundary between sets.
 
 # The pool sizes every cell runs at.
 sizes = [8, 64, 512]
@@ -485,7 +485,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation, joining each worker of the engine's registry, then make the first decision on a fresh list. Subtract `spec-validate` to isolate the cost of applying it."
+part = "Validate and apply the next generation with an unchanged profile, then decide on a fresh list. Subtract `spec-validate` for application, including registry reads without new worker joins."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"

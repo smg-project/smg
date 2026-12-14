@@ -64,6 +64,9 @@ class Workloads(unittest.TestCase):
         with self.subTest(step="document"):
             turn = rebuild.split("let decide", 1)[1].split("measure(", 1)[0]
             self.assertNotIn("document.clone()", turn)
+            self.assertIn("next.generation += 1", turn)
+            self.assertNotIn("next.profiles", turn)
+            self.assertIn("unchanged profile", table["spec-apply"]["part"])
         with self.subTest(step="registry"):
             setup = rebuild.split("let decide", 1)[0]
             self.assertIn("set_registry(", setup)
@@ -255,6 +258,8 @@ class InProcess(unittest.TestCase):
 
     def test_every_switch_and_limit_a_run_names_is_met_by_each_timed_turn(self):
         place = "--cell power_of_two --entry place"
+        estimated = "--cell pair_round_robin_by_estimate --entry place"
+        elsewhere = "--limit admission --limit-elsewhere 1"
         refused = [
             ("--put-out", "2", "--cell cache_aware --entry place --admission enforced"),
             ("--put-out", "3", "--cell pair_round_robin --entry place --admission enforced"),
@@ -266,7 +271,14 @@ class InProcess(unittest.TestCase):
             ("--limit", "tenant", "--cell power_of_two --entry decide_at"),
             ("--limit", "tenant", "--cell pair_round_robin --entry place"),
             ("--limit", "tenant", f"{place} --admission enforced-turn"),
-            ("--limit", "admission", "--cell pair_round_robin_by_estimate --entry place"),
+            ("--limit", "admission", estimated),
+            ("--labels", "2", f"{estimated} {elsewhere}"),
+            ("--labels", "2", "--cell encode_round_robin_by_size --entry place"),
+            ("--labels", "2", "--cell power_of_two_by_tenant --entry place --admission elsewhere"),
+            ("--shadow", "twin", f"{estimated} {elsewhere}"),
+            ("--canary", "50", "--cell power_of_two_by_tenant --entry place"),
+            ("--canary", "50", "--cell encode_round_robin --entry place"),
+            ("--canary", "50", f"{place} --shadow other"),
             ("--admission", "held", "--cell cache_aware_by_size --entry place"),
             ("--limit", "admission", "--cell power_of_two_by_size_beside_a_ring --entry place"),
             ("--admission", "enforced", "--cell power_of_two_by_tenant --entry place"),
@@ -284,11 +296,49 @@ class InProcess(unittest.TestCase):
             "--cell power_of_two_by_size --entry place --limit admission",
             "--cell power_of_two_by_size --entry place --admission enforced",
             "--cell power_of_two_by_tenant --entry place --admission elsewhere",
-            "--cell power_of_two_by_tenant --entry place --limit admission --limit-elsewhere 1",
+            f"--cell power_of_two_by_tenant --entry place {elsewhere}",
+            f"--cell power_of_two_by_tenant --entry place {elsewhere} --limit-mode refused",
+            f"{estimated} {elsewhere}",
+            f"--cell power_of_two_by_size --entry place {elsewhere} --labels 2",
+            "--cell power_of_two_by_tenant --entry place --labels 2 --labels-at 0",
+            "--cell pair_round_robin --entry place --labels 2",
+            "--cell encode_round_robin --entry place --labels 2",
+            "--cell power_of_two_by_size --canary 50",
+            "--cell pair_round_robin --canary 50",
+            "--cell pair_round_robin --entry place --shadow twin",
+            "--cell power_of_two_by_tenant --shadow other",
         ]:
             with self.subTest(line=line):
                 run = self.bench(*line.split())
                 self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_only_turns_that_read_a_refusal_block_can_request_one(self):
+        refused = "--limit admission --limit-mode refused"
+        elsewhere = f"{refused} --limit-elsewhere 1"
+        for block in ("lent", "written"):
+            for cell, switches in [
+                ("power_of_two_by_tenant", elsewhere),
+                ("power_of_two", f"--admission held {elsewhere}"),
+                ("power_of_two", f"--admission elsewhere {refused}"),
+                ("power_of_two", "--limit both --limit-mode refused --limit-elsewhere 1"),
+                ("power_of_two", "--limit no-tenant --limit-mode refused"),
+                ("power_of_two", "--limit admission --limit-mode enforce"),
+            ]:
+                with self.subTest(block=block, cell=cell, switches=switches):
+                    args = f"--cell {cell} --entry place {switches}"
+                    self.refuses("--refusal-block", block, *args.split())
+            for switches in [
+                refused,
+                "--limit tenant --limit-mode refused",
+                "--limit both --limit-mode refused",
+                "--admission enforced-issue",
+                "--admission enforced-full",
+            ]:
+                with self.subTest(block=block, switches=switches):
+                    args = f"--cell power_of_two --entry place --refusal-block {block}"
+                    run = self.bench(*args.split(), *switches.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f"refusal_block={block}", run.stdout.split())
 
     def test_clock_and_tenant_runs_also_require_the_standard_loop(self):
         for name in CUSTOM_LOOPS:

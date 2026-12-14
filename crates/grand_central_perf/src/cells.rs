@@ -567,23 +567,14 @@ fn bar_counted_short<'a>(
     bars.bars.iter().find(judged)
 }
 
-/// Each cell read beside its control: the differences of [`added`] join the cell's
-/// figures, on both sides by the head's table. A cell that the head's table reads
-/// beside none is read on the base beside the base's own (`lost`): its figures beside
-/// that control are then missing on the head, as a dropped cell's are.
-fn beside(
-    records: &mut [CellRecord],
-    controls: &BTreeMap<&str, &str>,
-    lost: &BTreeMap<&str, &str>,
-) {
+/// Compare each cell with the control scheduled for its side, pool and repeat.
+fn beside(records: &mut [CellRecord], plan: &Plan<'_>) {
     let found: Vec<Option<BTreeMap<String, f64>>> = records
         .iter()
         .map(|record| {
-            let cell = record.cell.as_str();
-            let own = lost.get(cell).filter(|_| record.side == "base");
-            let control = controls.get(cell).or(own)?;
+            let control = plan.control(&record.cell, record.side == "base")?;
             let other = records.iter().find(|other| {
-                other.cell == *control
+                other.cell == control
                     && other.side == record.side
                     && other.workers == record.workers
                     && other.repeat == record.repeat
@@ -717,7 +708,8 @@ pub fn finished(
 /// bar is missed, 2 where a cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let Plan { cells, gone } = head.plan(base, &settings.cells)?;
+    let plan = head.plan(base, &settings.cells)?;
+    let Plan { cells, gone, .. } = &plan;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -726,19 +718,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A control that the head's table dropped from a cell it keeps is read on the base
-    // still: the cell's figures beside it are then missing on the head, and the gate
-    // fails a gated id that is.
-    let lost: BTreeMap<&str, &str> = cells
-        .iter()
-        .copied()
-        .filter(|cell| cell.control.is_none())
-        .filter_map(|cell| {
-            let own = base.cell(&cell.name)?.control.as_deref()?;
-            Some((cell.name.as_str(), own))
-        })
-        .collect();
-    for cell in &cells {
+    for cell in cells {
         if !settings.head.holds(&cell.program) {
             bail!(
                 "the head's folder {} holds no program `{}` (cell {})",
@@ -818,7 +798,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         };
         for (repeat, name) in interleaved_order(settings.repeats) {
             let side = settings.side(name);
-            for cell in &cells {
+            for cell in cells {
                 // A side runs a cell by its own table's line, and both sides by the head
                 // cell's lengths: the long run's memory is read on both. A base from
                 // before a cell has none: the cell is new.
@@ -841,16 +821,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     for note in &notes {
         println!("{note}");
     }
-    // A cell is read beside its control by the head's table, on both sides. A cell the
-    // head's table dropped is read beside the base's: its figures beside its control
-    // are then missing on the head too. So are those of a cell whose control alone the
-    // head's table dropped (`lost`).
-    let controls: BTreeMap<&str, &str> = cells
-        .iter()
-        .chain(&gone)
-        .filter_map(|cell| Some((cell.name.as_str(), cell.control.as_deref()?)))
-        .collect();
-    beside(&mut records, &controls, &lost);
+    beside(&mut records, &plan);
     let results = results_of(settings, &records);
     let out = &settings.out;
     fs::write(

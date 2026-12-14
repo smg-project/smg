@@ -311,9 +311,9 @@
 //! writes no block: a refusal hands the place's own answer, made where
 //! the document was applied. Under `written` each place of the run's
 //! admission that refuses writes a block of a status and two headers: the
-//! rate limits, and the scheduler. A run that a limit refuses takes the
-//! switch (`--limit-mode refused`; not under `--limit no-tenant`, whose
-//! limit passes each request), and so does a run of `enforced-issue`,
+//! rate limits, and the scheduler. Under `--limit-mode refused`, the limit
+//! must apply to the request's binding and budget. A `no-tenant` limit
+//! passes every request. The switch also applies to `enforced-issue`,
 //! whose held request reads the scheduler's block with its ticket, and a
 //! run of `enforced-full`. The count beside the same run without the
 //! switch is what the hand-over costs a refusal, and the line's
@@ -468,15 +468,6 @@ pub(super) fn fits(run: &Run) {
         fits,
         "--admission enforced-issue, -turn, -stopped, -reach and -full: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
     );
-    // A turn that reads a block: a limit's refusal, a held request's
-    // ticket, or a full queue's refusal. A tenant's limit over requests
-    // that state no tenant passes each of them: it refuses none.
-    let refused = refuses(run) && !matches!(run.limit, Some(Limit::NoTenant));
-    let read = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
-    assert!(
-        run.block == Block::No || read,
-        "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
-    );
     assert!(
         run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),
         "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --reserve"
@@ -562,11 +553,8 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// Every switch that makes the run's turn, and every limit it names, is met
-/// by each timed turn. A cell whose callers make turns of their own times
-/// those. Only the `place` entry's own turn states a tenant and counts a
-/// shed turn. An admission written into the cell's first binding needs that
-/// binding to take every timed turn.
+/// Each timed request must take the loop and binding its switches need.
+/// Moving one feature to another binding exempts only that feature.
 pub(super) fn met(run: &Run) {
     let put_out = super::waited::stated(run).is_some();
     let limits_turn = states_tenants(run) || refuses(run);
@@ -576,15 +564,34 @@ pub(super) fn met(run: &Run) {
         "--admission enforced-*, --put-out 2 and 3, --limit tenant, --limit both and \
          --limit-mode refused: a single request's cell whose callers ask the run's turn"
     );
+    // Only the plain place turn states a tenant for a limit and counts refusals.
     let own_turn = run.entry == "place" && run.ticketed == Ticketed::No && !put_out;
     assert!(
         own_turn || !limits_turn,
         "--limit tenant, --limit both and --limit-mode refused: --entry place, with no ticket \
          and no --put-out 2 or 3"
     );
+    let canary = run.canary != 0;
     assert!(
-        !charges_own_binding(run) || run.cell.first_binding_takes_every_turn(),
-        "--admission and --limit: a cell whose first binding takes every timed turn"
+        !canary || (!run.cell.name.starts_with("encode_") && run.shadow != Shadowed::Other),
+        "--canary requires a single request or pair without --shadow other"
+    );
+    let needs_first = charges_own_binding(run)
+        || (run.labels != 0 && run.labels_at.is_none())
+        || run.shadow == Shadowed::Twin
+        || canary;
+    assert!(
+        !needs_first || run.cell.first_binding_takes_every_turn(),
+        "--admission, --limit, --labels, --shadow twin and --canary on the cell's first binding \
+         require it to take every timed turn"
+    );
+    // A tenant limit passes requests that state no tenant, even in refusal mode.
+    let refused = refuses(run) && own_rate_limit(run).is_some_and(|limit| limit != Limit::NoTenant);
+    let reads_block = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
+    assert!(
+        run.block == Block::No || reads_block,
+        "--refusal-block requires --limit-mode refused on the request's binding (excluding \
+         --limit no-tenant), --admission enforced-issue or --admission enforced-full"
     );
 }
 
@@ -720,14 +727,16 @@ pub(super) fn states_tenants(run: &Run) -> bool {
     matches!(run.limit, Some(Limit::Tenant | Limit::Both))
 }
 
-/// Whether [`named`] writes an admission into the cell's own binding: every
-/// run but one that names all its limits at another binding.
+/// A load limit can stay on the request's binding while a rate limit moves.
 fn charges_own_binding(run: &Run) -> bool {
-    !run.elsewhere && (run.admission.is_some() || (run.limit.is_some() && !run.limit_elsewhere))
+    (run.admission.is_some() && !run.elsewhere) || own_rate_limit(run).is_some()
 }
 
-/// Whether a limit refuses the run's requests: under `--limit-mode
-/// refused`, where the run states a limit.
+pub(super) fn own_rate_limit(run: &Run) -> Option<Limit> {
+    run.limit.filter(|_| !run.elsewhere && !run.limit_elsewhere)
+}
+
+/// Refusal mode sets the budget even when another binding holds the limit.
 pub(super) fn refuses(run: &Run) -> bool {
     run.limit.is_some() && run.limit_mode == Mode::Refused
 }
@@ -998,10 +1007,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
         let limits = format!(r#""rate_limits":[{}]"#, limits.join(","));
-        if run.limit_elsewhere && !run.elsewhere {
-            apart = Some(limits);
-        } else {
+        if run.elsewhere || own_rate_limit(run).is_some() {
             written.push(limits);
+        } else {
+            apart = Some(limits);
         }
     }
     // Each admission of the run leaves `share` out but under `shared`,

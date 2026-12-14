@@ -300,6 +300,80 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             vec![],
         ),
         (
+            "a control found through the base needs a control moved to nightly",
+            vec![
+                plain(),
+                nightly("admitted", "control = \"plain\""),
+                beside("gated", "admitted"),
+            ],
+            vec![
+                nightly("plain", ""),
+                nightly("admitted", "control = \"plain\""),
+                cell("gated", LINE, ""),
+            ],
+            vec![],
+            vec!["plain", "admitted", "gated"],
+            vec![],
+        ),
+        (
+            "a deleted cell leads to a shared control with a new chain on the head",
+            vec![
+                plain(),
+                beside("old", "middle"),
+                nightly("middle", ""),
+                beside("slow", "retired"),
+                nightly("retired", ""),
+                cell("unused", LINE, ""),
+                cell("last", LINE, ""),
+            ],
+            vec![
+                plain(),
+                nightly("last", ""),
+                nightly("slow", "control = \"last\""),
+                nightly("retired", "control = \"unused\""),
+                nightly("unused", ""),
+                nightly("middle", "control = \"slow\""),
+            ],
+            vec![],
+            vec!["plain", "last", "slow", "middle"],
+            vec!["old", "unused"],
+        ),
+        (
+            "a demoted cell uses only its base control until the head needs it",
+            vec![plain(), beside("slow", "plain"), nightly("other", "")],
+            vec![
+                plain(),
+                nightly("slow", "control = \"other\""),
+                nightly("other", ""),
+            ],
+            vec![],
+            vec!["plain"],
+            vec!["slow"],
+        ),
+        (
+            "a control cycle across the two tables runs each cell once",
+            vec![beside("turn", "plain"), nightly("plain", "")],
+            vec![
+                cell("turn", LINE, ""),
+                nightly("plain", "control = \"turn\""),
+            ],
+            vec![],
+            vec!["turn", "plain"],
+            vec![],
+        ),
+        (
+            "a moved cell's old control points back to it on the head",
+            vec![plain(), beside("moved", "old"), nightly("old", "")],
+            vec![
+                plain(),
+                nightly("moved", "control = \"plain\""),
+                nightly("old", "control = \"moved\""),
+            ],
+            vec![],
+            vec!["plain", "moved"],
+            vec![],
+        ),
+        (
             "deleted the control of a named cell, whose own control the head keeps",
             vec![plain(), beside("b", "plain"), beside("a", "b")],
             vec![plain(), cell("a", LINE, "")],
@@ -365,6 +439,14 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
         let plan = head.plan(&base, &asked).unwrap();
         assert_eq!(names(&plan.cells), both, "{what}: both sides");
         assert_eq!(names(&plan.gone), alone, "{what}: the base alone");
+        for cell in plan.cells.iter().chain(&plan.gone) {
+            let name = cell.name.as_str();
+            let control = cell.control.as_deref();
+            let on_head = control.filter(|_| both.contains(&name));
+            let on_base = control.or_else(|| base.cell(name)?.control.as_deref());
+            assert_eq!(plan.control(name, false), on_head, "{what}: head {name}");
+            assert_eq!(plan.control(name, true), on_base, "{what}: base {name}");
+        }
     }
 }
 

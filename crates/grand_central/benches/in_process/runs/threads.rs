@@ -113,14 +113,12 @@ pub(super) fn start(run: &Run, engine: &'static InProcess) -> Option<Runtime> {
     Some(upkeep)
 }
 
-/// A tenant count needs a turn that charges that tenant or queues its
-/// ticket. Clock runs must also report every switch their callers use.
+/// Tenant counts need charges or queued tickets. Clock runs must report all switches.
 pub(super) fn fits(run: &Run) {
     let charges = run.ticketed == Ticketed::No
         && waited::stated(run).is_none()
         && admitted::states_tenants(run)
-        && !run.elsewhere
-        && !run.limit_elsewhere
+        && admitted::own_rate_limit(run).is_some()
         && !admitted::refuses(run);
     let states = run.entry == "place"
         && run.cell.uses_standard_loop()

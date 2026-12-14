@@ -3,8 +3,8 @@
 //! modes use a fresh list and one caller keeps generations in order.
 //!
 //! `list` measures publication and the first decision. `validate` adds the
-//! next generation's validation. `apply` also installs that generation,
-//! which joins each worker of the registry the engine follows.
+//! next generation's validation. `apply` installs it and reads the registry.
+//! Unchanged profiles keep their stages and receive no new worker joins.
 
 use std::sync::{Arc, OnceLock};
 
