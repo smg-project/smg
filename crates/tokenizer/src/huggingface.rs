@@ -152,10 +152,6 @@ pub struct HuggingFaceTokenizer {
     /// or `Fuse` then `Strip(" ", 1, 0)` (see [`byte_fallback_text_kept`]):
     /// only there does a stream's end read a run otherwise than the table.
     byte_run_behind_kept: bool,
-    /// Whether a stage of the decoder fails on an empty token (see
-    /// [`fails_on_empty_token`]): only there does a window of dropped ids
-    /// skip the decode.
-    fails_on_empty_token: bool,
     /// Whether the file marks a byte token special (see
     /// [`marks_byte_token_special`]): only then can a stream skip a byte
     /// token.
@@ -482,19 +478,6 @@ fn byte_fallback_text_kept(decoder: &DecoderWrapper) -> bool {
     match &decoders[at + 1..] {
         [] | [DecoderWrapper::Fuse(_)] => true,
         [DecoderWrapper::Fuse(_), last] => is_leading_space_strip(last),
-        _ => false,
-    }
-}
-
-/// Whether a stage of `decoder`, at any depth, is a `Strip` with a stop:
-/// the `tokenizers` crate indexes past an empty token there.
-fn fails_on_empty_token(decoder: &DecoderWrapper) -> bool {
-    match decoder {
-        DecoderWrapper::Sequence(sequence) => {
-            sequence.get_decoders().iter().any(fails_on_empty_token)
-        }
-        DecoderWrapper::Strip(_) => serde_json::to_value(decoder)
-            .is_ok_and(|value| value["stop"].as_u64().is_some_and(|stop| stop > 0)),
         _ => false,
     }
 }
@@ -1763,7 +1746,6 @@ impl HuggingFaceTokenizer {
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
-        let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
         tokenizer.get_model().bound(encoders.bpe_words_cached());
@@ -1891,7 +1873,6 @@ impl HuggingFaceTokenizer {
             byte_fallback_values,
             byte_spellings_read,
             byte_run_behind_kept,
-            fails_on_empty_token,
             byte_token_marked_special,
             structural_controls,
             special_tokens_marked,
@@ -1910,21 +1891,6 @@ impl HuggingFaceTokenizer {
         }
         if let Some(table) = self.token_texts() {
             return Ok(table.render(ids, skip_special_tokens));
-        }
-        self.decode_window(ids, skip_special_tokens)
-    }
-
-    /// The `tokenizers` decode of a window, and nothing for a window of ids
-    /// the decode drops only, on a decoder with a stage that fails on an
-    /// empty token (`Strip` with a stop): its stages never run on the empty
-    /// list such a window gives, which the whole decode does not build.
-    fn decode_window(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
-        if self.fails_on_empty_token
-            && ids
-                .iter()
-                .all(|&id| self.skipped_without_table(id, skip_special_tokens))
-        {
-            return Ok(String::new());
         }
         self.decode(ids, skip_special_tokens)
     }
@@ -1946,7 +1912,7 @@ impl HuggingFaceTokenizer {
         } else if let Some(table) = self.token_texts() {
             table.render_into(ids, skip_special_tokens, out);
         } else {
-            out.push_str(&self.decode_window(ids, skip_special_tokens)?);
+            out.push_str(&self.decode(ids, skip_special_tokens)?);
         }
         Ok(())
     }
@@ -2466,7 +2432,6 @@ impl HuggingFaceTokenizer {
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
-        let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
         let token_texts = TokenTextTable::build(&tokenizer);
@@ -2508,7 +2473,6 @@ impl HuggingFaceTokenizer {
             byte_fallback_values,
             byte_spellings_read,
             byte_run_behind_kept,
-            fails_on_empty_token,
             byte_token_marked_special,
             structural_controls: false,
             special_tokens_marked: None,
