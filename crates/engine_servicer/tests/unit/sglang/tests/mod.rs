@@ -5,6 +5,7 @@
 
 mod cache_partition;
 mod lora;
+mod running_window;
 
 use std::{
     collections::BTreeMap,
@@ -4152,6 +4153,7 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
 async fn the_zero_filled_loads_count_the_connected_ranks() {
     let mut model = model_info();
     model.data_parallel_size = 2;
+    model.server_args_json = r#"{"dp_size":2,"enable_dp_attention":true}"#.into();
     let mut h = harness_with(model, |config| config.servicer.engine_count = 2).await;
     assert_eq!(default_ready_response().data_parallel_size, 1);
 
@@ -4183,13 +4185,9 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(
-        one.loads
-            .iter()
-            .map(|load| load.dp_rank)
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
+    assert_eq!(one.loads.len(), 1);
+    assert_eq!(one.loads[0].dp_rank, 1);
+    assert_eq!(one.loads[0].max_running_requests, 32);
     assert_eq!(one.loads[0].num_running_reqs, 0);
     let past = h
         .client
@@ -4233,6 +4231,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 2), (1, 0, 0)]
     );
+    assert_eq!(loads.loads[0].max_running_requests, 32);
     let idle = h
         .client
         .get_loads(sg::GetLoadsRequest {

@@ -207,6 +207,7 @@ fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
         acquired_at_micros: 1_700_000_000_000_001,
         renewed_at_micros,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     }
 }
 
@@ -248,23 +249,59 @@ fn a_record_round_trips_through_the_lease_object() {
     // A release: no holder, no duration, the term kept.
     let released = LeaseRecord {
         holder: String::new(),
-        duration_ms: 0,
         renewed_at_micros: 1_700_000_000_000_003,
+        duration_ms: 0,
+        released_by: Some((first.holder.clone(), first.term)),
         ..first.clone()
     };
     assert_eq!(
         backend.write(Some(&first), &released).expect("release"),
         ConditionalWriteOutcome::Done
     );
-    assert_eq!(backend.read().expect("read"), Some(released));
-    let spec = cell.server.object().spec.expect("a spec");
+    assert_eq!(backend.read().expect("read"), Some(released.clone()));
+    let mut object = cell.server.object();
+    let spec = object.spec.as_mut().expect("a spec");
     assert_eq!(spec.holder_identity, None);
     assert_eq!(spec.lease_duration_seconds, None);
+    spec.acquire_time = micro_time(first.acquired_at_micros + 1).expect("a different stamp");
+    assert_eq!(
+        backend.record_of(&object).expect("old writer").released_by,
+        None
+    );
+    backend.write(Some(&released), &first).expect("take");
+    assert_eq!(backend.read().expect("read"), Some(first));
     assert!(cell
         .server
         .calls()
         .iter()
         .all(|call| call.contains("/namespaces/policy/leases")));
+}
+
+#[test]
+fn a_release_without_the_term_annotation_cannot_confirm_another_holders_frame() {
+    let cell = Cell::new();
+    let mut standby = cell.candidate("b@host:2");
+    let mut c = cell.candidate("c@host:3");
+    let at = Instant::now() + AHEAD;
+    c.lead_at(at);
+    let earlier = LeaseRecord {
+        holder: "a@host:1".to_owned(),
+        ..c.observed().expect("c's take").clone()
+    };
+    standby.observe(Some(&earlier), at);
+    assert!(c.release().expect("c's release"));
+    let mut object = cell.server.object();
+    object
+        .metadata
+        .annotations
+        .as_mut()
+        .expect("annotations")
+        .remove(TERM_ANNOTATION)
+        .expect("the release had a term");
+    let release = cell.backend().record_of(&object).expect("read");
+    assert_eq!(release.term, 0);
+    assert_eq!(release.released_by, Some(("c@host:3".to_owned(), 1)));
+    assert_eq!(standby.lease_take(Some(&release)), None);
 }
 
 #[test]
@@ -484,6 +521,48 @@ fn a_release_inside_the_takes_wait_is_written_in_whole_seconds() {
     assert_eq!(spec.holder_identity, None);
     // Half a second of the take's second and a half was still owed.
     assert_eq!(spec.lease_duration_seconds, Some(1));
+}
+
+#[test]
+fn a_term_raise_before_the_next_read_preserves_the_rounded_release_wait() {
+    let cell = Cell::new();
+    let start = Instant::now() + AHEAD;
+    for (elapsed_ms, named, stored_ms) in [
+        (2_000, true, 1_000),
+        (2_000, false, 0),
+        (1_999, false, 1_000),
+        (1_000, false, 1_000),
+        (999, false, 2_000),
+    ] {
+        let mut a = cell.candidate("a@host:1");
+        a.tick(start).expect("take");
+        let at = start + Duration::from_millis(elapsed_ms);
+        a.tick(at).expect("renew");
+        if named {
+            assert!(a.names_a_successor());
+        }
+        assert!(a.step_down(None, at).expect("release"));
+        for (term, label_changed) in [(3, false), (5, true)] {
+            if label_changed {
+                cell.server.touch();
+            }
+            assert!(!a.step_down(Some(term), at).expect("raise"));
+            let stored = cell.backend().read().expect("read").expect("release");
+            assert_eq!(
+                (stored.term, stored.duration_ms),
+                (term, stored_ms),
+                "{elapsed_ms} ms after the take, named {named}"
+            );
+            assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+        }
+        let mut changed = cell.server.object();
+        changed.spec.as_mut().expect("spec").lease_duration_seconds = Some(3);
+        cell.server.state.lock().store(changed);
+        assert!(!a.step_down(Some(7), at).expect("the wait changed"));
+        let stored = cell.backend().read().expect("read").expect("release");
+        assert_eq!((stored.term, stored.duration_ms), (5, 3_000));
+        cell.server.delete();
+    }
 }
 
 #[test]

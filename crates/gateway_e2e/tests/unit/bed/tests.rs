@@ -1,5 +1,8 @@
 use std::{
+    collections::BTreeSet,
+    fs,
     io::{Read, Write},
+    net::TcpListener,
     thread,
 };
 
@@ -11,8 +14,11 @@ use super::*;
 /// it: what a test of the script's or the checks' own logic needs.
 pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
     Bed {
-        gateway: "http://127.0.0.1:1".to_string(),
-        metrics: "http://127.0.0.1:2/metrics".to_string(),
+        gateways: vec![Gateway {
+            name: "gateway".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
+            metrics: "http://127.0.0.1:2/metrics".to_string(),
+        }],
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -22,12 +28,23 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 listener: String::new(),
             })
             .collect(),
+        later: Vec::new(),
         programs: Vec::new(),
-        _ports: Ports {
-            numbers: Vec::new(),
-            from: &HANDED,
-        },
+        paths: stand_ins(),
+        dir: PathBuf::new(),
+        client: http::client().unwrap(),
+        ports: HANDED.pick(0).unwrap(),
     }
+}
+
+/// The address of the bed's default gateway, for a test to set.
+pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
+    &mut bed.gateways[0].url
+}
+
+/// The address of the default gateway's metrics page, for a test to set.
+pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
+    &mut bed.gateways[0].metrics
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -47,7 +64,11 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
 /// connection. It serves until the test's process ends. Its address is
 /// returned.
 pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
-    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    writing_on(TcpListener::bind((HOST, 0)).unwrap(), answer)
+}
+
+/// As `writing`, on a listener the test bound.
+fn writing_on(listener: TcpListener, answer: impl Fn(usize) -> String + Send + 'static) -> String {
     let address = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
         for (number, stream) in listener.incoming().enumerate() {
@@ -65,14 +86,25 @@ pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> Stri
 /// A server that answers every request with status 200 and the JSON body
 /// `answer` gives for the request's number, from 0.
 pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
-    writing(move |number| {
-        let body = answer(number).to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        )
+    writing(move |number| json_answer(&answer(number)))
+}
+
+/// A server on loopback port `port` that answers every request with status
+/// 200 and `body`.
+fn serving_on(port: u16, body: Value) -> String {
+    writing_on(TcpListener::bind((HOST, port)).unwrap(), move |_| {
+        json_answer(&body)
     })
+}
+
+/// An answer of status 200 with the JSON `body`.
+fn json_answer(body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// A server that writes `answer` to every request and hangs up. With no
@@ -80,150 +112,6 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
 /// than follows it, a request gets an answer that is cut.
 pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
-}
-
-/// The gateway's worker list, in the shape the gateway answers it.
-fn worker_list() -> Value {
-    json!({
-        "workers": [
-            {
-                "id": "a", "url": "http://127.0.0.1:7001", "is_healthy": true, "load": 0,
-                "engine_load": { "dp_rank_count": 2, "loads": [
-                    { "dp_rank": 0, "num_running_reqs": 1, "num_waiting_reqs": 3 },
-                    { "dp_rank": 1, "num_running_reqs": 2, "num_waiting_reqs": 4 },
-                ] },
-            },
-            { "id": "b", "url": "http://127.0.0.1:7002", "is_healthy": false, "load": 0 },
-        ],
-        "total": 2,
-        "stats": { "prefill_count": 0, "decode_count": 0, "regular_count": 2 },
-    })
-}
-
-#[test]
-fn a_gateways_list_is_ready_when_it_names_every_worker_of_the_bed_as_healthy() {
-    let list = worker_list().to_string();
-    let urls =
-        |urls: &[&str]| -> Vec<String> { urls.iter().map(|url| (*url).to_string()).collect() };
-    assert!(all_healthy(&list, &urls(&["http://127.0.0.1:7001"])));
-    // A worker the list names as not healthy.
-    assert!(!all_healthy(
-        &list,
-        &urls(&["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
-    ));
-    // A worker the list does not name: the list of another bed's gateway,
-    // which answers on a port this bed's gateway could not bind.
-    assert!(!all_healthy(&list, &urls(&["http://127.0.0.1:7003"])));
-    assert!(!all_healthy("{}", &urls(&["http://127.0.0.1:7001"])));
-    assert!(!all_healthy("not JSON", &urls(&["http://127.0.0.1:7001"])));
-}
-
-#[test]
-fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
-    let list = worker_list();
-    assert_eq!(
-        load_of(&list, "http://127.0.0.1:7001"),
-        Some(Load {
-            running: 3,
-            waiting: 7
-        })
-    );
-    // A worker the gateway has read no report of, and a worker it does not list.
-    assert_eq!(load_of(&list, "http://127.0.0.1:7002"), None);
-    assert_eq!(load_of(&list, "http://127.0.0.1:7003"), None);
-}
-
-#[test]
-fn a_routed_address_names_its_worker() {
-    let bed = bed_of(&[
-        ("idle", "http://127.0.0.1:7001"),
-        ("busy", "http://127.0.0.1:7002"),
-    ]);
-    assert_eq!(bed.name_of("http://127.0.0.1:7002"), Some("busy"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7001/"), Some("idle"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
-    assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
-    assert!(bed.worker("gone").is_err());
-}
-
-#[test]
-fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
-    let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    // The words of the gateway's command behind the harness's fixed ones,
-    // for a cell of these steps ahead of a read send, and of these words.
-    let words = |steps: &str, args: &str| -> Vec<String> {
-        let text = format!(
-            "
-shows: A cell.
-gateway: {{ args: [{args}] }}
-workers: [{{ name: only }}]
-script: [{steps}{{ send: {{ as: read }} }}]
-expect: [{{ answers: {{ of: read, status: 200 }} }}]
-"
-        );
-        let cell = cell::parse(&text).unwrap();
-        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
-        let words: Vec<String> = command
-            .as_std()
-            .get_args()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
-        let fixed = words.iter().position(|word| word == LOAD_READ_MS).unwrap();
-        words[fixed + 1..].to_vec()
-    };
-    let workers = &["--worker-urls", "http://127.0.0.1:7001"][..];
-    let log = &["--log-level", "debug"][..];
-    // An open send to the gateway: the limit stands ahead of the workers'
-    // addresses and of the cell's own words.
-    assert_eq!(
-        words("{ send: { as: held, open: true } }, ", "--log-level, debug"),
-        [&["--retry-max-retries", "1"][..], workers, log].concat()
-    );
-    // A cell that reads every answer keeps the limit it names, and one
-    // whose open requests go to a worker itself is given none.
-    assert_eq!(
-        words("", "--retry-max-retries, \"3\""),
-        [workers, &["--retry-max-retries", "3"][..]].concat()
-    );
-    assert_eq!(
-        words(
-            "{ send: { as: held, to: only, open: true } }, ",
-            "--log-level, debug"
-        ),
-        [workers, log].concat()
-    );
-}
-
-#[test]
-fn free_ports_are_each_a_different_one() {
-    let ports = HANDED.pick(8).unwrap();
-    let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
-    assert_eq!(different.len(), 8);
-    assert!(ports.numbers.iter().all(|port| *port != 0));
-}
-
-#[test]
-fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
-    // A set of this case's own. No other case takes from it or gives back
-    // to it, so it holds what this case's beds were handed and nothing else.
-    static OWN: Handed = Handed::new();
-    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
-
-    // The first bed's ports are bound by nothing here, as before its
-    // programs bind them: the second bed still gets none of them.
-    let first = OWN.pick(8).unwrap();
-    let second = OWN.pick(8).unwrap();
-    assert!(first
-        .numbers
-        .iter()
-        .all(|port| !second.numbers.contains(port)));
-    assert!(first.numbers.iter().all(held));
-
-    // The ports go back with the bed, and the other bed's stay.
-    let numbers = first.numbers.clone();
-    drop(first);
-    assert!(!numbers.iter().any(held));
-    assert!(second.numbers.iter().all(held));
 }
 
 #[tokio::test]
@@ -449,6 +337,78 @@ async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_t
     );
 }
 
+#[tokio::test]
+async fn a_cell_changed_past_its_check_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let mut only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let cell::Step::Send(send) = &mut only.cell.script[0] else {
+        panic!("the first step is a send");
+    };
+    send.at_once = cell::AtOnce::AtMost(1);
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(
+        format!("{refused:#}"),
+        "step 1 of the script: `send.at_once` as a number is not supported yet"
+    );
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn an_invalid_selected_cell_leaves_all_run_folders_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec");
+    let mut changed = cell_in(&cells.join("changed"), "new spec");
+    changed.cell.controller = Some(None);
+    let cells = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &cells {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let fresh = root.path().join("fresh");
+    let settings = |out: &Path| suite::Settings {
+        programs: stand_ins(),
+        out: out.to_path_buf(),
+        jobs: 1,
+    };
+    for (folder, names) in [
+        (&out, vec!["changed".to_string()]),
+        (&out, vec![]),
+        (&fresh, vec![]),
+    ] {
+        let refused = suite::run(cells.clone(), &names, settings(folder)).await;
+        for (path, text) in &previous {
+            let saved = fs::read_to_string(path);
+            assert_eq!(saved.as_ref().ok(), Some(text), "{}", path.display());
+        }
+        assert!(!fresh.exists());
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "the cell changed: `controller` is not supported yet"
+        );
+    }
+    let ran = suite::run(cells, &["first".to_string()], settings(&out))
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
+}
+
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's
 /// text, read as the cells folder's only cell.
 fn cell_in(dir: &Path, spec: &str) -> Loaded {
@@ -476,7 +436,7 @@ fn stand_ins() -> Programs {
 }
 
 /// The refusal of a run folder that no run made.
-fn not_made_by_a_run(dir: &Path) -> String {
+pub(crate) fn not_made_by_a_run(dir: &Path) -> String {
     format!(
         "the run folder {} holds files that no run of the harness made: name an empty \
          folder, or one that an earlier run made",
@@ -599,22 +559,6 @@ async fn a_second_run_into_the_same_run_folder_starts_again() {
     }
 }
 
-/// An empty folder that stands is taken as a run folder, and given the
-/// marker before anything else is written there.
-#[test]
-fn an_empty_folder_is_taken_and_given_the_marker() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("empty");
-    fs::create_dir(&dir).unwrap();
-    own_run_folder(&dir).unwrap();
-    let marker = dir.join(RUN_MARKER);
-    assert!(marker.is_file() && !marker.is_symlink());
-    assert_eq!(fs::read_to_string(&marker).unwrap(), RUN_MARKER_TEXT);
-    // The marker makes the folder the harness's own from then on.
-    fs::write(dir.join("worker-only.log"), "").unwrap();
-    own_run_folder(&dir).unwrap();
-}
-
 #[tokio::test]
 async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -720,35 +664,6 @@ async fn the_client_follows_no_redirect() {
     assert_eq!(answer.headers()["location"], "/next");
 }
 
-#[test]
-fn a_mock_workers_command_binds_it_to_loopback() {
-    let worker = cell::Worker {
-        name: "only".to_string(),
-        args: vec!["--engine".to_string(), "realistic".to_string()],
-    };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002));
-    let words: Vec<String> = command
-        .as_std()
-        .get_args()
-        .map(|word| word.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        words,
-        [
-            "--host",
-            HOST,
-            "--http-base-port",
-            "7001",
-            "--http-count",
-            "1",
-            "--admin-port",
-            "7002",
-            "--engine",
-            "realistic"
-        ]
-    );
-}
-
 /// A probe whose healthy answer comes after the bed's deadline does not
 /// bring the bed up: the wait ends at the deadline.
 #[tokio::test]
@@ -823,20 +738,6 @@ async fn what_a_run_writes_is_open_to_its_owner_alone() {
     }
 }
 
-/// A marker that is not the whole text a run writes is no marker: an
-/// earlier run that failed while writing it did not make the folder its
-/// own.
-#[test]
-fn a_marker_that_is_not_whole_makes_no_run_folder() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("cut");
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join(RUN_MARKER), &RUN_MARKER_TEXT[..4]).unwrap();
-    fs::write(dir.join(SPEC_FILE), "the user's own\n").unwrap();
-    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
-    assert_eq!(refused, not_made_by_a_run(&dir));
-}
-
 /// A run's start removes every log an earlier run of the cell left, so a
 /// start that fails before the gateway shows no older gateway log.
 #[tokio::test]
@@ -865,6 +766,228 @@ fn a_start_is_tried_again_for_a_taken_port_while_its_time_lasts() {
     assert!(!try_again(&taken, START_TRIES, later));
     assert!(!try_again(&anyhow!("worker-a ended"), 1, later));
     assert!(!try_again(&taken, 1, Instant::now()));
+}
+
+/// A program file of the test's own that runs the shell `script`.
+fn script_file(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = dir.join("stand-in");
+    fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// The port that follows `flag` among a program's words.
+fn port_after(words: &str, flag: &str) -> u16 {
+    let mut words = words.split_whitespace();
+    words.find(|word| *word == flag).unwrap();
+    words.next().unwrap().parse().unwrap()
+}
+
+/// Another process takes the worker's port before the worker binds it: the
+/// bind fails, and the bed starts again on new ports.
+#[tokio::test]
+async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_second_try() {
+    use tokio::sync::mpsc;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    // Each program sends its words to a pipe and lives on: the test plays its
+    // part on the ports those words name.
+    let started = root.path().join("started");
+    let made = std::process::Command::new("mkfifo").arg(&started).status();
+    assert!(made.unwrap().success());
+    let script = format!("echo \"$*\" >> '{}'\nexec sleep 60", started.display());
+    let stand_in = script_file(root.path(), &script);
+    let programs = Programs {
+        gateway: stand_in.clone(),
+        mock_worker: stand_in,
+    };
+    // Three programs start: a worker on each try, then the gateway.
+    let (sent, mut words) = mpsc::unbounded_channel();
+    let reader = thread::spawn(move || {
+        let mut read = 0;
+        while read < 3 {
+            for line in fs::read_to_string(&started).unwrap().lines() {
+                sent.send(line.to_string()).unwrap();
+                read += 1;
+            }
+        }
+    });
+    let log = dir.join("worker-only.log");
+    let play = async {
+        let first = words.recv().await.unwrap();
+        let taken_port = port_after(&first, "--http-base-port");
+        let taken = TcpListener::bind((HOST, taken_port)).unwrap();
+        let refused = TcpListener::bind((HOST, taken_port)).unwrap_err();
+        let mut worker_log = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(
+            worker_log,
+            "http bind {HOST}:{taken_port} failed: {refused}"
+        )
+        .unwrap();
+        let second = words.recv().await.unwrap();
+        let port = port_after(&second, "--http-base-port");
+        let ops = json!({ "workers": [{ "worker": format!("http:{port}") }] });
+        serving_on(port_after(&second, "--admin-port"), ops);
+        serving_on(port, json!({}));
+        let gateway = words.recv().await.unwrap();
+        let url = format!("http://{HOST}:{port}");
+        let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
+        serving_on(port_after(&gateway, "--port"), list);
+        (taken, url)
+    };
+    let client = http::client().unwrap();
+    let start = Bed::start(&only, &programs, &dir, &client);
+    tokio::pin!(start);
+    let (taken, url) = tokio::select! {
+        biased;
+        played = play => played,
+        ended = &mut start => match ended {
+            Ok(_) => panic!("the bed came up on its first try"),
+            Err(error) => panic!("{error:#}"),
+        },
+    };
+    let bed = start.await.unwrap();
+    assert_eq!(bed.workers[0].url, url);
+    assert_ne!(url, format!("http://{}", taken.local_addr().unwrap()));
+    bed.stop().await;
+    reader.join().unwrap();
+}
+
+/// How a stand-in program of a bed stands when the bed looks at it.
+enum StandIn {
+    Running,
+    Ended,
+    RunningOnATakenPort,
+    EndedOfATakenPort,
+}
+
+/// A bed's named programs, the first words of the failure they make, if
+/// any, and whether the start is tried again for it.
+struct Standing {
+    programs: &'static [(&'static str, StandIn)],
+    failure: Option<&'static str>,
+    tried_again: bool,
+}
+
+const STANDINGS: &[Standing] = &[
+    Standing {
+        programs: &[("worker-a", StandIn::Running)],
+        failure: None,
+        tried_again: false,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::Ended)],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::RunningOnATakenPort)],
+        failure: Some("worker-a found a port taken"),
+        tried_again: true,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::EndedOfATakenPort)],
+        failure: Some("worker-a found a port taken"),
+        tried_again: true,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::Ended),
+            ("worker-b", StandIn::RunningOnATakenPort),
+        ],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-b", StandIn::RunningOnATakenPort),
+            ("worker-a", StandIn::Ended),
+        ],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::EndedOfATakenPort),
+            ("worker-b", StandIn::Ended),
+        ],
+        failure: Some("worker-b ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::Running),
+            ("worker-b", StandIn::EndedOfATakenPort),
+        ],
+        failure: Some("worker-b found a port taken"),
+        tried_again: true,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::RunningOnATakenPort),
+            ("worker-b", StandIn::EndedOfATakenPort),
+        ],
+        failure: Some("worker-b found a port taken"),
+        tried_again: true,
+    },
+];
+
+/// A start is tried again only where every program that ended names a taken
+/// port in its own log, however long that log ran on after the line.
+#[tokio::test]
+async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
+    let client = http::client().unwrap();
+    let later = Instant::now() + START_TIMEOUT;
+    let hangs_up = hanging_up("");
+    for (row, standing) in STANDINGS.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bed = bed_of(&[]);
+        for (name, stand_in) in standing.programs {
+            let ends = matches!(stand_in, StandIn::Ended | StandIn::EndedOfATakenPort);
+            let mut command = Command::new(if ends { "true" } else { "sleep" });
+            if !ends {
+                command.arg("30");
+            }
+            bed.spawn((*name).to_string(), command, dir.path()).unwrap();
+            let mut log = format!("{name} log\n");
+            if matches!(
+                stand_in,
+                StandIn::RunningOnATakenPort | StandIn::EndedOfATakenPort
+            ) {
+                log.push_str(&format!("http bind {HOST}:1 failed: {PORT_TAKEN}\n"));
+            }
+            for line in 1..=30 {
+                log.push_str(&format!("line {line}\n"));
+            }
+            fs::write(dir.path().join(format!("{name}.log")), log).unwrap();
+            if ends {
+                bed.programs.last_mut().unwrap().child.wait().await.unwrap();
+            }
+        }
+        // A wait on a server that hangs up at once ends only on a failure.
+        let stood = match standing.failure {
+            Some(_) => bed.until_ready(&client, &hangs_up, later, |_| false).await,
+            None => bed.standing(),
+        };
+        match (standing.failure, &stood) {
+            (None, Ok(())) => {}
+            (Some(first), Err(error)) => {
+                let text = format!("{error:#}");
+                assert!(text.starts_with(first), "row {row}: {text}");
+                let again = try_again(error, 1, later);
+                assert_eq!(again, standing.tried_again, "row {row}: {text}");
+            }
+            _ => panic!("row {row}: {stood:?}"),
+        }
+        bed.stop().await;
+    }
 }
 
 /// A publish writes through a file of its own: a file at any other name
@@ -988,4 +1111,419 @@ fn a_pipe_that_stands_there_is_not_opened() {
         .open(&pipe)
         .unwrap();
     assert!(woken.is_err(), "the refusal opened the pipe");
+}
+
+/// A cell of these words of its topology, read without the check: it
+/// refuses the ones no cell may write yet.
+fn stating(words: &str) -> Loaded {
+    let text = format!(
+        "shows: A cell.\n{words}\nscript: [{{ send: {{ as: one }} }}]\n\
+         expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+    );
+    Loaded {
+        name: "only".to_string(),
+        dir: PathBuf::from("cells/only"),
+        cell: serde_yaml::from_str(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    }
+}
+
+/// The names of the programs a bed has started, in the order it did.
+fn started(bed: &Bed) -> Vec<&str> {
+    let names = bed.programs.iter();
+    names.map(|program| program.name.as_str()).collect()
+}
+
+/// Each stand-in ends at once, so a start fails at the first program it
+/// waits for, and the logs in its run folder are of the programs it had
+/// started: the workers ahead of the controller, the controller ahead of the
+/// gateways, the gateways in the cell's order, and no worker stated for later.
+#[tokio::test]
+async fn a_bed_starts_its_workers_then_its_controller_then_its_gateways() {
+    let later = "{ name: c, joins: later }";
+    let controller = "controller: { replicas: [lead] }";
+    let cases = [
+        (
+            format!("gateways: [g1, g2]\nworkers: [{{ name: a }}, {later}]"),
+            "worker-a ended: ",
+            vec!["worker-a.log"],
+        ),
+        (
+            format!("{controller}\nworkers: [{{ name: a }}]"),
+            "worker-a ended: ",
+            vec!["worker-a.log"],
+        ),
+        (
+            format!("{controller}\nworkers: [{later}]"),
+            "`controller` is not supported yet",
+            vec![],
+        ),
+        (
+            format!("gateways: [g1, g2]\nworkers: [{later}]"),
+            "the gateway starts with no worker",
+            vec![],
+        ),
+    ];
+    let client = http::client().unwrap();
+    for (words, failure, logs) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("run");
+        let cell = stating(&words);
+        let Err(failed) = Bed::start_checked(&cell, &stand_ins(), &dir, &client).await else {
+            panic!("{words}: the stand-ins came up");
+        };
+        let failed = format!("{failed:#}");
+        assert!(failed.starts_with(failure), "{words}: {failed}");
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".log"))
+            .collect();
+        left.sort();
+        assert_eq!(left, logs, "{words}");
+    }
+}
+
+/// A program file of the test's own that lives on, whatever its words.
+fn living(dir: &Path) -> PathBuf {
+    stand_in(dir, "exec sleep 60")
+}
+
+/// A program file of the test's own in `dir`: each start writes a line into
+/// `stand-in.tries`, then does what `does` says.
+fn stand_in(dir: &Path, does: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = dir.join("stand-in");
+    let script = format!("#!/bin/sh\necho try >> \"$0.tries\"\n{does}\n");
+    fs::write(&file, script).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// Two gateways, a worker and a worker stated for later, as stand-ins that
+/// live on, with servers of the test's own on their ports: the bed is up
+/// with no word of the later worker, and starts it when told.
+#[tokio::test]
+async fn a_bed_of_two_gateways_starts_its_later_worker_when_told() {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    let root = tempfile::tempdir().unwrap();
+    let cell =
+        stating("gateways: [g1, g2]\nworkers: [{ name: a }, { name: c, joins: later }]").cell;
+    // Every server answers as a worker's admin API and as a gateway's worker
+    // list from its second request on, and notes each request by its place.
+    let list = Arc::new(OnceLock::new());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let numbers: Vec<u16> = (0..Topology::ports(&cell))
+        .map(|at| {
+            let (list, asked) = (Arc::clone(&list), Arc::clone(&asked));
+            port_of(&serving(move |number| {
+                asked.lock().unwrap().push(at);
+                let list = list.get().filter(|_| number > 0);
+                list.cloned().unwrap_or_default()
+            }))
+        })
+        .collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    let gateways = topology.gateways.clone();
+    let url = |place: &WorkerPlace| format!("http://{HOST}:{}", place.ports.0);
+    let (a, c) = (url(&topology.workers[0]), url(&topology.later[0]));
+    let listeners = [&topology.workers[0], &topology.later[0]];
+    let [at_a, at_c] = listeners.map(|place| format!("http:{}", place.ports.0));
+    let healthy = serde_json::json!({ "workers": [
+        { "url": a, "is_healthy": true, "worker": at_a },
+        { "worker": at_c },
+    ] });
+    list.set(healthy).unwrap();
+    let mut bed = bed_of(&[]);
+    bed.gateways.clear();
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = living(root.path());
+    bed.paths.mock_worker = bed.paths.gateway.clone();
+    let deadline = Instant::now() + START_TIMEOUT;
+    bed.start_topology(topology, &cell, deadline).await.unwrap();
+
+    assert_eq!(started(&bed), ["worker-a", "g1", "g2"]);
+    // Each gateway was read on its own port until its list named the worker.
+    for gateway in gateways {
+        let asked = asked.lock().unwrap();
+        let own = asked.iter().filter(|at| numbers[**at] == gateway.ports.0);
+        assert_eq!(own.count(), 2, "{}", gateway.name);
+    }
+    assert_eq!(bed.gateway(None).unwrap(), bed.gateway(Some("g1")).unwrap());
+    assert_ne!(bed.gateway(None).unwrap(), bed.gateway(Some("g2")).unwrap());
+    assert!(bed.worker("a").is_ok() && bed.worker("c").is_err());
+
+    bed.start_later("c").await.unwrap();
+    assert_eq!(started(&bed), ["worker-a", "g1", "g2", "worker-c"]);
+    assert_eq!(bed.worker("c").unwrap().url, c);
+    assert!(root.path().join("worker-c.log").is_file());
+    // A worker starts later once, and only where the cell states it so.
+    for name in ["c", "a", "gone"] {
+        let refused = bed.start_later(name).await.unwrap_err().to_string();
+        let no_such = format!("the bed has no worker `{name}` that starts later");
+        assert_eq!(refused, no_such);
+    }
+    bed.stop().await;
+}
+
+/// The gateway's name here leads to `kept.log` beside the run folder.
+#[tokio::test]
+async fn a_start_removes_no_file_that_a_program_name_leads_to_out_of_the_run_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let kept = root.path().join("kept.log");
+    fs::write(&kept, "kept").unwrap();
+    let cell = stating("gateways: [../kept]\nworkers: [{ name: a }]");
+    let client = http::client().unwrap();
+    let dir = root.path().join("run");
+    let Err(refused) = Bed::start_checked(&cell, &stand_ins(), &dir, &client).await else {
+        panic!("the stand-ins came up");
+    };
+    assert_eq!(fs::read_to_string(&kept).ok().as_deref(), Some("kept"));
+    assert_eq!(
+        format!("{refused:#}"),
+        "the program name `../kept` is not small letters, digits and dashes"
+    );
+}
+
+/// The listeners here are no gateways: with no worker to list, nothing tells them from one.
+#[tokio::test]
+async fn no_gateway_starts_where_no_worker_has() {
+    let root = tempfile::tempdir().unwrap();
+    let cell = stating("workers: [{ name: c, joins: later }]").cell;
+    let numbers: Vec<u16> = (0..Topology::ports(&cell))
+        .map(|_| port_of(&serving(|_| Value::Null)))
+        .collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    let mut bed = bed_of(&[]);
+    bed.gateways.clear();
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = living(root.path());
+    let deadline = Instant::now() + START_TIMEOUT;
+    let started_up = bed.start_topology(topology, &cell, deadline).await;
+    assert_eq!(
+        started_up.map_err(|refused| refused.to_string()),
+        Err(
+            "the gateway starts with no worker: the bed tells its own gateway by the workers \
+             it lists"
+                .to_string()
+        )
+    );
+    assert!(started(&bed).is_empty());
+}
+
+fn port_of(address: &str) -> u16 {
+    address.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+/// A 200 answer with `body`.
+fn ok(body: &str) -> String {
+    let length = body.len();
+    format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// What a mock worker's admin API answers once its listener has bound `port`.
+fn listing(port: u16) -> String {
+    ok(&format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#))
+}
+
+/// A bed in `root` whose worker `c` starts later as a stand-in that does
+/// `does`, and the ports kept for it. A test server on each answers as the
+/// worker and its admin API once the stand-in has written `stand-in.up`,
+/// and hangs up before.
+fn bed_with_a_later_worker(root: &Path, does: &str) -> (Bed, (u16, u16)) {
+    let server = |answer: String| {
+        let up = root.join("stand-in.up");
+        let answer = move |_| up.exists().then(|| answer.clone());
+        port_of(&writing(move |number| answer(number).unwrap_or_default()))
+    };
+    let worker = server(ok(""));
+    let ports = (worker, server(listing(worker)));
+    let mut bed = bed_of(&[]);
+    bed.gateways.clear();
+    bed.dir = root.to_path_buf();
+    bed.paths.mock_worker = stand_in(root, does);
+    bed.later = vec![WorkerPlace {
+        spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
+        ports,
+    }];
+    (bed, ports)
+}
+
+/// How a later start ended and what it left of its bed.
+#[derive(Debug, PartialEq)]
+struct Left {
+    /// `up`, or the first line of the failure.
+    ended: String,
+    workers: usize,
+    programs: usize,
+    later: usize,
+    /// Whether the worker is kept for other ports than at first.
+    moved: bool,
+    tries: usize,
+}
+
+/// Each row: what the stand-in does, then how the start ended and what it left of its bed.
+#[tokio::test]
+async fn a_later_start_that_fails_leaves_its_bed_as_it_was_and_a_taken_port_moves_it() {
+    let left = |ended: &str, started: usize, moved, tries| Left {
+        ended: ended.to_string(),
+        workers: started,
+        programs: started,
+        later: 1 - started,
+        moved,
+        tries,
+    };
+    let taken = "worker-c found a port taken (Address already in use)";
+    let cases = [
+        (": > \"$0.up\"; exec sleep 60", left("up", 1, false, 1)),
+        (
+            "exit 3",
+            left("worker-c ended: exit status: 3", 0, false, 1),
+        ),
+        (
+            "echo 'bind failed: Address already in use'; exec sleep 60",
+            left(taken, 0, true, START_TRIES as usize),
+        ),
+    ];
+    for (does, expected) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+        let ended = match bed.start_later("c").await {
+            Ok(()) => "up".to_string(),
+            Err(failed) => format!("{failed:#}").lines().take(1).collect(),
+        };
+        let tries = fs::read_to_string(root.path().join("stand-in.tries")).unwrap();
+        let seen = Left {
+            ended,
+            workers: bed.workers.len(),
+            programs: bed.programs.len(),
+            later: bed.later.len(),
+            moved: bed.later.iter().any(|place| place.ports != kept),
+            tries: tries.lines().count(),
+        };
+        assert_eq!(seen, expected, "{does}");
+        bed.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_later_worker_whose_start_failed_starts_when_told_again() {
+    let root = tempfile::tempdir().unwrap();
+    let does = "[ -e \"$0.again\" ] || exit 3; : > \"$0.up\"; exec sleep 60";
+    let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+    let failed = format!("{:#}", bed.start_later("c").await.unwrap_err());
+    assert!(failed.starts_with("worker-c ended: "), "{failed}");
+    fs::write(root.path().join("stand-in.again"), "").unwrap();
+    bed.start_later("c").await.unwrap();
+    assert_eq!(started(&bed), ["worker-c"]);
+    let url = format!("http://{HOST}:{}", kept.0);
+    assert_eq!(bed.worker("c").unwrap().url, url);
+    bed.stop().await;
+}
+
+/// The stand-in finds a port taken at its first start. At its second it writes
+/// its ports into a pipe, and servers of the test's own then answer on them.
+#[tokio::test]
+async fn a_later_worker_that_found_a_port_taken_comes_up_on_new_ports() {
+    let root = tempfile::tempdir().unwrap();
+    let pipe = root.path().join("stand-in.ports");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    thread::spawn(move || {
+        let ports = fs::read_to_string(pipe).unwrap();
+        let mut ports = ports.split_whitespace().map(|port| port.parse().unwrap());
+        let (worker, admin): (u16, u16) = (ports.next().unwrap(), ports.next().unwrap());
+        for (port, answer) in [(worker, ok("")), (admin, listing(worker))] {
+            let listener = TcpListener::bind((HOST, port)).unwrap();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0_u8; 4096]);
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+        }
+    });
+    let does = "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; exec sleep 60; }\n\
+                : > \"$0.again\"; echo 'bind failed: Address already in use'; exec sleep 60";
+    let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+    bed.start_later("c").await.unwrap();
+    assert_eq!(started(&bed), ["worker-c"]);
+    assert_ne!(port_of(&bed.worker("c").unwrap().url), kept.0);
+    let tries = fs::read_to_string(root.path().join("stand-in.tries")).unwrap();
+    assert_eq!(tries.lines().count(), 2);
+    bed.stop().await;
+}
+
+/// The start is dropped once its stand-in runs. The stand-in holds the only
+/// writing end of a pipe, so the pipe's end shows that the stand-in ended.
+#[tokio::test]
+async fn a_later_start_that_is_given_up_leaves_no_program_and_its_bed_as_it_was() {
+    use std::{process, time::Duration};
+
+    use tokio::{sync::mpsc::unbounded_channel, time::timeout};
+
+    let root = tempfile::tempdir().unwrap();
+    let held = root.path().join("stand-in.held");
+    let made = process::Command::new("mkfifo").arg(&held).status();
+    assert!(made.unwrap().success());
+    let (tell, mut told) = unbounded_channel();
+    thread::spawn(move || {
+        // The open waits for the stand-in's, and the read for its end.
+        let pipe = fs::File::open(held);
+        let _ = tell.send(());
+        let _ = pipe.and_then(|mut pipe| pipe.read_to_end(&mut Vec::new()));
+        let _ = tell.send(());
+    });
+    let (mut bed, _) = bed_with_a_later_worker(root.path(), "exec sleep 60 > \"$0.held\"");
+    tokio::select! {
+        biased;
+        _ = told.recv() => {}
+        ended = bed.start_later("c") => panic!("the start ended: {ended:?}"),
+    }
+    let left = (bed.workers.len(), bed.programs.len(), bed.later.len());
+    assert_eq!(left, (0, 0, 1));
+    let ended = timeout(Duration::from_secs(5), told.recv()).await;
+    assert_eq!(ended, Ok(Some(())), "the stand-in lives on");
+}
+
+/// Each row: what the admin port answers first, then how often it is asked until the worker is up.
+#[tokio::test]
+async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let cases = [
+        (None, 1),
+        (Some("ok"), 2),
+        (Some(r#"{"workers":[]}"#), 2),
+        (Some(r#"{"workers":[{"worker":"http:1"}]}"#), 2),
+    ];
+    for (first, asks) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let port = port_of(&writing(|_| ok("")));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let admin = writing(move |number| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let first = first.filter(|_| number == 0);
+            first.map_or_else(|| listing(port), ok)
+        });
+        let place = WorkerPlace {
+            spec: serde_yaml::from_str("{ name: a }").unwrap(),
+            ports: (port, port_of(&admin)),
+        };
+        let mut bed = bed_of(&[]);
+        bed.dir = root.path().to_path_buf();
+        bed.paths.mock_worker = living(root.path());
+        let deadline = Instant::now() + START_TIMEOUT;
+        let started = bed.start_workers(slice::from_ref(&place), deadline).await;
+        started.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), asks, "{first:?}");
+        bed.stop().await;
+    }
 }

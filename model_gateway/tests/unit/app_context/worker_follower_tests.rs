@@ -1168,10 +1168,10 @@ fn matching_the_tenant(tenant: &str) -> String {
 #[tokio::test]
 async fn a_pushed_spec_that_matches_by_a_caller_meets_the_starts_check() {
     for own in [None, Some(StageRegistry::builtin())] {
-        a_push_meets_the_starts_check(own, false).await;
+        Box::pin(a_push_meets_the_starts_check(own, false)).await;
     }
     let judged = StageRegistry::builtin().judged_by(hosts_judge);
-    a_push_meets_the_starts_check(Some(judged), true).await;
+    Box::pin(a_push_meets_the_starts_check(Some(judged), true)).await;
 }
 
 /// A host's own judge: it refuses a spec that matches by the tenant

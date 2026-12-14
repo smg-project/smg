@@ -1423,7 +1423,8 @@ fn control_plane_state(
 }
 
 /// `serving_auth_config` covers inference-serving routes and may include
-/// per-tenant keys. `admin_auth_config` is the admin/worker-management
+/// per-tenant keys; later specs check their queues against its tenants.
+/// `admin_auth_config` is the admin/worker-management
 /// fallback (used when `control_plane_auth_state` is `None`) and must
 /// contain only the shared gateway-wide key, never per-tenant keys.
 /// `admin_listener` puts the control-plane routes on a router of their own,
@@ -1456,6 +1457,11 @@ pub fn build_apps(
         Duration::from_secs(60),
     );
 
+    app_state
+        .context
+        .policy_registry
+        .callers()
+        .follow_serving_keys(serving_auth_config.clone());
     let tenant_resolution_state =
         middleware::TenantResolutionState::new(&app_state.context.router_config)?;
     // The serving auth layer, built once for every route group that takes

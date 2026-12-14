@@ -82,6 +82,7 @@ fn left_once(lease: &MemoryLease) {
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms: 0,
+        ..LeaseRecord::default()
     };
     let written = lease.clone().write(None, &released).expect("a write");
     assert_eq!(written, ConditionalWriteOutcome::Done);
