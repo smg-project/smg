@@ -321,6 +321,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
         .map(|schema| WORK_PER_VALUE * values_in(schema).count())
         .collect();
     let mut graphs: Vec<Option<Box<SchemaGraph>>> = schemas.iter().map(|_| None).collect();
+    let mut indexes: Vec<Option<Rc<Resources>>> = schemas.iter().map(|_| None).collect();
     let mut verdicts = vec![None; schemas.len()];
     let mut spent = vec![0; schemas.len()];
     let mut left = WORK_PER_REQUEST;
@@ -347,6 +348,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                 if budget == granted || (granted > 0 && reread > rereads) {
                     for &(_, at, granted, used) in equal {
                         left += granted - used;
+                        indexes[at] = None;
                         let graph = graphs[at].take();
                         verdicts[at] = Some(graph.is_some_and(|graph| graph.has_endless_schema()));
                     }
@@ -362,14 +364,18 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                     } else {
                         None
                     };
-                    let graph =
-                        graphs[at].get_or_insert_with(|| Box::new(SchemaGraph::new(schemas[at])));
+                    let graph = graphs[at].get_or_insert_with(|| {
+                        let index =
+                            indexes[at].get_or_insert_with(|| Resources::new(schemas[at]).into());
+                        Box::new(SchemaGraph::new(Rc::clone(index)))
+                    });
                     let used = graph.read(phases, budget);
                     if budget < demand && graph.stopped && !graph.has_endless_schema() {
                         graphs[at] = start;
                         left -= budget;
                         cut.push((demand, at, budget, used));
                     } else {
+                        indexes[at] = None;
                         spent[at] += used;
                         left -= used;
                         finish(&mut graphs[at], &mut verdicts[at]);
@@ -489,9 +495,7 @@ struct SchemaGraph<'a> {
     root_id: Option<Url>,
     local_bases: HashMap<&'a str, bool>,
     dialect: Dialect,
-    anchors: IndexMap<&'a str, Option<&'a Value>>,
-    schema_objects: HashSet<*const Value>,
-    embedded: HashSet<*const Value>,
+    resources: Rc<Resources<'a>>,
     ids: HashMap<IdKey, usize>,
     property_names: IndexSet<&'a str>,
     property_ids: HashMap<*const str, usize>,
@@ -507,6 +511,77 @@ struct SchemaGraph<'a> {
     deferred: [VecDeque<Deferred<'a>>; PHASES],
     left: usize,
     stopped: bool,
+}
+
+/// Where a root's schemas, embedded resources and anchors sit. Built once per
+/// tool, so a walk read again from its start shares it instead of indexing again.
+#[derive(Default)]
+struct Resources<'a> {
+    root: &'a Value,
+    dialect: Dialect,
+    anchors: IndexMap<&'a str, Option<&'a Value>>,
+    schema_objects: HashSet<*const Value>,
+    embedded: HashSet<*const Value>,
+}
+
+impl<'a> Resources<'a> {
+    /// A nested resource can change both the base URI and the dialect. Leave it
+    /// to the engine without losing the rest of the root resource.
+    fn new(root: &'a Value) -> Self {
+        let dialect = Dialect::declared(root);
+        let mut resources = Self {
+            root,
+            dialect,
+            ..Self::default()
+        };
+        let modern = !dialect.ignores_ref_siblings();
+        let mut pending = vec![root];
+        while let Some(value) = pending.pop() {
+            let Value::Object(schema) = value else {
+                continue;
+            };
+            if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
+                let nested = values_in(value).filter(|v| v.is_object());
+                resources.embedded.extend(nested.map(from_ref));
+                continue;
+            }
+            resources.schema_objects.insert(from_ref(value));
+            // A pointer can still reach a resource inside an ignored sibling.
+            let (prefix, items) = dialect.array_schemas(schema);
+            pending.extend(prefix.iter().chain(items));
+            for (keyword, child) in schema {
+                match keyword.as_str() {
+                    "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
+                    "$anchor" | "$dynamicAnchor" if modern => {
+                        if let Some(name) = child.as_str() {
+                            let entry = resources.anchors.entry(name);
+                            entry.and_modify(|slot| *slot = None).or_insert(Some(value));
+                        }
+                    }
+                    "$defs" | "dependentSchemas" if !modern => {}
+                    "dependencies" if dialect == Dialect::Draft2020 => {}
+                    "properties" | "patternProperties" | "definitions" | "$defs"
+                    | "dependentSchemas" | "dependencies" => {
+                        pending.extend(child.as_object().into_iter().flat_map(Map::values));
+                    }
+                    "allOf" | "anyOf" | "oneOf" => {
+                        pending.extend(child.as_array().into_iter().flatten());
+                    }
+                    "additionalProperties" | "not" => pending.push(child),
+                    "contains" | "propertyNames" | "if" | "then" | "else"
+                        if dialect != Dialect::Draft4 =>
+                    {
+                        pending.push(child);
+                    }
+                    "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
+                        pending.push(child);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        resources
+    }
 }
 
 /// Each task waits for every queued node, so what a requirement, a name or a
@@ -655,19 +730,18 @@ fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
 }
 
 impl<'a> SchemaGraph<'a> {
-    fn new(root: &'a Value) -> Self {
-        let dialect = Dialect::declared(root);
-        let mut graph = Self {
+    fn new(resources: Rc<Resources<'a>>) -> Self {
+        let (root, dialect) = (resources.root, resources.dialect);
+        Self {
             root,
             root_id: root
                 .as_object()
                 .and_then(|map| dialect.resource_id(map))
                 .and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
             dialect,
+            resources,
             ..Self::default()
-        };
-        graph.index_resources();
-        graph
+        }
     }
 
     /// Reads what the first `phases` phases queue on `budget` more steps and
@@ -686,58 +760,6 @@ impl<'a> SchemaGraph<'a> {
         self.deferred[..phases]
             .iter()
             .any(|queue| !queue.is_empty())
-    }
-
-    /// A nested resource can change both the base URI and the dialect. Leave it
-    /// to the engine without losing the rest of the root resource.
-    fn index_resources(&mut self) {
-        let dialect = self.dialect;
-        let modern = !dialect.ignores_ref_siblings();
-        let mut pending = vec![self.root];
-        while let Some(value) = pending.pop() {
-            let Value::Object(schema) = value else {
-                continue;
-            };
-            if !std::ptr::eq(value, self.root) && dialect.resource_id(schema).is_some() {
-                let nested = values_in(value).filter(|v| v.is_object());
-                self.embedded.extend(nested.map(from_ref));
-                continue;
-            }
-            self.schema_objects.insert(from_ref(value));
-            // A pointer can still reach a resource inside an ignored sibling.
-            let (prefix, items) = dialect.array_schemas(schema);
-            pending.extend(prefix.iter().chain(items));
-            for (keyword, child) in schema {
-                match keyword.as_str() {
-                    "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
-                    "$anchor" | "$dynamicAnchor" if modern => {
-                        if let Some(name) = child.as_str() {
-                            let entry = self.anchors.entry(name);
-                            entry.and_modify(|slot| *slot = None).or_insert(Some(value));
-                        }
-                    }
-                    "$defs" | "dependentSchemas" if !modern => {}
-                    "dependencies" if dialect == Dialect::Draft2020 => {}
-                    "properties" | "patternProperties" | "definitions" | "$defs"
-                    | "dependentSchemas" | "dependencies" => {
-                        pending.extend(child.as_object().into_iter().flat_map(Map::values));
-                    }
-                    "allOf" | "anyOf" | "oneOf" => {
-                        pending.extend(child.as_array().into_iter().flatten());
-                    }
-                    "additionalProperties" | "not" => pending.push(child),
-                    "contains" | "propertyNames" | "if" | "then" | "else"
-                        if dialect != Dialect::Draft4 =>
-                    {
-                        pending.push(child);
-                    }
-                    "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
-                        pending.push(child);
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 
     fn read_nodes(&mut self, phases: usize) -> WalkResult {
@@ -1637,7 +1659,7 @@ impl<'a> SchemaGraph<'a> {
     /// Only the root resource participates in dynamic scope here.
     fn reference_and_keywords(&mut self, value: &'a Value) -> WalkResult<ReferenceAndKeywords<'a>> {
         let map = value.as_object();
-        let local = !self.embedded.contains(&from_ref(value));
+        let local = !self.resources.embedded.contains(&from_ref(value));
         let Some(schema) = map.filter(|_| local) else {
             return Ok((Vec::new(), None));
         };
@@ -1665,7 +1687,7 @@ impl<'a> SchemaGraph<'a> {
         let fragment = local.then(|| percent_decoded(fragment)).flatten();
         let target = match fragment.as_deref() {
             Some(f) if f.is_empty() || f.starts_with('/') => self.root.pointer(f),
-            Some(name) => self.anchors.get(name).copied().flatten(),
+            Some(name) => self.resources.anchors.get(name).copied().flatten(),
             None => None,
         };
         self.targets.insert(key, target);
@@ -1905,12 +1927,12 @@ impl<'a> SchemaGraph<'a> {
         for value in ordered.into_iter().rev() {
             let address = from_ref(value);
             let key = match value {
-                _ if self.embedded.contains(&address) => LiteralKey::Embedded(address),
+                _ if self.resources.embedded.contains(&address) => LiteralKey::Embedded(address),
                 Value::Array(list) => {
                     LiteralKey::Array(list.iter().map(|v| self.literal(v)).collect())
                 }
                 Value::Object(map) => {
-                    let schema = self.schema_objects.contains(&address);
+                    let schema = self.resources.schema_objects.contains(&address);
                     let mut fields = Vec::with_capacity(map.len());
                     for (name, child) in map {
                         if !schema || !annotation(name) {

@@ -5,7 +5,7 @@ use super::*;
 /// Reads a schema as the only strict tool of its request.
 fn read(schema: &Value) -> SchemaGraph<'_> {
     let demand = WORK_PER_VALUE * values_in(schema).count();
-    let mut graph = SchemaGraph::new(schema);
+    let mut graph = SchemaGraph::new(Resources::new(schema).into());
     graph.read(PHASES, demand.min(WORK_PER_REQUEST));
     graph
 }
@@ -687,6 +687,17 @@ fn an_abandoned_reread_declares_nothing() {
     let finite = json!({"type": "array", "contains": {"type": "null"}, "minContains": 0,
                         "maxContains": 1, "items": item, "allOf": vec![json!({}); 43_685]});
     assert_eq!(endless_schemas(&[&finite]), [false]);
+}
+
+/// A walk read again from its start keeps the index its first reading built.
+#[test]
+fn a_walk_read_again_keeps_its_index() {
+    let schema = json!({"type": "object", "allOf": vec![json!({}); 4_096]});
+    let mut graph = SchemaGraph::new(Resources::new(&schema).into());
+    let start = graph.clone();
+    assert_eq!(graph.read(0, 2), 2);
+    assert!(graph.stopped);
+    assert!(Rc::ptr_eq(&start.resources, &graph.resources));
 }
 
 /// Each match clause alone bounds the tail before any clauses combine: its
