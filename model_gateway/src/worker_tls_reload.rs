@@ -142,8 +142,8 @@ impl WorkerTlsReloader {
         ))
     }
 
-    /// Rotate Grand Central's followed CA roots with the primary cache. Always pass `None` for
-    /// client identity so followed workers never receive the gateway's client certificate.
+    /// Rotate Grand Central's followed CA roots with the primary cache. Reloads give the followed
+    /// cache no client identity so followed workers never receive the gateway's client certificate.
     pub fn with_followed_cache(
         mut self,
         followed_cache: Option<Arc<WorkerHttpClientCache>>,

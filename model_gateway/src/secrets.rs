@@ -351,8 +351,8 @@ pub async fn reload_logged(
 }
 
 /// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
-/// attachment or recovery. An unwatchable stable directory fails startup. The task runs until
-/// aborted or server shutdown.
+/// attachment or recovery. Non-transient watch errors on any directory and missing stable parents
+/// stop startup. Vanished targets may be retried. The task runs until aborted or server shutdown.
 pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::JoinHandle<()>> {
     let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
     spawn_file_watch_loop(paths, "key files", move || {
