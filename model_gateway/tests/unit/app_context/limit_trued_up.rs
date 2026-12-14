@@ -22,6 +22,7 @@ use smg_worker::identity::basic::RuntimeType;
 
 use super::*;
 use crate::routers::{
+    common::placement::controller_answers_within,
     error::extract_error_code_from_response,
     grpc::{mode::Mode, router::GrpcRouter},
     http::tenant_rate_limit::TenantCharge,
@@ -374,6 +375,7 @@ impl Deciders<'_> {
     async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Answered, bool) {
         let placed = counted_for_the_controller(self.series);
         let refused_here = counted_here(self.app, "refused");
+        let before = placed_without_controller(self.app, &[]);
         let answer = sent.by(tenant).await;
         let ((status, ..), _) = &answer;
         let by_controller = if *status == StatusCode::OK {
@@ -381,6 +383,12 @@ impl Deciders<'_> {
         } else {
             counted_here(self.app, "refused") == refused_here
         };
+        let local_sends = placed_without_controller(self.app, &[]) - before;
+        if by_controller || *status != StatusCode::OK {
+            assert_eq!(local_sends, 0, "no local placement");
+        } else {
+            assert_eq!(local_sends, 1, "the gateway sent the request once");
+        }
         (answer, by_controller)
     }
 }
@@ -466,15 +474,16 @@ async fn second_of_a_round(
 /// answers every chat with `counts` as its usage.
 async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    second_chat_at(limiting, &url, chat).await
+    Box::pin(second_chat_at(limiting, &url, chat)).await
 }
 
 /// The second answer of a round of `chat`s ([`second_of_a_round`]) through
 /// the regular HTTP router of a gateway under `limiting`, whose one worker
-/// is the chat worker at `url`.
+/// is the chat worker at `url`. Each ask waits [`WITHIN`] for the controller's
+/// answer, as in [`generations_at`].
 async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
     tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, router) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();
@@ -482,7 +491,9 @@ async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequ
         app: &app,
         series: &series,
     };
-    second_of_a_round(&Sent::Chat(&router, chat), &deciders, limiting.control).await
+    let sent = Sent::Chat(&router, chat);
+    let round = second_of_a_round(&sent, &deciders, limiting.control);
+    controller_answers_within(WITHIN, Box::pin(round)).await
 }
 
 /// The second answer of a round of `generation`s ([`second_of_a_round`])
@@ -530,6 +541,10 @@ enum Askers {
 /// is the mock engine at `url`. The gateway decodes an answer by the mock
 /// tokenizer. `None` where the one round of two tenants came late: the
 /// gateway's own engine decided a request of it.
+///
+/// Each ask waits [`WITHIN`] for the controller's answer
+/// ([`controller_answers_within`]): the round reads what the controller
+/// decides, and a loaded machine can outlast the route's own wait.
 async fn generations_at(
     limiting: Limiting,
     url: &str,
@@ -553,15 +568,18 @@ async fn generations_at(
         series: &series,
     };
     let sent = Sent::Generation(&router, generation);
-    match askers {
-        Askers::OneTenant => Some(second_of_a_round(&sent, &deciders, limiting.control).await),
-        Askers::TwoTenants => {
-            let (first, second) = (tenant_of("first"), tenant_of("second"));
-            let round = a_round(&sent, &deciders, limiting.control, (&first, &second));
-            let round = tokio::time::timeout(WITHIN, round).await;
-            round.expect("the round of two tenants ends inside the wait")
+    let asked = async {
+        match askers {
+            Askers::OneTenant => Some(second_of_a_round(&sent, &deciders, limiting.control).await),
+            Askers::TwoTenants => {
+                let (first, second) = (tenant_of("first"), tenant_of("second"));
+                let round = a_round(&sent, &deciders, limiting.control, (&first, &second));
+                let round = tokio::time::timeout(WITHIN, round).await;
+                round.expect("the round of two tenants ends inside the wait")
+            }
         }
-    }
+    };
+    controller_answers_within(WITHIN, Box::pin(asked)).await
 }
 
 /// The second request of a round was answered: its controller gave back
@@ -649,7 +667,7 @@ async fn an_http_chat_that_stated_too_much_leaves_its_tenant_room() {
     stated_too_much(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     passes(Box::pin(second).await);
@@ -674,7 +692,7 @@ async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     output_takes_the_budget(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     is_refused(Box::pin(second).await);

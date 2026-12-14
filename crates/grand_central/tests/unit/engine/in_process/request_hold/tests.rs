@@ -13,7 +13,7 @@ use smg_worker::test_support::ready_worker;
 
 use super::RequestHold;
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         decision::{ShedReason, ADMISSION},
         in_process::{
@@ -33,21 +33,19 @@ use crate::{
 /// three seconds.
 fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
-            "queues": [{ "priority": { "max": -1 }, "size": queue_size, "timeout_ms": wait_ms }],
+            "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": wait_ms }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
@@ -248,14 +246,6 @@ fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
     held(ask(engine, &members, None));
 }
 
-/// A hold dropped behind its turn gives the turned ticket up, as a host's
-/// is whose client left between the turn and the next ask. The turn booked
-/// the load limit's one place, so a request that arrives then is held, and
-/// the load limit is crossed. Behind the drop the place is free where the
-/// load limit is read again, at the engine's next upkeep: a turn nobody
-/// gave up keeps its place across that upkeep, five seconds long. A hold
-/// dropped behind the ask that placed its request gives nothing up: the
-/// request keeps the place across an upkeep, and the next arrival is held.
 #[tokio::test]
 async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     let engine = holding(1, 60_000);

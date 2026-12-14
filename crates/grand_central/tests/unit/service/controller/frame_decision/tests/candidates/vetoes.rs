@@ -159,7 +159,7 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
 fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
     let replica = Rc::new(JournaledReplica::new());
     let (store, objects) = (&replica.store, &replica.objects);
-    // The stock hash ring document: its binding names a target source.
+    // The stock hash ring's view names a target source.
     let spec = preset("consistent_hashing", 1);
     store.apply(spec).expect("above the unbound start");
     // Three members written ready.

@@ -599,11 +599,11 @@ impl SglangScheduler for MockScheduler {
         let loads: Vec<sg::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
-            .map(|(dp_rank, s)| sg::SchedulerLoad {
+            .map(|(dp_rank, s, fields)| sg::SchedulerLoad {
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
@@ -618,7 +618,7 @@ impl SglangScheduler for MockScheduler {
                 lora: None,
                 disaggregation: None,
                 queues: None,
-                values: self.load_values(dp_rank),
+                values: fields.into_values(),
             })
             .collect();
         Ok(Response::new(sg::GetLoadsResponse {

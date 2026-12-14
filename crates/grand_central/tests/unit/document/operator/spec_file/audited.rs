@@ -187,3 +187,40 @@ fn a_start_reads_its_file_and_knows_of_no_audit() {
     assert!(!audited(&again));
     assert_eq!(again.answered().2, LEAST_LOAD.as_bytes());
 }
+
+/// A file that turns to another state whose read fails, and back to the
+/// state read before the audit, is read again: no state stood read behind
+/// the read that failed. Its document is the file's next one, and it ends
+/// the audit, as the same bytes written again do. The looks are the
+/// case's own: a link that turns back names a file of the same identity.
+#[test]
+fn a_file_turned_back_behind_a_read_that_failed_ends_an_audit() {
+    let (bed, mut file, _elector) = leader_under_an_audit(LEAST_LOAD.as_bytes());
+    let base = look(&bed.path);
+    replace(&bed.path, RANDOM.as_bytes());
+    let other = look(&bed.path);
+    assert_ne!(base, other);
+    let at = |seen: &Seen| {
+        let seen = seen.clone();
+        move |_: &Path| seen.clone()
+    };
+
+    assert_eq!(
+        file.poll_reading(at(&other), failing(NO_DESCRIPTOR)),
+        Look::Settling
+    );
+    assert_eq!(
+        file.poll_reading(at(&other), failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!((bed.generation(), bed.rejected()), (2, 1));
+    assert!(audited(&bed), "nothing was read");
+
+    let stood = |_: &Identity| Some(Ok(LEAST_LOAD.as_bytes().to_vec()));
+    assert_eq!(file.poll_reading(at(&base), stood), Look::Settling);
+    assert_eq!(
+        file.poll_reading(at(&base), stood),
+        Look::Read(Ok(ApplyOutcome::Generation(3)))
+    );
+    assert!(!audited(&bed), "the file's next document ends the audit");
+}

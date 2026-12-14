@@ -540,9 +540,7 @@ fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
 /// What a decode decision of a model reads holds the decode profile of its
 /// pair's canary: that profile's needs, in the decision's reads and in the
 /// model's decode row, and its word of a stage that may refuse by a report
-/// of leases. So it does where a decode binding stands ahead of the
-/// pair's: the pair's side carries its canary. A request of one side that
-/// is asked by itself reads no canary.
+/// of leases. A request of one side that is asked by itself reads no canary.
 #[test]
 fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
     #[derive(Debug)]
@@ -567,46 +565,29 @@ fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
 
     // The canary's decode profile alone reads the reports, and holds a
     // stage that says nothing of what it refuses by.
-    let profiles = || {
-        let reporting = Profile {
-            filters: vec![Box::new(Counted)],
-            ..least_requests_profile()
-        };
-        vec![least_requests_profile(), reporting]
+    let reporting = Profile {
+        filters: vec![Box::new(Counted)],
+        ..least_requests_profile()
     };
-    let ahead = || Binding {
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let prefill_alone = || Binding {
-        phases: vec![Phase::Prefill],
-        ..pair_binding()
-    };
-    // The pair's binding alone, then behind a decode binding, then one
-    // that covers the prefill phase alone behind that binding.
-    let shapes = [
+    let mut engine = Engine::new(
+        vec![least_requests_profile(), reporting],
         vec![pair_binding()],
-        vec![ahead(), pair_binding()],
-        vec![ahead(), prefill_alone()],
-    ];
-    for bindings in shapes {
-        let at = bindings.len() - 1;
-        let mut engine = Engine::new(profiles(), bindings, 1, Needs::default());
-        let reads = |engine: &Engine| {
-            let (needs, _, by_reports) = engine.reads_for("m", Phase::Decode);
-            let rows = engine.needs_rows();
-            let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Decode);
-            let row = row.is_some_and(|(_, _, needs)| needs.loads);
-            [needs.loads, by_reports, row]
-        };
-        assert_eq!(reads(&engine), [false; 3], "binding {at}");
-        let sides = [None, Some(1), None];
-        let canary = engine.decides_a_pairs_share(at, sides, CanaryBy::Share(50));
-        assert_eq!(canary, Ok(()));
-        assert_eq!(reads(&engine), [true; 3], "binding {at}");
-        let at = u32::try_from(at).expect("a small place");
-        assert!(engine.canary_at(at).is_none(), "a side asked by itself");
-    }
+        1,
+        Needs::default(),
+    );
+    let reads = |engine: &Engine| {
+        let (needs, _, by_reports) = engine.reads_for("m", Phase::Decode);
+        let rows = engine.needs_rows();
+        let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Decode);
+        let row = row.is_some_and(|(_, _, needs)| needs.loads);
+        [needs.loads, by_reports, row]
+    };
+    assert_eq!(reads(&engine), [false; 3]);
+    let sides = [None, Some(1), None];
+    let canary = engine.decides_a_pairs_share(0, sides, CanaryBy::Share(50));
+    assert_eq!(canary, Ok(()));
+    assert_eq!(reads(&engine), [true; 3]);
+    assert!(engine.canary_at(0).is_none(), "a side asked by itself");
 }
 
 /// A stage that opens a scope over its side's rows, as a plugin's stage

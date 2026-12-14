@@ -115,8 +115,8 @@ async fn a_frame_that_a_counted_limit_lacks_room_for_states_the_amount_at_each_e
     let profiles = json!({ "p": { "pick": "random" } });
     let sides = json!({ "prefill": "p", "decode": "p" });
     let bindings = json!([
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": sides, "admission": "batch" },
+        { "plan": "pd-pair",
+          "profile": sides, "admission": "batch" },
         { "profile": "p" }
     ]);
     let mut pairs = bed(Some(counting(1, &profiles, &bindings)), true, (1, 8), []);
@@ -131,7 +131,7 @@ async fn a_frame_that_a_counted_limit_lacks_room_for_states_the_amount_at_each_e
         "decodes": healthy("random")
     });
     let sides = json!({ "encode": "encoders", "prefill": "prefills", "decode": "decodes" });
-    let bindings = json!([{ "plan": "epd", "profiles": sides, "admission": "batch" }]);
+    let bindings = json!([{ "plan": "epd", "profile": sides, "admission": "batch" }]);
     let mut encodes = bed(Some(counting(1, &profiles, &bindings)), true, (1, 8), []);
     let roles = [
         ("ep0", Role::Prefill),

@@ -198,9 +198,9 @@ fn a_cell_is_not_read_where_its_caller_states_places() {
 }
 
 /// A cell is read where the hold stands, and nowhere else. Under a pair
-/// document whose pickers keep no order, a rule that takes every worker
-/// of three prefills and three decodes is asked of the pick's two workers
-/// alone, and the cell lent with it stays empty.
+/// document whose pickers keep no order and draw two rows, a rule that
+/// takes every worker of three prefills and three decodes is asked of the
+/// pick's two workers alone, and the cell lent with it stays empty.
 #[test]
 fn a_cell_is_not_read_under_pickers_that_keep_no_order() {
     let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
@@ -217,9 +217,9 @@ fn a_cell_is_not_read_under_pickers_that_keep_no_order() {
     assert_eq!(kept(&cell), keeps("None", "None"));
 }
 
-/// The cell's road reads the pair's own two pickers, where the call's
+/// The cell's road reads the pair's own two profiles, where the call's
 /// opening reads the document's mark alone. Under a document one of whose
-/// pickers takes turns, a pair whose binding's two pickers keep no order
+/// pickers takes turns, a pair whose binding's two profiles hold no pair
 /// reads no cell: a rule that takes every worker of three prefills and
 /// three decodes is asked of the pick's two workers alone, and the cell
 /// lent with it stays empty.
@@ -232,7 +232,7 @@ fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
     let unbound = unbound.expect("the preset's profile");
     document.profiles.insert("unbound".into(), unbound);
     let engine = hosted(engine_of(&document));
-    let marked = engine.spec().engine().some_take_turns();
+    let marked = engine.spec().engine().some_hold_a_pair();
     assert!(marked, "the unbound profile's picker takes turns");
     let (lists, cell) = (Lists::of(3, 3), RuleCell::new());
     let asked = Cell::new(0);

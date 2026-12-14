@@ -82,11 +82,11 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
         serde_json::to_value(&document.bindings).expect("a written form"),
         json!([
             {
-                "match": { "model": "*", "phase": ["prefill", "decode"] },
+                "match": { "model": "*" },
                 "plan": "pd-pair",
-                "profiles": { "decode": "decode", "prefill": "prefill" },
+                "profile": { "decode": "decode", "prefill": "prefill" },
             },
-            { "match": { "model": "*", "phase": [] }, "profile": "least_load" },
+            { "match": { "model": "*" }, "profile": "least_load" },
         ]),
     );
     // A gateway of many routers plans its encode side ahead of the
@@ -96,8 +96,8 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
         Ok(with_encode_side(document.clone()))
     );
 
-    // Whether a single request has no side, and whether its place is
-    // the main policy's profile.
+    // Whether no binding takes a single request, and whether its place
+    // is the main policy's profile.
     let single_request = |document: &PolicySpec| {
         let applied = validated(document).expect("the controller takes the document");
         let place = applied.engine().place_for("", Phase::Single);
@@ -105,7 +105,7 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
             profile: "least_load",
             in_the_way: InTheWay::Scorer("least-load"),
         };
-        (place == Place::NoSide, place == main)
+        (place == Place::Unbound, place == main)
     };
     let alone = pair_alone(&settings).expect("the pair's own document");
     assert_eq!(single_request(&alone), (true, false));
@@ -114,7 +114,7 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
 
 /// A pair mode whose main policy states a setting no document says
 /// plans its pairs alone: the single binding is left out, of one router
-/// as of many, and a single request has no side there.
+/// as of many, and no binding takes a single request there.
 #[test]
 fn a_pair_mode_plans_pairs_alone_where_its_main_policy_has_no_document() {
     // Under the override the hash ring on both sides of the pair has a
@@ -139,7 +139,10 @@ fn a_pair_mode_plans_pairs_alone_where_its_main_policy_has_no_document() {
     assert_eq!(keyed.policy_document().as_ref(), Ok(&alone));
     assert_eq!(alone.bindings.len(), 1);
     let applied = validated(&alone).expect("the controller takes the document");
-    assert_eq!(applied.engine().place_for("", Phase::Single), Place::NoSide);
+    assert_eq!(
+        applied.engine().place_for("", Phase::Single),
+        Place::Unbound
+    );
 
     // Under a main policy the override has a rule for, the same pair
     // binds its single request, and the rule is the single binding's.

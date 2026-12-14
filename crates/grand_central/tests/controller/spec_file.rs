@@ -172,11 +172,26 @@ async fn a_replica_started_on_a_spec_file_answers_its_document() {
 
 /// The binary starts on a document that matches by a tenant and by a
 /// priority band, and answers it under generation 1: the stock controller
-/// says of itself that it states both facts, as each client's frame gives
-/// them.
+/// says of itself that it states tenants, as each client's frame gives
+/// them, and every host takes a match by a priority band.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_starts_on_a_document_that_matches_by_a_tenant_and_a_band() {
-    const BY_CALLER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  named:\n    pick: random\n  raised:\n    pick: random\n  shared:\n    pick: random\nbindings:\n  - match: { tenant: acme }\n    profile: named\n  - match: { priority: { min: 100 } }\n    profile: raised\n  - profile: shared\n";
+    const BY_CALLER: &str = "apiVersion: smg.policy/v1
+profiles:
+  named:
+    pick: random
+  raised:
+    pick: random
+  shared:
+    pick: random
+tenants: { acme: {} }
+bindings:
+  - match: { tenant: acme }
+    profile: named
+  - match: { priority: { min: 100 } }
+    profile: raised
+  - profile: shared
+";
 
     let lease = tempfile::tempdir().expect("a directory");
     let mount = Mount::new(BY_CALLER);

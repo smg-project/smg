@@ -449,7 +449,7 @@ fn showing_under_a_canary(side: &str) -> (Host, Seen, Arc<AtomicU64>) {
     next.filter.push("shown-rows".into());
     document.profiles.insert("zz-next".to_owned(), next);
     let canary = serde_json::json!({
-        "profiles": { side: "zz-next" },
+        "profile": { side: "zz-next" },
         "header": { "name": "x-canary" },
     });
     document.bindings[0].canary = serde_json::from_value(canary).ok();

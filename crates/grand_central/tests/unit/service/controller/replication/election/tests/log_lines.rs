@@ -43,7 +43,7 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
     let (stop, stopped) = mpsc::channel();
     let looping = thread::spawn(move || {
         tracing::subscriber::with_default(subscriber, || {
-            run(follower, &MemoryStore::new(), &standing, &stopped);
+            run(follower, &Arc::new(MemoryStore::new()), &standing, &stopped);
         });
     });
     until("the first look", || stood.borrow().holder == first.holder);
@@ -191,6 +191,40 @@ fn a_record_that_is_gone_logs_one_line_a_streak_and_one_more_when_it_goes_again(
     );
     // The holder followed again after the first streak is named anew.
     assert_eq!(text.matches(": following").count(), 2, "{text}");
+}
+
+#[test]
+fn an_unsynced_standby_logs_one_info_line_while_it_waits_out_a_release() {
+    let held = LeaseRecord {
+        holder: "x@127.0.0.1:8".to_owned(),
+        term: 5,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    let released = LeaseRecord {
+        term: 5,
+        ..LeaseRecord::default()
+    };
+    let mut lease = MemoryLease::new();
+    assert_eq!(
+        lease.write(None, &held).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut follower = Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", brisk())
+        .expect("the settings are in order");
+    follower.unsynced_at(|_| true);
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let looping = looping(follower, standing);
+    until("the first look", || stood.borrow().holder == held.holder);
+    assert_eq!(
+        lease.write(Some(&held), &released).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    until("the take", || stood.borrow().holder == "b@127.0.0.1:2");
+    let (waits, text) = looping.stopped_with("not synced with its leader");
+    assert_eq!(waits, 1, "{text}");
+    assert_eq!(lines_with(&text, "the lease's record is gone"), 0, "{text}");
+    assert_eq!(lines_with(&text, "took_unsynced=true"), 1, "{text}");
 }
 
 #[test]

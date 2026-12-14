@@ -20,11 +20,17 @@
 use std::{fs, path::Path};
 
 use smg_grand_central::{
-    document::{PolicySpec, PRESETS},
+    document::{PolicySpec, ShadowSpec, SpecError, PRESETS},
+    engine::{
+        Candidate, Constraints, PairPools, Phase, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
+    },
     policies::power_of_two::PowerOfTwoMetric,
+    stages::StageRegistry,
 };
 
-use crate::{fence, presets};
+use crate::{blocks, fence, presets, spans};
+
+const TRY_A_CHANGE: &str = include_str!("../../docs/try-a-change-safely.md");
 
 /// The ruled line under the heading row of a table of three columns.
 const RULE: &str = "|---|---|---|";
@@ -201,6 +207,125 @@ fn the_presets_page_names_the_stages_each_constructor_builds() {
         "the presets' page's tables are not the constructors':\n{}",
         faults.join("\n")
     );
+}
+
+#[test]
+fn each_canary_selector_works_in_the_example_spec() {
+    let example = blocks(TRY_A_CHANGE)
+        .into_iter()
+        .find(|block| block.language == "yaml" && block.body.contains("canary:"))
+        .expect("the canary spec");
+    let (before, after) = example.body.split_once("percent: 5").expect("the share");
+    let heading = "| Form | Example | Which requests the canary decides |";
+    let rows = rows_under(TRY_A_CHANGE, heading).expect("the three canary forms");
+    let forms = ["percent", "tenants", "header"];
+    assert_eq!(rows.len(), forms.len());
+    let stages = StageRegistry::builtin().stating_tenants();
+    for (row, form) in rows.into_iter().zip(forms) {
+        assert_eq!(spans(row, 1).next(), Some(form));
+        let selector = spans(row, 2).next().expect("the canary selector");
+        assert_eq!(selector.split_once(':').map(|(key, _)| key), Some(form));
+        let declaration = spans(row, 3)
+            .find(|span| span.starts_with("tenants:") || span.starts_with("view:"))
+            .unwrap_or_default();
+        let text = format!("{before}{selector}{after}\n{declaration}");
+        let spec: PolicySpec = serde_yaml::from_str(&text).expect("the example parses");
+        if form == "tenants" {
+            let canary = spec.bindings[0].canary.as_ref().expect("the canary");
+            assert_eq!(canary.tenants, ["auth:acme"], "the gateway's tenant key");
+        }
+        spec.validate_in(&stages, &[])
+            .unwrap_or_else(|error| panic!("{row}: {error}"));
+    }
+}
+
+#[test]
+fn the_pair_table_shows_which_profile_each_pick_or_refusal_traces() {
+    let heading = "| Pair decision | No canary | Prefill only | Decode only | Both sides |";
+    let rows = rows_under(TRY_A_CHANGE, heading).expect("profiles for pair picks and refusals");
+    let mut spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    for (side, name) in [("prefill", "next-p"), ("decode", "next-d")] {
+        let profile = spec.profiles[side].clone();
+        spec.profiles.insert(name.into(), profile);
+    }
+    let stages = StageRegistry::builtin().following_first_decisions();
+    let changes = [
+        None,
+        Some("prefill: next-p"),
+        Some("decode: next-d"),
+        Some("prefill: next-p, decode: next-d"),
+    ];
+    let engines = changes.map(|change| {
+        spec.bindings[0].canary = change.map(|sides| {
+            let rule = format!("profile: {{ {sides} }}\npercent: 100");
+            serde_yaml::from_str(&rule).expect("a pair's canary")
+        });
+        spec.validate_in(&stages, &[]).expect("a pair binding")
+    });
+
+    let mut request = RequestFacts::default();
+    request.model = "m";
+    request.phase = Phase::Prefill;
+    let mut prefills = [Candidate::ready(0, WorkerId(1), Role::Prefill)];
+    let mut decodes = [Candidate::ready(0, WorkerId(2), Role::Decode)];
+    prefills[0].pair_class = 1;
+    decodes[0].pair_class = 1;
+    let pool = PoolFacts::default();
+    let prefill = Constraints::default();
+    let mut decode = Constraints::default();
+    decode.places = Some(&[0]);
+    // Naming a second decode forces a refusal after the prefill pick.
+    let cases = [
+        ("Pair picked", 1, None),
+        ("Prefill profile finds no worker", 0, None),
+        (
+            "All decode attempts refused after a prefill pick",
+            1,
+            Some(1),
+        ),
+    ];
+    let expected = cases.map(|(outcome, count, target)| {
+        let pools = PairPools::of(&prefills[..count], &decodes);
+        decode.target_worker = target;
+        let picked = count == 1 && target.is_none();
+        let profiles = engines.each_ref().map(|engine| {
+            let mut scratch = Scratch::new();
+            let decision =
+                engine.decide_pair(&request, &pool, pools, &prefill, &decode, &mut scratch);
+            assert_eq!(decision.pick().is_some(), picked, "{outcome}");
+            let at = decision.trace().made_under().expect("a profile ran");
+            format!("`{}`", engine.profiles()[usize::from(at)].name)
+        });
+        format!("| {outcome} | {} |", profiles.join(" | "))
+    });
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn the_canary_table_shows_which_presets_work_with_and_without_a_shadow() {
+    let heading = "| Live profile | Canary profile | No shadow | With a `round_robin` shadow |";
+    let rows = rows_under(TRY_A_CHANGE, heading).expect("the canary table");
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let accepted = |spec: &PolicySpec| match spec.validate() {
+        Ok(_) => "Yes",
+        Err(SpecError::NotInBuild { path, .. }) if path == "bindings[0].canary.profile" => "No",
+        Err(error) => panic!("unexpected refusal: {error}"),
+    };
+    let mut expected = Vec::new();
+    for (live, canary) in [("cache_aware", "least_load"), ("least_load", "cache_aware")] {
+        let mut spec = preset(live);
+        spec.profiles.extend(preset(canary).profiles);
+        let share = format!("profile: {canary}\npercent: 5");
+        spec.bindings[0].canary = Some(serde_yaml::from_str(&share).expect("a canary"));
+        let without_shadow = accepted(&spec);
+        spec.profiles.extend(preset("round_robin").profiles);
+        spec.bindings[0].shadow = Some(ShadowSpec::Profile("round_robin".into()));
+        let with_shadow = accepted(&spec);
+        expected.push(format!(
+            "| `{live}` | `{canary}` | {without_shadow} | {with_shadow} |"
+        ));
+    }
+    assert_eq!(rows, expected);
 }
 
 #[test]

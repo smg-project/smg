@@ -2,8 +2,6 @@ use super::{
     super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
-#[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionVerdict;
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
@@ -16,6 +14,11 @@ use crate::{
         Lifecycle,
     },
     tracking::lease::EventSet,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    document::spec::{ProfileNames, ScoreSpec},
+    engine::sticky_sessions::SessionVerdict,
 };
 
 const MODEL: &str = "model-a";
@@ -48,8 +51,7 @@ fn ruled(live: &str) -> PolicySpec {
     let mut document = preset(live);
     let manual = preset("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings.into_iter().next();
-    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     assert!(document.bindings[0].sessions.is_some(), "the preset's rule");
     document
 }
@@ -358,7 +360,7 @@ fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
 #[cfg(feature = "in-process")]
 fn manual_under(assignment: Assignment) -> PolicySpec {
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -415,7 +417,7 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
     let picker = InTheWay::Picker("manual");
     let mut unruled = preset("manual");
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut unfiltered = preset("manual");
     let profile = unfiltered.profiles.get_mut("manual");
     profile.expect("the preset's profile").filter.remove(1);
@@ -447,7 +449,7 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
 #[cfg(feature = "in-process")]
 fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
     let mut document = ruled(live);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -583,53 +585,62 @@ fn ring_of(document: &mut PolicySpec) -> &mut ProfileSpec {
     profile.expect("the preset's profile")
 }
 
-/// A profile whose one scorer is the hash ring keyed by a key's own text,
-/// under the picker that takes the best score, is one pick's for a request
-/// that states no key the ring places by: the ring ranks no row for it.
-/// The short path of an engine in a gateway's own process is answered so,
-/// with the word that it asks for both of a request's keys. A caller that
-/// asks for picks of a picker alone cannot say whether a request states a
-/// key: both of its answers name the scorer, as they did.
+#[cfg(feature = "in-process")]
+fn ring_with_overload_veto() -> ScoreSpec {
+    serde_json::from_str(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#)
+        .expect("a ring that passes over an overloaded owner")
+}
+
+/// Only a caller that can ask about both keys knows when the ring ranks no row.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
-    let document = preset("consistent_hashing");
-    let engine = engine_of(&document);
+    let mut bare = preset("consistent_hashing");
+    ring_of(&mut bare).score = vec!["consistent-hash".into()];
+    let mut disabled = bare.clone();
+    ring_of(&mut disabled).score = vec![ring_with_overload_veto()];
     let in_the_way = InTheWay::Scorer("consistent-hash");
-    let place = engine.place_for(MODEL, Phase::Single);
-    assert_eq!(
-        place,
-        Place::NotAlone {
-            profile: "consistent_hashing",
-            in_the_way
-        }
-    );
-    let named = engine
-        .not_alone()
-        .map(|place| (place.phase, place.in_the_way));
-    assert_eq!(named, Some((Phase::Single, in_the_way)));
-    let asked = Some((AloneProfile(0), AloneAsks::RingKey));
-    assert_eq!(short_path(&document), asked);
+    for (what, document) in [
+        ("omitted", bare),
+        ("false", disabled),
+        ("true", preset("consistent_hashing")),
+    ] {
+        let engine = engine_of(&document);
+        let asked = Some((AloneProfile(0), AloneAsks::RingKey));
+        assert_eq!(engine.alone_for(MODEL, Phase::Single), asked, "{what}");
+        assert_eq!(
+            engine.place_for(MODEL, Phase::Single),
+            Place::NotAlone {
+                profile: "consistent_hashing",
+                in_the_way
+            },
+            "{what}"
+        );
+        let named = engine
+            .not_alone()
+            .map(|place| (place.phase, place.in_the_way));
+        assert_eq!(named, Some((Phase::Single, in_the_way)), "{what}");
+    }
 }
 
-/// One pick decides a request with no key under that one shape of profile
-/// alone, at a place that asks nothing beside it. A sessions rule places
-/// such a request by its assignment, a shadow runs beside a whole
-/// decision, and a canary decides a share of the requests. A profile that
-/// leaves a health test out is no one pick's. The
-/// prefix form keys a request by its prompt, a bounded load passes an
-/// owner over by every row's count, a second scorer orders the rows, and
-/// another picker than the one that takes the best score does not follow
-/// the ring. The short path is answered no place under any of these, and
-/// a caller is named what stands in the way of each as before.
+/// A keyless draw must respect the binding and the profile's own rules for ranking and picking.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_of_a_ring_is_one_picks() {
-    use crate::document::spec::{BoundedLoadParams, ConsistentHashParams, ScoreStage};
+    use crate::document::spec::{
+        BestParams, BestWithTemperatureParams, BoundedLoadParams, ConsistentHashParams, PickStage,
+        ScoreStage,
+    };
 
     let scorer = InTheWay::Scorer("consistent-hash");
     let mut unfiltered = preset("consistent_hashing");
     ring_of(&mut unfiltered).filter.remove(1);
+    let mut prefixed = preset("consistent_hashing");
+    let prefix = ConsistentHashParams {
+        prefix_tokens: Some(256),
+        ..ConsistentHashParams::default()
+    };
+    ring_of(&mut prefixed).score = vec![ScoreStage::ConsistentHash(prefix).into()];
     let mut bounded = preset("consistent_hashing");
     let rule = ConsistentHashParams {
         bounded_load: Some(BoundedLoadParams::default()),
@@ -637,19 +648,24 @@ fn no_other_place_of_a_ring_is_one_picks() {
     };
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
-    ring_of(&mut second).score.push("least-load".into());
-    // A rule beside a `routing_key` block takes its key from the block's
+    ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
+    // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
-    let rule = preset("manual").bindings.into_iter().next();
-    let mut rule = rule.and_then(|binding| binding.sessions);
+    let mut rule = preset("manual").rule(0).cloned();
     if let Some(rule) = rule.as_mut() {
         rule.sticky_header = String::new();
         rule.headers = Vec::new();
     }
     assert!(rule.is_some(), "the preset's rule");
-    ruled.bindings[0].sessions = rule;
+    ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).score = vec!["consistent-hash".into()];
+    let mut sampled = drawn.clone();
+    ring_of(&mut sampled).pick = PickStage::Best(BestParams { sample: 8 }).into();
+    let mut cold = drawn.clone();
+    let zero = BestWithTemperatureParams { temperature: 0.0 };
+    ring_of(&mut cold).pick = PickStage::BestWithTemperature(zero).into();
     ring_of(&mut drawn).pick = "random".into();
     // A canary's profile decides a share of the binding's requests, each
     // drawn by a fact one pick does not read.
@@ -659,22 +675,30 @@ fn no_other_place_of_a_ring_is_one_picks() {
     let canary = serde_json::json!({ "profile": "next", "percent": 5 });
     canaried.bindings[0].canary = serde_json::from_value(canary).ok();
     assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let mut mixed = canaried.clone();
+    let mut other = profile_of("consistent_hashing");
+    other.score = vec![ring_with_overload_veto()];
+    mixed.profiles.insert("next".into(), other);
     let places = [
-        ("a sessions rule", ruled, scorer),
+        ("a sessions rule can assign the request", ruled, scorer),
         (
-            "a shadow",
+            "a shadow needs a whole decision",
             shadowed_by("consistent_hashing", "random"),
             scorer,
         ),
         ("a canary", canaried, scorer),
+        ("a canary with a different overload setting", mixed, scorer),
         (
             "a health test left out",
             unfiltered,
             InTheWay::NoFilter("not-overloaded"),
         ),
         ("the prefix form", preset("prefix_hash"), scorer),
-        ("a bounded load", bounded, scorer),
-        ("a second scorer", second, scorer),
+        ("a prompt can supply a key", prefixed, scorer),
+        ("a load bound reads every worker's count", bounded, scorer),
+        ("a second scorer can break the tie", second, scorer),
+        ("sampled best", sampled, scorer),
+        ("zero temperature", cold, scorer),
         ("another picker", drawn, scorer),
     ];
     for (what, document, in_the_way) in &places {
@@ -747,10 +771,12 @@ fn no_other_place_is_decided_with_no_request_made() {
 
     let scorer = InTheWay::Scorer("least-load");
     let counted = PolicySpec::power_of_two(PowerOfTwoMetric::Requests);
+    // `session-affinity` does not say what it reads: it scores a row by the
+    // request's session.
     let mut second = preset("power_of_two");
     two_draws_of(&mut second)
         .score
-        .push("least-requests".into());
+        .push("session-affinity".into());
     let mut unfiltered = preset("power_of_two");
     two_draws_of(&mut unfiltered).filter.remove(1);
     let mut canaried = preset("power_of_two");
@@ -800,8 +826,11 @@ type Undrawn = (&'static str, fn(&mut ProfileSpec));
 /// their size.
 #[cfg(feature = "in-process")]
 fn sized(mut document: PolicySpec) -> PolicySpec {
-    let named = document.bindings[0].profile.clone();
-    let long = document.profiles[&named.expect("a binding of one profile")].clone();
+    let named = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let long = document.profiles[named.expect("a binding of one profile")].clone();
     document.profiles.insert("long".into(), long);
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
@@ -871,7 +900,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
             own.pick = "round-robin".into();
         }),
         ("a second scorer", |own| {
-            own.score.push("least-requests".into());
+            own.score.push("session-affinity".into());
         }),
         ("a health test left out", |own| {
             own.filter.remove(1);
@@ -1066,13 +1095,13 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         turned.push((format!("a canary on binding {at}"), canaried));
         let mut labelled = document.clone();
         labelled.view.labels = vec!["tier=gold".to_owned()];
-        labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
+        labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
         });
         let limit = serde_json::json!({
@@ -1096,16 +1125,12 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
 }
 
 /// The crate's own stages as a host states them that takes each document
-/// of these two cases: it holds a request to its binding's labels, keys
-/// a request by the binding that takes it, and states each request's
-/// priority band.
+/// of these two cases: it holds a request to its binding's labels, and
+/// keys a request by the binding that takes it.
 #[cfg(feature = "in-process")]
 fn taking() -> crate::stages::StageRegistry {
     let stages = crate::stages::StageRegistry::builtin();
-    stages
-        .holding_labels()
-        .keying_by_binding()
-        .stating_priorities()
+    stages.holding_labels().keying_by_binding()
 }
 
 /// A document a binding of which states a fact of the request in its
@@ -1536,7 +1561,7 @@ fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
 fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
     let mut document = preset("manual");
     assert!(engine_of(&document).follows_settled(), "the preset");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     assert!(!engine_of(&document).follows_settled(), "a cap");
     let read = manual_under(Assignment::MinLoad);
@@ -1608,7 +1633,7 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
 
     // The same key, settled under a rule that holds a cap.
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     let capped = engine_of(&document);
     let binding = capped.binding_at(0).expect("the preset's binding");

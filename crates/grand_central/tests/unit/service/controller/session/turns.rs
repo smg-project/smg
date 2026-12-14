@@ -85,7 +85,7 @@ async fn a_session_replaced_behind_its_wake_takes_no_turn_off_the_list() {
     let newer = welcome().expect("a seat");
     let theirs = bed.shared.turned_of(gateway);
     let (sender, mut written) = mpsc::channel(OUT_QUEUE);
-    let mut answers = Answers { sender, seq: 0 };
+    let mut answers = Answers::over(sender, &bed.shared.gateways);
     let stands = tell_turns(Some(&turns), || seat.replaced(), 1, &mut answers).await;
     assert!(!stands, "the seat is asked again where the list is taken");
     assert!(written.try_recv().is_err(), "no frame on its stream");

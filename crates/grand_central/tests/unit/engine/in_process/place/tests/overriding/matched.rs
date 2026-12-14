@@ -141,8 +141,9 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     let matched = |short: &str| {
         let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
         document.generation = 1;
-        let own = document.bindings[0].profile.clone();
-        let own = own.expect("the preset's profile");
+        let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+            panic!("expected one profile");
+        };
         let held = document.profiles[&own].clone();
         let mut alike = held.clone();
         assert!(alike.score.pop().is_some());
@@ -309,19 +310,19 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
     assert!(read > plain.1, "{read} reads under the word, {plain:?}");
 }
 
-/// The call finds a named request's binding by every fact a match reads,
-/// as the request's host states each: its tenant, a header of the view,
-/// its priority band and the size of a prompt, here one of text. Each of
+/// The call finds a named request's binding by its tenant, a header of
+/// the view, its priority band and the size of its text prompt. Each of
 /// the first four bindings asks one of them and says the word, and the
 /// last takes the rest and is locked. A request one of the four takes is
 /// decided by the profile it names, under that binding. A request that
 /// states none of the four falls to the last, and its name is ignored.
-/// The host is one that states a tenant and a band. A tenant it states by
-/// the fingerprint alone finds the tenant's binding too.
+/// Every tenant's cap is 10 so a request can reach the band's binding.
+/// A tenant stated by its fingerprint alone finds the tenant's binding too.
 #[test]
 fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-tier"]},
+        "tenants":{"acme":{},"*":{"max_priority":10}},
         "profiles":{
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "shade":{"filter":["healthy"],"pick":"passthrough"},
@@ -335,10 +336,7 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
            "profile":"first","override":"allowed"},
           {"match":{"model":"*"},"profile":"shade"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
-    let catalog = StageRegistry::builtin()
-        .naming_profiles()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().naming_profiles().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(applied.expect("the spec validates")));
     let members = PublishedList::new(pool(4));

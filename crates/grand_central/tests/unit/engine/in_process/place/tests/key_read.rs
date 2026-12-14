@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::{
-    document::{spec::Bounds, PolicySettings, RoutingSettings},
+    document::{
+        spec::{Bounds, ProfileNames},
+        PolicySettings, RoutingSettings,
+    },
     tracking::{
         placement::{KeyReads, Told},
         KeyRead,
@@ -113,7 +116,7 @@ fn a_single_request_states_the_source_of_the_key_its_rule_read() {
 
 /// A pair states the key's source for each side its rule covers: both
 /// sides where the rule names none, and the one side a rule names
-/// (`sessions.sides`). The key's first request, which claims its workers,
+/// (the rule's `sides`). The key's first request, which claims its workers,
 /// states it, and so does one that follows the pins.
 #[test]
 fn a_pair_states_the_key_for_each_side_its_rule_covers() {
@@ -128,7 +131,7 @@ fn a_pair_states_the_key_for_each_side_its_rule_covers() {
         let mut document = presets.expect("presets");
         document.generation = 1;
         document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
-        document.bindings[0].sessions = Some(rule_over(named));
+        document.set_rule(0, Some(rule_over(named)));
         let engine = hosted(engine_of(&document));
         let members = PublishedList::new(pool(4));
         let classes = PartnerClasses::number(4, [&[0_u32, 1, 2, 3][..]; 4]);
@@ -180,9 +183,9 @@ fn a_pair_its_bindings_canary_decided_states_the_key_by_the_canarys_profile_of_a
         profiles.insert("next".to_owned(), twin.expect("the side's profile"));
         document.generation = 1;
         document.view.headers = vec!["x-canary".to_owned(), MANUAL_SESSION_HEADER.to_owned()];
-        document.bindings[0].sessions = Some(rule_over(None));
+        document.set_rule(0, Some(rule_over(None)));
         let by = r#""header":{"name":"x-canary"}"#;
-        let canary = format!(r#"{{"profiles":{{"{name}":"next"}},{by}}}"#);
+        let canary = format!(r#"{{"profile":{{"{name}":"next"}},{by}}}"#);
         document.bindings[0].canary = serde_json::from_str(&canary).ok();
         assert!(document.bindings[0].canary.is_some(), "{canary}");
         // A pair's canary is in the build of a host that hands a later
@@ -230,7 +233,7 @@ fn by_size(decode: &str, more: &[(&str, &str)]) -> PolicySpec {
     }
     document.generation = 1;
     document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
-    document.bindings[0].sessions = Some(rule_over(None));
+    document.set_rule(0, Some(rule_over(None)));
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
@@ -280,7 +283,9 @@ fn a_pair_states_the_key_by_the_decode_profile_of_the_binding_its_request_takes(
     ];
     for (long, rest, of_long, of_short) in cells {
         let mut document = by_size(rest, &[("long", long)]);
-        let profiles = &mut document.bindings[0].profiles;
+        let Some(ProfileNames::Sides(profiles)) = &mut document.bindings[0].profile else {
+            panic!("expected profiles by side");
+        };
         profiles.insert("decode".to_owned(), "long".to_owned());
         let engine = hosted(engine_of(&document));
         let stated = (
@@ -310,7 +315,7 @@ fn a_canarys_pair_states_the_key_by_the_canary_of_the_binding_its_request_takes(
         let names = ["long-next", "short-next"];
         let mut document = by_size("round_robin", &[(names[0], long), (names[1], rest)]);
         for (at, name) in names.into_iter().enumerate() {
-            let canary = format!(r#"{{"profiles":{{"decode":"{name}"}},"percent":100}}"#);
+            let canary = format!(r#"{{"profile":{{"decode":"{name}"}},"percent":100}}"#);
             document.bindings[at].canary = serde_json::from_str(&canary).ok();
             assert!(document.bindings[at].canary.is_some(), "{canary}");
         }
@@ -338,10 +343,10 @@ fn a_picker_that_leaves_the_placement_to_its_rule_states_no_key() {
     let members = PublishedList::new(pool(4));
     let classes = PartnerClasses::number(4, [&[0_u32, 1, 2, 3][..]; 4]);
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let rule = manual.bindings[0].sessions.clone();
+    let rule = manual.rule(0).cloned();
     let mut pair = PolicySpec::pair_presets("manual", "manual").expect("presets");
     pair.generation = 1;
-    pair.bindings[0].sessions = rule;
+    pair.set_rule(0, rule);
     let cells = [
         (
             hosted(preset("manual")),
@@ -546,7 +551,7 @@ fn manual_beside_a_rotation() -> PolicySpec {
     let profiles = &mut document.profiles;
     profiles.insert("round_robin".to_owned(), turns.expect("the profile"));
     let mut first = document.bindings[0].clone();
-    first.profile = Some("round_robin".to_owned());
+    first.profile = Some("round_robin".into());
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,

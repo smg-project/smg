@@ -5,7 +5,7 @@ use smg_worker::runtime::StallReason;
 
 use super::*;
 use crate::{
-    document::spec::OverloadSpec,
+    document::spec::{OverloadSpec, ProfileNames},
     engine::decision::{LiftedVeto, ShedReason},
 };
 
@@ -363,10 +363,11 @@ fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
     let mut alone = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let mut mixed = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut bound = alone.bindings[0].clone();
-    let named = bound.profile.replace("pair".to_owned());
+    let named = bound.profile.replace("pair".into());
+    let named = named.as_ref().and_then(ProfileNames::one);
     let pair = alone
         .profiles
-        .get_mut(&named.expect("a binding of one profile"))
+        .get_mut(named.expect("a binding of one profile"))
         .expect("the profile it names");
     pair.filter.extend(filter);
     mixed.profiles.insert("pair".to_owned(), pair.clone());
@@ -1060,9 +1061,12 @@ fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone()
             // The canary's profile is a copy of the binding's own: half
             // the requests that carry no key are the canary's.
             let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
-            let own = document.bindings[0].profile.clone();
+            let own = document.bindings[0]
+                .profile
+                .as_ref()
+                .and_then(ProfileNames::one);
             let own = own.expect("a binding of one profile");
-            let copy = document.profiles.get(&own).expect("the profile it names");
+            let copy = document.profiles.get(own).expect("the profile it names");
             let copy = copy.clone();
             document.profiles.insert("next".into(), copy);
             let share = r#"{ "profile": "next", "percent": 50 }"#;

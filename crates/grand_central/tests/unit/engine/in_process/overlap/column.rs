@@ -1,6 +1,7 @@
 //! A column of entries, one a worker: what a pair side's column holds, the
 //! write behind its pick and one handed no entry for its worker, a side and a
-//! request of text beside an index, and a decode request asked alone.
+//! request of text beside an index, a decode request asked alone, and the
+//! row of a recorded worker by its id.
 
 use super::*;
 
@@ -322,4 +323,37 @@ fn a_decode_request_asked_alone_writes_nothing_for_a_worker_the_index_holds_bloc
     };
     assert!(merged.decide(&decode(), Some(3)).is_none());
     assert_eq!(handed(&merged), [(0, 0), (2, 0), (0, 0), (0, 4)]);
+}
+
+/// The record names a worker by its id, and a list finds that worker's row
+/// in one read: each id of the list answers its row and an id of another
+/// list answers none. Two workers at one address state one id: that id
+/// answers the row a search of the ids in ascending order finds, as it did
+/// while the lookup was that search.
+#[test]
+fn a_list_finds_a_recorded_workers_row_by_its_id() {
+    let ids = [WorkerId(40), WorkerId(7), WorkerId(13), WorkerId(2)];
+    let rows = rows_by_id(&ids);
+    let row_of = |id: u64| rows.get(&WorkerId(id)).copied();
+    assert_eq!(
+        [row_of(40), row_of(7), row_of(13), row_of(2)],
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
+    assert_eq!(row_of(8), None, "a worker of another list has no row");
+    assert!(rows_by_id(&[]).is_empty());
+    let twice = [
+        WorkerId(40),
+        WorkerId(7),
+        WorkerId(40),
+        WorkerId(13),
+        WorkerId(40),
+    ];
+    let mut ascending: Vec<(WorkerId, u32)> = twice.iter().copied().zip(0u32..).collect();
+    ascending.sort_unstable_by_key(|&(id, _)| id);
+    let searched = ascending
+        .binary_search_by_key(&WorkerId(40), |&(id, _)| id)
+        .expect("an id of the list");
+    let rows = rows_by_id(&twice);
+    assert_eq!(rows.get(&WorkerId(40)), Some(&ascending[searched].1));
+    assert_eq!(rows.len(), 3);
 }

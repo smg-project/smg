@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    document::spec::tests::{doc, spec_with_binding},
+    document::spec::tests::{doc, spec_with_binding, spec_with_rule},
     engine::view::Phase,
 };
 
@@ -26,9 +26,10 @@ use crate::{
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let built = |plan: &str, profiles: &str, sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"{plan}","profiles":{profiles},"sessions":{sessions}}}"#
-        ))
+        spec_with_rule(
+            &format!(r#""plan":"{plan}","profile":{profiles}"#),
+            sessions,
+        )
         .validate()
     };
     let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
@@ -49,11 +50,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(under("pd-pair", pair, untold), None);
     let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err()
+        spec_with_rule(&format!(r#""plan":"pd-pair","profile":{pair}"#), sessions)
+            .validate_in(&some, &[])
+            .err()
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
@@ -63,7 +62,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
     // The single plan takes each of the three, under either host.
     for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
-        let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
+        let single = spec_with_rule(r#""profile":"q""#, rule);
         assert_eq!(single.validate().err(), None, "{rule}");
         assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
     }
@@ -75,11 +74,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     // The build of a host that tells a lease's words off a file: whether
     // its engine reads the count of a key's requests under `epd`.
     let epd_on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"epd","profiles":{epd},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .map(|built| built.needs().session_in_flight)
+        spec_with_rule(&format!(r#""plan":"epd","profile":{epd}"#), sessions)
+            .validate_in(&some, &[])
+            .map(|built| built.needs().session_in_flight)
     };
     assert_eq!(
         epd_on_file(uncapped),
@@ -98,7 +95,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     // The rule's needs are the pair's two sides': the encode phase
     // takes none of them, by any of the engine's three answers.
     let ruled = built("epd", epd, capped).expect("a rule under epd");
-    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profiles":{epd}}}"#))
+    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profile":{epd}}}"#))
         .validate()
         .expect("the plan alone");
     for side in [Phase::Prefill, Phase::Decode] {
@@ -143,11 +140,11 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `sticky`, whose picker leaves the placement to the rule.
     let bound = |binding: &str, sides: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{{binding},"sessions":{{"sticky_header":"x-session-id"{sides}}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
         ))
     };
     let pair = |prefill: &str, decode: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"{decode}"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}"#)
     };
     let named = |sides: &str| format!(r#","sides":{sides}"#);
     let plain = pair("q", "q");
@@ -172,7 +169,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // The rule as a document writes it.
     let written = |sides: &str| {
         let document = serde_json::to_value(bound(&plain, sides)).expect("a document");
-        document["bindings"][0]["sessions"].clone()
+        document["sessions"]["sticky"].clone()
     };
     assert_eq!(written("").get("sides"), None);
     let decode = written(&named(r#"["decode"]"#));
@@ -185,7 +182,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `pd-pair`: the rule covers the sides it names.
     let three = |prefill: &str, decode: &str| {
         format!(
-            r#""plan":"epd","profiles":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
+            r#""plan":"epd","profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
         )
     };
     let epd = three("q", "q");
@@ -209,11 +206,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let (three_by_prefill, three_by_decode) = (three("sticky", "q"), three("q", "sticky"));
     let other = "`prefill`, `decode` or both: a rule covers no other side";
     for (binding, sides, reason) in [
-        (
-            r#""profile":"q""#,
-            r#"["prefill"]"#,
-            "left out under the single plan: a single request has one side",
-        ),
         (
             plain.as_str(),
             "[]",
@@ -255,29 +247,31 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (plain.as_str(), r#"[" decode "]"#, other),
     ] {
         let refused = bound(binding, &named(sides)).validate().err();
-        let by_name = SpecError::BadSessions {
-            index: 0,
-            name: "sides",
+        let list: Vec<String> = serde_json::from_str(sides).expect("a list");
+        let by_path = SpecError::BadField {
+            path: "sessions.sticky.sides".into(),
+            value: format!("{list:?}"),
             reason,
         };
-        assert_eq!(refused.as_ref(), Some(&by_name), "{sides}");
-        assert_eq!(by_name.field_path(), "bindings[0].sessions.sides");
-        assert_eq!(
-            by_name.to_string(),
-            format!("binding 0: sessions sides is not {reason}")
-        );
+        assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
-    // A refusal names its own binding: the second of two here.
-    let second = doc(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}}}},"bindings":[{{"match":{{"model":"other"}},"profile":"q"}},{{{plain},"sessions":{{"sticky_header":"x-session-id","sides":[]}}}}]}}"#
-    ));
+    // A list under the single plan is the fault of the binding that names
+    // the rule, by its place: the second of two here.
+    let second = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+    );
     let by_name = SpecError::BadSessions {
         index: 1,
+        rule: "sticky".into(),
         name: "sides",
-        reason: "a list of one side at least: leave it out for both",
+        reason: "left out under the single plan: a single request has one side",
     };
+    assert_eq!(
+        by_name.to_string(),
+        r#"binding 1: sessions rule "sticky": sides is not left out under the single plan: a single request has one side"#
+    );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
-    assert_eq!(by_name.field_path(), "bindings[1].sessions.sides");
+    assert_eq!(by_name.field_path(), "sessions.sticky.sides");
     // A side whose picker leaves the placement to the rule is not left
     // out: the binding's one rule would not place it, and it holds no
     // second.
@@ -288,7 +282,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (&three_by_decode, r#"["prefill"]"#, "decode"),
     ] {
         let lacking = SpecError::NotInBuild {
-            path: format!("bindings[0].profiles.{side}"),
+            path: format!("bindings[0].profile.{side}"),
             what: BY_RULE_ON_A_SIDE_LEFT_OUT,
         };
         let refused = bound(binding, &named(sides)).validate().err();
@@ -299,10 +293,10 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // the side it stands.
     let says = StageRegistry::builtin().following_first_decisions();
     for (sides, side) in [(r#"["decode"]"#, "prefill"), (r#"["prefill"]"#, "decode")] {
-        let canary = format!(r#""canary":{{"profiles":{{"{side}":"sticky"}},"percent":5}}"#);
+        let canary = format!(r#""canary":{{"profile":{{"{side}":"sticky"}},"percent":5}}"#);
         let binding = format!("{plain},{canary}");
         let lacking = SpecError::NotInBuild {
-            path: format!("bindings[0].canary.profiles.{side}"),
+            path: format!("bindings[0].canary.profile.{side}"),
             what: BY_RULE_ON_A_SIDE_LEFT_OUT,
         };
         let refused = bound(&binding, &named(sides)).validate_in(&says, &[]);
@@ -312,7 +306,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,
-        "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out",
+        "a picker that places by the sessions rule on a side the rule's `sides` leaves out",
     );
     // Such a side stands under a rule that names it, alone or beside
     // the other side, and under one that names none.
@@ -418,39 +412,29 @@ fn the_overlap_named_is_the_pair_a_pass_over_every_pair_names() {
     );
 }
 
-/// Why no request of the test host is of a tenant, or in a band.
+/// Why no request of the test host is of a tenant.
 const NO_TENANT: &str = "a tenant a request of this host is of";
-const NO_BAND: &str = "a range that holds a band from 0 to 9";
 
 /// A test host's answers of its callers: no request of it is of the tenant
-/// `nobody`, and none is in a band under 0 or over 9.
+/// `nobody`.
 struct Resolved;
 
 impl Callers for Resolved {
     fn tenant(&self, id: &str) -> Option<&'static str> {
         (id == "nobody").then_some(NO_TENANT)
     }
-
-    fn band(&self, min: i32, max: i32) -> Option<&'static str> {
-        (min > 9 || max < 0).then_some(NO_BAND)
-    }
 }
 
-/// A test host that writes the tenant's question alone.
-struct TenantsAlone;
+/// A test host that writes no question of a caller.
+struct Silent;
 
-impl Callers for TenantsAlone {
-    fn tenant(&self, id: &str) -> Option<&'static str> {
-        (id == "nobody").then_some(NO_TENANT)
-    }
-}
+impl Callers for Silent {}
 
-/// The catalog of a host that states both facts of a caller and takes a
-/// pair's canary. It says neither word of this file's last cases.
+/// The catalog of a host that states a caller's tenant and takes a pair's
+/// canary. It leaves the word of this file's last cases unsaid.
 fn stating() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .following_first_decisions()
 }
 
@@ -463,38 +447,24 @@ fn refused(path: &str, value: &str, reason: &'static str) -> SpecError {
     }
 }
 
-/// The refusal of the shadow of the binding at `index`.
-fn outside(index: usize) -> SpecError {
-    SpecError::NotInBuild {
-        path: format!("bindings[{index}].shadow"),
-        what: "a shadow outside the single phase",
-    }
-}
-
 /// A binding of the pair plan with a canary on its decode side that takes
 /// the pairs of `tenants`, the ids of a JSON list. `matcher` is its match,
 /// the fields of a JSON object.
 fn pair_canary(matcher: &str, tenants: &str) -> String {
     format!(
-        r#"{{"match":{{{matcher}}},"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},"canary":{{"profiles":{{"decode":"q"}},"tenants":{tenants}}}}}"#
+        r#"{{"match":{{{matcher}}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"canary":{{"profile":{{"decode":"q"}},"tenants":{tenants}}}}}"#
     )
-}
-
-/// A binding whose shadow by one profile no lone request reaches under a
-/// host that asks one at the `single` phase alone. `profile` is its live
-/// profile.
-fn never_run(profile: &str) -> String {
-    format!(r#"{{"match":{{"phase":["decode"]}},"profile":"{profile}","shadow":"q"}}"#)
 }
 
 /// Over a catalog whose host says what a caller of its requests can be
 /// ([`StageRegistry::resolving_callers`]), the validator refuses a caller
 /// no request of that host has at each place a document names one: a
-/// binding's `match.tenant`, an entry of its canary's `tenants`, and its
-/// `match.priority`. A pair's binding is asked as a binding of one profile
-/// is. The refusal is the field's path, its value as written and the
-/// host's own reason. A priority bound the document leaves out is asked at
-/// the end of its numbers. A caller the host has is taken, at each place.
+/// binding's `match.tenant` and an entry of its canary's `tenants`. A
+/// pair's binding is asked as a binding of one profile is. The refusal is
+/// the field's path, its value as written and the host's own reason. A
+/// caller the host has is taken, at each place. So is every range of
+/// `match.priority`: the band is the engine's to make, and the host is
+/// asked nothing of it.
 #[test]
 fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names_one() {
     let resolving = stating().resolving_callers(Resolved);
@@ -531,24 +501,6 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
             "nobody",
             NO_TENANT,
         ),
-        (
-            r#"{"match":{"priority":{"min":10}},"profile":"p"}"#,
-            "bindings[0].match.priority",
-            r#"{"min":10}"#,
-            NO_BAND,
-        ),
-        (
-            r#"{"match":{"priority":{"max":-1}},"profile":"p"}"#,
-            "bindings[0].match.priority",
-            r#"{"max":-1}"#,
-            NO_BAND,
-        ),
-        (
-            r#"{"match":{"priority":{"min":10,"max":12}},"profile":"p"}"#,
-            "bindings[0].match.priority",
-            r#"{"min":10,"max":12}"#,
-            NO_BAND,
-        ),
         // A later binding's field is named by that binding's place.
         (
             r#"{"match":{"model":"m"},"profile":"p"},{"match":{"tenant":"nobody"},"profile":"p"}"#,
@@ -574,14 +526,18 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
         r#"{"match":{"tenant":"acme"},"profile":"p"}"#,
         r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#,
         pair_taken.as_str(),
-        r#"{"match":{"priority":{"max":5}},"profile":"p"}"#,
-        r#"{"match":{"priority":{"min":9}},"profile":"p"}"#,
+        r#"{"match":{"priority":{"max":-1}},"profile":"p"}"#,
+        r#"{"match":{"priority":{"min":10}},"profile":"p"}"#,
         r#"{"match":{"priority":{"min":0,"max":9}},"profile":"p"}"#,
     ] {
+        // A build without `in-process` refuses a match by priority.
+        if !cfg!(feature = "in-process") && taken.contains("priority") {
+            continue;
+        }
         assert_eq!(answered(taken), None, "{taken}");
     }
     // A range whose `min` is above its `max` is the document's own to
-    // refuse, by its bound, where the host answers nothing of it.
+    // refuse, by its bound.
     assert_eq!(
         answered(r#"{"match":{"priority":{"min":5,"max":1}},"profile":"p"}"#),
         Some(refused(
@@ -593,10 +549,9 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
 }
 
 /// Of two faults the validator answers the one it asks first. The host's
-/// judge comes first, then the callers, then the shadow no lone request
-/// reaches, then the document's content. The callers are asked binding by
-/// binding in the document's order, and in a binding its tenants come
-/// first, its match's and then its canary's, then its band.
+/// judge comes first, then the callers, then the document's content. The
+/// callers are asked binding by binding in the document's order, and in a
+/// binding its match's tenant comes ahead of its canary's.
 #[test]
 fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
     let hosts = |document: &PolicySpec| match document.generation {
@@ -608,57 +563,30 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
         _ => Ok(()),
     };
     let judged = Some(refused("generation", "7", "a number this host runs"));
-    let both = stating()
-        .judged_by(hosts)
-        .resolving_callers(Resolved)
-        .asking_singles_at_the_single_phase();
+    let both = stating().judged_by(hosts).resolving_callers(Resolved);
     let answered = |bindings: &str, generation: u64| {
         let mut document = spec_with_binding(bindings);
         document.generation = generation;
         document.validate_in(&both, &[]).err()
     };
     let nobody = |at: &str| Some(refused(at, "nobody", NO_TENANT));
-    let no_band = |at: &str| Some(refused(at, r#"{"min":10}"#, NO_BAND));
 
     // Inside one binding.
     let two_tenants = r#"{"match":{"tenant":"nobody"},"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#;
     assert_eq!(answered(two_tenants, 1), nobody("bindings[0].match.tenant"));
-    let canary_and_band = pair_canary(r#""priority":{"min":10}"#, r#"["acme","nobody"]"#);
-    assert_eq!(
-        answered(&canary_and_band, 1),
-        nobody("bindings[0].canary.tenants")
-    );
-    let tenant_and_band = r#"{"match":{"tenant":"nobody","priority":{"min":10}},"profile":"p"}"#;
-    assert_eq!(
-        answered(tenant_and_band, 1),
-        nobody("bindings[0].match.tenant")
-    );
 
     // Across two bindings the earlier binding answers, whichever its field.
-    let by_band = r#"{"match":{"model":"a","priority":{"min":10}},"profile":"p"}"#;
+    let by_canary =
+        r#"{"match":{"model":"a"},"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#;
     let by_tenant = r#"{"match":{"model":"b","tenant":"nobody"},"profile":"p"}"#;
     assert_eq!(
-        answered(&format!("{by_band},{by_tenant}"), 1),
-        no_band("bindings[0].match.priority")
+        answered(&format!("{by_canary},{by_tenant}"), 1),
+        nobody("bindings[0].canary.tenants")
     );
     assert_eq!(
-        answered(&format!("{by_tenant},{by_band}"), 1),
+        answered(&format!("{by_tenant},{by_canary}"), 1),
         nobody("bindings[0].match.tenant")
     );
-
-    // A caller ahead of a shadow no lone request reaches, in either order
-    // of their bindings, and that shadow ahead of the content's fault.
-    let shadow = never_run("p");
-    assert_eq!(
-        answered(&format!("{shadow},{by_tenant}"), 1),
-        nobody("bindings[1].match.tenant")
-    );
-    assert_eq!(
-        answered(&format!("{by_tenant},{shadow}"), 1),
-        nobody("bindings[0].match.tenant")
-    );
-    assert_eq!(answered(&shadow, 1), Some(outside(0)));
-    assert_eq!(answered(&never_run("nowhere"), 1), Some(outside(0)));
 
     // A caller ahead of the content's fault: a profile the document does
     // not hold, and a version this build does not read.
@@ -673,33 +601,35 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
 
     // The host's judge ahead of each.
     assert_eq!(answered(unheld, 7), judged);
-    assert_eq!(answered(&shadow, 7), judged);
-    assert_eq!(answered(&format!("{by_band},{shadow}"), 7), judged);
+    assert_eq!(answered(by_tenant, 7), judged);
 }
 
-/// A catalog that says neither word is asked nothing: the validator
-/// answers a document over it as it did. A host that states both facts of
-/// a caller takes any tenant and any band, and the stock table refuses the
-/// field as not in this build. A shadow no lone request reaches under
-/// another host stands over both. A word a host says alone asks its own
-/// question alone, and a question of [`Callers`] a host does not write
-/// answers nothing.
+/// A catalog that leaves the word out is asked nothing: the validator
+/// answers a document over it as it did. A host that states a caller's
+/// tenant takes any tenant, and the stock table refuses a tenant's field
+/// as not in this build. A match by priority stands over both in a build
+/// with `in-process`: the band is the engine's own to make. A question of [`Callers`] a host does not
+/// write answers nothing.
 #[test]
-fn a_catalog_that_says_neither_word_answers_as_it_did() {
+fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let named = [
         r#"{"match":{"tenant":"nobody"},"profile":"p"}"#.to_owned(),
         r#"{"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#.to_owned(),
         r#"{"match":{"priority":{"min":10}},"profile":"p"}"#.to_owned(),
         pair_canary("", r#"["acme"]"#),
-        never_run("p"),
     ];
     let over = |catalog: &StageRegistry, bindings: &str| {
         spec_with_binding(bindings).validate_in(catalog, &[]).err()
     };
-    for bindings in &named {
+    // A build without `in-process` refuses a match by priority.
+    let by_band = |bindings: &&String| bindings.contains("priority");
+    let taken = named
+        .iter()
+        .filter(|b| cfg!(feature = "in-process") || !by_band(b));
+    for bindings in taken {
         assert_eq!(over(&stating(), bindings), None, "{bindings}");
     }
-    // The stock table opens no field of a caller, and takes the shadow.
+    // The stock table opens no field of a caller.
     let stock = StageRegistry::builtin();
     let lacking = |path: &str, what: &'static str| {
         Some(SpecError::NotInBuild {
@@ -715,75 +645,20 @@ fn a_catalog_that_says_neither_word_answers_as_it_did() {
         over(&stock, &named[1]),
         lacking("bindings[0].canary.tenants", "a canary by tenants")
     );
-    assert_eq!(
-        over(&stock, &named[2]),
-        lacking("bindings[0].match.priority", "the priority matcher")
-    );
-    assert_eq!(over(&stock, &named[4]), None);
-
-    // The shadow's word alone asks nothing of a caller, and the callers'
-    // word alone takes the shadow.
-    let singles = stating().asking_singles_at_the_single_phase();
-    for bindings in &named[..4] {
-        assert_eq!(over(&singles, bindings), None, "{bindings}");
+    if cfg!(feature = "in-process") {
+        assert_eq!(over(&stock, &named[2]), None);
     }
-    assert_eq!(over(&singles, &named[4]), Some(outside(0)));
-    let resolving = stating().resolving_callers(Resolved);
-    assert_eq!(over(&resolving, &named[4]), None);
 
-    // A host that writes the tenant's question alone: the band is asked
-    // of the trait's own answer, which refuses nothing.
-    let tenants = stating().resolving_callers(TenantsAlone);
+    // A host that writes no question: the tenant is asked of the trait's
+    // own answer, which refuses nothing.
+    let silent = stating().resolving_callers(Silent);
+    assert_eq!(over(&silent, &named[0]), None);
+    // A later call replaces the answers.
+    let replaced = silent.resolving_callers(Resolved);
     assert_eq!(
-        over(&tenants, &named[0]),
+        over(&replaced, &named[0]),
         Some(refused("bindings[0].match.tenant", "nobody", NO_TENANT))
     );
-    assert_eq!(over(&tenants, &named[2]), None);
-    // A later call replaces the answers.
-    let replaced = tenants.resolving_callers(Resolved);
-    assert_eq!(
-        over(&replaced, &named[2]),
-        Some(refused(
-            "bindings[0].match.priority",
-            r#"{"min":10}"#,
-            NO_BAND
-        ))
-    );
-}
-
-/// A host that asks a lone request at the `single` phase alone says so on
-/// its catalog ([`StageRegistry::asking_singles_at_the_single_phase`]),
-/// and the validator refuses over it a shadow by one profile whose binding
-/// leaves the `single` phase out, as not in this build and by the shadow's
-/// path. Under no phase list, and under one that holds `single`, the
-/// shadow is taken. A pair's shadows by side are taken: they are reached
-/// where the pair is decided.
-#[test]
-fn a_shadow_no_lone_request_reaches_is_refused_over_a_host_that_says_so() {
-    let singles = StageRegistry::builtin().asking_singles_at_the_single_phase();
-    let answered = |bindings: &str| spec_with_binding(bindings).validate_in(&singles, &[]).err();
-    let scoped =
-        |phases: &str| format!(r#"{{"match":{{"phase":{phases}}},"profile":"p","shadow":"q"}}"#);
-    for phases in [r#"["decode"]"#, r#"["prefill"]"#, r#"["prefill","decode"]"#] {
-        assert_eq!(answered(&scoped(phases)), Some(outside(0)), "{phases}");
-    }
-    for phases in ["[]", r#"["single"]"#, r#"["single","decode"]"#] {
-        assert_eq!(answered(&scoped(phases)), None, "{phases}");
-    }
-    assert_eq!(answered(r#"{"profile":"p","shadow":"q"}"#), None);
-    // The first such binding is named, by its own place.
-    let second = format!(
-        r#"{{"match":{{"model":"m"}},"profile":"p"}},{}"#,
-        never_run("p")
-    );
-    assert_eq!(answered(&second), Some(outside(1)));
-    // The refusal as a document's writer reads it.
-    let said = answered(&never_run("p")).map(|refusal| refusal.to_string());
-    let reads = "bindings[0].shadow: a shadow outside the single phase is not in this build";
-    assert_eq!(said.as_deref(), Some(reads));
-    // A pair's shadows by side.
-    let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":{"prefill":"q","decode":"q"}}"#;
-    assert_eq!(answered(pair), None);
 }
 
 /// A document whose `tenants` is the JSON object `section`.
@@ -793,44 +668,55 @@ fn bounding(section: &str) -> PolicySpec {
     ))
 }
 
-/// A document that states a tenant's highest band (`tenants`) is taken by
-/// a host that states each request's tenant and its band, in a build with
-/// the engine over worker lists. Under a host that says one of the two
-/// words, or neither, the section is told as not in this build, by its
-/// path. A section with no entry asks nothing of a host. A fault of the
-/// section's shape outranks what the build lacks: an empty id, and more
-/// than 1,024 ids. The key `"*"` stands beside the ids and is not counted.
+/// A document whose `tenants` states a priority under a tenant's id is
+/// taken by a host that states each request's tenant, in a build with the
+/// engine over worker lists. Under any other host the section is told as
+/// not in this build, by its path. A section that states one under the
+/// key `"*"` alone reads no tenant, and is taken under every host. So is
+/// an entry that states none: it only lists its tenant, and nothing of it
+/// is read. A section with no entry asks nothing of a host. A fault of
+/// the section's shape outranks what the build lacks: an empty id, and
+/// more ids than the bound. The key `"*"` stands beside the ids and is
+/// not counted.
 #[test]
-fn a_tenants_section_is_taken_by_a_host_that_states_tenants_and_bands() {
+fn a_tenants_priority_under_its_id_is_taken_by_a_host_that_states_tenants() {
     let section = bounding(r#"{"acme":{"max_priority":-1},"*":{"max_priority":0}}"#);
+    let star = bounding(r#"{"*":{"max_priority":0}}"#);
     let lacks = || SpecError::NotInBuild {
         path: "tenants".to_owned(),
-        what: "a tenant's highest band",
+        what: "a tenant's priority",
     };
     let stock = StageRegistry::builtin;
-    for host in [
-        stock(),
-        stock().stating_tenants(),
-        stock().stating_priorities(),
-    ] {
-        assert_eq!(section.validate_in(&host, &[]).err(), Some(lacks()));
-        let empty = bounding("{}").validate_in(&host, &[]);
-        assert!(empty.is_ok(), "a section with no entry asks nothing");
-    }
-    let said = "tenants: a tenant's highest band is not in this build";
+    assert_eq!(section.validate_in(&stock(), &[]).err(), Some(lacks()));
+    let empty = bounding("{}").validate_in(&stock(), &[]);
+    assert!(empty.is_ok(), "a section with no entry asks nothing");
+    let said = "tenants: a tenant's priority is not in this build";
     assert_eq!(lacks().to_string(), said);
-    let both = stock().stating_tenants().stating_priorities();
-    // The section reads a request's tenant and its band: its host states
-    // both of each request under it.
+    let both = stock().stating_tenants();
+    // The section reads a request's tenant where it names one, and makes
+    // its band under either.
     #[cfg(feature = "in-process")]
     {
         let taken = section.validate_in(&both, &[]).expect("the section");
         assert_eq!(taken.asks_of_callers(), (true, true));
+        let starred = star.validate_in(&stock(), &[]).expect("the star alone");
+        assert_eq!(starred.asks_of_callers(), (false, true));
         let unread = bounding("{}").validate_in(&both, &[]).expect("none");
         assert_eq!(unread.asks_of_callers(), (false, false));
+        // An entry that states no priority only lists its tenant: every
+        // host takes it, and nothing of it is read.
+        let listed = bounding(r#"{"acme":{}}"#);
+        let listed = listed.validate_in(&stock(), &[]).expect("a listing");
+        assert_eq!(listed.asks_of_callers(), (false, false));
+        // Beside a cap of `"*"` the listing still reads no tenant.
+        let beside = bounding(r#"{"acme":{},"*":{"max_priority":0}}"#);
+        let beside = beside.validate_in(&stock(), &[]).expect("the star");
+        assert_eq!(beside.asks_of_callers(), (false, true));
     }
     #[cfg(not(feature = "in-process"))]
-    assert_eq!(section.validate_in(&both, &[]).err(), Some(lacks()));
+    for document in [&section, &star] {
+        assert_eq!(document.validate_in(&both, &[]).err(), Some(lacks()));
+    }
 
     // An empty id is refused, under a host that would not take the section.
     let unnamed = bounding(r#"{"":{"max_priority":0}}"#);
@@ -846,14 +732,77 @@ fn a_tenants_section_is_taken_by_a_host_that_states_tenants_and_bands() {
         let entries: Vec<String> = ids.chain([r#""*":{}"#.to_owned()]).collect();
         bounding(&format!("{{{}}}", entries.join(",")))
     };
+    let most = super::super::MAX_TENANTS;
     #[cfg(feature = "in-process")]
-    assert!(listing(1_024).validate_in(&both, &[]).is_ok());
+    assert!(listing(most).validate_in(&both, &[]).is_ok());
     let over = SpecError::TooManyListed {
         path: "tenants",
-        count: 1_025,
-        max: 1_024,
+        count: most + 1,
+        max: most,
     };
-    assert_eq!(listing(1_025).validate_in(&stock(), &[]).err(), Some(over));
+    assert_eq!(
+        listing(most + 1).validate_in(&stock(), &[]).err(),
+        Some(over)
+    );
+}
+
+/// The most tenants a document lists is the most that one rate limit
+/// counts: a tenant that a document names can be limited by it.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_bound_on_a_documents_tenants_is_the_limiters_own() {
+    use crate::engine::framework::limits::TENANTS;
+    assert_eq!(super::super::MAX_TENANTS, TENANTS);
+}
+
+/// The entry for `id` states its priority at its cap.
+fn assert_priority_cap(mut spec: PolicySpec, id: &str) {
+    let host = stating();
+    let at_cap = spec.validate_in(&host, &[]).err();
+    #[cfg(feature = "in-process")]
+    assert_eq!(at_cap, None);
+    #[cfg(not(feature = "in-process"))]
+    assert!(matches!(at_cap, Some(SpecError::NotInBuild { path, .. }) if path == "tenants"));
+
+    let tenant = spec.tenants.get_mut(id).expect("the tenant");
+    let cap = tenant.priority.expect("a priority at the cap");
+    tenant.priority = Some(cap + 1);
+    let refused = spec.validate_in(&host, &[]).expect_err("one over the cap");
+    assert_eq!(refused.field_path(), format!("tenants.{id}.priority"));
+}
+
+#[test]
+fn a_tenants_own_cap_takes_its_priority_at_the_cap_and_refuses_one_over() {
+    let spec = bounding(
+        r#"{"acme":{"priority":5,"max_priority":5},"batch":{"priority":-8,"max_priority":-8},"*":{"priority":-4,"max_priority":-4}}"#,
+    );
+    for id in ["acme", "batch", "*"] {
+        assert_priority_cap(spec.clone(), id);
+    }
+}
+
+#[test]
+fn a_tenant_without_its_own_cap_takes_its_priority_up_to_the_wildcard_cap() {
+    let spec = bounding(r#"{"acme":{"priority":-4},"*":{"max_priority":-4}}"#);
+    assert_priority_cap(spec, "acme");
+}
+
+#[test]
+fn a_tenant_without_either_cap_takes_its_priority_up_to_the_table_default() {
+    let mut spec = bounding(r#"{"acme":{"priority":7},"*":{"priority":7}}"#);
+    spec.view.priority.default = 7;
+    assert_priority_cap(spec.clone(), "acme");
+    assert_priority_cap(spec, "*");
+}
+
+/// The priority that an entry reads from the `"*"` entry is held to the cap
+/// of `"*"` alone. Above the entry's own cap it is taken, and the engine
+/// cuts it: a tenant with a low cap need not restate its priority.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
+    let spec = bounding(r#"{"acme":{"max_priority":10},"*":{"priority":50,"max_priority":100}}"#);
+    assert_eq!(spec.validate_in(&stating(), &[]).err(), None);
 }
 
 /// A test host none of whose requests is of a tenant but `acme`.

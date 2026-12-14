@@ -29,7 +29,7 @@ use smg_worker::{
 
 use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
         framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
@@ -47,6 +47,7 @@ mod drawn;
 mod enforced;
 mod kinds;
 mod narrowed;
+mod refusal_block;
 mod trued;
 mod would_refuse;
 
@@ -60,7 +61,7 @@ fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec 
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -92,12 +93,9 @@ fn heard(limits: Value) -> PolicySpec {
     document
 }
 
-/// `document` as applied by a host that states each request's tenant and
-/// its priority band.
+/// `document` as applied by a host that states each request's tenant.
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -111,6 +109,18 @@ fn hosted(document: &PolicySpec) -> &'static InProcess {
 /// The engine of a document as `applied`, for the life of the process.
 fn hosted_as(applied: AppliedSpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied)))
+}
+
+/// The engine of the stock rotation under `limits`, each admission's
+/// `share` left out, in a host that states each request's tenant and band
+/// and the count of hosts.
+pub(super) fn among_hosts(limits: Value) -> &'static InProcess {
+    let document = limiting(stock("round_robin"), 1, limits);
+    let mut admissions = document.admissions.values();
+    assert!(admissions.all(Admission::share_is_auto), "a share left out");
+    let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted_as(applied.expect("the document validates"))
 }
 
 /// What each limit of the admission `batch` counted under the document
@@ -480,7 +490,8 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
 /// of a held band reads one charge and one judgement behind its two asks.
 #[test]
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
@@ -509,7 +520,8 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
 /// and one of a held band is charged first and judged then.
 #[test]
 fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     for admission in document.admissions.values_mut() {
@@ -656,7 +668,8 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
@@ -705,7 +718,8 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
     // A load limit beside the rate limit: the admission judges, and no pick
     // decides.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
         admission.rate_limits =
@@ -949,7 +963,8 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
 /// states a load limit over sends, with a binding of the model `plain` ahead of
 /// it under the admission `capped`, of rate limits alone.
 fn capped_beside_a_load_limit() -> PolicySpec {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
     let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({
@@ -957,7 +972,7 @@ fn capped_beside_a_load_limit() -> PolicySpec {
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
-    document.bindings[0].admission = Some(BindingAdmission::Named("capped".to_owned()));
+    document.bindings[0].admission = Some("capped".to_owned());
     document
 }
 
@@ -1181,10 +1196,11 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
-    // The spec's two heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 7, "{page}");
+    // The limit's two, then the hosts' two and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    // The hosts' two heads of two lines and their rows, then the spec's two
+    // heads of two lines, its gauge's row and its two counts.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 6 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries
@@ -1219,7 +1235,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
           PICK}},
         "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
            "admission":"batch"}]}"#;
     let text = text.replace("PICK", pick).replace("LIMITS", limits);
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
