@@ -441,8 +441,8 @@ fn decided_behind<'a, G: Generation>(
 /// `Err(None)` means the host skipped the ask by rule, even if the link was unavailable.
 /// No list, items without the three encode lists, invalid keyed columns ([`columns_fit`])
 /// or an oversized stated name skip a first ask. See also [`side_named`] and [`read_by_all`].
-/// Hash the spec's blocks locally. The controller cannot read a borrowed tree, so the
-/// frame omits block hashes.
+/// Hash the spec's blocks locally because the controller cannot read a borrowed tree.
+/// The frame carries the hashes that fit. `left_out` counts the rest.
 #[inline(always)]
 fn frame<G: Generation>(
     engine: &'static InProcess,
@@ -818,14 +818,14 @@ impl<G: Generation> Asked<'_, G> {
     /// See [`Self::place_saying`] for local fallback after a discarded pick.
     ///
     /// # Errors
-    ///
     /// [`Unplaced`] includes the following outcomes.
     /// - The controller can shed or queue the request. If keyed encode facts or classes
     ///   differ in length from their lists, the host declines regardless of the answer.
     /// - For a retryable missing answer, the host can keep a controller ticket. Wait with
-    ///   [`InProcess::turn`] and ask again at its turn. A kept first ask gets an immediate turn.
+    ///   [`InProcess::turn`] and ask again at its turn.
     /// - A host that holds requests may issue its own ticket for a retryable unanswered
-    ///   first ask in a held band. Admission or band-entry caps and closure can cause a shed.
+    ///   first ask in a held band. A ticket that keeps the pending ask has no retry delay.
+    /// - Admission or band-entry caps and closure can cause a shed instead of a host ticket.
     /// - Local decisions can return the errors of [`InProcess::place`], including when
     ///   the ask was skipped or a later ask cannot help.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {

@@ -77,9 +77,9 @@ fn stands_ready<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn 
 
 /// Try to report the remaining open window, at most one frame per window per session.
 /// Without a window or standing session, skip the veto. Count alternatives for the gateway
-/// in that session's welcome. `Link::veto_window` rechecks the session and vetoes under
-/// its write lock so concurrent vetoes cannot rely on each other. Vetoing the last worker
-/// would force a shed instead of leaving another target or local fallback available.
+/// in that session's welcome. Under the write lock, `Link::veto_window` rechecks the session
+/// and vetoes on substitutes in `beside` so two vetoes cannot rely on each other's worker.
+/// Vetoing the last worker would force a shed and preclude another target or local fallback.
 #[cold]
 #[inline(never)]
 fn says_refused<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn Worker) {
@@ -166,9 +166,9 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 
 /// The holder writes the registry, so its record normally gives the listed object.
 /// If a borrowed list still contains the previous object, the registry may still name it
-/// by the id in the holder's entry. Skip this fallback while a row is leaving. A new
-/// registration's entry can precede the registry write, so that id can still point to
-/// another record's object. Skip unknown rows and objects absent from this list.
+/// by the id in the holder's entry. Skip this fallback while a row is leaving, including
+/// when a key's row is replaced. The holder writes the new entry first, so the registry
+/// can still list the old row's object under that id. Skip unknown rows and unlisted objects.
 pub(super) fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
