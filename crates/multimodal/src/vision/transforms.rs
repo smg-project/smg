@@ -9281,6 +9281,70 @@ mod tests {
         }
     }
 
+    /// Through `with_kernels`, which receives the sets `keep` pushes out:
+    /// after a fifth key is kept, the store holds four sets within its bytes,
+    /// the pushed-out key misses, and the pushed-out set's last reference is
+    /// the test's own, so the caller dropped it and put nothing back.
+    #[test]
+    fn a_set_pushed_out_through_the_entry_is_dropped_by_it() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let meet = |width| kept.with_kernels::<3, _>(&key(width), |_| ());
+        for width in 100..104 {
+            meet(width);
+            meet(width);
+        }
+        let first = kept_set(&kept, &key(100)).expect("kept");
+        meet(104);
+        meet(104);
+        let held = kept_keys(&kept);
+        assert_eq!(held, [104, 103, 102, 101].map(key));
+        let state = kept.state.lock().unwrap();
+        let bytes: usize = state.sets.iter().flatten().map(|kept| kept.bytes).sum();
+        drop(state);
+        assert!(bytes <= KEPT_BYTES);
+        assert!(
+            !matches!(kept.find(&key(100)), Found::Kept(_)),
+            "a pushed-out set is found"
+        );
+        assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+    }
+
+    /// Keeping a key takes exactly that key off the keys met once: of three
+    /// keys met once, the one kept leaves the list, and each of the other two
+    /// is known at its second meeting and kept then.
+    #[test]
+    fn keeping_a_key_takes_only_that_key_off_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for kept_one in [100, 101, 102] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            drop(kept.keep(
+                key(kept_one),
+                &Arc::new(ResampleKernels::new::<3>(&key(kept_one))),
+            ));
+            let seen = kept.state.lock().unwrap().seen;
+            assert!(
+                !seen.contains(&Some(key(kept_one))),
+                "{kept_one} still met once"
+            );
+            for width in [100, 101, 102]
+                .into_iter()
+                .filter(|width| *width != kept_one)
+            {
+                assert!(seen.contains(&Some(key(width))), "{width} left the list");
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "{width} treated as new"
+                );
+            }
+        }
+    }
+
     /// A clip keeps its set without taking a slot of the keys met once: a
     /// single resize's size met once, three other keys and a clip later, is
     /// still known the second time.
