@@ -421,7 +421,9 @@ pub(crate) fn is_live(entry: &NodeState) -> bool {
     !matches!(status_of(entry), NodeStatus::Down | NodeStatus::Leaving)
 }
 
-/// An unconfirmed pod or verdict. The value names the member that answered, if any.
+/// The metadata key that marks an entry no member's word stands behind: a
+/// watch's entry for a pod, a verdict on one, or, valued with the other name
+/// its member answered under, a retired alias.
 pub(crate) const DISCOVERED: &str = "discovered";
 
 /// Whether no member's word stands behind `entry`.
@@ -441,144 +443,10 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
-// The watch's socket outlives a failed probe and stays local until the UID ends.
+// This node last saw the pod Ready, not at this node's own address. A failed
+// probe consumes the pod's report, never this mark, so a later step from
+// Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
-const POD_AT_SOCKET: &str = "pod-seen:socket:";
-const POD_MEMBER: &str = "pod-member:";
-const MEMBER_POD: &str = "member-pod:";
-
-fn bare_name(name: &str) -> Option<&str> {
-    name.split_once('/').map(|(_, bare)| bare)
-}
-
-fn local_link<'a>(own: Option<&'a NodeState>, prefix: &str, name: &str) -> Option<&'a str> {
-    let linked = own?.metadata.get(&format!("{prefix}{name}"))?;
-    std::str::from_utf8(linked).ok()
-}
-
-fn next_report() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PodPhase {
-    Ready,
-    NotReady,
-    Terminating,
-    Displaced,
-}
-
-#[derive(Clone, Copy)]
-struct PodObservation<'a> {
-    address: Option<&'a str>,
-    generation: u64,
-    phase: PodPhase,
-}
-
-impl<'a> PodObservation<'a> {
-    fn read(own: Option<&'a NodeState>, name: &str) -> Option<Self> {
-        let seen = own?.metadata.get(&format!("{POD_SEEN}{name}"))?;
-        let (&phase, rest) = seen.split_first()?;
-        let (generation, address) = rest.split_first_chunk()?;
-        let address = std::str::from_utf8(address).ok()?;
-        Some(Self {
-            address: (!address.is_empty()).then_some(address),
-            generation: u64::from_le_bytes(*generation),
-            phase: match phase {
-                0 => PodPhase::Ready,
-                1 => PodPhase::NotReady,
-                2 => PodPhase::Terminating,
-                3 => PodPhase::Displaced,
-                _ => return None,
-            },
-        })
-    }
-
-    fn address(own: Option<&'a NodeState>, name: &str) -> Option<&'a str> {
-        Self::read(own, name)?.active_address()
-    }
-
-    fn active_address(self) -> Option<&'a str> {
-        self.address.filter(|_| self.phase != PodPhase::Displaced)
-    }
-
-    fn at_socket(own: Option<&'a NodeState>, address: &str) -> Option<&'a str> {
-        local_link(own, POD_AT_SOCKET, address)
-    }
-
-    fn unbound_at(own: Option<&'a NodeState>, address: &str) -> Option<&'a str> {
-        let pod = Self::at_socket(own, address)?;
-        local_link(own, POD_MEMBER, pod).is_none().then_some(pod)
-    }
-
-    fn holds(self, own: Option<&'a NodeState>, name: &str, address: &str) -> bool {
-        self.active_address() == Some(address)
-            && Self::at_socket(own, address).is_none_or(|pod| pod == name)
-    }
-
-    fn restart_owner(own: Option<&'a NodeState>, name: &str, address: &str) -> Option<&'a str> {
-        Self::unbound_at(own, address)
-            .filter(|pod| bare_name(pod) == Some(name))
-            .or_else(|| local_link(own, MEMBER_POD, name))
-    }
-
-    fn replace(own: &mut NodeState, name: &str, next: Option<(PodPhase, Option<&str>)>) {
-        let key = format!("{POD_SEEN}{name}");
-        if let Some(address) = PodObservation::address(Some(own), name) {
-            let previous = format!("{POD_AT_SOCKET}{address}");
-            if own
-                .metadata
-                .get(&previous)
-                .is_some_and(|pod| pod.as_slice() == name.as_bytes())
-            {
-                own.metadata.remove(&previous);
-            }
-        }
-        let Some((phase, address)) = next else {
-            own.metadata.remove(&key);
-            return;
-        };
-        if let Some(address) = address {
-            let socket = format!("{POD_AT_SOCKET}{address}");
-            match phase {
-                PodPhase::Ready => {
-                    own.metadata.insert(socket, name.as_bytes().to_vec());
-                }
-                PodPhase::NotReady | PodPhase::Terminating => {
-                    own.metadata
-                        .entry(socket)
-                        .or_insert_with(|| name.as_bytes().to_vec());
-                }
-                PodPhase::Displaced => {}
-            }
-        }
-        let value = [
-            [phase as u8].as_slice(),
-            next_report().to_le_bytes().as_slice(),
-            address.unwrap_or_default().as_bytes(),
-        ]
-        .concat();
-        own.metadata.insert(key, value);
-    }
-
-    // A relist and delayed gossip carry no evidence of a new occupant.
-    fn rejects(self, own: Option<&'a NodeState>, write: &Write<'_>) -> bool {
-        match write {
-            Write::Peer(entry) if is_live(entry) => {
-                self.address.is_some()
-                    && (is_ready_pod(entry) || self.address == Some(entry.address.as_str()))
-                    && !self.holds(own, &entry.name, &entry.address)
-            }
-            _ if self.phase != PodPhase::Displaced => false,
-            Write::Ready { address, .. } => self.address == Some(address.as_str()),
-            Write::NotReady(_, address) | Write::Terminating(_, address) => {
-                address.is_none() || self.address == address.as_deref()
-            }
-            _ => false,
-        }
-    }
-}
 
 // A repeated report keeps the socket valid for an answer, but earns a new try on failure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -590,7 +458,8 @@ struct SocketReports {
 
 impl SocketReports {
     fn record(own: &mut NodeState, key: String, address: &str, check_while_live: bool) {
-        let latest = next_report();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let latest = NEXT.fetch_add(1, Ordering::Relaxed);
         let (first, check_while_live) = own
             .metadata
             .get(&key)
@@ -641,20 +510,6 @@ impl SocketReports {
             *check = 0;
         }
     }
-
-    fn forget_socket(own: &mut NodeState, name: &str, socket: &str) {
-        for prefix in PROBE_SOURCES {
-            let key = format!("{prefix}{name}");
-            if own
-                .metadata
-                .get(&key)
-                .and_then(|value| Self::read(value))
-                .is_some_and(|(_, previous)| previous == socket)
-            {
-                own.metadata.remove(&key);
-            }
-        }
-    }
 }
 
 fn note_probe_address(
@@ -662,22 +517,15 @@ fn note_probe_address(
     self_name: &str,
     write: &Write<'_>,
     accepted: Option<&NodeState>,
-    change: ProbeChanges,
 ) {
     let name = write.name(self_name);
     if name == self_name {
         return;
     }
-    if let Some((PodPhase::Ready, Some(socket))) = &change.observation {
-        let previous = PodObservation::unbound_at(table.get(self_name), socket)
-            .filter(|&pod| pod != name)
-            .map(str::to_owned);
-        if let Some(pod) = previous {
-            retire_previous_alias(table, self_name, &pod, None);
-        }
-    }
     let held = table.get(name);
     let unconfirmed = held.is_some_and(|held| !is_confirmed(held));
+    let check_while_live = matches!(write, Write::Ready { address, .. }
+        if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let Some(own) = table
         .get_mut(self_name)
         .filter(|own| status_of(own) == NodeStatus::Alive)
@@ -687,19 +535,10 @@ fn note_probe_address(
     if unconfirmed && accepted.is_some_and(is_confirmed) {
         own.metadata.remove(&format!("{PEER_PROBE}{name}"));
     }
-    if let Some((phase, address)) = change.observation {
-        PodObservation::replace(own, name, Some((phase, address.as_deref())));
-    }
-    if change.invalidate {
-        SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
-        if let Some(key) = change.linked {
-            SocketReports::restart(own, key);
-        }
-    }
     match write {
         Write::Ready { address, .. } if *address != own.address => {
-            // A peer may supply a different advertised address before our first dial.
-            SocketReports::record(own, format!("{POD_PROBE}{name}"), address, true);
+            SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
+            own.metadata.insert(format!("{POD_SEEN}{name}"), vec![1]);
         }
         Write::Peer(member)
             if unconfirmed
@@ -712,166 +551,39 @@ fn note_probe_address(
         Write::Answer { probe, .. } if accepted.is_some() && probe.target.name == name => {
             if let ProbeSource::Restart { key, .. } = &probe.source {
                 SocketReports::checked(own, key);
-            } else if PodObservation::address(Some(own), name)
-                == Some(probe.target.address.as_str())
-            {
-                SocketReports::checked(own, &format!("{POD_PROBE}{name}"));
             }
         }
-        Write::Ready { .. } | Write::Deleted(_) | Write::Replaced(_) => {
+        // A ready pod at this node's own address ends its pod's report alone.
+        Write::Ready { .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            PodObservation::replace(own, name, None);
+            own.metadata.remove(&format!("{POD_SEEN}{name}"));
         }
-        Write::NotReady(..) | Write::Terminating(..) => {
+        // A peer's report outlives the pod, but no reply sent before the pod
+        // went away may restore the member. Ready to not ready counts once,
+        // so a relist that finds the pod still not ready leaves later probes
+        // standing. Every deletion counts: the watcher reports a pod deleted
+        // when it starts to terminate and again when it is gone, and a reply
+        // sent in between proves nothing. A new pod always counts.
+        Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
+            let was_ready = own.metadata.remove(&format!("{POD_SEEN}{name}")).is_some();
+            if was_ready || !matches!(write, Write::NotReady(_)) {
+                SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
+            }
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
 }
 
-/// Only the last watched socket to answer as a member can withdraw it.
-/// A member's own word can replace the discovery, so the watch keeps its link locally.
-fn watched_member<'a>(
+/// A retired alias names its member. A discovery alone has no member yet.
+fn member_behind<'a>(
     table: &'a BTreeMap<String, NodeState>,
-    own: Option<&NodeState>,
-    name: &str,
+    held: &'a NodeState,
 ) -> Option<&'a NodeState> {
-    table.get(local_link(own, POD_MEMBER, name)?)
-}
-
-fn bound_member<'a>(
-    table: &'a BTreeMap<String, NodeState>,
-    own: Option<&NodeState>,
-    pod: &NodeState,
-) -> Option<&'a NodeState> {
-    if let Some(member) = watched_member(table, own, &pod.name) {
-        return Some(member);
-    }
-    let alias = pod
-        .metadata
-        .get(DISCOVERED)
-        .filter(|name| !name.is_empty())?;
-    let member = std::str::from_utf8(alias).ok()?;
-    // An alias learned between UIDs has no claim on the next watched pod.
-    if PodObservation::read(own, &pod.name).is_some()
-        || local_link(own, MEMBER_POD, member).is_some_and(|owner| owner != pod.name)
-    {
-        return None;
-    }
-    table.get(member)
-}
-
-fn update_binding(
-    table: &mut BTreeMap<String, NodeState>,
-    self_name: &str,
-    write: &Write<'_>,
-    accepted: Option<&NodeState>,
-    invalidate_probes: bool,
-) -> bool {
-    let name = write.name(self_name);
-    let own = table.get(self_name);
-    let watched = |probe: &Probe<'_>| {
-        PodObservation::read(own, name)
-            .is_some_and(|pod| pod.holds(own, name, &probe.target.address))
-    };
-    let mut inferred = None;
-    let next = match write {
-        Write::Retire {
-            probe,
-            answered: Some(member),
-        } if *member != self_name && watched(probe) => Some(*member),
-        Write::Deleted(_) | Write::Replaced(_) => None,
-        Write::Ready { .. } if invalidate_probes => None,
-        Write::Answer { probe, .. } if accepted.is_some_and(is_live) && watched(probe) => None,
-        Write::Answer { probe, .. }
-            if accepted.is_some_and(is_live)
-                && probe
-                    .member_target()
-                    .is_none_or(|target| target.name == name) =>
-        {
-            let Some(pod) = probe.pod(own, name) else {
-                return false;
-            };
-            inferred = Some(pod.to_owned());
-            Some(name)
-        }
-        _ => return false,
-    };
-    let name = inferred.as_deref().unwrap_or(name);
-    let previous_member = local_link(own, POD_MEMBER, name);
-    if previous_member == next {
-        return next.is_some();
-    }
-    // An unrelated name at a departed member's socket joins separately.
-    if let Some(member) = next {
-        if previous_member.is_none()
-            && bare_name(name) != Some(member)
-            && !table.get(name).is_some_and(is_discovered)
-        {
-            return false;
-        }
-    }
-    let old_key = previous_member.map(|member| format!("{MEMBER_POD}{member}"));
-    let Some(own) = table
-        .get_mut(self_name)
-        .filter(|own| status_of(own) == NodeStatus::Alive)
-    else {
-        return false;
-    };
-    let pod_key = format!("{POD_MEMBER}{name}");
-    if let Some(key) = old_key {
-        own.metadata.remove(&pod_key);
-        own.metadata.remove(&key);
-    }
-    let Some(member) = next else {
-        return false;
-    };
-    own.metadata.insert(pod_key, member.as_bytes().to_vec());
-    let previous = own
-        .metadata
-        .insert(format!("{MEMBER_POD}{member}"), name.as_bytes().to_vec());
-    if let Some(pod) = previous
-        .as_deref()
-        .and_then(|pod| std::str::from_utf8(pod).ok())
-    {
-        retire_previous_alias(table, self_name, pod, Some(member));
-    }
-    true
-}
-
-// Retire the former pod's own socket. The new member may still advertise it.
-fn retire_previous_alias(
-    table: &mut BTreeMap<String, NodeState>,
-    self_name: &str,
-    pod: &str,
-    member: Option<&str>,
-) {
-    let Some(own) = table.get_mut(self_name) else {
-        return;
-    };
-    own.metadata.remove(&format!("{POD_MEMBER}{pod}"));
-    let Some(socket) = PodObservation::address(Some(own), pod).map(str::to_owned) else {
-        return;
-    };
-    PodObservation::replace(own, pod, Some((PodPhase::Displaced, Some(&socket))));
-    SocketReports::forget_socket(own, pod, &socket);
-    let Some(old) = table.get_mut(pod) else {
-        return;
-    };
-    let was = status_of(old);
-    let reused = old.address == socket && is_live(old);
-    let Some(alias) = old.metadata.get_mut(DISCOVERED) else {
-        return;
-    };
-    if !reused && member.is_none_or(|member| alias.as_slice() != member.as_bytes()) {
-        return;
-    }
-    alias.clear();
-    old.version = old.version.saturating_add(1);
-    if reused {
-        old.status = NodeStatus::Down as i32;
-        let how = format_args!("pod displaced; was {was:?}");
-        log::info!("{}", member_transition_line(old, how));
+    match held.metadata.get(DISCOVERED) {
+        None => Some(held),
+        Some(name) if name.is_empty() => None,
+        Some(name) => table.get(std::str::from_utf8(name).ok()?),
     }
 }
 
@@ -896,9 +608,7 @@ fn restart_hints<'a>(
                 let (reports, address) = SocketReports::read(value)?;
                 let checking =
                     reports.check_while_live && is_confirmed(held) && held.address != address;
-                if (!checking && is_live(held))
-                    || bound_member(table, own, held).is_some_and(is_live)
-                {
+                if !checking && is_live(member_behind(table, held).unwrap_or(held)) {
                     return None;
                 }
                 Some(RestartHint {
@@ -928,25 +638,14 @@ fn current_restart<'a>(
         .filter(|hint| hint.address == target.address)
 }
 
-fn advertised(entry: &NodeState) -> NodeState {
-    let metadata = entry
-        .metadata
-        .iter()
-        .filter(|(key, _)| {
-            !PROBE_SOURCES
-                .iter()
-                .chain([&POD_SEEN, &POD_MEMBER, &MEMBER_POD])
-                .any(|&prefix| key.starts_with(prefix))
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    NodeState {
-        name: entry.name.clone(),
-        address: entry.address.clone(),
-        status: entry.status,
-        version: entry.version,
-        metadata,
-    }
+fn advertised(mut entry: NodeState) -> NodeState {
+    entry.metadata.retain(|key, _| {
+        !PROBE_SOURCES
+            .iter()
+            .chain([&POD_SEEN])
+            .any(|&prefix| key.starts_with(prefix))
+    });
+    entry
 }
 
 enum ProbeSource {
@@ -955,11 +654,18 @@ enum ProbeSource {
     Restart { key: String, reports: SocketReports },
 }
 
-/// Even a join must match the watch at dial time, once the responder's name is known.
+struct MemberAtDial {
+    address: String,
+    status: i32,
+    version: u64,
+    discovered: bool,
+}
+
+/// The responder's name is unknown until the socket answers.
 pub(crate) struct Probe<'a> {
     target: &'a NodeState,
     source: ProbeSource,
-    at_dial: BTreeMap<String, NodeState>,
+    members: HashMap<String, MemberAtDial>,
 }
 
 impl<'a> Probe<'a> {
@@ -978,18 +684,34 @@ impl<'a> Probe<'a> {
                 }
             })
         };
-        Self {
-            target,
-            source,
-            at_dial: table.clone(),
-        }
+        Self::new(target, table, source)
     }
 
     pub(crate) fn join(target: &'a NodeState, table: &BTreeMap<String, NodeState>) -> Self {
+        Self::new(target, table, ProbeSource::Join)
+    }
+
+    fn new(
+        target: &'a NodeState,
+        table: &BTreeMap<String, NodeState>,
+        source: ProbeSource,
+    ) -> Self {
+        let members = table
+            .values()
+            .map(|member| {
+                let seen = MemberAtDial {
+                    address: member.address.clone(),
+                    status: member.status,
+                    version: member.version,
+                    discovered: is_discovered(member),
+                };
+                (member.name.clone(), seen)
+            })
+            .collect();
         Self {
             target,
-            source: ProbeSource::Join,
-            at_dial: table.clone(),
+            source,
+            members,
         }
     }
 
@@ -1002,45 +724,17 @@ impl<'a> Probe<'a> {
     }
 
     fn unchanged(&self, member: &NodeState) -> bool {
-        self.at_dial.get(&member.name) == Some(member)
+        self.members.get(&member.name).is_some_and(|seen| {
+            seen.address == member.address
+                && seen.status == member.status
+                && seen.version == member.version
+                && seen.discovered == is_discovered(member)
+        })
     }
 
-    fn unchanged_target(
-        &self,
-        table: &BTreeMap<String, NodeState>,
-        self_name: &str,
-        held: &NodeState,
-    ) -> bool {
+    fn unchanged_target(&self, table: &BTreeMap<String, NodeState>, held: &NodeState) -> bool {
         self.unchanged(held)
-            && bound_member(table, table.get(self_name), held)
-                .is_none_or(|member| self.unchanged(member))
-    }
-
-    // A routine probe follows the member even if it advertises a namesake's socket.
-    // A restart or join follows the dialled socket and can transfer the binding.
-    fn pod<'b>(&self, own: Option<&'b NodeState>, name: &str) -> Option<&'b str> {
-        let bound = local_link(own, MEMBER_POD, name);
-        if self
-            .live_target()
-            .is_some_and(|target| target.name == name && is_confirmed(target))
-            && bound
-                .and_then(|pod| PodObservation::read(own, pod))
-                .is_some_and(|pod| pod.phase == PodPhase::Ready)
-        {
-            return bound;
-        }
-        PodObservation::restart_owner(own, name, &self.target.address)
-    }
-
-    // A confirmed entry can survive a UID change with the same version and address.
-    fn same_pod(&self, own: Option<&NodeState>, self_name: &str, name: &str) -> bool {
-        let generation = |own| {
-            let seen = |pod: &str| PodObservation::read(own, pod).map(|seen| seen.generation);
-            let pod = self.pod(own, name).unwrap_or(name);
-            let socket = PodObservation::at_socket(own, &self.target.address);
-            (seen(pod), socket.and_then(seen))
-        };
-        generation(self.at_dial.get(self_name)) == generation(own)
+            && member_behind(table, held).is_none_or(|member| self.unchanged(member))
     }
 
     fn accepts(
@@ -1050,14 +744,6 @@ impl<'a> Probe<'a> {
         answer: &NodeUpdate,
     ) -> bool {
         let target = self.target;
-        let own = table.get(self_name);
-        if !self.same_pod(own, self_name, &answer.name)
-            || self.member_target().is_some_and(|member| {
-                member.name != answer.name && !self.same_pod(own, self_name, &member.name)
-            })
-        {
-            return false;
-        }
         if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
             // A member's own answer can clear a newer suspicion at the same socket.
             return self.live_target().is_some_and(is_confirmed)
@@ -1077,7 +763,7 @@ impl<'a> Probe<'a> {
                 .is_some_and(|hint| {
                     hint.key == key
                         && hint.reports.first == reports.first
-                        && self.unchanged_target(table, self_name, hint.held)
+                        && self.unchanged_target(table, hint.held)
                 }),
         }
     }
@@ -1117,7 +803,7 @@ impl<'a> Probe<'a> {
         let Some(held) = table.get(&target.name) else {
             return;
         };
-        if !self.unchanged_target(table, self_name, held) {
+        if !self.unchanged_target(table, held) {
             return;
         }
         let live = is_confirmed(held);
@@ -1160,11 +846,12 @@ impl<'a> Probe<'a> {
     pub(crate) fn state_sync(table: &BTreeMap<String, NodeState>, self_name: &str) -> StateSync {
         let nodes = table
             .values()
+            .cloned()
             .map(|member| {
                 if member.name == self_name {
                     advertised(member)
                 } else {
-                    member.clone()
+                    member
                 }
             })
             .collect();
@@ -1172,9 +859,9 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Replies and failures must still match the watched pod and dialled socket.
-/// The answering member must also be current. Only an `Alive` reply after the
-/// latest departure restores it, and a failure consumes only its own report.
+/// A reply needs both the dialled socket and the answering member to stay
+/// current. Only an `Alive` reply after the latest departure restores a member,
+/// and a failed probe consumes only its own report.
 ///
 /// Only this node writes under its name. A Ready pod cannot claim this
 /// node's address.
@@ -1187,8 +874,8 @@ pub(crate) enum Write<'a> {
         answer: &'a NodeUpdate,
         probe: &'a Probe<'a>,
     },
-    /// A miss advances an unchanged live member or consumes a restart report.
-    /// A different name answering retires the previous occupant.
+    /// A restart socket failed or answered under another name. Only the
+    /// latter retires an unchanged live occupant.
     Retire {
         probe: &'a Probe<'a>,
         answered: Option<&'a str>,
@@ -1198,28 +885,13 @@ pub(crate) enum Write<'a> {
         name: &'a str,
         address: String,
     },
-    /// A watch may first learn a pod's socket while it is unavailable.
-    NotReady(&'a str, Option<String>),
-    /// Mark the pod Down and keep its binding so removal can invalidate intervening probes.
-    Terminating(&'a str, Option<String>),
-    /// Final removal marks the pod Down and clears its binding for the next UID.
+    /// A watch's pod `name`, not ready.
+    NotReady(&'a str),
+    /// A watch's pod `name`, deleted or terminating.
     Deleted(&'a str),
-    /// Retire the old UID's discovery and advance its version even if unbound.
-    /// A confirmed member keeps its entry.
+    /// A watch's pod `name`, replaced by a new pod of that name: its report
+    /// and its alias end, and a confirmed member stands.
     Replaced(&'a str),
-}
-
-#[derive(Default)]
-struct ProbeChanges {
-    observation: Option<(PodPhase, Option<String>)>,
-    invalidate: bool,
-    linked: Option<String>,
-}
-
-#[derive(Default)]
-struct PodChange<'a> {
-    probes: ProbeChanges,
-    bare_member: Option<&'a NodeState>,
 }
 
 impl Write<'_> {
@@ -1230,112 +902,10 @@ impl Write<'_> {
             Self::Answer { answer, .. } => &answer.name,
             Self::Retire { probe, .. } => &probe.target.name,
             Self::Ready { name, .. }
-            | Self::NotReady(name, _)
-            | Self::Terminating(name, _)
+            | Self::NotReady(name)
             | Self::Deleted(name)
             | Self::Replaced(name) => name,
         }
-    }
-
-    /// A move or withdrawal invalidates earlier probes under both names once.
-    /// Before an answer, match each bare entry or report against the watch's socket.
-    fn pod_change<'a>(
-        &mut self,
-        table: &'a BTreeMap<String, NodeState>,
-        own: Option<&NodeState>,
-    ) -> Option<PodChange<'a>> {
-        let phase = match self {
-            Self::Ready { .. } => Some(PodPhase::Ready),
-            Self::NotReady(..) => Some(PodPhase::NotReady),
-            Self::Terminating(..) => Some(PodPhase::Terminating),
-            _ => None,
-        };
-        let binding = |name: &str| watched_member(table, own, name);
-        let (name, address, bound) = match self {
-            Self::Ready { name, address } => (*name, Some(address.as_str()), binding(name)),
-            Self::NotReady(name, address) | Self::Terminating(name, address) => {
-                let bound = binding(name);
-                // A changed annotation cannot move a binding until the new socket is Ready.
-                if bound.is_some() || own.is_some_and(|own| address.as_ref() == Some(&own.address))
-                {
-                    *address = None;
-                }
-                (*name, address.as_deref(), bound)
-            }
-            Self::Deleted(name) | Self::Replaced(name) => (*name, None, binding(name)),
-            _ => return None,
-        };
-        let seen = PodObservation::read(own, name);
-        let previous = seen.and_then(PodObservation::active_address);
-        let changed = address.is_some() && previous != address;
-        let moved = previous.is_some() && changed;
-        let repeated = !changed && seen.is_some_and(|pod| Some(pod.phase) == phase);
-        let ready = phase == Some(PodPhase::Ready);
-        let invalidate = match phase {
-            Some(PodPhase::Ready) => moved,
-            Some(PodPhase::NotReady) => {
-                changed || seen.is_some_and(|pod| pod.phase == PodPhase::Ready)
-            }
-            Some(PodPhase::Terminating) => !repeated,
-            _ => true,
-        };
-        let observation = phase
-            .filter(|_| !repeated)
-            .map(|phase| (phase, address.or(previous).map(str::to_owned)));
-        let mut change = PodChange {
-            probes: ProbeChanges {
-                observation,
-                invalidate,
-                linked: None,
-            },
-            bare_member: None,
-        };
-        if (ready && !moved) || (phase == Some(PodPhase::Terminating) && repeated) {
-            return Some(change);
-        }
-        let bare = bare_name(name);
-        let Some(member) = bound.or_else(|| table.get(bare?)) else {
-            return Some(change);
-        };
-        let matches_socket = |owner: Option<&str>, candidate: &str| match owner {
-            Some(owner) => owner == name,
-            None => previous == Some(candidate) || (!ready && address == Some(candidate)),
-        };
-        let owner = local_link(own, MEMBER_POD, &member.name)
-            .or_else(|| PodObservation::at_socket(own, &member.address));
-        if bare == Some(member.name.as_str()) && matches_socket(owner, &member.address) {
-            change.bare_member = Some(member);
-        }
-        if invalidate {
-            let key = format!("{PEER_PROBE}{}", member.name);
-            if own
-                .and_then(|own| own.metadata.get(&key))
-                .and_then(|value| SocketReports::read(value))
-                .is_some_and(|(_, address)| {
-                    matches_socket(
-                        PodObservation::restart_owner(own, &member.name, address),
-                        address,
-                    )
-                })
-            {
-                change.probes.linked = Some(key);
-            }
-        }
-        Some(change)
-    }
-}
-
-/// Gossip carries no UID. Only a local probe can establish a binding.
-fn drop_peer_binding(held: Option<&NodeState>, entry: &mut NodeState) {
-    let held = held
-        .filter(|held| held.address == entry.address)
-        .and_then(|held| held.metadata.get(DISCOVERED));
-    if let Some(binding) = entry
-        .metadata
-        .get_mut(DISCOVERED)
-        .filter(|binding| held != Some(&**binding))
-    {
-        binding.clear();
     }
 }
 
@@ -1349,64 +919,56 @@ pub(crate) fn write_member(
     self_name: &str,
     mut write: Write<'_>,
 ) -> Option<Written> {
-    let own = table.get(self_name);
-    let held = table.get(write.name(self_name));
-    if PodObservation::read(own, write.name(self_name)).is_some_and(|pod| pod.rejects(own, &write))
-    {
-        return None;
-    }
     if let Write::Peer(entry) = &mut write {
-        drop_peer_binding(held, entry);
+        drop_unheld_alias(table.get(&entry.name), entry);
     }
-    let pod = write.pod_change(table, own);
-    let name = write.name(self_name);
-    let from_watch = pod.is_some();
-    let PodChange {
-        probes,
-        bare_member,
-    } = pod.unwrap_or_default();
-    if matches!(write, Write::Terminating(..)) && !probes.invalidate {
-        return None;
-    }
-    let rule = |write: &Write<'_>, held| ruled(table, self_name, write, held, probes.invalidate);
-    let entry = rule(&write, held);
-    let bare = bare_member.and_then(|member| match write {
-        Write::Ready { .. } => rule(&Write::Replaced(&member.name), Some(member)),
-        _ => rule(&write, Some(member)),
-    });
-    let keep_socket = update_binding(table, self_name, &write, entry.as_ref(), probes.invalidate);
     if let Write::Retire { probe, .. } = &write {
-        if entry.is_none() && !keep_socket {
+        if probe.live_target().is_none() {
             probe.discard_restart(table, self_name);
             return None;
         }
     }
-    note_probe_address(table, self_name, &write, entry.as_ref(), probes);
-    let mut record = |entry: NodeState| {
-        let held = table.insert(entry.name.clone(), entry.clone());
-        (held, entry)
-    };
-    let written = entry.map(&mut record);
-    let linked = bare.map(record);
-    if from_watch {
-        if written.is_none() && linked.is_none() {
-            log::debug!("Router pod {name}: the entry held stands");
-        }
-        for (held, node) in written.iter().chain(&linked) {
-            log_pod_change(held.as_ref(), node);
-        }
+    let entry = ruled(table, self_name, &write);
+    note_probe_address(table, self_name, &write, entry.as_ref());
+    let entry = entry?;
+    let held = table.insert(entry.name.clone(), entry.clone());
+    Some((held, entry))
+}
+
+/// Gossip carries no pod UID: a peer's alias stands only where this node holds it.
+fn drop_unheld_alias(held: Option<&NodeState>, entry: &mut NodeState) {
+    let held = held
+        .filter(|held| held.address == entry.address)
+        .and_then(|held| held.metadata.get(DISCOVERED));
+    if let Some(alias) = entry
+        .metadata
+        .get_mut(DISCOVERED)
+        .filter(|alias| held != Some(&**alias))
+    {
+        alias.clear();
     }
-    written.or(linked)
+}
+
+/// A pod's alias ends with its UID, and the next version voids the old pod's probes.
+fn pod_ended(held: &NodeState, status: i32) -> NodeState {
+    let mut entry = NodeState {
+        status,
+        version: held.version.saturating_add(1),
+        ..held.clone()
+    };
+    if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
+        alias.clear();
+    }
+    entry
 }
 
 fn ruled(
     table: &BTreeMap<String, NodeState>,
     self_name: &str,
     write: &Write<'_>,
-    held: Option<&NodeState>,
-    invalidate_probes: bool,
 ) -> Option<NodeState> {
     let own = table.get(self_name);
+    let held = table.get(write.name(self_name));
     if let Some(leave) = held.filter(|entry| status_of(entry) == NodeStatus::Leaving) {
         match write {
             Write::Answer { .. } => {}
@@ -1421,12 +983,16 @@ fn ruled(
         }
     }
     let entry = match write {
+        Write::Replaced(_) => {
+            let held = held.filter(|held| is_discovered(held))?;
+            pod_ended(held, held.status)
+        }
         Write::Leave => {
             let own = own?;
             return Some(NodeState {
                 status: NodeStatus::Leaving as i32,
                 version: own.version.saturating_add(1),
-                ..advertised(own)
+                ..advertised(own.clone())
             });
         }
         Write::Peer(entry) if entry.name == self_name => {
@@ -1439,38 +1005,14 @@ fn ruled(
         }
         Write::Peer(entry) => newer(table, own, entry)?,
         Write::Answer { answer, probe } => return probe.answer(table, self_name, answer),
-        Write::Retire {
-            probe,
-            answered: None,
-        } => {
-            let target = probe.live_target()?;
-            if !probe.same_pod(own, self_name, &target.name) {
-                return None;
-            }
-            GossipController::probe_verdict(held?, target)?
-        }
-        Write::Retire {
-            probe,
-            answered: Some(answered),
-        } => {
-            let answered = *answered;
+        Write::Retire { probe, answered } => {
+            let answered = (*answered)?;
             let probed = probe.target;
             let held = held?;
-            if answered == probed.name {
-                return None;
-            }
-            if probe.live_target().is_some() {
-                if held != probed || !probe.same_pod(own, self_name, &probed.name) {
-                    return None;
-                }
-            } else if answered == self_name
-                || PodObservation::address(own, &held.name)? != probed.address
-                || held.metadata.get(DISCOVERED)?.as_slice() == answered.as_bytes()
-            {
+            if held != probed || answered == probed.name {
                 return None;
             }
             let mut entry = NodeState {
-                address: probed.address.clone(),
                 status: NodeStatus::Down as i32,
                 version: held.version.saturating_add(1),
                 ..held.clone()
@@ -1492,43 +1034,23 @@ fn ruled(
             };
             newer(table, own, &entry)?
         }
-        Write::NotReady(_, address) => {
-            let held = held.filter(|held| match status_of(held) {
-                NodeStatus::Init | NodeStatus::Alive => true,
-                NodeStatus::Suspected => invalidate_probes && is_discovered(held),
-                NodeStatus::Down | NodeStatus::Leaving => false,
-            })?;
-            let obsolete =
-                is_discovered(held) && address.as_ref().is_some_and(|new| *new != held.address);
-            let status = if obsolete {
-                NodeStatus::Down
-            } else {
-                NodeStatus::Suspected
-            };
+        Write::NotReady(_) => {
+            let held = held
+                .filter(|held| matches!(status_of(held), NodeStatus::Init | NodeStatus::Alive))?;
             NodeState {
-                status: status as i32,
+                status: NodeStatus::Suspected as i32,
                 version: held.version.saturating_add(1),
                 ..held.clone()
             }
         }
-        Write::Terminating(..) | Write::Deleted(_) | Write::Replaced(_) => {
-            let held = held?;
-            let replaced = matches!(write, Write::Replaced(_));
-            if replaced && !is_discovered(held) {
-                return None;
-            }
-            let mut entry = held.clone();
-            if !matches!(write, Write::Terminating(..)) {
-                if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
-                    alias.clear();
-                }
-            }
-            entry.status = NodeStatus::Down as i32;
-            if !replaced && entry == *held {
-                return None;
-            }
-            entry.version = held.version.saturating_add(1);
-            entry
+        Write::Deleted(_) => {
+            let aliased = |held: &NodeState| {
+                held.metadata
+                    .get(DISCOVERED)
+                    .is_some_and(|alias| !alias.is_empty())
+            };
+            let held = held.filter(|held| status_of(held) != NodeStatus::Down || aliased(held))?;
+            pod_ended(held, NodeStatus::Down as i32)
         }
     };
     let own_pod = is_ready_pod(&entry) && own.is_some_and(|own| own.address == entry.address);
@@ -1559,24 +1081,17 @@ fn newer(
     if !replaces(table, own, held, entry) {
         return None;
     }
-    let verdict = matches!(status_of(entry), NodeStatus::Suspected | NodeStatus::Down);
-    if verdict && entry.address != held.address {
-        return None;
-    }
-    // A verdict can come back without the discovery marker after passing through a peer.
-    let keep = if is_discovered(held) {
-        (verdict || is_discovered(entry))
-            && held.address == entry.address
-            && PodObservation::address(own, &held.name) == Some(held.address.as_str())
-    } else {
-        verdict && is_discovered(entry)
-    };
-    if keep {
-        return (held.status != entry.status || held.version != entry.version).then(|| NodeState {
-            status: entry.status,
-            version: entry.version,
-            ..held.clone()
-        });
+    if matches!(status_of(entry), NodeStatus::Suspected | NodeStatus::Down) {
+        if entry.address != held.address {
+            return None;
+        }
+        // A missed pod probe cannot turn a confirmed member back into a discovery.
+        if !is_discovered(held) && entry.metadata.get(DISCOVERED).is_some_and(Vec::is_empty) {
+            return Some(NodeState {
+                metadata: held.metadata.clone(),
+                ..entry.clone()
+            });
+        }
     }
     Some(entry.clone())
 }
@@ -1600,7 +1115,7 @@ fn replaces(
         if same_pod && !changed && is_ready_pod(held) {
             return false;
         }
-        let replaceable = bound_member(table, own, held).is_none_or(|member| !is_live(member));
+        let replaceable = member_behind(table, held).is_none_or(|member| !is_live(member));
         return later && (replaceable || (!same_pod && changed));
     }
     let same = incoming.version == held.version;
@@ -1634,26 +1149,7 @@ impl MemberTable {
 
     /// Writes the pod `name` not ready, where the rule lets it.
     pub fn pod_not_ready(&self, name: &str) -> Option<Written> {
-        self.pod_unavailable(name, None, false)
-    }
-
-    /// Writes the pod `name` terminating, where the rule lets it.
-    pub fn pod_terminating(&self, name: &str) -> Option<Written> {
-        self.pod_unavailable(name, None, true)
-    }
-
-    /// An unavailable pod's socket can identify a member without supplying a new probe.
-    pub fn pod_unavailable(
-        &self,
-        name: &str,
-        address: Option<String>,
-        terminating: bool,
-    ) -> Option<Written> {
-        self.write(if terminating {
-            Write::Terminating(name, address)
-        } else {
-            Write::NotReady(name, address)
-        })
+        self.write(Write::NotReady(name))
     }
 
     /// Writes the pod `name` deleted, where the rule lets it.
@@ -1661,8 +1157,8 @@ impl MemberTable {
         self.write(Write::Deleted(name))
     }
 
-    /// Ends the report of the pod `name` that a new pod of that name
-    /// replaced, so no answer to a probe of the old pod counts for the new one.
+    /// Ends the report and the alias of the pod `name` that a new pod of that
+    /// name replaced, so no answer to a probe of the old pod counts for the new one.
     pub fn pod_replaced(&self, name: &str) {
         self.write(Write::Replaced(name));
     }
@@ -1670,27 +1166,6 @@ impl MemberTable {
     fn write(&self, write: Write<'_>) -> Option<Written> {
         write_member(&mut self.state.write(), &self.self_name, write)
     }
-}
-
-fn log_pod_change(held: Option<&NodeState>, node: &NodeState) {
-    // A relist may change the address without changing the status.
-    if held.is_some_and(|old| old.status == node.status && old.address == node.address) {
-        return;
-    }
-    let how = match status_of(node) {
-        NodeStatus::Alive => format!("a ready pod at {}", node.address),
-        NodeStatus::Suspected => "a pod not ready".to_owned(),
-        _ => "a deleted pod".to_owned(),
-    };
-    let was = match held {
-        None => String::new(),
-        Some(old) if old.address == node.address => format!("; was {:?}", status_of(old)),
-        Some(old) => format!("; was {:?} at {}", status_of(old), old.address),
-    };
-    log::info!(
-        "{}",
-        member_transition_line(node, format_args!("{how}{was}"))
-    );
 }
 
 /// The one info line a member's status change writes, whoever changes the

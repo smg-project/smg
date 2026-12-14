@@ -123,10 +123,7 @@ async fn peer_list_reports_alive_only() {
     ])));
     let members = smg_mesh::MemberTable::new(Arc::clone(&state), "node-a");
     let peers = ClusterStatePeerList::new(state, "node-a".into());
-    for (pod, socket) in [
-        ("blue/node-b", "127.0.0.1:9001"),
-        ("node-d", "127.0.0.1:9003"),
-    ] {
+    for (pod, socket) in [("router-0", "127.0.0.1:9001"), ("node-d", "127.0.0.1:9003")] {
         let (_, discovery) = members.pod_ready(pod, socket.into()).expect("probe target");
         assert_eq!(discovery.status(), NodeStatus::Alive);
         assert_eq!(peers.alive_peers(), ["node-b"], "{pod}");

@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use smg_mesh::{
-    gossip::{NodeState, NodeStatus},
-    status_of, ClusterState,
-};
+use smg_mesh::ClusterState;
 use smg_service_discovery::testing::make_labeled_pod;
 use tracing_test::traced_test;
 
@@ -33,8 +30,7 @@ fn router_config_and_pod() -> (MeshDiscoveryConfig, Pod) {
 
 #[test]
 fn test_apply_router_event_apply_then_delete() {
-    let (mut config, pod, _) = router_namesakes();
-    config.namespace.clone_from(&pod.metadata.namespace);
+    let (config, pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
     let mut routers = RouterPods::default();
 
@@ -127,41 +123,6 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
 }
 
 #[test]
-fn a_withdrawal_logs_each_changed_name_once() {
-    use crate::observability::logging::test_support::every_line;
-
-    let (config, blue, _) = router_namesakes();
-    for (event, status) in [
-        (Event::Apply(not_ready(blue.clone())), "Suspected"),
-        (Event::Apply(terminating(blue.clone())), "Down"),
-        (Event::Delete(blue.clone()), "Down"),
-        (Event::InitDone, "Down"),
-    ] {
-        let state = gateway_at("this-gateway", "10.1.0.8:7000");
-        let table = members(&state);
-        let mut routers = RouterPods::default();
-        let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-        apply(Event::Apply(blue.clone()));
-        let member = live_member("r1", "10.1.0.1:7100");
-        state.write().insert(member.name.clone(), member);
-        if matches!(event, Event::InitDone) {
-            apply(Event::Init);
-        }
-        let logs = every_line();
-        apply(event);
-        for (name, version) in [("blue/r1", 2), ("r1", 4)] {
-            let message = format!("Member {name} is {status} at version {version} ");
-            logs.assert(|lines| {
-                match lines.iter().filter(|line| line.contains(&message)).count() {
-                    1 => Ok(()),
-                    count => Err(format!("{count} lines for {message}")),
-                }
-            });
-        }
-    }
-}
-
-#[test]
 fn test_apply_router_event_terminating_marks_down() {
     let (config, mut pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
@@ -239,7 +200,7 @@ fn an_unparsable_pod_ip_supplies_no_ready_address() {
     if let Some(status) = pod.status.as_mut() {
         status.pod_ip = Some("not-an-ip".to_string());
     }
-    assert!(pod_address(&pod, "r1", &config, 7000).is_none());
+    assert!(ready_address(&pod, "r1", &config, 7000).is_none());
 }
 
 #[traced_test]
@@ -492,290 +453,6 @@ fn a_list_read_again_drops_the_router_pods_that_went() {
     assert_eq!(heard(Event::Init), None);
     assert_eq!(heard(Event::InitApply(r2)), None);
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
-}
-
-fn router_namesakes() -> (MeshDiscoveryConfig, Pod, Pod) {
-    let (config, mut blue) = router_config_and_pod();
-    blue.metadata.namespace = Some("blue".into());
-    let mut green = blue.clone();
-    green.metadata.namespace = Some("green".into());
-    green.metadata.uid = Some("uid-green".into());
-    green.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.2".into());
-    (config, blue, green)
-}
-
-fn terminating(mut pod: Pod) -> Pod {
-    pod.metadata.deletion_timestamp = Some(Time(Default::default()));
-    pod
-}
-
-fn live_member(name: &str, address: &str) -> NodeState {
-    NodeState {
-        name: name.into(),
-        address: address.into(),
-        status: NodeStatus::Alive as i32,
-        version: 3,
-        ..NodeState::default()
-    }
-}
-
-fn gateway_at(name: &str, address: &str) -> ClusterState {
-    let state = ClusterState::default();
-    let own = live_member(name, address);
-    state.write().insert(own.name.clone(), own);
-    state
-}
-
-fn has_ready_peer(state: &ClusterState, socket: &str) -> bool {
-    state.read().values().any(|node| {
-        node.address == socket
-            && status_of(node) == NodeStatus::Alive
-            && smg_mesh::is_discovered(node)
-    })
-}
-
-#[test]
-fn each_gateway_probes_the_remote_namesakes_and_counts_both_uids_in_either_order() {
-    use Event::{Init, InitApply, InitDone};
-
-    let (config, blue, green) = router_namesakes();
-    let blue_addr = "10.1.0.1:7100";
-    let green_addr = "10.1.0.2:7100";
-    for (name, local) in [
-        ("blue-gateway", blue_addr),
-        ("green-gateway", green_addr),
-        ("blue/r1", blue_addr),
-        ("green/r1", green_addr),
-        ("r1", blue_addr),
-        ("observer", "10.1.0.8:7000"),
-    ] {
-        for (first, second) in [(&blue, &green), (&green, &blue)] {
-            let state = gateway_at(name, local);
-            let table = MemberTable::new(Arc::clone(&state), name);
-            let mut routers = RouterPods::default();
-            let mut apply = |event| {
-                routers.apply_router_event(&event, &config, &table, 7000);
-                routers.heard(&event, &config)
-            };
-            assert_eq!(apply(Init), None);
-            assert_eq!(apply(InitApply(first.clone())), None);
-            assert_eq!(apply(InitApply(second.clone())), None);
-            assert_eq!(apply(InitDone), NonZeroU32::new(2));
-
-            for (key, address) in [("blue/r1", blue_addr), ("green/r1", green_addr)] {
-                let remote = address != local;
-                assert_eq!(
-                    has_ready_peer(&state, address),
-                    remote,
-                    "{name} watching {key}"
-                );
-                let held = state.read();
-                assert_eq!(
-                    held.contains_key(key),
-                    remote || name == key,
-                    "{name} watching {key}"
-                );
-                let probe = format!("probe-pod:{key}");
-                assert_eq!(held[name].metadata.contains_key(&probe), remote, "{key}");
-                if remote {
-                    assert_eq!(held[key].address, address);
-                    assert_eq!(status_of(&held[key]), NodeStatus::Alive);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn a_relist_keeps_the_ready_namesake_when_the_previous_router_stops_serving() {
-    use Event::{Apply, Delete, Init, InitApply, InitDone};
-    use NodeStatus::{Alive, Down, Suspected};
-
-    let (config, blue, green) = router_namesakes();
-    let mut no_ip = terminating(blue.clone());
-    no_ip.status = None;
-    for (old, expected) in [
-        (None, Down),
-        (Some(no_ip), Down),
-        (Some(not_ready(blue.clone())), Suspected),
-        (Some(blue.clone()), Alive),
-    ] {
-        for green_first in [false, true] {
-            let state = gateway_at("this-gateway", "10.1.0.8:7000");
-            let table = members(&state);
-            let mut routers = RouterPods::default();
-            let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-            apply(Apply(blue.clone()));
-            apply(Init);
-            if green_first {
-                apply(InitApply(green.clone()));
-                apply(Init);
-                assert!(has_ready_peer(&state, "10.1.0.1:7100"), "interrupted list");
-                apply(InitApply(green.clone()));
-            }
-            if let Some(pod) = &old {
-                apply(InitApply(pod.clone()));
-            }
-            if !green_first {
-                apply(InitApply(green.clone()));
-            }
-            apply(InitDone);
-            assert!(has_ready_peer(&state, "10.1.0.2:7100"), "completed relist");
-            assert_eq!(status_of(&state.read()["blue/r1"]), expected);
-            let ready = state.read()["green/r1"].clone();
-            assert_eq!(status_of(&ready), Alive);
-            assert_eq!(ready.address, "10.1.0.2:7100");
-            let key = "probe-pod:green/r1";
-            let report = state.read()["this-gateway"].metadata[key].clone();
-            apply(Delete(blue.clone()));
-            assert_eq!(state.read()["green/r1"], ready);
-            assert_eq!(state.read()["this-gateway"].metadata[key], report);
-        }
-    }
-}
-
-fn answered_as(state: &ClusterState, pod: &str, member: &str) -> NodeState {
-    let mut held = state.write();
-    let alias = held.get_mut(pod).expect("discovered pod");
-    alias.status = NodeStatus::Down as i32;
-    alias.version += 1;
-    alias
-        .metadata
-        .get_mut("discovered")
-        .expect("discovery marker")
-        .extend_from_slice(member.as_bytes());
-    let own = &mut held
-        .get_mut("this-gateway")
-        .expect("watching gateway")
-        .metadata;
-    own.insert(format!("pod-member:{pod}"), member.as_bytes().to_vec());
-    own.insert(format!("member-pod:{member}"), pod.as_bytes().to_vec());
-    let confirmed = live_member(member, "10.9.0.1:7100");
-    held.insert(confirmed.name.clone(), confirmed.clone());
-    confirmed
-}
-
-#[test]
-fn a_cluster_watch_withdraws_the_member_named_for_its_pod() {
-    use Event::{Apply, Delete, Init, InitDone};
-    use NodeStatus::{Alive, Down, Suspected};
-
-    let (config, pod, green) = router_namesakes();
-    for (event, expected) in [
-        (Delete(pod.clone()), Down),
-        (Apply(terminating(pod.clone())), Down),
-        (Apply(not_ready(pod.clone())), Suspected),
-        (InitDone, Down),
-        (Delete(green.clone()), Alive),
-        (Apply(terminating(green.clone())), Alive),
-        (Apply(not_ready(green.clone())), Alive),
-    ] {
-        let state = gateway_at("this-gateway", "10.1.0.8:7000");
-        let table = members(&state);
-        let mut routers = RouterPods::default();
-        let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-        apply(Apply(pod.clone()));
-        answered_as(&state, "blue/r1", "r1");
-        apply(Apply(green.clone()));
-        if matches!(event, InitDone) {
-            apply(Init);
-        }
-        apply(event);
-        let held = &state.read()["r1"];
-        assert_eq!(status_of(held), expected);
-        assert_eq!(held.address, "10.9.0.1:7100");
-    }
-}
-
-#[test]
-fn an_unavailable_namesake_can_only_withdraw_the_member_at_its_socket() {
-    use NodeStatus::{Alive, Down, Suspected};
-
-    let (config, blue, green) = router_namesakes();
-    let mut no_ip = terminating(green.clone());
-    no_ip.status = None;
-    for (pod, expected) in [
-        (not_ready(blue.clone()), Suspected),
-        (terminating(blue), Down),
-        (not_ready(green.clone()), Alive),
-        (terminating(green), Alive),
-        (no_ip, Alive),
-    ] {
-        let state = gateway_at("this-gateway", "10.1.0.8:7000");
-        let member = live_member("r1", "10.1.0.1:7100");
-        state.write().insert(member.name.clone(), member);
-        let mut routers = RouterPods::default();
-        routers.apply_router_event(&Event::Apply(pod), &config, &members(&state), 7000);
-        let held = state.read();
-        assert_eq!(status_of(&held["r1"]), expected);
-        assert!(!held["this-gateway"]
-            .metadata
-            .keys()
-            .any(|key| key.starts_with("probe-pod:")));
-    }
-}
-
-#[test]
-fn a_corrected_socket_on_an_unavailable_pod_applies_through_removal() {
-    use NodeStatus::{Down, Suspected};
-
-    let (config, blue, _) = router_namesakes();
-    let mut fallback = not_ready(blue.clone());
-    fallback.metadata.annotations = None;
-    let ending = terminating(blue.clone());
-    let mut no_ip = ending.clone();
-    no_ip.status = None;
-    for (original, corrected, expected) in [
-        (fallback.clone(), not_ready(blue.clone()), Suspected),
-        (fallback.clone(), ending.clone(), Down),
-        (terminating(fallback), ending.clone(), Down),
-        (no_ip, ending, Down),
-    ] {
-        let state = gateway_at("this-gateway", "10.1.0.8:7000");
-        let table = members(&state);
-        let mut routers = RouterPods::default();
-        let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-        apply(Event::Apply(original));
-        let member = live_member("r1", "10.1.0.1:7100");
-        state.write().insert(member.name.clone(), member.clone());
-        apply(Event::Apply(corrected));
-        assert_eq!(status_of(&state.read()["r1"]), expected);
-        state.write().insert(member.name.clone(), member);
-        apply(Event::Delete(blue.clone()));
-        assert_eq!(status_of(&state.read()["r1"]), Down);
-    }
-}
-
-#[test]
-fn a_new_uid_can_reuse_a_retired_alias_after_removal() {
-    let (config, pod, _) = router_namesakes();
-    let mut replacement = pod.clone();
-    replacement.metadata.uid = Some("new".into());
-    let ending = terminating(pod.clone());
-    for removal in [
-        vec![Event::Delete(pod.clone())],
-        vec![Event::Init, Event::InitDone],
-        vec![Event::Apply(ending.clone()), Event::Delete(ending)],
-    ] {
-        let state = gateway_at("this-gateway", "10.1.0.8:7000");
-        let table = members(&state);
-        let mut routers = RouterPods::default();
-        let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-        apply(Event::Apply(pod.clone()));
-        let old = answered_as(&state, "blue/r1", "old");
-        for event in removal {
-            apply(event);
-        }
-        apply(Event::Apply(replacement.clone()));
-        apply(Event::Delete(pod.clone()));
-        let held = state.read();
-        assert_eq!(status_of(&held["blue/r1"]), NodeStatus::Alive);
-        assert_eq!(held["blue/r1"].address, "10.1.0.1:7100");
-        assert_eq!(held["old"], old);
-        let watch = &held["this-gateway"].metadata;
-        assert!(!watch.contains_key("pod-member:blue/r1"));
-        assert!(!watch.contains_key("member-pod:old"));
-    }
 }
 
 #[test]
@@ -1138,5 +815,140 @@ fn a_terminating_replacement_in_a_relist_voids_the_old_pods_probes() {
         report(),
         replaced,
         "a list without the replacement confirms it gone"
+    );
+}
+
+fn router_namesakes() -> (MeshDiscoveryConfig, Pod, Pod) {
+    let (config, mut blue) = router_config_and_pod();
+    blue.metadata.namespace = Some("blue".into());
+    let mut green = blue.clone();
+    green.metadata.namespace = Some("green".into());
+    green.metadata.uid = Some("uid-green".into());
+    green.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.2".into());
+    (config, blue, green)
+}
+
+fn terminating(mut pod: Pod) -> Pod {
+    pod.metadata.deletion_timestamp = Some(Time(Default::default()));
+    pod
+}
+
+/// A cluster-wide watch writes a pod under its own name, the name the chart
+/// gives its gateway, so the pod's end reaches its member wherever it advertises.
+#[test]
+fn a_cluster_wide_watch_withdraws_the_member_named_for_its_pod() {
+    use NodeStatus::{Alive, Down, Suspected};
+
+    let (config, blue, _) = router_namesakes();
+    assert_eq!(config.namespace, None, "a cluster-wide watch");
+    let mut wrong = Vec::new();
+    for (what, event, expected) in [
+        ("deleted", Event::Delete(blue.clone()), Down),
+        ("terminating", Event::Apply(terminating(blue.clone())), Down),
+        (
+            "not ready",
+            Event::Apply(not_ready(blue.clone())),
+            Suspected,
+        ),
+    ] {
+        for address in ["10.1.0.1:7100", "10.9.0.1:7100"] {
+            let state = ClusterState::default();
+            let table = members(&state);
+            let mut routers = RouterPods::default();
+            routers.apply_router_event(&Event::Apply(blue.clone()), &config, &table, 7000);
+            let word = NodeState {
+                name: "r1".into(),
+                address: address.into(),
+                status: Alive as i32,
+                version: 3,
+                ..NodeState::default()
+            };
+            state.write().insert(word.name.clone(), word);
+            routers.apply_router_event(&event, &config, &table, 7000);
+            let held = state.read().get("r1").map(status_of);
+            if held != Some(expected) {
+                wrong.push(format!("a pod {what}, its member at {address}: {held:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// While a pod holds its name, a namesake in another namespace writes nothing,
+/// at its own socket or at the holder's. The name passes on once the holder is gone.
+#[traced_test]
+#[test]
+fn a_namesake_in_another_namespace_writes_nothing_while_the_first_pod_holds_the_name() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_at_blue = green.clone();
+    green_at_blue.status.clone_from(&blue.status);
+    let holders = [
+        ("ready", blue.clone()),
+        ("not ready", not_ready(blue.clone())),
+        ("terminating", terminating(blue.clone())),
+    ];
+    let mut wrong = Vec::new();
+    for (holding, holder) in &holders {
+        for (at, namesake) in [("its own socket", &green), ("the holder's", &green_at_blue)] {
+            let seen = [
+                ("ready", vec![Apply(namesake.clone())]),
+                ("not ready", vec![Apply(not_ready(namesake.clone()))]),
+                ("terminating", vec![Apply(terminating(namesake.clone()))]),
+                ("deleted", vec![Delete(namesake.clone())]),
+                (
+                    "listed first",
+                    vec![
+                        Init,
+                        InitApply(namesake.clone()),
+                        InitApply(holder.clone()),
+                        InitDone,
+                    ],
+                ),
+            ];
+            for (what, events) in &seen {
+                let table_after = |with_namesake: bool| {
+                    let state = ClusterState::default();
+                    let table = members(&state);
+                    let mut routers = RouterPods::default();
+                    for event in [Apply(blue.clone()), Apply(holder.clone())] {
+                        routers.apply_router_event(&event, &config, &table, 7000);
+                    }
+                    for event in events {
+                        let from_namesake = matches!(event,
+                            Apply(pod) | InitApply(pod) | Delete(pod)
+                                if pod.metadata.namespace.as_deref() == Some("green"));
+                        if with_namesake || !from_namesake {
+                            routers.apply_router_event(event, &config, &table, 7000);
+                        }
+                    }
+                    let held = state.read().clone();
+                    held
+                };
+                if table_after(true) != table_after(false) {
+                    wrong.push(format!("holder {holding}, a namesake at {at} {what}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(logs_contain(
+        "Router pod r1 in namespace green is ignored: mesh discovery follows the pod of that \
+         name in namespace blue until it is gone"
+    ));
+
+    let state = ClusterState::default();
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(blue.clone()), Apply(green.clone()), Delete(blue)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Down);
+    routers.apply_router_event(&Apply(green), &config, &table, 7000);
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.2:7100")
     );
 }
