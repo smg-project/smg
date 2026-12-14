@@ -1420,13 +1420,11 @@ fn batch_patches_by_formula<'a>(
 ) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
     let num_images = samples_per_image.len();
     let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
-    // The first patch is prepared before the wire is reserved, as the table
-    // walk prepares it, so that a wire the allocator cannot give is refused
-    // after the patch's own buffers are taken and not met in them.
-    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
-    if first.is_none() {
+    if max_patches == 0 {
         return Err(TransformError::EmptyBatch);
     }
+    // The side is known before any patch is, so a batch `usize` cannot count
+    // is refused here, before a patch takes its buffers.
     let shape = [num_images, max_patches, 3, side as usize, side as usize];
     let element_size = EncoderDtype::BFloat16.element_size();
     let len = batch_len(&shape, element_size)?;
@@ -1437,6 +1435,10 @@ fn batch_patches_by_formula<'a>(
         grid: (1, 1),
         patch: side as usize,
     };
+    // The first patch is prepared before the wire is reserved, as the table
+    // walk prepares it, so that a wire the allocator cannot give is refused
+    // after the patch's own buffers are taken and not met in them.
+    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
     // A pooled buffer: its bytes are a previous request's until the patches
     // and the padding are written, and the two cover it.
     let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -2429,6 +2431,32 @@ mod tests {
         return std::arch::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         false
+    }
+
+    /// A batch whose wire `usize` cannot count is refused before the formula
+    /// road prepares a patch: the size is checked first, so no patch takes
+    /// buffers for a wire that cannot exist.
+    #[test]
+    fn the_formula_road_refuses_an_uncountable_batch_before_it_prepares_a_patch() {
+        let processor = LlavaNextProcessor::new();
+        let Some(formula) = processor.base.transforms.patch_formula.as_ref() else {
+            return;
+        };
+        let sample = || lcg_rgb_image(1, 1, 5);
+        let samples = vec![
+            (0..5).map(|_| sample()).collect::<Vec<_>>(),
+            (0..5).map(|_| sample()).collect(),
+        ];
+        let mut prepared = 0;
+        let refused = batch_patches_by_formula(&samples, formula, 1 << 30, |image| {
+            prepared += 1;
+            Cow::Borrowed(image)
+        });
+        assert!(
+            matches!(&refused, Err(TransformError::ReserveRefused(reason)) if reason.contains("overflows usize")),
+            "{refused:?}"
+        );
+        assert_eq!(prepared, 0);
     }
 
     /// Every patch of a batch is the formula's: a processor given the
