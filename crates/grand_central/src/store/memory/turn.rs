@@ -841,25 +841,31 @@ impl MemoryStore {
         self.files.restores.try_read()
     }
 
-    /// Whether each file applied the frames handed before the first call with `marks`. A file's
-    /// mark is the least over the calls of its ring's length plus `taken` read after it, which
-    /// counts a frame between its count and its pop twice but misses none. A file behind with no
-    /// thread at work there is applied here; one with a thread at work is left to it.
+    /// Whether each file applied the frames handed before the first call with `marks`.
+    /// The mark is the least sum of ring length and the count taken, read in that order to
+    /// include frames being applied. A poll may apply up to the mark if the turn is free.
     #[cfg(feature = "controller")]
     pub(crate) fn applied_through(&self, marks: &mut Vec<u64>) -> bool {
         marks.resize(self.files.len(), u64::MAX);
         let mut through = true;
         for (at, (file, mark)) in self.files.iter().zip(marks.iter_mut()).enumerate() {
             let progress = &file.progress;
-            let mut behind = || {
+            let mut capture = || {
                 let waiting = file.shown.hands.waiting();
                 *mark = (*mark).min(waiting + progress.taken.load(SeqCst));
-                progress.applied.load(SeqCst) < *mark
+                *mark
             };
-            if behind() {
-                self.settle(at);
-                through &= !behind();
+            let reached = |mark| progress.applied.load(SeqCst) >= mark;
+            let limit = capture();
+            if reached(limit) {
+                continue;
             }
+            if file.may_act() {
+                if let Some(mut turn) = file.try_take().filter(|_| !reached(limit)) {
+                    self.apply_frames(at, &mut turn, |taken| taken >= limit);
+                }
+            }
+            through &= reached(capture());
         }
         through
     }
@@ -939,6 +945,16 @@ impl MemoryStore {
     /// so no thread acts as a decider beside it. The engine is notified of
     /// the frames it finds under one load of the world ([`OneLoad`]).
     pub(super) fn applied(&self, at: usize, turn: &mut Turn<'_>) -> bool {
+        self.apply_frames(at, turn, |_| false)
+    }
+
+    #[inline(always)]
+    fn apply_frames(
+        &self,
+        at: usize,
+        turn: &mut Turn<'_>,
+        reached_mark: impl Fn(u64) -> bool,
+    ) -> bool {
         if !self.files[at].may_act() {
             return false;
         }
@@ -962,6 +978,9 @@ impl MemoryStore {
                 }
             }
             progress.applied.store(taken, Release);
+            if reached_mark(taken) {
+                break;
+            }
         }
         true
     }

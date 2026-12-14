@@ -1285,21 +1285,108 @@ fn a_wait_ends_under_traffic_that_each_of_its_reads_finds_between_a_count_and_a_
 
 #[cfg(feature = "controller")]
 #[test]
+fn a_wait_passes_a_held_turn_and_applies_only_through_its_mark_on_a_free_turn() {
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let issue = |gateway| {
+        store
+            .issue_decided(booking(GatewayId(gateway), 0, a, now), |_| ())
+            .expect("minted under the store's term")
+            .id
+    };
+    let (first, later) = (issue(1), issue(2));
+    let (reported, reports) = mpsc::channel();
+    store.tell_through(move |store, _, sides, _, _| {
+        let id = sides.record.lease.id;
+        if id == first {
+            store.hand(&Hand::new(GatewayId(2)), later, GONE);
+        }
+        reported.send(id).expect("the case reads the reports");
+    });
+    let mut watch = store.at_work();
+    assert_eq!(watch.look(), LookOutcome::Quiet);
+
+    let (locked, held) = mpsc::channel();
+    let mut marks = Vec::new();
+    let (busy, free) = std::thread::scope(|scope| {
+        let (release, released) = mpsc::channel();
+        let store = &store;
+        let issuer = scope.spawn(move || {
+            store
+                .issue_decided(booking(GatewayId(3), 0, a, now), |_| {
+                    locked.send(()).expect("the case waits for the turn");
+                    released
+                        .recv_timeout(PATIENCE)
+                        .expect("the poll returns while the issuer holds the turn");
+                })
+                .expect("minted under the store's term");
+        });
+        let mut poll = || {
+            (
+                store.applied_through(&mut marks),
+                reports.try_iter().collect::<Vec<_>>(),
+            )
+        };
+        held.recv_timeout(PATIENCE)
+            .expect("the issuer has the turn");
+        store.hand(&Hand::new(GatewayId(1)), first, GONE);
+        let busy = poll();
+        release.send(()).expect("the issuer holds the turn");
+        issuer.join().expect("the issuer releases the turn");
+        (busy, poll())
+    });
+    for (turn, actual, expected) in [
+        ("held", busy, (false, vec![])),
+        ("free", free, (true, vec![first])),
+    ] {
+        assert_eq!(actual, expected, "the turn is {turn}");
+    }
+    assert_eq!(watch.look(), LookOutcome::Fed);
+    assert_eq!(reports.try_recv(), Ok(later));
+}
+
+#[cfg(feature = "controller")]
+fn pause_after_pop(
+    store: &MemoryStore,
+    patience: Duration,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (paused, pause) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let resumed = Mutex::new(resumed);
+    store.tell_through(move |_, _, _, _, _| {
+        paused.send(()).expect("the case waits for the report");
+        let resumed = resumed.lock().expect("the case's pause is intact");
+        assert_ne!(
+            resumed.recv_timeout(patience),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "timed out waiting to resume a popped report"
+        );
+    });
+    (pause, resume)
+}
+
+#[cfg(feature = "controller")]
+#[test]
+#[should_panic(expected = "timed out waiting to resume a popped report")]
+fn a_paused_report_fails_the_test_if_its_resume_times_out() {
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (_pause, _resume) = pause_after_pop(&store, Duration::ZERO);
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let lease = LeaseId(1 << 32 | issued_at(&store, a, Instant::now()).0);
+    store.hand(&Hand::new(GatewayId(1)), lease, GONE);
+}
+
+#[cfg(feature = "controller")]
+#[test]
 fn a_wait_that_counted_a_frame_twice_ends_at_a_later_lower_count() {
     use std::sync::mpsc::channel;
 
     let now = Instant::now();
     let store = Arc::new(hosted(MemoryStore::new()));
-    let (paused, pause) = channel();
-    let (resume, resumed) = channel::<()>();
-    let resumed = Mutex::new(resumed);
-    // Told after each frame's pop and before it counts as applied.
-    store.tell_through(move |_, _, _, _, _| {
-        let _ = paused.send(());
-        if let Ok(resumed) = resumed.lock() {
-            let _ = resumed.recv_timeout(PATIENCE);
-        }
-    });
+    let (pause, resume) = pause_after_pop(&store, PATIENCE);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     let ids: Vec<_> = (0..3)
@@ -1309,7 +1396,7 @@ fn a_wait_that_counted_a_frame_twice_ends_at_a_later_lower_count() {
     let (working, started) = channel();
     let (apply, applying) = channel::<()>();
     let mut marks = Vec::new();
-    let answers = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let (store, resume, apply) = (&store, resume, apply);
         let decider = scope.spawn(move || {
             let at_work = store.at_work();
@@ -1323,28 +1410,32 @@ fn a_wait_that_counted_a_frame_twice_ends_at_a_later_lower_count() {
         store.hand(&hand, ids[0], GONE);
         store.hand(&hand, ids[1], GONE);
         store.between_count_and_pop(at, true);
-        let twice = store.applied_through(&mut marks);
+        assert!(
+            !store.applied_through(&mut marks),
+            "both reports are queued"
+        );
         store.between_count_and_pop(at, false);
         let _ = apply.send(());
         pause
             .recv_timeout(PATIENCE)
             .expect("the first frame is told");
-        let lower = store.applied_through(&mut marks);
+        assert!(
+            !store.applied_through(&mut marks),
+            "the first report is applying"
+        );
         store.hand(&hand, ids[2], GONE);
-        for told in ["the second frame is told", "the later frame is told"] {
-            let _ = resume.send(());
-            pause.recv_timeout(PATIENCE).expect(told);
+        for (report, through) in [("second original", false), ("later", true)] {
+            resume.send(()).expect("the decider is paused");
+            pause.recv_timeout(PATIENCE).expect("the report was popped");
+            assert_eq!(
+                store.applied_through(&mut marks),
+                through,
+                "{report} report is applying"
+            );
         }
-        let later = store.applied_through(&mut marks);
         drop(resume);
         decider.join().expect("the decider applies every frame");
-        [twice, lower, later]
     });
-    assert_eq!(
-        answers,
-        [false, false, true],
-        "a frame handed after the lower count does not hold the wait"
-    );
 }
 
 #[cfg(feature = "controller")]
@@ -1411,16 +1502,7 @@ fn a_wait_holds_while_the_last_frame_popped_is_still_being_applied() {
 
     let now = Instant::now();
     let store = Arc::new(hosted(MemoryStore::new()));
-    let (paused, pause) = channel();
-    let (resume, resumed) = channel::<()>();
-    let resumed = Mutex::new(resumed);
-    // Told after the frame's pop and before it counts as applied.
-    store.tell_through(move |_, _, _, _, _| {
-        let _ = paused.send(());
-        if let Ok(resumed) = resumed.lock() {
-            let _ = resumed.recv_timeout(PATIENCE);
-        }
-    });
+    let (pause, resume) = pause_after_pop(&store, PATIENCE);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     let lease = LeaseId(1 << 32 | issued_at(&store, a, now).0);
