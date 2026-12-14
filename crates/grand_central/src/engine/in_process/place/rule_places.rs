@@ -21,7 +21,8 @@ use crate::engine::in_process::{lists::LentList, Loaded};
 /// lent them ([`pair`]). It is asked of a list once a call, while the call
 /// holds no decision: behind the call's first decision none of whose
 /// targets can be sent to, whether it refused them or they were not ready,
-/// and behind a pair's or an encode request's first decision that sheds
+/// behind a single request's decision that sheds it as saturated, and
+/// behind a pair's or an encode request's first decision that sheds
 /// the request: as saturated, or with no endpoint or for a wait where the
 /// pair's own test sends it to the rule ([`pair::goes_to_the_rule`]). A
 /// request that
