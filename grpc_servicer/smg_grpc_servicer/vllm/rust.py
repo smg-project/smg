@@ -83,6 +83,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     refuse_servicer_tls,
     resolve_tokenizer_dir,
     servicer_switch,
+    servicer_tls_given,
 )
 from smg_grpc_servicer.vllm import METRICS_HOST_ENV, METRICS_PORT_ENV, MULTIPROC_METHOD_ENV
 from smg_grpc_servicer.vllm.config_view import (
@@ -1028,6 +1029,30 @@ def resolve_multinode_dp(
     )
 
 
+def refuse_multinode_dp_under_tls(
+    plan: MultinodeDpPlan, environ: Mapping[str, str] | None = None
+) -> None:
+    """A multi-node data-parallel plan under the servicer's TLS variables is
+    a :class:`ServicerConfigError`.
+
+    The engine cores of the other nodes dial the leader at
+    ``tcp://<address>:<port>`` in plain text, and the requests' token ids
+    cross hosts on it: the listener's TLS covers none of that. The leader's
+    Rust servicer refuses the address when it is built, by its own name for
+    it (``ipc_base_url``), which the operator never set. This refusal comes
+    before, and names the flag. A worker node starts no servicer of this
+    package (``vllm serve --headless``): nothing there reads the variables."""
+    given = servicer_tls_given(environ)
+    if given:
+        joined_at = host_port(plan.data_parallel_address, plan.data_parallel_rpc_port)
+        raise ServicerConfigError(
+            f"{given[0]} is set, and multi-node data parallelism joins its nodes at "
+            f"tcp://{joined_at} (--data-parallel-address) in plain text: the requests' token "
+            "ids would cross hosts outside the servicer's TLS. Unset the variable to serve in "
+            "plain text, or serve the model from one node"
+        )
+
+
 def headless_namespace(
     args: argparse.Namespace,
     *,
@@ -1394,6 +1419,7 @@ class VllmLauncher(RustLauncher):
                 facts,
                 listener_ports=listener_ports,
             )
+        refuse_multinode_dp_under_tls(plan)
         _validate_multinode_ec_transfer(getattr(self.vllm_config, "ec_transfer_config", None))
         from vllm.engine.arg_utils import AsyncEngineArgs
 

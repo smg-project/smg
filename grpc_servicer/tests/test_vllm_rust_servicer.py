@@ -3805,6 +3805,56 @@ def test_vllm_launcher_engine_endpoints_refuses_vllm_config_ec_mooncake_consumer
         )
 
 
+def test_a_multinode_dp_leader_is_refused_under_the_servicers_tls(monkeypatch):
+    """The engine cores of the other nodes dial the leader over plain TCP,
+    across hosts, which the listener's TLS does not cover. The Rust servicer
+    would refuse the address by its own name for it, ``ipc_base_url``. The
+    launcher refuses first, before it builds the headless config, and names
+    the flag the operator set."""
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    plan = rust.MultinodeDpPlan(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="fd00::5",
+        data_parallel_rpc_port=13345,
+    )
+    # With no TLS asked for, the plan stands as it did.
+    rust.refuse_multinode_dp_under_tls(plan)
+    rust.refuse_multinode_dp_under_tls(plan, environ={})
+    with pytest.raises(rust.ServicerConfigError) as refused:
+        rust.refuse_multinode_dp_under_tls(
+            plan, environ={rust_lifecycle.TLS_KEY_PATH_ENV: "/etc/smg/tls/key.pem"}
+        )
+    assert str(refused.value).startswith(
+        f"{rust_lifecycle.TLS_KEY_PATH_ENV} is set, and multi-node data parallelism joins its "
+        "nodes at tcp://[fd00::5]:13345 (--data-parallel-address) in plain text"
+    )
+
+    monkeypatch.setenv(rust_lifecycle.TLS_CERT_PATH_ENV, "/etc/smg/tls/chain.pem")
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = SimpleNamespace(ec_transfer_config=None)
+    args = argparse.Namespace(
+        model="org/m",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+    with pytest.raises(rust.ServicerConfigError) as refused:
+        launcher.engine_endpoints(
+            args,
+            SimpleNamespace(handshake_port=None),
+            {"data_parallel_size": 4},
+            listener_ports=(50051, None),
+        )
+    message = str(refused.value)
+    assert rust_lifecycle.TLS_CERT_PATH_ENV in message
+    assert "tcp://10.0.0.5:13345 (--data-parallel-address) in plain text" in message
+    assert "ipc_base_url" not in message
+
+
 def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
     """``serve`` names the ports it is about to bind (the metrics port among
     them, which ``target.port`` does not cover): the launcher passes them on

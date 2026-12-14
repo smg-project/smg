@@ -1892,7 +1892,9 @@ Under TLS:
   multi-node layout whose engines dial the servicer over the network is
   refused. SGLang's multi-node attention DP is such a layout, and the
   launcher refuses it on every node: a follower node starts no servicer,
-  and would dial the leader in plain text.
+  and would dial the leader in plain text. vLLM's multi-node data
+  parallelism is another: the leader's launch is refused, with an error
+  line that names the variable and `--data-parallel-address`.
 - The engine's KV event publisher stays on the servicer's host too. Its
   events carry the token ids of cached prompts in plain text, to any
   subscriber. So the launcher does not turn the default publisher on (it
