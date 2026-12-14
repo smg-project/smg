@@ -405,6 +405,45 @@ def test_a_reader_scan_that_git_does_not_finish_exits_2(
     assert mod.main(["-C", str(tree.root), tree.base, head]) == 2
 
 
+def test_a_reader_two_modules_name_alike_is_reported_the_same_way_in_every_run(tree: Tree) -> None:
+    files = {
+        "src/a.rs": "pub use clap::Parser as Options;\n",
+        "src/b.rs": "pub use schemars::JsonSchema as Options;\n",
+        "src/cli.rs": cli("use crate::a::Options;"),
+    }
+    tree.base = tree.head(files)
+    doc_edit = files["src/cli.rs"].replace("/// The port to listen on.", "/// The port.")
+    head = tree.head({"src/cli.rs": doc_edit})
+    reports = {run(tree, tree.base, head, PYTHONHASHSEED=str(seed)).stdout for seed in range(8)}
+    assert len(reports) == 1, reports
+
+
+def test_a_doc_edit_is_judged_by_the_cheap_rules_before_the_scan_of_every_file(
+    mod, tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan of every Rust file runs last: a code change, or a reader written by its own
+    name, never waits for it."""
+
+    def no_scan(*_: object) -> dict[str, str]:
+        raise AssertionError("every Rust file was scanned")
+
+    tree.base = tree.head({"src/zzz.rs": "pub fn last() {}\n"})
+    monkeypatch.setattr(mod, "doc_readers", no_scan)
+    lib_doc = edited("src/lib.rs", "/// Says hello.", "/// Greets.")
+    code = tree.head({**lib_doc, "src/zzz.rs": "pub fn last() { first() }\n"})
+    assert verdict(mod, tree, code).reason == "src/zzz.rs: the code changed"
+    cli_doc = edited("src/cli.rs", "/// The port to listen on.", "/// The port.")
+    assert verdict(mod, tree, tree.head(cli_doc)).reason == f"src/cli.rs: {read_by('Parser')}"
+
+
+def test_a_rust_file_whose_blob_git_cannot_find_exits_2(mod, tree: Tree) -> None:
+    tree.base = tree.head({"src/other.rs": "pub fn other() {}\n"})
+    head = tree.head(edited("src/lib.rs", "/// Says hello.", "/// Greets."))
+    blob = tree.git("rev-parse", f"{tree.base}:src/other.rs")
+    (tree.root / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    assert mod.main(["-C", str(tree.root), tree.base, head]) == 2
+
+
 def test_a_file_that_is_not_a_rust_file_modified_in_place_is_not(mod, tree: Tree) -> None:
     added = tree.head({"src/new.rs": "// new\nfn new() {}\n"})
     assert verdict(mod, tree, added).reason == "src/new.rs: added"
@@ -455,13 +494,14 @@ def test_nothing_changed_is_not(mod, tree: Tree) -> None:
 # --- the command line -----------------------------------------------------------------------
 
 
-def run(tree: Tree, *args: str) -> subprocess.CompletedProcess[str]:
+def run(tree: Tree, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), "-C", str(tree.root), *args],
         capture_output=True,
         text=True,
         env={
             **INTERPRETER_ENV,
+            **env,
             "PATH": "/usr/bin:/bin",
             "HOME": str(tree.root),
             "PYTHONDONTWRITEBYTECODE": "1",

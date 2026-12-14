@@ -244,11 +244,15 @@ def git(repository: Path, *args: str, stdin: bytes | None = None) -> bytes:
 
 def blobs(repository: Path, ids: list[bytes]) -> list[bytes]:
     """The content of each blob, by its id, read by one git process."""
-    out = git(repository, "cat-file", "--batch", stdin=b"".join(blob + b"\n" for blob in ids))
+    args = ["cat-file", "--batch"]
+    out = git(repository, *args, stdin=b"".join(blob + b"\n" for blob in ids))
     contents, at = [], 0
-    for _ in ids:
+    for blob in ids:
         end = out.index(b"\n", at)
-        size = int(out[at:end].rsplit(b" ", 1)[1])  # "<id> blob <size>"
+        header = out[at:end].split(b" ")  # "<id> blob <size>", or "<id> missing"
+        if header[-1] == b"missing":
+            raise subprocess.CalledProcessError(1, args, stderr=blob + b" is missing")
+        size = int(header[-1])
         contents.append(out[end + 1 : end + 1 + size])
         at = end + 2 + size  # past the newline that closes each content
     return contents
@@ -297,10 +301,12 @@ def doc_readers(repository: Path, head: str) -> dict[str, str]:
         except Unlexed as error:
             raise Unlexed(f"{path} is not readable as Rust: {error}") from error
     readers = dict(DOC_READERS)
-    while new := {
-        to: readers[name] for name, to in renames if name in readers and to not in readers
-    }:
-        readers |= new
+    # in sorted order, so a name two files give to different readers always means the same one
+    while new := [
+        (name, to) for name, to in sorted(renames) if name in readers and to not in readers
+    ]:
+        for name, to in new:
+            readers.setdefault(to, readers[name])
     return readers
 
 
@@ -339,11 +345,14 @@ def classify(repository: Path, base: str, head: str) -> Verdict:
     changes = changed(repository, base, head)
     if not changes:
         return Verdict(False, f"nothing changed between {base} and {head}")
-    readers = functools.cache(functools.partial(doc_readers, repository, head))
-    for change in changes:
-        reason = file_reason(repository, change, readers)
-        if reason:
-            return Verdict(False, f"{change.path}: {reason}")
+    # the scan of every Rust file for renamed readers comes last: a verdict the cheaper rules
+    # reach, a code change or a reader written by its own name, waits for no scan
+    scan = functools.cache(functools.partial(doc_readers, repository, head))
+    for readers in (lambda: DOC_READERS, scan):
+        for change in changes:
+            reason = file_reason(repository, change, readers)
+            if reason:
+                return Verdict(False, f"{change.path}: {reason}")
     return Verdict(True, f"{len(changes)} file(s) differ in comments alone")
 
 
