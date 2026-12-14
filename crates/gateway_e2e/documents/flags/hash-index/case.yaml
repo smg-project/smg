@@ -1,0 +1,10 @@
+kind: printed
+flags:
+  - --cache-index
+  - hash
+  - --cache-boundaries
+  - "512,2048"
+  - --balance-uncached-credit
+  - --cache-ttl-secs
+  - "90"
+expected: spec.yaml

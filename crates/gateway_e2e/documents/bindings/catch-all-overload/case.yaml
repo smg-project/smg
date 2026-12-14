@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[1].overload.enabled"
+  - "false is not the true bindings[0] says"
+  - "one default set of overload thresholds"
