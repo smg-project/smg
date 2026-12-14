@@ -3666,9 +3666,6 @@ impl HuggingFaceTokenizer {
     /// `Decoder::decode_step_into`, inlined into both: called, the step came
     /// back through the enum and every plain piece paid a frame that kept the
     /// arguments of the window step.
-    // A `Result` although nothing in it fails: returned bare, the inlined
-    // step compiles to more instructions a token.
-    #[expect(clippy::unnecessary_wraps)]
     #[inline(always)]
     fn stepped(
         &self,
