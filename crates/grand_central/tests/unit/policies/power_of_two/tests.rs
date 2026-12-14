@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::*;
 use crate::{
     document::spec::ScoreSpec,
-    engine::framework::Scorer,
+    engine::{framework::Scorer, refused_places::RefusedSet},
     stages::{
         pickers::CountFirst,
         scorers::{
@@ -16,8 +16,6 @@ use crate::{
 #[cfg(feature = "in-process")]
 #[test]
 fn a_picker_uses_live_positions_when_its_open_count_is_zero() {
-    use crate::engine::refused_places::RefusedSet;
-
     let pool: Vec<_> = (0..16).map(|at| candidate(at, 0)).collect();
     let reopened = RefusedSet::new(pool.len());
     for picker in [&PowerOfTwo as &dyn Picker, &PowerOfTwoCountFirst] {
@@ -30,6 +28,40 @@ fn a_picker_uses_live_positions_when_its_open_count_is_zero() {
         let (first, second) = two_below(&mut expected, pool.len());
         assert_eq!(kept, [first as u32, second as u32], "{}", picker.name());
         assert_eq!(draw.state(), expected.state(), "{}", picker.name());
+    }
+}
+
+#[test]
+fn rejected_positions_do_not_exhaust_a_shrinking_hint() {
+    let pool: Vec<_> = (0..512).map(|at| candidate(at, 0)).collect();
+    for (seed, expected, checked, retries) in [
+        (423, [0, 1], [3, 0, 2, 1], 3),
+        (15, [1, 0], [1, 2, 3, 0], 3),
+        (5, [0, 1], [2, 0, 3, 1], 4),
+    ] {
+        let view = RefusedSet::new(pool.len());
+        for at in 4..pool.len() {
+            assert!(view.refuse(at));
+        }
+        let mut asked = Vec::new();
+        let mut kept = Vec::new();
+        let retried = draw_two_kept(
+            &mut Draw::new(seed),
+            &pool,
+            &mut |row| {
+                asked.push(row.position);
+                if row.position < 2 {
+                    return true;
+                }
+                assert!(view.refuse(row.position as usize));
+                false
+            },
+            &mut kept,
+            Some((&view, 4)),
+        );
+        assert_eq!(kept, expected, "seed {seed}, checked {asked:?}");
+        assert_eq!(asked, checked, "seed {seed}");
+        assert_eq!(retried, Some(retries), "seed {seed}");
     }
 }
 

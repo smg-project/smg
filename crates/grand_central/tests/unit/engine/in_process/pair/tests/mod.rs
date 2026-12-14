@@ -1535,19 +1535,19 @@ mod refused_places {
     #[test]
     fn exhausted_hints_and_live_draws_share_one_refusal_budget() {
         for (name, spec) in both_pickers([true; 2]) {
-            for (size, side, seed, hinted, refused, written, next) in [
-                (64, 0, 0, 1, (|at| at == 0) as fn(usize) -> bool, 5, 4),
-                (64, 1, 0, 1, |at| at == 0, 5, 4),
-                (64, 0, 0, 2, |at| at == 0, 5, 4),
-                (64, 1, 0, 2, |at| at == 0, 5, 4),
-                (16, 0, 242, 2, |at| at != 5 && at != 13, 6, 4),
-                (16, 0, 1436, 2, |at| at == 1, 5, 4),
-                (16, 0, 1406, 7, |at| at < 7, 11, 4),
-                (16, 0, 1406, 7, |at| at < 7 || at == 12, 41, 32),
-                (16, 0, 21494, 0, |at| matches!(at, 7 | 13), 6, 4),
-                (16, 0, 21494, 16, |at| matches!(at, 7 | 13), 6, 4),
-                (16, 1, 1819, 0, |at| matches!(at, 2 | 4 | 6), 5, 4),
-                (16, 1, 1819, 16, |at| matches!(at, 2 | 4 | 6), 5, 4),
+            for (size, side, seed, hinted, refused, drawn_rows, paused) in [
+                (64, 0, 0, 1, (|at| at == 0) as fn(usize) -> bool, 3, false),
+                (64, 1, 0, 1, |at| at == 0, 3, false),
+                (64, 0, 0, 2, |at| at == 0, 3, false),
+                (64, 1, 0, 2, |at| at == 0, 3, false),
+                (16, 0, 37, 2, |at| at != 5 && at != 13, 4, false),
+                (16, 0, 1436, 2, |at| at == 1, 3, false),
+                (16, 0, 1406, 7, |at| at < 7, 9, false),
+                (16, 0, 1406, 7, |at| at < 7 || at == 13, 8, true),
+                (16, 0, 21494, 0, |at| matches!(at, 7 | 13), 4, false),
+                (16, 0, 21494, 16, |at| matches!(at, 7 | 13), 4, false),
+                (16, 1, 1819, 0, |at| matches!(at, 2 | 4 | 6), 3, false),
+                (16, 1, 1819, 16, |at| matches!(at, 2 | 4 | 6), 3, false),
             ] {
                 let host = host_of(spec.clone(), size, size);
                 *host.stamped.lock() = Some(Instant::now());
@@ -1559,6 +1559,9 @@ mod refused_places {
                 held[side] = &outside_hint;
                 let admission = Kept::new([size; 2], full, held);
                 let case = format!("{name}, side {side}, {hinted} of {size} hinted, seed {seed}");
+                let whole_rows = 2 * size as u32;
+                let written = drawn_rows + if paused { whole_rows } else { 2 };
+                let next = if paused { whole_rows } else { 4 };
 
                 RECORDS_WRITTEN.with(|count| count.set(0));
                 let drawn = host.decide(&admission, seed, None);

@@ -122,8 +122,8 @@ fn draw_two_kept(
 }
 
 /// An exact hint uses the same ranks as [`two_below`] in the pass.
-/// Each position spends the side's refusal budget once across rank and live draws.
-/// Unusable ranks spend stream values and can exhaust the hint.
+/// A refused position spends the budget once, even if it disappears from the hint.
+/// An empty range or the rank miss bound switches the draw to live positions.
 #[inline(never)]
 fn draw_two_open(
     draw: &mut Draw,
@@ -187,9 +187,6 @@ fn draw_two_open(
             rejected_len += 1;
             rejected[..rejected_len].sort_unstable();
             *refused += 1;
-            if open.is_some_and(|places| rejected_len >= places) {
-                *open = None;
-            }
         }
         None
     };

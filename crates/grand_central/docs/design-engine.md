@@ -871,7 +871,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    Prefills draw from the request seed and decodes from a stream seeded by its first value.
    A lost rank shrinks the next draw's range.
    With a view, a place that fails a filter spends the refusal budget once across hinted and live draws.
-   Live draws use the remaining budget when the hint runs out or eight draws find missing ranks or already refused places.
+   Live draws use the remaining budget when the view reports zero open ranks or eight draws hit missing ranks or previously refused places.
    A live draw that repeats a refused place draws a fresh rank among the untried places.
    After a retry, ties use the side's stream past the draws.
 
