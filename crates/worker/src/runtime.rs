@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -180,6 +180,48 @@ pub(super) fn routing_state_series(
     }
 }
 
+/// Maximum `(Instant, load)` transitions retained per worker for sample-window reconciliation.
+const LOAD_TIMELINE_CAP: usize = 512;
+
+/// Bounded log of `load_counter` transitions on one worker; stays empty until enabled.
+#[derive(Debug, Default)]
+struct LoadTimeline {
+    entries: VecDeque<(Instant, usize)>,
+}
+
+impl LoadTimeline {
+    fn record(&mut self, at: Instant, load: usize) {
+        if let Some(last) = self.entries.back_mut() {
+            if last.0 == at {
+                last.1 = load;
+                return;
+            }
+        }
+        if self.entries.len() >= LOAD_TIMELINE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((at, load));
+    }
+
+    /// Local in-flight count across `[start, end]`, or `None` if `start`
+    /// predates retained history or the count changed during `(start, end]`.
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        let start_idx = self.entries.partition_point(|&(at, _)| at <= start);
+        if start_idx == 0 {
+            return None;
+        }
+        let baseline = self.entries[start_idx - 1].1;
+        if end <= start {
+            return Some(baseline);
+        }
+        let end_idx = self.entries.partition_point(|&(at, _)| at <= end);
+        self.entries
+            .range(start_idx..end_idx)
+            .all(|&(_, load)| load == baseline)
+            .then_some(baseline)
+    }
+}
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -189,6 +231,10 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    /// Lazily enabled when load monitoring reads sample-time baselines; dark
+    /// fleets skip the mutex and clock behind one atomic check.
+    load_timeline_enabled: AtomicBool,
+    load_timeline: Mutex<LoadTimeline>,
     /// Bootstrap rooms the PD admission gate has claimed on this worker and
     /// not yet released. Separate from `load_counter` because admission must
     /// *claim* against the engine's running window rather than read it: two
@@ -721,6 +767,8 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_timeline_enabled: AtomicBool::new(false),
+            load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
@@ -1138,8 +1186,55 @@ impl WorkerRuntime {
         self.load_counter.load(Ordering::Relaxed)
     }
 
+    /// Enable bounded transition recording and seed an anchor if empty.
+    ///
+    /// Samples older than the anchor return `None` from [`Self::load_at_window`].
+    /// Synchronizes with `load_counter` RMWs via `SeqCst` (flag published under
+    /// the lock before reading the counter; counter RMW precedes reading the
+    /// flag) so no racing update is missed.
+    pub fn enable_load_timeline(&self) {
+        if self.load_timeline_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut timeline = self.load_timeline.lock();
+        if !self.load_timeline_enabled.load(Ordering::Relaxed) {
+            self.load_timeline_enabled.store(true, Ordering::SeqCst);
+            if timeline.entries.is_empty() {
+                let load = self.load_counter.load(Ordering::SeqCst);
+                timeline.record(Instant::now(), load);
+            }
+        }
+    }
+
+    /// Reconciled local in-flight count across `[start, end]`, or `None` when
+    /// timeline recording is inactive, `start` predates retained history, or
+    /// local load changed during `(start, end]`.
+    pub fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        if !self.load_timeline_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.load_timeline.lock().load_at_window(start, end)
+    }
+
+    #[inline]
+    fn maybe_record_load_transition(&self) {
+        if self.load_timeline_enabled.load(Ordering::SeqCst) {
+            self.record_load_transition();
+        }
+    }
+
+    #[cold]
+    fn record_load_transition(&self) {
+        let mut timeline = self.load_timeline.lock();
+        let at = Instant::now();
+        let load = self.load_counter.load(Ordering::SeqCst);
+        timeline.record(at, load);
+    }
+
     pub fn increment_load(&self) {
-        if self.load_counter.fetch_add(1, Ordering::Relaxed) == 0 {
+        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_load_transition();
+        if prev == 0 {
             self.note_busy_started();
         }
     }
@@ -1147,14 +1242,18 @@ impl WorkerRuntime {
     pub fn try_increment_load(&self, max: usize) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
             Ok(0) => {
+                self.maybe_record_load_transition();
                 self.note_busy_started();
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.maybe_record_load_transition();
+                true
+            }
             Err(_) => false,
         }
     }
@@ -1216,15 +1315,19 @@ impl WorkerRuntime {
     pub fn try_decrement_load(&self) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
             Ok(1) => {
+                self.maybe_record_load_transition();
                 // Idle again: nothing in flight to wait for.
                 self.busy_since_ms.store(0, Ordering::Relaxed);
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.maybe_record_load_transition();
+                true
+            }
             Err(_) => false,
         }
     }
@@ -2243,5 +2346,49 @@ mod tests {
         runtime.note_admitted();
         assert_eq!(runtime.warmup_growth(900), 0);
         assert_eq!(runtime.warmup_growth(1300), 400);
+    }
+
+    #[test]
+    fn load_timeline_reconciles_windows_and_evicts_past_cap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut tl = LoadTimeline::default();
+        tl.record(ms(10), 0);
+        tl.record(ms(20), 10);
+        tl.record(ms(20), 10); // same-instant coalesce
+        tl.record(ms(30), 0);
+        tl.record(ms(50), 8);
+
+        for (start, end, want, msg) in [
+            (ms(5), ms(5), None, "before anchor yields None"),
+            (ms(15), ms(15), Some(0), "prior to first arrival was 0"),
+            (ms(25), ms(25), Some(10), "post-sample completions keep 10"),
+            (ms(15), ms(25), None, "window spanning change yields None"),
+            (ms(35), ms(45), Some(0), "unchanged window keeps baseline"),
+            (ms(40), ms(40), Some(0), "post-sample arrivals keep 0"),
+        ] {
+            assert_eq!(tl.load_at_window(start, end), want, "{msg}");
+        }
+
+        // Wrapping LOAD_TIMELINE_CAP evicts older instants so they return None.
+        for i in 0..LOAD_TIMELINE_CAP as u64 {
+            tl.record(ms(60 + i), (i % 2) as usize);
+        }
+        assert_eq!(tl.load_at_window(ms(25), ms(25)), None, "evicted instant");
+
+        // WorkerRuntime stays inert until enabled, then records inc/dec.
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let before = Instant::now();
+        assert_eq!(runtime.load_at_window(before, before), None, "disabled");
+        runtime.enable_load_timeline();
+        let anchor = Instant::now();
+        assert_eq!(runtime.load_at_window(anchor, anchor), Some(0));
+        assert!(runtime.try_increment_load(10));
+        runtime.increment_load();
+        let at_two = Instant::now();
+        assert_eq!(runtime.load_at_window(at_two, at_two), Some(2));
+        assert!(runtime.try_decrement_load());
+        let at_one = Instant::now();
+        assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
     }
 }
