@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
-        host::testing::{serve_json_routes, worker_client},
+        host::testing::{serve_json_routes, serve_router, worker_client},
         runtimes::HTTP_RUNTIMES,
     },
 };
@@ -74,6 +74,34 @@ fn normalize_grpc_keys_canonicalises_every_parallelism_spelling() {
 
 fn label<'a>(labels: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     labels.get(key).map(String::as_str)
+}
+
+#[tokio::test]
+async fn registration_and_refresh_keep_the_query_on_info_routes_and_fallbacks() {
+    use http::{StatusCode, Uri};
+
+    let answer = |uri: Uri| async move {
+        if uri.query() != Some("token=v") {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        match uri.path() {
+            "/prefix/server_info" => Ok(r#"{"dp_size":2}"#),
+            "/prefix/get_model_info" => Ok(r#"{"tokenizer_path":"org/tokenizer"}"#),
+            "/prefix/v1/models" => Ok(r#"{"data":[{"id":"served"}]}"#),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let base = serve_router(axum::Router::new().fallback(answer)).await;
+    let url = format!("{base}/prefix?token=v");
+    let client = worker_client();
+    for strict in [false, true] {
+        let labels = read_info_routes(&client, &url, None, strict)
+            .await
+            .expect("the engine serves all three routes");
+        assert_eq!(label(&labels, "dp_size"), Some("2"));
+        assert_eq!(label(&labels, "tokenizer_path"), Some("org/tokenizer"));
+        assert_eq!(label(&labels, "served_model_name"), Some("served"));
+    }
 }
 
 /// The info routes' read asks `/server_info`, `/model_info` and

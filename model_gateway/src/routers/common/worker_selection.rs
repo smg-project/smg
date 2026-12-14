@@ -832,22 +832,31 @@ mod tests {
     /// URL too.
     #[tokio::test]
     async fn an_unparsed_model_refresh_goes_without_the_clients_url_in_its_line() {
+        use axum::{
+            http::{StatusCode, Uri},
+            routing::get,
+            Router,
+        };
+
         use crate::observability::logging::test_support::every_line;
+
         let logs = every_line();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/v1/models",
+            get(|uri: Uri| async move {
+                match uri.query() {
+                    Some("token=s3cret") => Ok("not json"),
+                    _ => Err(StatusCode::BAD_REQUEST),
+                }
+            }),
+        );
         #[expect(
             clippy::disallowed_methods,
             reason = "test-only server answering no JSON; handle is aborted at test end"
         )]
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().fallback(|| async { "not json" }),
-            )
-            .await
-            .unwrap();
-        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
         let queried = worker(&format!("http://127.0.0.1:{port}?token=s3cret"), false);
 
         let refreshed = refresh_worker_models(&WorkerRegistry::new(), &queried, None).await;
@@ -855,7 +864,7 @@ mod tests {
 
         assert!(refreshed.is_err());
         assert!(logs.contain(&format!(
-            "Failed to parse models response from http://127.0.0.1:{port}: "
+            "Failed to parse models response from http://127.0.0.1:{port}/v1/models: "
         )));
         assert!(!logs.contain("s3cret"));
     }
