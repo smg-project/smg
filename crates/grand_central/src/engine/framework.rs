@@ -3602,13 +3602,8 @@ fn only(classes: &[u32]) -> Option<u32> {
     }
 }
 
-/// The filters over `candidates`, stage by stage in profile order, each one
-/// pass over the survivors so far: the classes a chosen prefill pairs with,
-/// the partnered test, the `epd` plan's compatibility and vision rules, the
-/// hard filters, then each soft filter as long as it leaves something.
-/// Returns the name of the stage that emptied the pool, if one did (design
-/// 5.5: a shed names it): a pool with no candidate was emptied by no stage,
-/// a prefill whose classes hold no decode by the partners.
+/// Strict single plans run declared health checks before overload. Soft filters must leave a row.
+/// A shed names the stage that emptied the pool, `NO_STAGE` for no rows or `PARTNERS` for no match.
 ///
 /// A set opens with the places the request is held to, where its host holds
 /// it to any, and with no other row ([`places`]): what a class or a filter
@@ -3636,7 +3631,7 @@ fn filter(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> Option<&'static str> {
-    use crate::stages::{Healthy, NotOverloaded};
+    use crate::stages::{HasCapacity, Healthy, NotOverloaded};
 
     let candidates = set.candidates;
     let class = |i: u32| candidates[i as usize].pair_class;
@@ -3686,39 +3681,42 @@ fn filter(
             return Some(VISION);
         }
     }
-    let mut check_health = set.vetoed == AllVetoed::Shed && set.plain() && !cx.overload_lifted;
-    for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        let stage: &dyn Any = hard.as_ref();
-        if check_health && stage.is::<NotOverloaded>() {
-            // Only liveness can be lifted. Index the sorted holds in the soft filters' scratch.
-            let held = &mut buf.before_soft;
-            held.clear();
-            for &i in cx.held {
-                if (i as usize) < candidates.len() {
-                    held.resize(i as usize, 0);
-                    held.push(1);
-                }
-            }
-            let mut ready = false;
-            buf.kept.retain(|&i| {
-                let i = i as usize;
-                let row = &candidates[i];
-                let mut health = row.health;
-                health.stalled = false;
-                let usable = health.routable_ignoring_overload() && held.get(i) != Some(&1);
-                ready |= usable;
-                usable && NotOverloaded.keep(facts, row, cx)
-            });
-            if !ready {
-                return Some(Healthy.name());
-            }
-        } else {
-            check_health = check_health && !stage.is::<Healthy>();
-            buf.retain_by(&**hard, facts, candidates, cx);
+    let strict = set.plain() && set.vetoed != AllVetoed::Steer && !cx.overload_lifted;
+    let emptied = |name, buf: &mut Buffers| vetoed::emptied(name, profile, facts, cx, buf, set);
+    let mut early_health = false;
+    let mut check_liveness = false;
+    let mut filters = profile.filters.iter().map(Box::as_ref);
+    while let Some(hard) = filters.find(|f| !f.soft()) {
+        let stage: &dyn Any = hard;
+        if early_health && stage.is::<Healthy>() {
+            early_health = false;
+            continue;
         }
-        if buf.is_empty() {
-            return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
+        if strict
+            && !early_health
+            && (stage.is::<NotOverloaded>() || stage.is::<HasCapacity>())
+            && filters.clone().any(|f| (f as &dyn Any).is::<Healthy>())
+        {
+            let before = buf.kept.len();
+            buf.retain_by(&Healthy, facts, candidates, cx);
+            if buf.is_empty() {
+                return Some(emptied(Healthy.name(), buf));
+            }
+            early_health = true;
+            check_liveness = set.vetoed == AllVetoed::Shed && !buf.kept_all(before);
         }
+        buf.retain_by(hard, facts, candidates, cx);
+        if !buf.is_empty() {
+            continue;
+        }
+        // The liveness rule reads the written order. A stalled worker may still take the request.
+        if early_health && check_liveness {
+            let ended = emptied(Healthy.name(), buf);
+            if !buf.is_empty() || ended != Healthy.name() {
+                return Some(ended);
+            }
+        }
+        return Some(emptied(hard.name(), buf));
     }
     for soft in profile.filters.iter().filter(|f| f.soft()) {
         buf.retain_soft(soft, facts, candidates, cx);

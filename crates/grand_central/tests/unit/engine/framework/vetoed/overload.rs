@@ -44,11 +44,92 @@ fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
 }
 
 #[test]
-fn strict_capacity_names_overload_in_either_filter_order() {
-    for filters in [
-        ["healthy", "has-capacity", "not-overloaded"],
-        ["healthy", "not-overloaded", "has-capacity"],
+fn the_fold_and_the_stages_apply_only_the_declared_filters() {
+    use crate::engine::framework::FOLD_LEAD;
+
+    for (filters, checks_health) in [
+        (&["not-overloaded"][..], false),
+        (&["not-overloaded", "has-capacity"][..], false),
+        (&["has-capacity", "not-overloaded"][..], false),
+        (&["healthy", "not-overloaded"][..], true),
+        (&["not-overloaded", "healthy"][..], true),
     ] {
+        let engine = engine_filtering(filters, true);
+        for free in [0, FOLD_LEAD] {
+            let mut pool: Vec<_> = (0..=FOLD_LEAD as u32).map(|i| over(i, 0)).collect();
+            pool[free].has_capacity = true;
+            pool[free].health.overloaded = false;
+            pool[free].health.breaker_open = true;
+            let decision = decide(&engine, &facts(1), &pool);
+            if checks_health {
+                assert_eq!(
+                    shed_of(&decision),
+                    (ShedReason::Saturated, "not-overloaded"),
+                    "{filters:?}, free at {free}"
+                );
+            } else {
+                let picked = decision.pick().and_then(|pick| pick.targets.first());
+                assert_eq!(
+                    picked.map(|target| target.position),
+                    Some(pool[free].position),
+                    "{filters:?}, free at {free}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_holds_survive_the_liveness_pass_without_a_bitmap() {
+    let mut pool: Vec<_> = (0..512).map(|i| over(i, 0)).collect();
+    pool[511].health.overloaded = false;
+    let first = &[0][..];
+    let last = &[511][..];
+    let both = &[0, 511][..];
+    let unavailable = Some((ShedReason::NoEndpoints, "healthy"));
+    let saturated = Some((ShedReason::Saturated, "not-overloaded"));
+    for filters in [["not-overloaded", "healthy"], ["healthy", "not-overloaded"]] {
+        let engine = engine_filtering(&filters, true);
+        let mut scratch = Scratch::new();
+        for (places, stalled, held, shed) in [
+            (last, last, last, unavailable),
+            (first, first, first, unavailable),
+            (both, last, last, saturated),
+            (both, both, last, saturated),
+            (both, last, &[][..], None),
+            (both, both, &[][..], None),
+        ] {
+            let cx = Constraints {
+                stalled,
+                held,
+                places: Some(places),
+                ..Constraints::default()
+            };
+            let decision =
+                engine.decide(&facts(1), &PoolFacts::default(), &pool, &cx, &mut scratch);
+            if let Some(expected) = shed {
+                assert_eq!(shed_of(&decision), expected, "{filters:?}, {cx:?}");
+                assert_eq!(scratch.single.before_soft.len(), 0, "{filters:?}, {held:?}");
+            } else {
+                assert_eq!(order(&decision), last, "{filters:?}, {cx:?}");
+                assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+            }
+        }
+    }
+}
+
+const HARD_FILTER_ORDERS: [[&str; 3]; 6] = [
+    ["healthy", "not-overloaded", "has-capacity"],
+    ["healthy", "has-capacity", "not-overloaded"],
+    ["not-overloaded", "healthy", "has-capacity"],
+    ["not-overloaded", "has-capacity", "healthy"],
+    ["has-capacity", "healthy", "not-overloaded"],
+    ["has-capacity", "not-overloaded", "healthy"],
+];
+
+#[test]
+fn strict_capacity_names_overload_in_every_filter_order() {
+    for filters in HARD_FILTER_ORDERS {
         let engine = engine_filtering(&filters, true);
         let mut pool = [over(0, 4), over(1, 1)];
         assert_eq!(
@@ -65,15 +146,19 @@ fn strict_capacity_names_overload_in_either_filter_order() {
             "{filters:?}"
         );
         pool[1].health.stalled = true;
-        assert_eq!(
-            shed_of(&decide(&engine, &facts(1), &pool)),
-            (ShedReason::Saturated, "not-overloaded"),
-            "{filters:?}"
-        );
-        pool[1].health.overloaded = false;
-        let live = decide(&engine, &facts(1), &pool);
-        assert_eq!(order(&live), [1], "{filters:?}");
-        assert_eq!(live.trace().lifted, LiftedVeto::Liveness);
+        for room in [true, false] {
+            pool[0].has_capacity = room;
+            pool[1].health.overloaded = true;
+            assert_eq!(
+                shed_of(&decide(&engine, &facts(1), &pool)),
+                (ShedReason::Saturated, "not-overloaded"),
+                "{filters:?}, capacity on first={room}"
+            );
+            pool[1].health.overloaded = false;
+            let live = decide(&engine, &facts(1), &pool);
+            assert_eq!(order(&live), [1], "{filters:?}, capacity on first={room}");
+            assert_eq!(live.trace().lifted, LiftedVeto::Liveness);
+        }
     }
 }
 
@@ -123,14 +208,6 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
 /// with one usable worker under its thresholds every order picks it.
 #[test]
 fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
-    let orders = [
-        ["healthy", "not-overloaded", "has-capacity"],
-        ["healthy", "has-capacity", "not-overloaded"],
-        ["not-overloaded", "healthy", "has-capacity"],
-        ["not-overloaded", "has-capacity", "healthy"],
-        ["has-capacity", "healthy", "not-overloaded"],
-        ["has-capacity", "not-overloaded", "healthy"],
-    ];
     // Usable and over its thresholds: rows 0 and 3. Row 1 is free with no
     // slot; row 2 is free with a slot and draining.
     let mut pool = [over(0, 4), over(1, 0), over(2, 0), over(3, 6)];
@@ -140,7 +217,7 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
     pool[2].has_capacity = true;
     pool[2].health.draining = true;
     pool[3].has_capacity = true;
-    for hard in orders {
+    for hard in HARD_FILTER_ORDERS {
         let filters = [hard[0], hard[1], hard[2], "not-tried"];
         let engine = engine_filtering(&filters, false);
         for seed in 1..=4 {
@@ -150,7 +227,7 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
     }
     // Row 1 gains a slot: one usable worker under its thresholds.
     pool[1].has_capacity = true;
-    for hard in orders {
+    for hard in HARD_FILTER_ORDERS {
         let filters = [hard[0], hard[1], hard[2], "not-tried"];
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![1], "{hard:?}");
