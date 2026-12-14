@@ -1107,6 +1107,28 @@ fn a_holder_seen_at_this_gateways_own_socket_hands_its_name_on() {
     }
 }
 
+/// A pod that only moves onto this gateway's socket is not deleted, so its confirmed member stands.
+#[test]
+fn a_holder_seen_at_this_gateways_own_socket_leaves_its_confirmed_member_alive() {
+    let (config, blue, _) = router_namesakes();
+    let mut blue_at_own = blue.clone();
+    blue_at_own.metadata.annotations = None;
+    let state = table_with_this_gateway_at("10.1.0.1:7000");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Event::Apply(blue), &config, &table, 7000);
+    let member = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.1:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        ..NodeState::default()
+    };
+    state.write().insert(member.name.clone(), member);
+    routers.apply_router_event(&Event::Apply(blue_at_own), &config, &table, 7000);
+    assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Alive);
+}
+
 /// An alias bound at a waiting namesake's socket names an earlier pod, so it ends when the namesake takes the name.
 #[test]
 fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
