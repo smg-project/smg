@@ -108,26 +108,28 @@ fn a_batch_publishes_one_fleet_before_releasing_its_events() {
             Ok(WorkerEvent::Registered { worker_id, .. }) if &worker_id == id
         ));
     }
-    registry.batch_membership(2, || {
+    let third = registry.batch_membership(2, || {
         let third = registry
             .register(ready_worker("http://c:8000", "m"))
             .expect("register third");
         registry.remove(&first).expect("remove first");
-        assert!(matches!(
-            events.try_recv(),
-            Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == third
-        ));
-        assert!(matches!(
-            events.try_recv(),
-            Ok(WorkerEvent::Removed { worker_id, .. }) if worker_id == first
-        ));
+        assert!(events.is_empty());
+        third
     });
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == third
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Removed { worker_id, .. }) if worker_id == first
+    ));
     assert_eq!(registry.global_generation().members().len(), 2);
     assert!(events.is_empty());
 }
 
 #[test]
-fn inside_a_batch_what_enters_waits_and_what_leaves_publishes() {
+fn inside_a_batch_only_a_replacement_publishes_at_once() {
     use crate::test_support::{worker_with_model_aliases, Members};
 
     type Write = fn(&WorkerRegistry<Members>, &WorkerId);
@@ -159,7 +161,7 @@ fn inside_a_batch_what_enters_waits_and_what_leaves_publishes() {
             |registry, id| {
                 registry.remove(id).expect("removed");
             },
-            true,
+            false,
         ),
         (
             "a worker replaced in another role",
@@ -185,15 +187,21 @@ fn inside_a_batch_what_enters_waits_and_what_leaves_publishes() {
                     .iter()
                     .all(|worker| fleet.members().iter().any(|m| Arc::ptr_eq(m, worker)))
         };
-        let (inside, alias_ahead) = registry.batch_membership(2, || {
+        let models_shown = || {
+            let fleet = registry.global_generation();
+            let models: HashSet<&str> = fleet.members().iter().map(|w| w.model_id()).collect();
+            models.len()
+        };
+        let (inside, ahead_of_fleet) = registry.batch_membership(2, || {
             write(&registry, &id);
             let shows = shown();
+            let alias_ahead = !shows && registry.resolve_model_alias("alias").is_some();
             (
                 shows,
-                !shows && registry.resolve_model_alias("alias").is_some(),
+                alias_ahead || registry.model_count() < models_shown(),
             )
         });
-        if inside != at_once || alias_ahead || !shown() {
+        if inside != at_once || ahead_of_fleet || !shown() {
             wrong.push(case);
         }
     }

@@ -560,7 +560,7 @@ async fn reconcile_recovers_missed_put_and_missed_tombstone() {
 }
 
 #[tokio::test]
-async fn a_pass_builds_one_fleet_for_its_imports_and_one_per_removal() {
+async fn a_pass_builds_one_fleet_for_its_imports_or_its_removals() {
     let (ns, registry, adapter) = setup();
     let put = |ids: [&str; 3]| {
         for id in ids {
@@ -589,7 +589,7 @@ async fn a_pass_builds_one_fleet_for_its_imports_and_one_per_removal() {
             6,
             1,
         ),
-        ("a reconcile pass removes", &delete_all, reconcile, 0, 6),
+        ("a reconcile pass removes", &delete_all, reconcile, 0, 1),
     ];
     for (case, seed, pass, standing, builds) in cases {
         seed();

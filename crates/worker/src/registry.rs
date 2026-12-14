@@ -177,6 +177,8 @@ struct FleetUpdate {
     events: Vec<WorkerEvent>,
     /// New aliases of the batch's workers, each with its canonical model.
     held_aliases: Vec<(String, String)>,
+    /// Models the batch's removals emptied, still counted as served.
+    held_emptied_models: usize,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
 }
@@ -2798,12 +2800,11 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
-    /// Group synchronous writes on this thread, so a pass that adds several
-    /// workers builds the fleet once. The batch ends before the caller can
-    /// yield. What enters, a worker and the new aliases it brings, waits for
-    /// that end. A worker leaving, alone or replaced, or a competing writer
-    /// publishes the changes so far. So no published fleet offers a worker
-    /// that left, and no alias names a worker the fleet does not show.
+    /// Group synchronous writes on this thread, so a pass that adds or
+    /// removes several workers builds the fleet once. The batch ends before
+    /// the caller can yield. Its new aliases and dropped model counts wait
+    /// for that fleet too. A replacement, whose retired handle shares the
+    /// entering one's runtime, or a competing writer publishes the changes so far.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2817,9 +2818,9 @@ impl<G: Generation> WorkerRegistry<G> {
         write()
     }
 
-    fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, left: bool) {
+    fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, replaced: bool) {
         update.changed = true;
-        if left || !update.batching_here() {
+        if replaced || !update.batching_here() {
             self.publish_global(update);
         }
     }
@@ -2835,6 +2836,8 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         update.changed = false;
+        let emptied = std::mem::take(&mut update.held_emptied_models);
+        self.served_models.fetch_sub(emptied, Ordering::Relaxed);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -2879,6 +2882,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// slice already, and it keeps its place.
     fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) {
         let mut should_remove_entry = false;
+        let mut emptied_here = false;
         // As in add_worker_to_model_index: the replaced snapshot drops after
         // the shard guard, not under it.
         let mut previous = None;
@@ -2902,9 +2906,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 // The entry lost its last worker here, unless another
                 // removal emptied it already.
-                if !emptied.members().is_empty() {
-                    self.served_models.fetch_sub(1, Ordering::Relaxed);
-                }
+                emptied_here = !emptied.members().is_empty();
                 previous = Some(emptied);
                 should_remove_entry = true;
             } else {
@@ -2915,10 +2917,23 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
+        if emptied_here {
+            self.served_model_emptied();
+        }
 
         if should_remove_entry {
             self.model_index
                 .remove_if(model_id, |_, workers| workers.members().is_empty());
+        }
+    }
+
+    /// A batch holds this drop until its fleet no longer shows the worker.
+    fn served_model_emptied(&self) {
+        let mut update = self.global_routing_update.lock();
+        if update.changed && update.batching_here() {
+            update.held_emptied_models += 1;
+        } else {
+            self.served_models.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -3762,7 +3777,7 @@ mod overload_edge {
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
             if wrote || left.is_some() {
-                self.membership_changed(update, left.is_some());
+                self.membership_changed(update, wrote && left.is_some());
             }
             left
         }
