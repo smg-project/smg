@@ -20,10 +20,11 @@ is not comment-only.
 Doc comments (`///`, `//!`, `/** */`, `/*! */`) are `#[doc]` attributes to the compiler: they
 reach every macro on their item. A doc comment counts as a comment only in a file that writes
 none of DOC_READERS as a derive or an attribute, by its own name or by one a `use … as` item of
-the head gives it. Every Rust file of the head that writes a reader's name is read for that item
-with its comments removed, so a comment or a line break inside it hides no name; a file that
-cannot be read gives no comment-only verdict. A macro written by another macro's expansion is
-not seen (no macro of the workspace writes one). A `#[doc = "..."]` attribute is code.
+the head gives it. Every Rust file of the head is read for those items with its comments removed,
+so a comment or a line break inside one hides no name, and a Rust file of the head that cannot be
+read gives no comment-only verdict. Names compare as rustc compares them: XID characters, in NFC.
+A macro written by another macro's expansion is not seen (no macro of the workspace writes one).
+A `#[doc = "..."]` attribute is code.
 
 A code block in a doc comment is a doctest. Doctests run on a CPU lane, as do the lint, the unit
 tests and the docs build, and this verdict skips none of them; the GPU lanes run the built
@@ -43,6 +44,7 @@ import functools
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,9 +68,24 @@ RAW_STRING = re.compile(r'[bc]?r(#*)"')
 # A char literal from its quote: one character or one escape, then the closing quote. A lifetime
 # or a label (`'a`) has no closing quote there.
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
-# Whitespace and a name as Rust reads them, beyond ASCII too.
+
+
+def characters(belongs: Callable[[str], bool]) -> str:
+    """A regex class of every character ``belongs`` takes."""
+    points = [p for p in range(sys.maxunicode + 1) if belongs(chr(p))]
+    starts = [p for i, p in enumerate(points) if not i or points[i - 1] != p - 1]
+    ends = [p for i, p in enumerate(points) if i + 1 == len(points) or points[i + 1] != p + 1]
+    return (
+        "["
+        + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in zip(starts, ends))
+        + "]"
+    )
+
+
+# Whitespace and a name as Rust reads them: a name is XID_Start or `_`, then XID_Continue, the
+# classes str.isidentifier reads too.
 SPACE = r"[\t\n\v\f\r \x85\u200e\u200f\u2028\u2029]"
-IDENTIFIER = r"[^\W\d]\w*"
+IDENTIFIER = characters(str.isidentifier) + characters(lambda c: ("a" + c).isidentifier()) + "*"
 ATTRIBUTE = re.compile(rf"#{SPACE}*!?{SPACE}*\[")
 NAME = re.compile(IDENTIFIER)
 # A `use` or `extern crate` item, and a name it gives another (`Parser as Options`).
@@ -208,7 +225,7 @@ def read(text: str) -> Code:
         blanked.append(piece if kind == "code" else " ")
     if word:
         words.append((False, "".join(word)))
-    code = "".join(blanked)
+    code = unicodedata.normalize("NFC", "".join(blanked))
     return Code(
         words=tuple(each for doc, each in words if not doc),
         with_docs=tuple(each for _, each in words),
@@ -217,21 +234,19 @@ def read(text: str) -> Code:
     )
 
 
-def git(
-    repository: Path, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,)
-) -> bytes:
-    """A git command's output; an exit outside ``ok`` raises, a signal's included."""
+def git(repository: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """A git command's output; any other exit than 0 raises, a signal's included."""
     done = subprocess.run(["git", "-C", str(repository), *args], input=stdin, capture_output=True)
-    if done.returncode not in ok:
+    if done.returncode:
         raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
     return done.stdout
 
 
-def blobs(repository: Path, names: list[bytes]) -> list[bytes]:
-    """The content of each named blob (`<commit>:<path>`), read by one git process."""
-    out = git(repository, "cat-file", "--batch", stdin=b"".join(name + b"\n" for name in names))
+def blobs(repository: Path, ids: list[bytes]) -> list[bytes]:
+    """The content of each blob, by its id, read by one git process."""
+    out = git(repository, "cat-file", "--batch", stdin=b"".join(blob + b"\n" for blob in ids))
     contents, at = [], 0
-    for _ in names:
+    for _ in ids:
         end = out.index(b"\n", at)
         size = int(out[at:end].rsplit(b" ", 1)[1])  # "<id> blob <size>"
         contents.append(out[end + 1 : end + 1 + size])
@@ -263,30 +278,29 @@ def source(repository: Path, blob: str) -> Code:
 
 
 def doc_readers(repository: Path, head: str) -> dict[str, str]:
-    """DOC_READERS with every name a `use … as` item in the Rust files of ``head`` gives one of
-    them, mapped to what that reader makes of the doc text. Raises Unlexed for a file that writes
-    a reader's name and cannot be read."""
+    """DOC_READERS with every name a `use … as` item of a Rust file of ``head`` gives one of
+    them, mapped to what that reader makes of the doc text. Raises Unlexed for a Rust file of
+    ``head`` that cannot be read."""
+    paths, ids = [], []
+    for entry in filter(
+        None, git(repository, "ls-tree", "-r", "-z", "--full-tree", head).split(b"\0")
+    ):
+        meta, path = entry.split(b"\t", 1)
+        mode, _, blob = meta.split()
+        if path.endswith(b".rs") and mode.decode() in REGULAR_FILE:
+            paths.append(path.decode("utf-8", "replace"))
+            ids.append(blob)
+    renames: set[tuple[str, str]] = set()
+    for path, content in zip(paths, blobs(repository, ids)):
+        try:
+            renames |= read(decoded(content)).renames
+        except Unlexed as error:
+            raise Unlexed(f"{path} is not readable as Rust: {error}") from error
     readers = dict(DOC_READERS)
-    new = list(readers)
-    while new:
-        pattern = f"({'|'.join(new)})"
-        listed = git(  # exit 1: no file writes one
-            repository, "grep", "-l", "-z", "-w", "-E", "-e", pattern, head, "--", "*.rs", ok=(0, 1)
-        )
-        files = list(filter(None, listed.split(b"\0")))
-        new = []
-        for file, blob in zip(files, blobs(repository, files)):
-            try:
-                pairs = read(decoded(blob)).renames
-            except Unlexed as error:
-                path = file.partition(b":")[2].decode("utf-8", "replace")
-                raise Unlexed(
-                    f"{path}, which names a doc reader, is not readable as Rust: {error}"
-                ) from error
-            for name, renamed in pairs:
-                if name in readers and renamed not in readers:
-                    readers[renamed] = readers[name]
-                    new.append(renamed)
+    while new := {
+        to: readers[name] for name, to in renames if name in readers and to not in readers
+    }:
+        readers |= new
     return readers
 
 

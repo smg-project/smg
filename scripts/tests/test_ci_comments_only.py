@@ -329,12 +329,41 @@ RENAMED_CASES = [
         read_by("Флаги"),
     ),
     (
+        "in another normal form, which rustc reads as the same name",
+        {"src/cli.rs": cli("use clap::Parser as R\u00e9sum\u00e9;", "R\u00e9sume\u0301")},
+        read_by("R\u00e9sum\u00e9"),
+    ),
+    (
+        "twice, through a Kelvin sign that rustc reads as K",
+        {
+            "src/flags.rs": "pub use clap::Parser as \u212aey;\n",
+            "src/cli.rs": cli("use crate::flags::Key as Options;"),
+        },
+        read_by("Options"),
+    ),
+    (
+        "twice, through a name with a middle dot inside",
+        {
+            "src/flags.rs": "pub use clap::Parser as Col\u00b7lecci\u00f3;\n",
+            "src/cli.rs": cli("use crate::flags::Col\u00b7lecci\u00f3 as Options;"),
+        },
+        read_by("Options"),
+    ),
+    (
+        "in a file whose path holds a line break",
+        {
+            "src/lib.rs\nflags.rs": "pub use clap::Parser as Options;\n",
+            "src/cli.rs": cli("use crate::flags::Options;"),
+        },
+        read_by("Options"),
+    ),
+    (
         "in a file the lexer cannot read",
         {
             "src/script.rs": "#!/usr/bin/env run\npub use clap::Parser as Options;\n",
             "src/cli.rs": cli("use crate::script::Options;"),
         },
-        "a doc comment changed, and src/script.rs, which names a doc reader, is not readable"
+        "a doc comment changed, and src/script.rs is not readable"
         " as Rust: a shebang line, which the compiler skips whole",
     ),
     ("in a comment alone", {"src/cli.rs": cli("use other::Options; // Parser as Options")}, None),
@@ -367,12 +396,12 @@ def test_a_reader_scan_that_git_does_not_finish_exits_2(
     head = tree.head({"src/cli.rs": doc_edit})
     real = subprocess.run
 
-    def stopped_grep(args: list[str], **kwargs):
-        if "grep" in args:
+    def stopped_scan(args: list[str], **kwargs):
+        if "ls-tree" in args:
             return subprocess.CompletedProcess(args, returncode, b"", b"")
         return real(args, **kwargs)
 
-    monkeypatch.setattr(mod.subprocess, "run", stopped_grep)
+    monkeypatch.setattr(mod.subprocess, "run", stopped_scan)
     assert mod.main(["-C", str(tree.root), tree.base, head]) == 2
 
 
@@ -408,7 +437,7 @@ def test_a_text_the_lexer_cannot_read_to_its_end_is_not(mod, tree: Tree) -> None
     head = tree.head({"src/raw.rs": b"// \xfe\nfn f() {}\n"})
     assert verdict(mod, tree, head).reason == "src/raw.rs: not readable as Rust: not UTF-8"
     # the compiler drops a byte order mark before it looks for a shebang line
-    for bom in ("", "﻿"):
+    for bom in ("", "\ufeff"):
         tree.base = tree.head(
             {"src/main.rs": f"{bom}#!/usr/bin/env run\n#[cfg(any())]\nfn f() {{}}\n"}
         )
