@@ -634,7 +634,8 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
 /// Keep the miss at two words. Only a refusal or a decline needs a box.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SingleMiss {
-    /// The stage that shed the request, kept for the refusal log.
+    /// Stage for `classify_miss` and the refusal log. After typed refusals and declines,
+    /// `from_call` restores `not-overloaded` for `Saturated` even if a controller hid the stage.
     Shed(&'static str),
     /// `None` leaves the answer to the pool or the request's ticket.
     Unnamed(Option<Box<Unnamed>>),
@@ -1986,8 +1987,7 @@ pub(crate) fn miss_failure(
     }
 }
 
-/// An empty pool keeps its answer. Otherwise the engine's verdict takes precedence,
-/// and only a miss with no verdict consults the workers' overload flags.
+/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags.
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],

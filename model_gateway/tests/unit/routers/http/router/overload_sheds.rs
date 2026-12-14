@@ -393,6 +393,7 @@ async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str
         "one decision and one shed"
     );
     assert_eq!(decisions[0]["origin"], "engine");
+    assert_eq!(told(&answer), expected);
     let worker_sheds = rows_of(&rows, "smg_worker_overload_shed_total{");
     let path = if expected == SHED {
         assert_eq!(
@@ -412,7 +413,6 @@ async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str
         rows_of(&rows, "smg_router_request_body_path_total{"),
         [path]
     );
-    assert_eq!(told(&answer), expected);
     let buffered = buffered_chat(router, streamed_chat()).await;
     assert_eq!(told(&buffered), expected);
 }
@@ -455,7 +455,9 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
     let preempted = (StatusCode::SERVICE_UNAVAILABLE, placement::PREEMPTED_CODE);
     for (reason, emptied_by, flagged, expected) in [
+        (Saturated, "not-overloaded", false, SHED),
         (Saturated, "controller", false, SHED),
+        (NoEndpoints, "healthy", true, unavailable),
         (NoEndpoints, "controller", true, unavailable),
         (PolicyDeclined, "controller", true, unavailable),
         (Saturated, ADMISSION_PREEMPTED, true, preempted),
@@ -498,39 +500,111 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
     }
 }
 
+const HEALTH_FIRST: [&str; 2] = ["healthy", "not-overloaded"];
+const LOAD_FIRST: [&str; 2] = ["not-overloaded", "healthy"];
+
+fn shedding_in_order(filters: [&str; 2], pick: &str, label: Option<&str>) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {"labels": label.as_slice()},
+        "profiles": {"p": {"filter": filters, "pick": pick}},
+        "bindings": [{"profile": "p", "labels": label.as_slice(),
+                      "overload": {"shed_when_all_vetoed": true}}],
+    }))
+    .expect("a shedding policy")
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_saturated_worker_behind_an_open_circuit_cannot_trigger_an_overload_shed() {
+async fn an_overload_shed_requires_a_ready_worker_in_the_binding_in_either_filter_order() {
     use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
     let unhealthy = r#"smg_policy_sheds_total{reason="no-endpoints",name="healthy"} "#;
     let saturated = r#"smg_policy_sheds_total{reason="saturated",name="not-overloaded"} "#;
-    for (filters, row) in [
-        (["healthy", "not-overloaded"], unhealthy),
-        (["not-overloaded", "healthy"], saturated),
-    ] {
-        let document = json!({
-            "apiVersion": "smg.policy/v1",
-            "generation": 1,
-            "profiles": {"p": {"filter": filters, "pick": "round-robin"}},
-            "bindings": [{"profile": "p", "overload": {"shed_when_all_vetoed": true}}],
-        });
-        let document = serde_json::from_value(document).expect("a shedding policy");
-        let url = "http://127.0.0.1:9";
-        let worker = pool_member(url, "ml/gold")
-            .circuit_breaker_config(CircuitBreakerConfig {
-                failure_threshold: 1,
-                timeout_duration: Duration::from_secs(3600),
-                ..Default::default()
-            })
-            .build();
-        let router = Arc::new(under_spec(vec![worker], true, &document).await);
-        overload_all(&router);
-        let worker = router.worker_registry.get_by_url(url).expect("the worker");
-        worker.record_circuit_breaker_outcome(false);
-        assert!(worker.is_healthy() && !worker.circuit_breaker_can_execute());
-        assert_selection_shed(&router, unavailable).await;
-        assert_eq!(engine_rows(&router, row), 2, "{filters:?}");
+    for filters in [LOAD_FIRST, HEALTH_FIRST] {
+        for (second_tier, blocked_overloaded, expected, row) in [
+            (Some("silver"), true, unavailable, unhealthy),
+            (Some("gold"), true, SHED, saturated),
+            (Some("gold"), false, SHED, saturated),
+            (None, true, unavailable, unhealthy),
+        ] {
+            let label = second_tier.map(|_| "tier=gold");
+            let document = shedding_in_order(filters, "round-robin", label);
+            let url = "http://127.0.0.1:9";
+            let worker = pool_member(url, "ml/gold")
+                .label("tier", "gold")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .build();
+            let second_url = "http://127.0.0.1:10";
+            let mut workers = vec![worker];
+            if let Some(tier) = second_tier {
+                let second = pool_member(second_url, "ml/other").label("tier", tier);
+                workers.push(second.build());
+            }
+            let router = Arc::new(under_spec(workers, true, &document).await);
+            let registry = &router.worker_registry;
+            let worker = registry.get_by_url(url).expect("the first gold worker");
+            if blocked_overloaded {
+                assert!(registry.set_worker_overloaded(&worker, true));
+            }
+            if second_tier == Some("gold") {
+                let ready = registry
+                    .get_by_url(second_url)
+                    .expect("the ready gold worker");
+                assert!(registry.set_worker_overloaded(&ready, true));
+            }
+            worker.record_circuit_breaker_outcome(false);
+            assert_eq!(worker.is_overloaded(), blocked_overloaded);
+            assert!(worker.is_healthy() && !worker.circuit_breaker_can_execute());
+            assert_selection_shed(&router, expected).await;
+            assert_eq!(
+                engine_rows(&router, row),
+                2,
+                "{filters:?}, {second_tier:?}, {blocked_overloaded}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hold_excludes_a_worker_from_saturation_even_when_liveness_can_be_lifted() {
+    use smg_grand_central::engine::{
+        Candidate, Constraints, Decision, PoolFacts, RequestFacts, Role, Scratch,
+        ShedReason::{NoEndpoints, Saturated},
+        WorkerId,
+    };
+
+    let mut rows =
+        [0, 1, 2, 3].map(|i| Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Single));
+    rows[3].health.overloaded = true;
+    let mut facts = RequestFacts::default();
+    facts.model = "m";
+    let mut scratch = Scratch::new();
+    let places = &[1, 3][..];
+    let first = &places[..1];
+    for filters in [LOAD_FIRST, HEALTH_FIRST] {
+        let spec = shedding_in_order(filters, "random", None);
+        let engine = spec.validate().expect("a valid policy");
+        for (held, stalled, expected) in [
+            (places, places, NoEndpoints),
+            (first, first, Saturated),
+            (first, places, Saturated),
+        ] {
+            let mut scope = Constraints::default();
+            scope.places = Some(places);
+            scope.held = held;
+            scope.stalled = stalled;
+            let result = engine.decide(&facts, &PoolFacts::default(), &rows, &scope, &mut scratch);
+            let Decision::Shed(shed) = result else {
+                panic!("expected a shed under {filters:?}, got {result:?}");
+            };
+            assert_eq!(shed.reason, expected, "{filters:?}, {held:?}, {stalled:?}");
+        }
     }
 }
 

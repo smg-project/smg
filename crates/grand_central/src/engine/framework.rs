@@ -3619,75 +3619,47 @@ fn filter(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> Option<&'static str> {
-    let Set {
-        candidates,
-        class,
-        partnered,
-        encode,
-        ..
-    } = set;
-    // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
+    use crate::stages::{Healthy, NotOverloaded};
+
+    let candidates = set.candidates;
+    let class = |i: u32| candidates[i as usize].pair_class;
+    let rows = 0..candidates.len() as u32;
     buf.keep_none();
-    match class {
-        // A side held to places opens with those of them its classes keep:
-        // a class opens no row outside them.
+    match set.class {
         Some(classes) if places::stated(cx) => {
             buf.open(candidates.len(), cx);
-            buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
-            if buf.is_empty() {
-                return Some(PARTNERS);
-            }
-            // The decode a pair's request names: the row its number reaches
-            // among these, and the side's one row. A number past them
-            // leaves no row, and none for the all-vetoed rule to steer to.
-            // So does a number that reaches a place its host counts and the
-            // side may not take ([`Constraints::counted`]).
-            if let Some(number) = cx.target_worker {
+            buf.retain(|i| classed(classes, class(i)));
+            // A number past these rows or on a place only the host counts
+            // leaves no decode for the all-vetoed rule to steer to.
+            if let Some(number) = cx.target_worker.filter(|_| !buf.is_empty()) {
                 let counted = cx.counted.then_some((candidates, classes));
                 if !buf.name_row(number, counted) {
                     return Some(TARGET_WORKER);
                 }
             }
         }
-        Some(classes) => {
-            let rows = 0..candidates.len() as u32;
-            match only(classes) {
-                Some(one) => {
-                    buf.keep_rows(rows.filter(|&i| candidates[i as usize].pair_class == one));
-                }
-                None => buf.keep_rows(
-                    rows.filter(|&i| classed(classes, candidates[i as usize].pair_class)),
-                ),
-            }
-            if buf.is_empty() {
-                return Some(PARTNERS);
-            }
-        }
-        // A single request held to places opens out of line: by the fold a
-        // whole pass handed with the set, where one came. Where that keeps
-        // a row, the rows kept are the rows the stages leave, and none is
-        // asked ([`open_held`]).
-        None if places::stated(cx) => {
-            if open_held(facts, cx, buf, &set) {
-                return None;
-            }
-        }
-        // Every row: the places were asked by the arm above, once.
-        None => buf.keep_rows(0..candidates.len() as u32),
+        Some(classes) => match only(classes) {
+            Some(one) => buf.keep_rows(rows.filter(|&i| class(i) == one)),
+            None => buf.keep_rows(rows.filter(|&i| classed(classes, class(i)))),
+        },
+        None if !places::stated(cx) => buf.keep_rows(rows),
+        // A successful fold already found the survivors. Otherwise open_held left the places in buf.
+        None if open_held(facts, cx, buf, &set) => return None,
+        None => {}
     }
     if buf.is_empty() {
-        return Some(NO_STAGE);
+        return Some(set.class.map_or(NO_STAGE, |_| PARTNERS));
     }
-    if let Some(p) = partnered {
+    if let Some(p) = set.partnered {
         match only(p) {
-            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
-            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
+            Some(one) => buf.retain(|i| class(i) == one),
+            None => buf.retain(|i| classed(p, class(i))),
         }
         if buf.is_empty() {
             return Some(PARTNERED);
         }
     }
-    if encode {
+    if set.encode {
         buf.retain(|i| candidates[i as usize].ec_compatible);
         if buf.is_empty() {
             return Some(EC_COMPATIBLE);
@@ -3697,8 +3669,36 @@ fn filter(
             return Some(VISION);
         }
     }
+    let mut check_health = set.vetoed == AllVetoed::Shed && set.plain() && !cx.overload_lifted;
     for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        buf.retain_by(&**hard, facts, candidates, cx);
+        let stage: &dyn Any = hard.as_ref();
+        if check_health && stage.is::<NotOverloaded>() {
+            // Only liveness can be lifted. Index the sorted holds in the soft filters' scratch.
+            let held = &mut buf.before_soft;
+            held.clear();
+            for &i in cx.held {
+                if (i as usize) < candidates.len() {
+                    held.resize(i as usize, 0);
+                    held.push(1);
+                }
+            }
+            let mut ready = false;
+            buf.kept.retain(|&i| {
+                let i = i as usize;
+                let row = &candidates[i];
+                let mut health = row.health;
+                health.stalled = false;
+                let usable = health.routable_ignoring_overload() && held.get(i) != Some(&1);
+                ready |= usable;
+                usable && NotOverloaded.keep(facts, row, cx)
+            });
+            if !ready {
+                return Some(Healthy.name());
+            }
+        } else {
+            check_health = check_health && !stage.is::<Healthy>();
+            buf.retain_by(&**hard, facts, candidates, cx);
+        }
         if buf.is_empty() {
             return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
         }
