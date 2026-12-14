@@ -604,9 +604,11 @@ pub(crate) fn to_tensor_by_table_under_white_rows(
     }
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
-    // The image's rows go through a band walk here rather than through
-    // `deinterleave_rgb_to_planes_by_table`, which serves the two whole-image
-    // table walks; this walk reads a sub-range of the rows and planes.
+    // The image's rows go through a band walk of this function's own: the one
+    // call `deinterleave_rgb_to_planes_by_table` makes, copied on purpose. A
+    // third caller of that function keeps the compiler from inlining it into
+    // the whole-image table walks other processors run, which then pay a call
+    // each. The two hand the kernel the same closure.
     deinterleave_banded(
         &raw[top * 3..bottom * 3],
         &mut r_plane[top..bottom],
