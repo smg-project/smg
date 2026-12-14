@@ -39,6 +39,7 @@ use reqwest::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(crate) use self::worker::is_plain_name;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},

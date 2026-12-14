@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# The gateway-cells job of pr-test-rust.yml: runs the behaviour cells and writes the job summary.
+# The gateway-cells job of pr-test-rust.yml: runs the documents and cells, writes the job summary.
 #
 #   ci_gateway_cells.sh run <harness> <run folder> <advisory: true|false>
 #   ci_gateway_cells.sh summary <run folder>
 #
-# run: the harness's output goes to the job log and the log <run folder>.txt, the harness's exit
+# run: the documents run in <run folder>/documents, then the cells unless that run could not be
+# made. The worse status stands as the harness's: a run not made outranks a failed case.
+# The harness's output goes to the job log and the log <run folder>.txt, the harness's exit
 # status to $GITHUB_OUTPUT, and the harness's and the logs' statuses and whether that output was
 # written to <run folder>.status. It exits 0 when every cell passed, and when a cell failed
 # (harness exit 1) on an advisory run: outside a pull request the release check reads this job.
@@ -18,7 +20,16 @@ set -uo pipefail
 
 run() {
     local harness=$1 out=$2 advisory=$3 output=written
-    "$harness" run --out "$out" 2>&1 | tee "$out.txt"
+    {
+        "$harness" documents --out "$out/documents"
+        documents=$?
+        # Its error stays last in the log, where the summary's tail shows it.
+        [ "$documents" -le 1 ] || exit "$documents"
+        "$harness" run --out "$out"
+        cells=$?
+        if [ "$cells" = 0 ]; then exit "$documents"; fi
+        exit "$cells"
+    } 2>&1 | tee "$out.txt"
     local statuses=("${PIPESTATUS[@]}")
     set -e
     echo "harness=${statuses[0]}" >> "$GITHUB_OUTPUT" || output=failed
