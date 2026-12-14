@@ -778,6 +778,9 @@ async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_
     reaches_the_worker(&channel)
         .await
         .expect("a call while the engine does not admit the new certificate");
+    // The call started the dial, so the pause began before this instant,
+    // and after `refused`.
+    let dial_started_by = tokio::time::Instant::now();
     assert_eq!(engine.handshake(1).await, Err(Some(Refusal::NotAllowed)));
     assert_eq!(channel.tls_refusal(), None);
     // So are the calls after it, with no dial of their own.
@@ -796,11 +799,13 @@ async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_
     }
 
     // The engine's allow list takes the new certificate. The first call
-    // after the pause dials, and the engine reads the new one.
+    // after the pause dials, and the engine reads the new one. The wait
+    // runs from an instant after the dial's start, so it ends after the
+    // pause however long the machine stalled this test in between.
     pair.listener_files
         .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
     pair.listener_trust.reload();
-    tokio::time::sleep_until(refused + REDIAL + Duration::from_millis(100)).await;
+    tokio::time::sleep_until(dial_started_by + REDIAL).await;
     reaches_the_worker(&channel)
         .await
         .expect("a call once the engine admits the new certificate");
@@ -856,7 +861,6 @@ async fn a_router_that_renewed_waits_for_no_dial_while_new_connections_hang() {
         }
     );
 
-    let renewed_at = tokio::time::Instant::now();
     for call in 0..5 {
         let started = tokio::time::Instant::now();
         reaches_the_worker(&channel)
@@ -865,6 +869,9 @@ async fn a_router_that_renewed_waits_for_no_dial_while_new_connections_hang() {
         let took = started.elapsed();
         assert!(took < AT_ONCE, "call {call} waited {took:?} for a dial");
     }
+    // The first of these calls started the dial, so the pause began before
+    // this instant.
+    let dial_started_by = tokio::time::Instant::now();
     // One dial hangs beside them, and no more.
     for _ in 0..500 {
         if engine.held() >= 1 {
@@ -877,9 +884,11 @@ async fn a_router_that_renewed_waits_for_no_dial_while_new_connections_hang() {
     assert_eq!(channel.tls_refusal(), None);
 
     // The engine answers again. The first call after the pause starts a
-    // dial that passes, and is served at once all the same.
+    // dial that passes, and is served at once all the same. The wait runs
+    // from an instant after the dial's start, so it ends after the pause
+    // however long the machine stalled this test in between.
     engine.answer_new_connections();
-    tokio::time::sleep_until(renewed_at + REDIAL + Duration::from_millis(100)).await;
+    tokio::time::sleep_until(dial_started_by + REDIAL).await;
     let started = tokio::time::Instant::now();
     reaches_the_worker(&channel)
         .await
