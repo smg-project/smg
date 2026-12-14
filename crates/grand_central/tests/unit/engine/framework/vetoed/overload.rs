@@ -176,7 +176,8 @@ impl Filter for FirstOnly {
 }
 
 /// Under the binding's word a pool is saturated only where the overload veto
-/// alone refuses every worker the other hard filters keep, in every order.
+/// alone refuses every worker the other hard filters keep, in every order,
+/// with the veto listed once or again last.
 #[test]
 fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker() {
     let free = |position| {
@@ -202,25 +203,30 @@ fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker()
         ([doubted(over(0, 0)), free(1)], saturated),
         ([doubted(free(0)), over(1, 0)], None),
     ];
-    for stages in [
+    let orders = [
         [0, 1, 2],
         [0, 2, 1],
         [1, 0, 2],
         [1, 2, 0],
         [2, 0, 1],
         [2, 1, 0],
-    ] {
-        let filters = stages.map(|stage| -> Box<dyn Filter> {
-            match stage {
-                0 => Box::new(NotOverloaded),
-                1 => Box::new(FirstOnly),
-                _ => Box::new(Healthy),
-            }
-        });
-        let names = filters.each_ref().map(|filter| filter.name());
+    ];
+    let listed_again = orders.map(|[first, second, third]| vec![first, second, third, 0]);
+    for stages in orders.map(Vec::from).into_iter().chain(listed_again) {
+        let filters: Vec<Box<dyn Filter>> = stages
+            .iter()
+            .map(|stage| -> Box<dyn Filter> {
+                match stage {
+                    0 => Box::new(NotOverloaded),
+                    1 => Box::new(FirstOnly),
+                    _ => Box::new(Healthy),
+                }
+            })
+            .collect();
+        let names: Vec<_> = filters.iter().map(|filter| filter.name()).collect();
         let profile = Profile {
             name: "host".into(),
-            filters: filters.into(),
+            filters,
             scorers: vec![],
             picker: Box::new(Best),
         };

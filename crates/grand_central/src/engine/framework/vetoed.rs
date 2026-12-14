@@ -388,10 +388,15 @@ pub(super) fn emptied(
     // put to no rule names it only where lifting the veto would leave a usable slot.
     let judged = match set.vetoed {
         AllVetoed::Shed => {
-            // Rows the overload veto refused as the last hard filter passed every other one.
-            let last_hard = profile.filters.iter().rev().find(|f| !f.soft());
-            let refused_last =
-                ended == NotOverloaded.name() && last_hard.is_some_and(|f| f.name() == ended);
+            // Rows the veto refused pass every hard filter if only the veto follows its first one.
+            let mut hard = profile
+                .filters
+                .iter()
+                .filter(|f| !f.soft())
+                .map(|f| f.name());
+            let refused_last = ended == NotOverloaded.name()
+                && hard.position(|name| name == ended).is_some()
+                && hard.all(|name| name == ended);
             !refused_last && (lists(NotOverloaded.name()) || lists(HasCapacity.name()))
         }
         AllVetoed::Unasked => {
