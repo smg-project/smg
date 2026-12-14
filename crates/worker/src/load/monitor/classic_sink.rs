@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tracing::warn;
 
-use super::{dp_rank_token_loads, LoadConsumer, PushedFile, WorkerLoadManager};
+use super::{dp_rank_token_loads, LoadConsumer, MergedPoll, PushedFile, WorkerLoadManager};
 use crate::{
     health::overload::{log_overload_edge, OverloadReading},
     identity::basic::Worker,
@@ -76,20 +76,21 @@ impl<G: Generation> ClassicLoadSink<G> {
     }
 
     // A poll reads the rows a push's verdict reads, under either sink. A
-    // report made entirely of pushes has already voted in `record_at`.
+    // report made entirely of pushes has already voted in `record_at`,
+    // unless the poll took a row out of the rows that vote read.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
         report: &WorkerLoadResponse,
         file: Option<&PushedFile>,
-        pushed: usize,
+        merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        if pushed == report.loads.len() {
+        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
             return;
         }
         let reading = match file {
-            Some(file) if pushed > 0 => file.for_verdict(report, version),
+            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);

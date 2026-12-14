@@ -646,6 +646,13 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
     }
 }
 
+/// What merging a poll's answer into a pushed file did to the answer.
+#[derive(Default)]
+struct MergedPoll {
+    pushed: usize,
+    dropped_from_verdict: bool,
+}
+
 /// What one poll says of a worker's DP rank width.
 struct PolledWidth {
     declared: usize,
@@ -1490,7 +1497,10 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(url)
             .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
         match (file, &worker) {
-            (Some(file), _) => self.lay_polled(file, &mut load, None, (polled_at, polled_at), None),
+            (Some(file), _) => {
+                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None)
+                    .pushed
+            }
             (None, Some(worker)) => {
                 self.note_polled_width(worker, &load);
                 0
@@ -1511,7 +1521,7 @@ impl<G: Generation> WorkerMonitor<G> {
         host: Option<&HostRanks>,
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
-    ) -> usize {
+    ) -> MergedPoll {
         let mut local = PolledRanks::default();
         if let Some(classic) = &self.classic {
             let url = file.pusher.url();
@@ -1522,6 +1532,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1547,6 +1558,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // refreshed, but only when this poll wrote a verdict (an empty
                 // poll on an `OverloadWriter` host writes none).
                 if !newer && !leaving && (version.is_none() || listed > 0) {
+                    excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
                 }
                 if !newer && (leaving || !sample.unpublished) {
@@ -1590,7 +1602,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
-        pushed
+        MergedPoll {
+            pushed,
+            dropped_from_verdict: excluded || departed,
+        }
     }
 
     /// The sink can call back into the monitor here. Every Ready member
@@ -1845,7 +1860,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut file = reports
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
-            let mut pushed = 0;
+            let mut merged = MergedPoll::default();
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
@@ -1855,14 +1870,14 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
                         Some(file) => {
-                            pushed = self.lay_polled(
+                            merged = self.lay_polled(
                                 file,
                                 load,
                                 host.as_ref(),
                                 (asked, received),
                                 version,
                             );
-                            if pushed > 0 && pushed == load.loads.len() {
+                            if merged.pushed > 0 && merged.pushed == load.loads.len() {
                                 file.stamp(load, &mut timestamp);
                             }
                         }
@@ -1887,14 +1902,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             };
             // Replaying a push is no new evidence of engine progress.
-            if pushed < load.loads.len() {
+            if merged.pushed < load.loads.len() {
                 let state = worker.runtime_state();
                 let waiting = load.total_waiting_reqs();
                 liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
             }
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
-                    classic.judge_poll(worker, load, file.as_deref(), pushed, version);
+                    classic.judge_poll(worker, load, file.as_deref(), &merged, version);
                 }
             }
         }

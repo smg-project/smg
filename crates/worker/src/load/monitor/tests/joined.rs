@@ -413,20 +413,42 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
-/// A pre-poll push the poll omits leaves the poll's verdict, carried or already flushed.
+/// A poll that takes a rank out of the verdict judges again, in either flush order.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
     let before = now - Duration::from_millis(1);
+    let of = |mut answer: WorkerLoadResponse, ranks: i32| {
+        answer.dp_rank_count = ranks;
+        answer
+    };
     let mut full = answer_of(1, 0);
     full.loads[0].token_usage = 1.0;
-    // The pushed rank and record, the polled answer, the veto after the poll.
+    let mut alone = answer_of(1, 0);
+    alone.loads[0].max_total_num_tokens = 100;
+    let saturated = || pushed(0).token_usage(1.0);
+    // The pushed rank, record and receipt, the polled answer, the veto after the poll.
     let cases = [
-        (1, PushedRecord::requests(0, 8), answer_of(0, 0), false),
-        (0, pushed(0), full, true),
+        (
+            1,
+            PushedRecord::requests(0, 8),
+            before,
+            of(answer_of(0, 0), 2),
+            false,
+        ),
+        (
+            1,
+            PushedRecord::requests(0, 8),
+            before,
+            of(WorkerLoadResponse::default(), 2),
+            false,
+        ),
+        (0, pushed(0), before, of(full, 2), true),
+        (1, saturated(), now, of(answer_of(1, 0), 2), true),
+        (1, saturated(), now, of(alone, 1), true),
     ];
     for flushed in [false, true] {
-        for (rank, record, answer, vetoed) in &cases {
+        for (rank, record, received, answer, vetoed) in &cases {
             let (registry, monitor) = build_monitor();
             let worker = overload_worker("http://w:1");
             registry.register(Arc::clone(&worker)).expect("registered");
@@ -439,15 +461,20 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
                 );
             }
             monitor.flush_pushed();
-            monitor.apply_pushed_load(&worker, *rank, record, before);
+            monitor.apply_pushed_load(&worker, *rank, record, *received);
             if flushed {
                 monitor.flush_pushed();
             }
-            let mut answer = answer.clone();
-            answer.dp_rank_count = 2;
+            let case = format!(
+                "flushed={flushed}, pushed rank={rank}, polled {:?}",
+                rows(answer)
+            );
             let members = std::slice::from_ref(&worker);
-            finish_poll(&monitor, open_poll(&monitor, members, now, Some(answer))).await;
-            let case = format!("flushed={flushed}, pushed rank={rank}");
+            finish_poll(
+                &monitor,
+                open_poll(&monitor, members, now, Some(answer.clone())),
+            )
+            .await;
             assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
         }
     }
