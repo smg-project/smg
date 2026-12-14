@@ -98,8 +98,9 @@ pub struct WorkerDescriptor {
 /// What a host keeps of one membership generation.
 ///
 /// Each membership change publishes a value for every affected model.
-/// The fleet gets one value per write or batch. A card refresh publishes
-/// both. Readers take all roles from one value.
+/// The fleet gets one value per write, and a batch's as
+/// [`WorkerRegistry::batch_membership`] says. A card refresh publishes both.
+/// Readers take all roles from one value.
 ///
 /// A superseded value can fall during a registry write. Its destructor
 /// must take no registry lock and call nothing of the registry.
@@ -174,6 +175,8 @@ struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
     events: Vec<WorkerEvent>,
+    #[cfg(any(test, feature = "test-util"))]
+    builds: usize,
 }
 
 impl FleetUpdate {
@@ -239,9 +242,9 @@ pub struct WorkerRegistry<G> {
     /// models in discovery or statistics.
     ///
     /// Lock order: code that holds an entry of this map may then take a
-    /// `model_index` lock, never the reverse. Every alias write below reads
-    /// `model_index` while holding its own entry, so taking them in the other
-    /// order somewhere else would deadlock.
+    /// `model_index` lock or the fleet's publication lock, never the reverse.
+    /// Every alias write below reads `model_index` while holding its own
+    /// entry, so taking them in the other order somewhere else would deadlock.
     model_alias_index: ModelAliasIndex,
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2787,8 +2790,9 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
-    /// Group synchronous writes on this thread. The batch ends before the
-    /// caller can yield. A competing writer publishes preceding changes first.
+    /// Group synchronous writes on this thread, so a pass that writes several
+    /// workers builds the fleet once. The batch ends before the caller can
+    /// yield. A competing writer, or a new alias, publishes the changes so far.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2800,6 +2804,13 @@ impl<G: Generation> WorkerRegistry<G> {
             None
         };
         write()
+    }
+
+    fn publish_batch_so_far(&self) {
+        let update = self.global_routing_update.lock();
+        if update.changed && update.batching_here() {
+            self.publish_global(update);
+        }
     }
 
     fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>) {
@@ -2820,6 +2831,10 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         update.changed = false;
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            update.builds += 1;
+        }
         for event in std::mem::take(&mut update.events) {
             let _ = self.event_tx.send(event);
         }
@@ -2844,6 +2859,12 @@ impl<G: Generation> WorkerRegistry<G> {
     /// The last complete generation of all registered workers.
     pub fn global_generation(&self) -> Arc<G> {
         self.global_routing_snapshot.load_full()
+    }
+
+    /// How many fleet generations this registry has built.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fleet_builds(&self) -> usize {
+        self.global_routing_update.lock().builds
     }
 
     /// Drop `worker` from the copy-on-write model index slice for
@@ -2945,6 +2966,9 @@ impl<G: Generation> WorkerRegistry<G> {
             ),
             Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
+                // Readers judge aliases from the fleet, so it shows this
+                // batch's workers before a new alias resolves.
+                self.publish_batch_so_far();
                 entry.insert(Arc::from(canonical_id));
             }
         }

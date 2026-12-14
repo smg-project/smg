@@ -142,6 +142,29 @@ fn a_batch_publishes_completed_writes_even_on_early_return() {
 }
 
 #[test]
+fn a_new_alias_resolves_only_once_the_fleet_shows_its_worker() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ranked = |url| worker_with_model_aliases(url, "m", &["alias"], WorkerType::Regular);
+    registry
+        .register(ready_worker("http://a:8000", "m"))
+        .expect("plain");
+    registry.batch_membership(2, || {
+        registry
+            .register(ranked("http://b:8000"))
+            .expect("first rank");
+        assert_eq!(registry.resolve_model_alias("alias").as_deref(), Some("m"));
+        assert_eq!(registry.global_generation().members().len(), 2);
+        registry
+            .register(ranked("http://c:8000"))
+            .expect("second rank");
+        assert_eq!(registry.global_generation().members().len(), 2);
+    });
+    assert_eq!(registry.global_generation().members().len(), 3);
+}
+
+#[test]
 fn a_writer_outside_a_batch_publishes_every_preceding_change() {
     use std::thread;
 

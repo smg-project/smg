@@ -1,17 +1,16 @@
 //! Static routing pools and adapter counts for one membership generation.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
-    inference_pool::{inference_pool_key_of, is_inference_pool_spec, InferencePoolKey},
+    inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     UNKNOWN_MODEL_ID,
 };
 
 type Workers = Arc<[Arc<dyn Worker>]>;
-static EMPTY: LazyLock<Workers> = LazyLock::new(|| Arc::from([]));
 
 /// Transport and role determine one pool. External providers also belong to `External`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +131,7 @@ impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
-        let mut scoped = FxHashMap::<InferencePoolKey, InferencePoolCounts>::default();
+        let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -145,19 +144,25 @@ impl Generation for RoutingSnapshot {
             if spec.runtime_type == RuntimeType::External {
                 pools[RoutingPool::External.index()].push(worker);
             } else if is_inference_pool_spec(spec) {
-                if let Some(key) = inference_pool_key_of(worker.as_ref()) {
+                if let Some(label) = spec.labels.get(INFERENCE_POOL_LABEL) {
                     scoped
-                        .entry(key)
+                        .entry(label)
                         .or_default()
                         .add(worker.as_ref(), pool, adapter);
                 }
             }
         }
+        let scoped = scoped
+            .into_iter()
+            .filter_map(|(label, counts)| Some((InferencePoolKey::parse(label).ok()?, counts)))
+            .collect();
+        // A reader may keep state on a pool list until it drops, so none outlives its generation.
+        let mut empty: Option<Workers> = None;
         let pools = pools.map(|pool| {
             if pool.len() == members.len() {
                 Arc::clone(&members)
             } else if pool.is_empty() {
-                Arc::clone(&EMPTY)
+                Arc::clone(empty.get_or_insert_with(|| Arc::from([])))
             } else {
                 pool.into_iter().cloned().collect()
             }
@@ -279,6 +284,27 @@ mod tests {
             registry.global_generation().members()[0].url(),
             "grpc://new:1"
         );
+    }
+
+    #[test]
+    fn every_pool_falls_with_its_generation() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://a:1").build());
+        let snapshot = RoutingSnapshot::of(Arc::from([worker]));
+        let pools = [
+            RoutingPool::HttpRegular,
+            RoutingPool::GrpcPipelineRegular,
+            RoutingPool::GrpcPrefill,
+            RoutingPool::GrpcDecode,
+            RoutingPool::GrpcEncode,
+            RoutingPool::HttpPrefill,
+            RoutingPool::HttpDecode,
+            RoutingPool::External,
+        ]
+        .map(|pool| (pool, Arc::downgrade(snapshot.pool(pool))));
+        drop(snapshot);
+        for (pool, list) in pools {
+            assert_eq!(list.strong_count(), 0, "{pool:?}");
+        }
     }
 
     #[test]

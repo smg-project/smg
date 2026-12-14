@@ -556,6 +556,45 @@ async fn reconcile_recovers_missed_put_and_missed_tombstone() {
 }
 
 #[tokio::test]
+async fn each_pass_builds_the_fleet_once() {
+    let (ns, registry, adapter) = setup();
+    let put = |ids: [&str; 3]| {
+        for id in ids {
+            let state = sample_state(id, &format!("http://{id}:8080"));
+            ns.put(
+                &format!("{PREFIX}{id}"),
+                bincode::serialize(&state).unwrap(),
+            );
+        }
+    };
+    let backfill: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::backfill_existing;
+    let reconcile: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::reconcile_once;
+    let delete_all = || ns.keys("").iter().for_each(|key| ns.delete(key));
+    let cases: [(&str, &dyn Fn(), _, _); 3] = [
+        (
+            "the start's backfill imports",
+            &|| put(["w1", "w2", "w3"]),
+            backfill,
+            3,
+        ),
+        (
+            "a reconcile pass imports",
+            &|| put(["w4", "w5", "w6"]),
+            reconcile,
+            6,
+        ),
+        ("a reconcile pass removes", &delete_all, reconcile, 0),
+    ];
+    for (case, seed, pass, standing) in cases {
+        seed();
+        let before = registry.fleet_builds();
+        pass(&adapter);
+        assert_eq!(registry.len(), standing, "{case}");
+        assert_eq!(registry.fleet_builds() - before, 1, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn the_reconcile_pass_leaves_a_local_zmq_worker_alone_which_it_never_published() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
