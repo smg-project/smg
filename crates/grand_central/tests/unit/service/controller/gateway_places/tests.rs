@@ -359,7 +359,7 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     assert_eq!(records.ids(), [first, second, third]);
     let reach = objects.reach(&generation, Role::Single);
     let stated = [any(HTTP), local(ASKER, HTTP), any(HTTP)];
-    assert_eq!(reach.workers(), stated);
+    assert_eq!(reach, &ListReach::new(stated));
 
     let until = Some(t0 + Duration::from_secs(60));
     let holds = store.gateway_veto_noted(ASKER, third, until, until, false, t0);
