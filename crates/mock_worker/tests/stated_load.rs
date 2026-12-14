@@ -1,6 +1,6 @@
 //! The loads a test states through the admin API, read on the workers' wires.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use engine_zmq_client::{
@@ -8,12 +8,16 @@ use engine_zmq_client::{
 };
 use futures::StreamExt;
 use mock_worker::{
-    config::{Config, Role},
+    config::{Config, Role, SchedulerWire},
     engine::EngineParams,
     zmq,
 };
 use serde_json::{json, Value};
-use smg_grpc_client::common_proto::KvEventBatch;
+use smg_grpc_client::{
+    common_proto::{EngineLoad, KvEventBatch},
+    tokenspeed_proto::{generate_response::Response, GenerateRequest},
+    SglangSchedulerClient, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+};
 use tokio::{sync::RwLock, time::timeout};
 
 mod common;
@@ -174,6 +178,210 @@ async fn batch_where(
         anyhow::bail!("the subscription ended before the batch")
     })
     .await?
+}
+
+type LoadStream = tonic::Streaming<KvEventBatch>;
+
+async fn next_load(records: &mut LoadStream) -> anyhow::Result<EngineLoad> {
+    let batch = records.message().await?.context("load stream ended")?;
+    assert_eq!(batch.dp_rank, Some(0));
+    assert_eq!(batch.sequence_number, 0);
+    assert!(batch.events.is_empty());
+    assert!(batch.snapshot.is_none());
+    let load = batch.load.context("load-only batch has no load")?;
+    assert!(load.load_only);
+    Ok(load)
+}
+
+async fn first_load(
+    subscription: impl Future<Output = Result<LoadStream, tonic::Status>>,
+) -> anyhow::Result<(LoadStream, EngineLoad)> {
+    timeout(Duration::from_secs(1), async {
+        let mut records = subscription.await?;
+        let first = next_load(&mut records).await?;
+        assert_eq!(first.sample, 1);
+        anyhow::Ok((records, first))
+    })
+    .await
+    .context("no initial load within one second of subscribing")?
+}
+
+async fn next_change(
+    records: &mut LoadStream,
+    mut previous: EngineLoad,
+) -> anyhow::Result<EngineLoad> {
+    // An idle heartbeat can already be in transit when the test changes the load.
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let load = next_load(records).await?;
+            previous.sample += 1;
+            assert_eq!(load.sample, previous.sample);
+            if load != previous {
+                return Ok(load);
+            }
+        }
+    })
+    .await
+    .context("no load change within one second")?
+}
+
+#[tokio::test]
+async fn a_canned_grpc_worker_pushes_its_idle_load_then_the_stated_queue() -> anyhow::Result<()> {
+    let _fleet = FLEET.read().await;
+    let (http, admin) = admin(Config::default()).await?;
+    let (grpc, worker) = start_grpc(Config::default()).await?;
+    let (mut records, mut idle) = first_load(grpc.subscribe_load_records()).await?;
+    assert_eq!((idle.running_requests, idle.waiting_requests), (0, 0));
+    assert_eq!(idle.max_total_num_tokens, Some(1_000_000));
+    assert_eq!(idle.num_resident_tokens, None);
+    assert!(idle.values.is_empty());
+
+    // After two idle heartbeats the next is five seconds away, past the update deadline.
+    for _ in 0..2 {
+        let heartbeat = timeout(Duration::from_secs(3), next_load(&mut records)).await??;
+        idle.sample += 1;
+        assert_eq!(heartbeat, idle);
+    }
+    let url = format!("{admin}/load/{worker}");
+    answer(http.post(&url).json(&json!({"num_waiting_reqs": 8}))).await?;
+    let queued = next_change(&mut records, idle.clone()).await?;
+    assert_eq!(
+        queued,
+        EngineLoad {
+            sample: queued.sample,
+            waiting_requests: 8,
+            ..idle.clone()
+        }
+    );
+
+    let body = json!({
+        "num_waiting_reqs": 8,
+        "values": [{"name": "queue_age", "value": 1.5, "unit": "ms"}]
+    });
+    answer(http.post(&url).json(&body)).await?;
+    let updated = next_change(&mut records, queued).await?;
+    assert_eq!(updated.waiting_requests, 8);
+    let age = updated.values.first().context("missing queue age")?;
+    assert_eq!(
+        (age.name.as_str(), age.value, age.unit.as_str()),
+        ("queue_age", 1.5, "ms")
+    );
+
+    answer(http.delete(&url)).await?;
+    let cleared = next_change(&mut records, updated).await?;
+    idle.sample = cleared.sample;
+    assert_eq!(cleared, idle);
+
+    assert!(matches!(
+        grpc.subscribe_kv_events_with_load_records(0).await,
+        Err(status) if status.code() == tonic::Code::Unimplemented
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> anyhow::Result<()> {
+    let _fleet = FLEET.read().await;
+    let (http, admin) = admin(Config::default()).await?;
+    let stated = json!({
+        "num_waiting_reqs": 8, "num_resident_tokens": 23,
+        "token_usage": 0.9, "active_token_usage": 0.1
+    });
+    macro_rules! check_wire {
+        ($wire:ident, $client:ty, $active:expr, $resident:expr) => {{
+            let wire = SchedulerWire::$wire;
+            let port = common::grpc_port(Config {
+                grpc_wire: wire,
+                ..Config::default()
+            })
+            .await?;
+            let client = <$client>::connect(&format!("http://127.0.0.1:{port}"))
+                .await
+                .map_err(anyhow::Error::from_boxed)?;
+            let (mut records, idle) = first_load(client.subscribe_load_records()).await?;
+            let url = format!("{admin}/load/grpc:{port}");
+            answer(http.post(url).json(&stated)).await?;
+            let load = next_change(&mut records, idle).await?;
+            assert_eq!(load.waiting_requests, 8, "{wire:?}");
+            assert_eq!(load.token_usage, 0.9, "{wire:?}");
+            assert_eq!(load.active_token_usage, $active, "{wire:?}");
+            assert_eq!(load.num_resident_tokens, $resident, "{wire:?}");
+        }};
+    }
+    check_wire!(Vllm, VllmEngineClient, None, None);
+    check_wire!(Sglang, SglangSchedulerClient, None, None);
+    check_wire!(Trtllm, TrtllmServiceClient, None, None);
+    check_wire!(TokenSpeed, TokenSpeedSchedulerClient, Some(0.1), Some(23));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_canned_grpc_worker_pushes_its_in_flight_count() -> anyhow::Result<()> {
+    let _fleet = FLEET.read().await;
+    let (http, admin) = admin(Config::default()).await?;
+    let (grpc, worker) = start_grpc(Config {
+        grpc_kv_events: false,
+        step_reports: true,
+        ..Config::default()
+    })
+    .await?;
+    let (mut records, idle) = first_load(grpc.subscribe_load_records()).await?;
+    assert_eq!(idle.engine_reports_steps, Some(true));
+    let url = format!("{admin}/load/{worker}");
+    let stated = json!({"num_waiting_reqs": 3, "num_resident_tokens": 23});
+    answer(http.post(&url).json(&stated)).await?;
+    let mut load = next_change(&mut records, idle).await?;
+    assert_eq!((load.running_requests, load.waiting_requests), (0, 3));
+
+    // The first chunk opens each response. The second stays pending until we drop it.
+    let slow = json!({"output_ids": [1, 2], "chunk_tokens": 1, "delay_ms": 60_000});
+    let script = format!("{admin}/script/{worker}");
+    answer(http.post(script).json(&[&slow, &slow])).await?;
+    let mut requests = Vec::new();
+    for id in ["first", "second"] {
+        let request = GenerateRequest {
+            request_id: id.to_owned(),
+            stream: true,
+            ..Default::default()
+        };
+        let mut response = timeout(Duration::from_secs(3), grpc.generate(request)).await??;
+        let first = timeout(Duration::from_secs(1), response.next())
+            .await?
+            .context("expected the first chunk")??;
+        assert!(matches!(first.response, Some(Response::Chunk(_))));
+        // A canned worker has no engine to end the stream on Abort.
+        requests.push(response.with_release_drain_bound(Duration::ZERO));
+        load = next_change(&mut records, load).await?;
+        assert_eq!(load.running_requests, u32::try_from(requests.len())?);
+        assert_eq!(load.waiting_requests, 3);
+        assert_eq!(load.num_resident_tokens, Some(23));
+    }
+
+    let (_, first) = first_load(grpc.subscribe_load_records()).await?;
+    assert_eq!((first.running_requests, first.waiting_requests), (2, 3));
+
+    let (other, _) = start_grpc(Config::default()).await?;
+    let (_, other_load) = first_load(other.subscribe_load_records()).await?;
+    assert_eq!(
+        (other_load.running_requests, other_load.waiting_requests),
+        (0, 0)
+    );
+
+    answer(http.post(&url).json(&json!({"num_running_reqs": 7}))).await?;
+    load = next_change(&mut records, load).await?;
+    assert_eq!((load.running_requests, load.waiting_requests), (7, 0));
+    assert_eq!(load.num_resident_tokens, None);
+
+    answer(http.delete(&url)).await?;
+    load = next_change(&mut records, load).await?;
+    assert_eq!((load.running_requests, load.waiting_requests), (2, 0));
+    while let Some(request) = requests.pop() {
+        drop(request);
+        load = next_change(&mut records, load).await?;
+        assert_eq!(load.running_requests, u32::try_from(requests.len())?);
+        assert_eq!(load.waiting_requests, 0);
+    }
+    Ok(())
 }
 
 #[tokio::test]

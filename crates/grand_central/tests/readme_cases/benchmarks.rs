@@ -18,7 +18,7 @@
 //! bar. A file that spells one of them another way can pass or fail where
 //! a full reader would not.
 
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use crate::{benchmarks, command_faults, commands, fence, spans};
 
@@ -432,6 +432,49 @@ fn the_benchmarks_page_states_each_gate_as_its_gate_file_holds_it() {
         found.is_empty(),
         "the benchmarks page does not state the gates as their files hold them:\n{}",
         found.join("\n")
+    );
+}
+
+/// The sources of `files` that stand in a folder beside a bench target's
+/// file and are no target's file.
+fn strays(files: &[String], entries: &[Entry<'_>]) -> Vec<String> {
+    let folder = |path: &str| path.rsplit_once('/').map(|(folder, _)| folder.to_owned());
+    let roots: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let folders: Vec<Option<String>> = roots.iter().map(|root| folder(root)).collect();
+    files
+        .iter()
+        .filter(|file| folders.contains(&folder(file)) && !roots.contains(&file.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Every Rust file under `dir`, at any depth, by its path from `crate_dir`.
+fn rust_files(crate_dir: &Path, dir: &Path, files: &mut Vec<String>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            rust_files(crate_dir, &path, files)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let relative = path.strip_prefix(crate_dir).map_err(io::Error::other)?;
+            files.push(relative.to_string_lossy().into_owned());
+        }
+    }
+    Ok(())
+}
+
+/// A folder of bench targets holds their files alone: a module of a target
+/// stands in a folder of modules, by the manifest's note on the benches.
+#[test]
+fn a_folder_of_bench_targets_holds_no_module() {
+    let entries = entries(include_str!("../../Cargo.toml"));
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(crate_dir, &crate_dir.join("benches"), &mut files)
+        .expect("the benches are readable");
+    let found = strays(&files, &entries);
+    assert!(
+        found.is_empty(),
+        "modules in a folder of bench targets: {found:?}"
     );
 }
 
