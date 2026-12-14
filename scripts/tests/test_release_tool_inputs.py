@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from test_release_tools import CANDIDATE_DISPATCHES, Sandbox, ship_lines
+from test_release_tools import CANDIDATE_DISPATCHES, Sandbox, ship_lines, versioned
 
 
 @pytest.mark.parametrize(
@@ -30,11 +30,15 @@ def test_registry_counts_substantive_lock_changes(tmp_path: Path, key: str, valu
     repo.git("switch", "--quiet", "release/1.14")
     repo.git("config", key, value)
     refreshed = original.replace("0.2.0", "0.2.1")
+    repo.put(
+        "clients/openapi-gen/Cargo.toml", versioned("openapi-gen", "0.2.1") + "publish = false\n"
+    )
     repo.put(lock, refreshed)
     repo.git("commit", "--quiet", "-am", "chore(symphony): refresh lock versions")
     repo.land_on_release()
 
     done = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert done.returncode == 0, done.stdout
     assert "[ok]   registry:" in done.stdout
     assert "smg-symphony 0.6.0" in done.stdout.split("[note] registry:")[-1]
 
@@ -49,6 +53,9 @@ def test_registry_counts_substantive_lock_changes(tmp_path: Path, key: str, valu
         assert (manifest_diff == f"-\t-\t{manifest}") == (value == "32")
 
     done = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert done.returncode == 1, done.stdout
+    assert "[ok]   versions:" in done.stdout, done.stdout
+    assert "[FAIL] registry:" in done.stdout, done.stdout
     assert "smg-symphony 0.6.0 (1 commit(s) after its bump" in done.stdout, done.stdout
 
 
