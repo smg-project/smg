@@ -91,8 +91,9 @@ pub(crate) struct PendingLogprobs {
 }
 
 impl PendingLogprobs {
-    /// Each worker scores only its chunk's tokens: row `i` is token `i`, and
-    /// a shorter list omits rows. A chunk resolved whole keeps its list as sent.
+    /// A row is published only if it matches a token of its own chunk, once
+    /// that token is resolved. A chunk resolved whole, with nothing waiting
+    /// and one row per token in order, sends its list as received.
     pub(crate) fn read<'a>(
         &mut self,
         chunk: &'a ProtoGenerateStreamChunk,
@@ -105,46 +106,29 @@ impl PendingLogprobs {
             return self.release(decoder);
         };
         let ids = chunk.token_ids();
-        let count = ids.len();
-        let through = decoder.tokens_resolved();
-        let whole_chunk = through >= prior + count;
-        if self.rows.is_empty() && whole_chunk {
+        if self.rows.is_empty()
+            && !decoder.is_stopped()
+            && decoder.tokens_resolved() >= prior + ids.len()
+            && view
+                .positions()
+                .map(|score| score.token_id)
+                .eq(ids.iter().copied())
+        {
             return Some(StreamLogprobs::View(view));
         }
-        let keep = if decoder.is_stopped() {
-            through.saturating_sub(prior)
-        } else {
-            count
-        };
-        let mut positions = Vec::new();
-        let take = if whole_chunk || view.len() >= count {
-            keep.min(view.len())
-        } else {
-            positions.extend(latest_score_positions(ids, view));
-            if positions.len() != view.len() {
-                return self.release(decoder);
-            }
-            view.len() - positions.partition_point(|&at| at >= keep)
-        };
-        if take == 0 {
-            return self.release(decoder);
+        let requested = Some(requested_alternatives(top));
+        let decode = token_decoder(tokenizer);
+        let mut positions = scored_positions(ids, view);
+        if decoder.is_stopped() {
+            let kept = decoder.tokens_resolved().saturating_sub(prior);
+            positions.truncate(positions.partition_point(|&(_, at)| at < kept));
         }
-        let mut rows = Vec::with_capacity(take);
-        logprobs::push_chat_rows(
-            &mut rows,
-            view,
-            0..take,
-            Some(requested_alternatives(top)),
-            &token_decoder(tokenizer),
-        );
-        if self.rows.is_empty() && (whole_chunk || decoder.is_stopped()) {
-            return Some(StreamLogprobs::Rows(rows));
+        let mut rows = Vec::with_capacity(positions.len());
+        for &(row, _) in &positions {
+            logprobs::push_chat_rows(&mut rows, view, row..row + 1, requested, &decode);
         }
-        self.rows
-            .extend(rows.into_iter().enumerate().map(|(offset, row)| {
-                let at = positions.pop().unwrap_or(offset);
-                (prior + at + 1, row)
-            }));
+        let tokens = positions.iter().map(|&(_, at)| prior + at + 1);
+        self.rows.extend(tokens.zip(rows));
         self.release(decoder)
     }
 
@@ -166,19 +150,24 @@ impl PendingLogprobs {
     }
 }
 
-// A worker may omit any sampled score. Match backwards so a repeated ID
-// is safe to publish as soon as its last possible position is resolved.
-fn latest_score_positions<'a>(
-    ids: &'a [u32],
-    scores: ProtoOutputLogProbs<'a>,
-) -> impl Iterator<Item = usize> + 'a {
-    let mut backward = ids.iter().copied().enumerate().rev();
-    (0..scores.len()).rev().map_while(move |index| {
-        let score = scores.position(index)?;
-        backward
-            .find(|&(_, id)| id == score.token_id)
-            .map(|(at, _)| at)
-    })
+// A worker may omit any score, and its list may hold rows of other chunks.
+// Match backward so a repeated ID waits for its last possible position; a row
+// that matches no remaining token of the chunk is never published.
+fn scored_positions(ids: &[u32], scores: ProtoOutputLogProbs<'_>) -> Vec<(usize, usize)> {
+    let mut unmatched = ids.iter().enumerate().rev();
+    let mut found = Vec::with_capacity(scores.len().min(ids.len()));
+    for row in (0..scores.len()).rev() {
+        let Some(score) = scores.position(row) else {
+            continue;
+        };
+        let mut search = unmatched.clone();
+        if let Some((at, _)) = search.find(|&(_, &id)| id == score.token_id) {
+            found.push((row, at));
+            unmatched = search;
+        }
+    }
+    found.reverse();
+    found
 }
 
 /// Like the engine, bill the whole chunk containing the stop. Publish only

@@ -1083,15 +1083,24 @@ async fn each_chunks_score_list_scores_its_own_tokens_alone() {
             ..Default::default()
         }
     };
-    // A list longer than its chunk is read from its first row, and one list
-    // never changes how a later chunk's list is read.
+    // A row goes out only on a token of its own chunk, through any stop.
     for (stop, chunks, expected) in [
-        ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "abcd"),
+        ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "acd"),
+        (
+            "z",
+            &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")],
+            "abd",
+        ),
+        ("z", &[("ab", "b"), ("c", "abc")], "bc"),
+        ("z", &[("cdef", "bdef")], "def"),
         ("z", &[("ab", "ab"), ("c", "c")], "abc"),
         ("z", &[("ab", "b"), ("c", "c")], "bc"),
         ("z", &[("a", "a"), ("b", ""), ("c", "c")], "ac"),
         ("!", &[("a", "a"), ("b!x", "b!xy")], "ab!"),
         ("!", &[("a", "a"), ("b!x", "!x")], "a!"),
+        ("!", &[("a", "a"), ("b!", "b!x")], "ab!"),
+        ("d", &[("ab", "b"), ("cdef", "bdef")], "bd"),
+        ("d", &[("ab", "b"), ("cdef", "bcdef")], "bcd"),
     ] {
         let mut spec = streaming_spec("<|im_start|>assistant\n", stop, 0, 1);
         spec.logprobs = true;
