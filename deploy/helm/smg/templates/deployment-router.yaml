@@ -56,7 +56,7 @@ spec:
         {{- end }}
         {{- /* Under a controller the gateway watches no spec file, so an
              edited router.policySpec must roll the pods. */}}
-        {{- if .Values.router.grandCentralAddress }}
+        {{- if include "smg.routerUnderController" . }}
         {{- with include "smg.routerPolicySpec" . }}
         checksum/policy-spec: {{ . | sha256sum }}
         {{- end }}

@@ -267,14 +267,18 @@ values of an older release leaves it.
 
 {{/*
 The policy spec document of router.policySpec as YAML, and empty where the
-value holds none (absent, null or empty). The document replaces the routing
-flags and the gateway refuses each beside it, so the chart passes none of
-them, and refuses by name a value behind one that is off its default in
-values.yaml.
+value holds none (absent, null or an empty map). A value that is no map is
+refused as written. The document replaces the routing flags and the gateway
+refuses each beside it, so the chart passes none of them, and refuses by
+name a value behind one that is off its default in values.yaml.
 */}}
 {{- define "smg.routerPolicySpec" -}}
 {{- $router := .Values.router -}}
-{{- with $router.policySpec -}}
+{{- $spec := $router.policySpec -}}
+{{- if not (or (kindIs "invalid" $spec) (kindIs "map" $spec)) -}}
+{{- fail (printf "router.policySpec is %s: the policy spec document as a map" (toJson $spec)) -}}
+{{- end -}}
+{{- with $spec -}}
 {{- $replaced := list -}}
 {{- if and $router.policy (ne $router.policy "cache_aware") -}}
 {{- $replaced = append $replaced "router.policy" -}}
@@ -294,6 +298,20 @@ values.yaml.
 {{- fail (printf "%s set beside router.policySpec: the document replaces the routing flags, and the gateway refuses each beside it. Write the setting in the document, or leave the value at its default" (join ", " .)) -}}
 {{- end -}}
 {{- toYaml . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Router under a controller -- "true" when the router's arguments carry
+--grand-central-address as the launcher reads it, empty when they do not:
+from router.grandCentralAddress or router.extraArgs, its value the next
+argument or behind an equals sign, the flag whole or cut short as far as
+--grand-central-a. The gateway watches no spec file under a controller.
+*/}}
+{{- define "smg.routerUnderController" -}}
+{{- range $argument := include "smg.routerArgs" . | fromYamlArray -}}
+{{- $flag := splitList "=" $argument | first -}}
+{{- if and (hasPrefix "--grand-central-a" $flag) (hasPrefix $flag "--grand-central-address") -}}true{{- end -}}
 {{- end -}}
 {{- end }}
 

@@ -42,12 +42,15 @@ router:
   #    of them beside it: the chart passes none, and refuses at render, by
   #    name, a value it would have passed as one that is off its default
   #    (policy, the cache-aware tuning below, the disaggregation role
-  #    policies). Without grandCentralAddress a changed document moves no
-  #    pod: the gateway watches the file and applies an edit in place, or
+  #    policies). Without a controller's address a changed document moves
+  #    no pod: the gateway watches the file and applies an edit in place, or
   #    logs why it refused one and keeps the running document (an edit that
-  #    needs a restart says so). With an address the gateway watches no
-  #    file, so the pod template carries the document's checksum and a
-  #    changed document rolls the pods.
+  #    needs a restart says so). With one, in grandCentralAddress or
+  #    extraArgs, the gateway watches no file, so the pod template carries
+  #    the document's checksum and a changed document rolls the pods. Helm
+  #    joins maps key by key, so a document given over reused values, or in
+  #    a second values file, keeps every key the new one leaves out: give
+  #    the document whole, in one place.
   policySpec: {}
 
   # -- The address of a Grand Central controller's gateway listener, as
