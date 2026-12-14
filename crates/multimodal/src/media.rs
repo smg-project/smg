@@ -6578,19 +6578,41 @@ fn gif_by_palette_indices(
     // the screen and the frame under the allocation limit.
     let channels = usize::from(colors.color().bytes_per_pixel());
     let mut pixels = buffer_pool::take(width as usize * height as usize * channels);
-    let mut indices = buffer_pool::take(place.width * place.rows);
-    if let Err(error) = decoder.read_into_buffer(&mut indices) {
-        buffer_pool::recycle(indices);
-        buffer_pool::recycle(pixels);
-        return Err(gif_error(error).into());
-    }
     let table = colors.as_bytes();
-    if channels == 4 {
-        compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
+    if in_place {
+        // The frame's rows are whole rows of the screen: its indices are read
+        // into the front of the bytes those rows take in the image and spread
+        // from the back, so no buffer beside the image is taken.
+        let row = width as usize * channels;
+        let (above, rest) = pixels.split_at_mut(row * place.top);
+        let (frame_rows, below) = rest.split_at_mut(row * place.rows);
+        let pixel_count = place.width * place.rows;
+        if let Err(error) = decoder.read_into_buffer(&mut frame_rows[..pixel_count]) {
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            spread_indices_in_place::<4>(table, frame_rows, [above, below]);
+        } else {
+            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+        }
     } else {
-        compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+        let mut indices = buffer_pool::take(place.width * place.rows);
+        if let Err(error) = decoder.read_into_buffer(&mut indices) {
+            buffer_pool::recycle(indices);
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
+        } else {
+            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+        }
+        buffer_pool::recycle(indices);
     }
-    buffer_pool::recycle(indices);
+    // The image is already under `policy`: the policy mapped the colour
+    // table, so applying it again to this image (RGB without alpha, or the
+    // RGBA it keeps) returns it as it is.
     let image = if channels == 4 {
         image::RgbaImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgba8)
     } else {
@@ -6664,6 +6686,34 @@ impl std::fmt::Display for SharedGifError {
 impl std::error::Error for SharedGifError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+/// Spreads the indices at the front of `frame_rows` (one a pixel) into the
+/// colour `table` gives each (257 colours of `N` bytes), in place, from the
+/// last pixel to the first: pixel `i` writes bytes `N * i` to `N * i + N`,
+/// all at or past index `i`, so it overwrites only indices already spread.
+/// Each of `outside` takes the colour behind the 256 of the indices.
+fn spread_indices_in_place<const N: usize>(
+    table: &[u8],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+) {
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    let (pixels, rest) = frame_rows.as_chunks_mut::<N>();
+    debug_assert!(rest.is_empty(), "whole pixels of N bytes");
+    for i in (0..pixels.len()).rev() {
+        // Index `i` sits in the bytes of pixel `i / N`, which is pixel `i`
+        // itself or one before it: not yet written.
+        let index = pixels[i / N][i % N];
+        pixels[i] = colors[usize::from(index)];
+    }
+    for part in outside {
+        part.as_chunks_mut::<N>().0.fill(colors[256]);
     }
 }
 

@@ -718,6 +718,135 @@ fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
     );
 }
 
+/// Every transparency policy. The `match` stops compiling when a policy is added, so the
+/// list beside it cannot be left short.
+fn every_policy() -> [TransparencyPolicy; 3] {
+    let policies = [
+        TransparencyPolicy::KeepAlpha,
+        TransparencyPolicy::CompositeOverWhite,
+        TransparencyPolicy::DropAlpha,
+    ];
+    for policy in policies {
+        match policy {
+            TransparencyPolicy::KeepAlpha
+            | TransparencyPolicy::CompositeOverWhite
+            | TransparencyPolicy::DropAlpha => {}
+        }
+    }
+    policies
+}
+
+/// A 1024x768 GIF of one frame at (`left`, `top`), `width` by `height`, of 16 colours,
+/// index 0 transparent.
+fn placed_gif(left: u16, top: u16, width: u16, height: u16) -> Vec<u8> {
+    let palette: Vec<u8> = (0..16_u8)
+        .flat_map(|index| [index * 16, !index, index ^ 0x5A])
+        .collect();
+    let mut out = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut out, 1024, 768, &palette).expect("a screen");
+    let pixels = usize::from(width) * usize::from(height);
+    let frame = gif::Frame {
+        left,
+        top,
+        width,
+        height,
+        transparent: Some(0),
+        buffer: std::borrow::Cow::Owned((0..pixels).map(|pixel| (pixel % 16) as u8).collect()),
+        ..gif::Frame::default()
+    };
+    encoder.write_frame(&frame).expect("a frame");
+    drop(encoder);
+    out
+}
+
+/// The most bytes of buffers of [`LARGE`] bytes or more the calling thread holds at once
+/// while `work` runs, over what it held before, with the pool trimmed first.
+fn peak_large_bytes(work: impl FnOnce()) -> usize {
+    use common::counting_alloc::HELD_BYTES;
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let [held, _] = HELD_BYTES.get();
+    HELD_BYTES.set([held, held]);
+    work();
+    let [_, most] = HELD_BYTES.get();
+    most - held
+}
+
+/// A GIF's decode holds, at its peak, no more bytes of large buffers than the `image`
+/// crate's decoder and the policy after it hold for the same file (an RGBA image of the
+/// screen, the frame's own RGBA buffer where it is read apart from the screen, and the
+/// flattened copy where the policy drops alpha), and no more than that decoder reserves
+/// against the allocation limit (the screen's RGBA image, held as a buffer of the pool's
+/// class, and the frame's where it is read apart): under each policy, for a whole frame, a frame of whole rows between blank
+/// rows, and a frame apart from the screen.
+#[test]
+fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the peak is the calling thread's: this test must own the process's mode"
+    );
+    let screen_pixels = 1024 * 768;
+    for (name, (left, top, width, height)) in [
+        ("whole", (0, 0, 1024, 768)),
+        ("rows", (0, 100, 1024, 500)),
+        ("apart", (10, 20, 800, 500)),
+    ] {
+        let file = placed_gif(left, top, width, height);
+        let frame_pixels = usize::from(width) * usize::from(height);
+        let apart = name == "apart";
+        // What the decoder reserves, as the pool holds the screen's share (a buffer of its
+        // class).
+        let reserved = buffer_pool::allocation_capacity(4 * screen_pixels)
+            + if apart { 4 * frame_pixels } else { 0 };
+        for policy in every_policy() {
+            let decoded = Arc::new(
+                ImageFrame::encoded(
+                    Bytes::copy_from_slice(&file),
+                    ImageDetail::Auto,
+                    ImageSource::InlineBytes,
+                    String::new(),
+                    ImageSize::new(1024, 768),
+                    None,
+                )
+                .with_transparency(policy),
+            );
+            let ours = peak_large_bytes(|| {
+                ImageFrame::decode_all(std::slice::from_ref(&decoded)).expect("decodes");
+            });
+            drop(decoded);
+            // The general arm's road through the `image` crate's decoder, with the buffers it
+            // takes: the RGBA screen from the pool (a buffer of the pool's class), the
+            // decoder's own, and the flattened copy (from the pool for the composite, a plain
+            // vector for alpha dropped).
+            let theirs = peak_large_bytes(|| {
+                use image::ImageDecoder as _;
+                let decoder = ImageReader::new(Cursor::new(&file))
+                    .with_guessed_format()
+                    .expect("format")
+                    .into_decoder()
+                    .expect("a decoder");
+                let total = usize::try_from(decoder.total_bytes()).expect("a size");
+                let mut screen = vec![0_u8; buffer_pool::allocation_capacity(total)];
+                decoder.read_image(&mut screen[..total]).expect("decodes");
+                let flattened = match policy {
+                    TransparencyPolicy::KeepAlpha => Vec::new(),
+                    TransparencyPolicy::CompositeOverWhite => {
+                        vec![0_u8; buffer_pool::allocation_capacity(3 * screen_pixels)]
+                    }
+                    TransparencyPolicy::DropAlpha => vec![0_u8; 3 * screen_pixels],
+                };
+                drop((screen, flattened));
+            });
+            assert!(
+                ours <= theirs && ours <= reserved,
+                "{name}, {policy:?}: the decode holds {ours} bytes at its peak, the image \
+                 decoder and the policy {theirs}, its reservation {reserved}"
+            );
+        }
+    }
+}
+
 /// The clip's output returns its buffer to the pool, as a sent request's does.
 fn returned(inputs: PreprocessedEncoderInputs) {
     match inputs.encoder_input {
