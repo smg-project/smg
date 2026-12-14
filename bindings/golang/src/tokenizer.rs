@@ -87,7 +87,7 @@ pub unsafe extern "C" fn sgl_tokenizer_create_from_file(
             Box::into_raw(Box::new(TokenizerHandle { tokenizer }))
         }
         Err(e) => {
-            set_error_message(error_out, &e.to_string());
+            set_error_message(error_out, &format!("{e:#}"));
             ptr::null_mut()
         }
     }

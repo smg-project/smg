@@ -395,6 +395,23 @@ fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
     )
 }
 
+#[tokio::test]
+async fn a_tokenizer_lookup_failure_reports_the_path_and_io_cause() {
+    use std::path::Path;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let source = "org\0/gpt-4o";
+    let cause = Path::new(source)
+        .try_exists()
+        .expect_err("NUL is invalid in a path");
+    let error = load_tokenizer(&app_context, "t", "m", source, None, None)
+        .await
+        .err()
+        .expect("tokenizer load fails");
+    let expected = format!("Failed to check tokenizer path: {source}: {cause}");
+    assert!(error.contains(&expected), "{error}");
+}
+
 /// The registration step run for the tokenizer of `source` under `id`
 /// and `name`.
 async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str, for_worker: bool) {

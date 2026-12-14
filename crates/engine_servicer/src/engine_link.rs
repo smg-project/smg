@@ -31,7 +31,7 @@ pub(crate) async fn load_tokenizer_once(slot: &TokenizerSlot, tokenizer_dir: Opt
             Err(load_error) => {
                 warn!(
                     %dir,
-                    %load_error,
+                    load_error = %format_args!("{load_error:#}"),
                     "tokenizer load failed; string stops will be refused"
                 );
                 None

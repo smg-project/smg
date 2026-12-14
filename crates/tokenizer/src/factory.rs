@@ -769,9 +769,11 @@ pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) {
 }
 
 fn is_local_tokenizer(name: &str) -> Result<bool> {
-    let exists = Path::new(name)
-        .try_exists()
-        .with_context(|| format!("Failed to check tokenizer path: {name}"))?;
+    let exists = match Path::new(name).try_exists() {
+        Err(error) if error.kind() == ErrorKind::NotADirectory => Ok(false),
+        found => found,
+    }
+    .with_context(|| format!("Failed to check tokenizer path: {name}"))?;
     if !exists && names_a_path(name) {
         return Err(Error::msg(format!("File not found: {name}")));
     }
@@ -1294,7 +1296,14 @@ mod tests {
     async fn a_path_that_does_not_exist_is_not_read_as_an_openai_model_name() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let missing = dir.path().join("gpt-4o");
-        for name in ["models/local/gpt-4o", missing.to_str().expect("UTF-8 path")] {
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").expect("regular file");
+        let below_file = file.join("gpt-4o");
+        for name in [
+            "models/local/gpt-4o",
+            missing.to_str().expect("UTF-8 path"),
+            below_file.to_str().expect("UTF-8 path"),
+        ] {
             for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
                 let error = result
                     .err()
@@ -1319,10 +1328,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_repository_id_can_select_an_openai_model() {
-        let name = "org/gpt-4o";
-        for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
-            let tokenizer = result.expect("built-in GPT-4o tokenizer");
-            assert_eq!(tokenizer.vocab_size(), 200_019);
+        let owner = tempfile::Builder::new()
+            .prefix("tokenizer-owner-")
+            .tempfile_in(".")
+            .expect("temporary file in the working directory");
+        let owner_name = owner
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("UTF-8 file name");
+        let shadowed = format!("{owner_name}/gpt-4o");
+        for name in ["org/gpt-4o", shadowed.as_str()] {
+            for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
+                let tokenizer = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                assert_eq!(tokenizer.vocab_size(), 200_019, "{name}");
+            }
         }
     }
 

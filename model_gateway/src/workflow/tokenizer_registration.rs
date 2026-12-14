@@ -410,7 +410,7 @@ async fn load_tokenizer(
                     .await
                     .map_err(|worker_err| {
                         format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                            "Failed to load tokenizer locally ({local_err:#}) and remotely from worker ({worker_err})"
                         )
                     })?
         }
