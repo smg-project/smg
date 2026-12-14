@@ -1,0 +1,11 @@
+kind: printed
+flags:
+  - --policy
+  - prefix_hash
+  - --prefix-token-count
+  - "512"
+  - --prefix-hash-load-factor
+  - "1.5"
+  - --prefix-hash-balance-abs-threshold
+  - "5"
+expected: spec.yaml
