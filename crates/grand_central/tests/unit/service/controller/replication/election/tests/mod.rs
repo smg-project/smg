@@ -14,8 +14,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::{
-    elector, give_up, identity, publish_end, run_loop, split_identity, start, ElectionConfig,
-    ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Running, Word,
+    elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
+    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running,
+    Word, TERMS_FROM,
 };
 use crate::{
     service::{
@@ -34,6 +35,7 @@ mod log_lines;
 mod named_successor;
 mod slow_store;
 mod standing;
+mod start_term;
 mod stop;
 mod take_step;
 mod unproven_list;
@@ -50,10 +52,17 @@ pub(in crate::service::controller) struct Said {
 impl Said {
     /// The door, and what is said through it.
     pub(in crate::service::controller) fn door() -> (ElectionNotifier, Self) {
+        Self::with_clock(None)
+    }
+
+    pub(in crate::service::controller) fn with_clock(
+        floor_clock: Option<Pace>,
+    ) -> (ElectionNotifier, Self) {
         let (words, heard) = mpsc::channel();
         let words = Arc::new(words);
         let door = ElectionNotifier {
             words: Arc::downgrade(&words),
+            floor_clock,
         };
         let said = Self {
             _words: words,
@@ -343,9 +352,7 @@ fn followed(term: u64) -> Arc<MemoryStore> {
     store
 }
 
-/// What the leave's line says of a replica alone over its lease: its next
-/// step takes the lease again. A stop read first leaves no next step.
-const RETAKES: &str = "alone over its lease, takes it again at its next step";
+const RETAKES: &str = "alone over its lease, tries again at its next step";
 
 /// How many lines of `text` hold `what`.
 fn lines_with(text: &str, what: &str) -> usize {
