@@ -762,7 +762,7 @@ impl PluginBinding {
             open.bypass = true;
             return;
         };
-        let mut on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
+        let mut on_thread = self.plugin.inner.runtime.decision_budget();
         let (lane, waited) = self.wait(ticket, &on_thread);
         self.take(lane, open, ticket, waited, &mut on_thread, shown);
     }
@@ -914,7 +914,7 @@ impl PluginBinding {
         // The decision's budget is one a thread: its first open seeds it,
         // every open of the decision (each side, each plugin of every
         // runtime built over the same open decisions) draws on it.
-        let mut on_thread = inner.runtime.decisions().on_this_thread();
+        let mut on_thread = inner.runtime.decision_budget();
         open.stamp = on_thread.open(facts.budget_micros);
         let budget = &*on_thread;
         if inner.unit.enter(open.stamp) {
@@ -992,7 +992,7 @@ impl PluginBinding {
     pub(crate) fn close(&self) {
         let inner = &self.plugin.inner;
         let mut opens = self.opens.get_or_default().borrow_mut();
-        let mut on_thread = inner.runtime.decisions().on_this_thread();
+        let mut on_thread = inner.runtime.decision_budget();
         // Every open phase is forgotten and its place in the thread's decision given back before
         // a call into the host (the lane, the clock a build handed the runtime): whatever that
         // does, the thread's next decision finds no phase open and is seeded as its own.
@@ -1104,7 +1104,7 @@ impl PluginBinding {
                     }
                 }
                 open.named_survivors = true;
-                let on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
+                let on_thread = self.plugin.inner.runtime.decision_budget();
                 self.send(&mut open, &on_thread, frame, PICK);
             }
         }
