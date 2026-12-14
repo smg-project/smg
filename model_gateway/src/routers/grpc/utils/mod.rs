@@ -153,11 +153,10 @@ impl PendingLogprobs {
     }
 }
 
-// A chunk's scores are its last run of rows equal to its IDs, else the list's
-// longest tail following its IDs in order, matched backward so a repeated ID
-// waits for its last position. Rows before it scored other chunks, and a last
-// stop ID no ID of the chunk takes scored a stop the worker trimmed: neither
-// is published.
+// A chunk's scores are its last run of rows equal to its IDs, else the
+// longest tail of its list equal to the tail of its IDs. A row before a gap
+// may score an earlier chunk, and a last stop ID no ID of the chunk takes
+// scored a stop the worker trimmed: neither is published.
 fn scored_positions(
     ids: &[u32],
     scores: ProtoOutputLogProbs<'_>,
@@ -174,23 +173,18 @@ fn scored_positions(
     if let Some(start) = whole_run {
         return (0..ids.len()).map(|at| (start + at, at)).collect();
     }
-    let mut unmatched = ids.iter().enumerate().rev();
     let tail_end = match scores.len().checked_sub(1) {
         Some(last) if id_at(last).is_some_and(|id| stops_on(id) && !ids.contains(&id)) => last,
         _ => scores.len(),
     };
-    let mut found = Vec::with_capacity(tail_end.min(ids.len()));
-    for row in (0..tail_end).rev() {
-        let Some(id) = id_at(row) else {
-            break;
-        };
-        let Some((at, _)) = unmatched.find(|&(_, &token)| token == id) else {
-            break;
-        };
-        found.push((row, at));
-    }
-    found.reverse();
-    found
+    let matched = (0..tail_end)
+        .rev()
+        .zip(ids.iter().rev())
+        .take_while(|&(row, &id)| id_at(row) == Some(id))
+        .count();
+    (0..matched)
+        .map(|back| (tail_end - matched + back, ids.len() - matched + back))
+        .collect()
 }
 
 /// Like the engine, bill the whole chunk containing the stop. Publish only

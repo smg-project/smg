@@ -1018,7 +1018,7 @@ async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
         ("!", &[("a!x", "x")], "", true),
         ("!", &[("ab!x", "b!x")], "b!", true),
         ("!", &[("a!a", "a")], "", true),
-        ("!", &[("a!a", "a!")], "a!", true),
+        ("!", &[("a!a", "a!")], "", true),
         ("!", &[("a!a", "!a")], "!", true),
         ("!", &[("aa!x", "a!x")], "a!", true),
         ("!", &[("a!x", "yx")], "", true),
@@ -1035,7 +1035,7 @@ async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
         (
             "<",
             &[("a<t", "<t"), ("hink>bb</think>", "b"), ("<x", "")],
-            "<tb",
+            "<t",
             true,
         ),
     ] {
@@ -1583,18 +1583,19 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         ("cdef", "cdef", &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1]),
         ("cdef", "def", &[0]),
-        ("cdef", "cf", &[0]),
         // The chunk's own run wins over a later row repeating one of its IDs.
         ("cdef", "cdefc", &[0, 1]),
-        // Rows before one no token of the chunk takes scored earlier chunks.
-        ("cdef", "cbd", &[2]),
+        // A row before a gap in the chunk's IDs may score an earlier chunk.
+        ("cdef", "cf", &[]),
+        ("cdef", "cbd", &[]),
         ("cdef", "cbe", &[]),
         // A last stop ID, the decoder's or the engine's alone, that no token of
         // the chunk takes scored a stop the worker trimmed; any other such last
         // row scored earlier chunks.
-        ("cdef", "dg", &[0]),
-        ("cdef", "bdg", &[1]),
-        ("cdef", "dh", &[0]),
+        ("cd", "dg", &[0]),
+        ("cd", "bdg", &[1]),
+        ("cd", "dh", &[0]),
+        ("cd", "ch", &[]),
         ("adef", "ab", &[]),
     ] {
         let ids = marked_ids(scored);
