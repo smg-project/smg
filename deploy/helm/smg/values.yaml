@@ -549,12 +549,12 @@ grandCentral:
   #    flags and the release's namespace as --service-discovery-namespace.
   #    It renders the controller's own ServiceAccount, Role and RoleBinding,
   #    as the election does: the Role grants get, list and watch on pods in
-  #    that namespace. A selector is key=value pairs between spaces. The
-  #    prefill and decode selectors take the place of selector, and
-  #    encodeSelector needs both. A discovery that selects no pod is refused
-  #    at render: the controller refuses it at start. So is a flag of this
-  #    block in extraArgs while it is on: the controller refuses a second
-  #    port, and adds a second selector to the first.
+  #    that namespace. A selector is key=value labels between spaces. The
+  #    prefill and decode selectors take the place of selector, refused
+  #    beside them, and encodeSelector needs both. A discovery that selects
+  #    no pod is refused at render: the controller refuses it at start. So
+  #    is a flag of this block in extraArgs while it is on: the controller
+  #    refuses a second port, and adds a second selector to the first.
   discovery:
     enabled: false
     selector: ""         # the regular workers' pods, e.g. "app=sglang-worker"

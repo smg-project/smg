@@ -1093,6 +1093,65 @@ RoleBinding are rendered then, and its pods mount the token.
 {{- end }}
 
 {{/*
+Grand Central discovery names -- fails unless a pod can carry every name
+the discovery block hands the controller: each selector's labels, a key
+once, and the names of the label and the annotations it reads. Kubernetes
+holds an annotation's name to the rule of a label's in lower case. A role
+selector that holds every label of an earlier role's is left no pod.
+*/}}
+{{- define "smg.grandCentralDiscoveryNames" -}}
+{{- $discovery := . -}}
+{{- $word := "[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?" -}}
+{{- $part := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" -}}
+{{- $labels := list (list "pairingProtocolLabel" .pairingProtocolLabel) -}}
+{{- $annotations := list (list "kvConnectorAnnotation" .kvConnectorAnnotation) (list "kvEngineIdAnnotation" .kvEngineIdAnnotation) -}}
+{{- with .modelIdFrom -}}
+{{- if hasPrefix "label:" . -}}
+{{- $labels = append $labels (list "modelIdFrom" (trimPrefix "label:" .)) -}}
+{{- else if hasPrefix "annotation:" . -}}
+{{- $annotations = append $annotations (list "modelIdFrom" (trimPrefix "annotation:" .)) -}}
+{{- else if ne (lower .) "namespace" -}}
+{{- fail (printf "grandCentral.discovery.modelIdFrom: %q is none of namespace, label:<key> and annotation:<key>" .) -}}
+{{- end -}}
+{{- end -}}
+{{- $roles := list -}}
+{{- range $field := list "selector" "encodeSelector" "prefillSelector" "decodeSelector" -}}
+{{- $keys := dict -}}
+{{- with index $discovery $field -}}
+{{- $own := regexSplit `[\s\v\x{85}\pZ]+` (trim .) -1 -}}
+{{- range $label := $own -}}
+{{- if not (regexMatch (printf "^[^=]+=(%s)?$" $word) $label) -}}
+{{- fail (printf "grandCentral.discovery.%s: %q is no key=value label. A selector is Kubernetes labels between spaces: the controller refuses other text at start, or reads a label no pod carries" $field $label) -}}
+{{- end -}}
+{{- $key := regexFind "^[^=]+" $label -}}
+{{- if hasKey $keys $key -}}
+{{- fail (printf "grandCentral.discovery.%s: the key %q stands twice. The controller reads its last value alone" $field $key) -}}
+{{- end -}}
+{{- $_ := set $keys $key true -}}
+{{- $labels = append $labels (list $field $key) -}}
+{{- end -}}
+{{- range $role := $roles -}}
+{{- $apart := false -}}
+{{- range $label := last $role -}}
+{{- if not (has $label $own) -}}{{- $apart = true -}}{{- end -}}
+{{- end -}}
+{{- if not $apart -}}
+{{- fail (printf "grandCentral.discovery.%s: every pod it selects carries the labels of %s too. A pod takes the first role it matches, of encode, prefill and decode: this one is left none" $field (first $role)) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $field "selector" -}}{{- $roles = append $roles (list $field $own) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $named := concat $labels $annotations -}}
+{{- $name := toString (last $named) -}}
+{{- $ruled := ternary $name (lower $name) (has $named $labels) -}}
+{{- if or (not (regexMatch (printf `^(%s(\.%s)*/)?%s$` $part $part $word) $ruled)) (gt (len (regexFind "^[^/]*/" $name)) 254) -}}
+{{- fail (printf "grandCentral.discovery.%s: %q is no name of a label or an annotation: no pod carries it" (first $named) $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Grand Central Lease name -- grandCentral.election.leaseName, or the
 controller's full name when it is empty: two releases in one namespace never
 share a Lease. No revision is in it: a name that moved at an upgrade would
@@ -1336,9 +1395,13 @@ the one its Role reads.
 {{- if not (or $roles .selector) -}}
 {{- fail "grandCentral.discovery selects no pod: set grandCentral.discovery.selector, or prefillSelector or decodeSelector. The controller refuses a Kubernetes discovery with no selector" -}}
 {{- end }}
+{{- if and $roles .selector -}}
+{{- fail "grandCentral.discovery.selector beside prefillSelector or decodeSelector: the controller reads the role selectors alone and ignores selector" -}}
+{{- end }}
 {{- if and .encodeSelector (not (and .prefillSelector .decodeSelector)) -}}
 {{- fail "grandCentral.discovery.encodeSelector needs both prefillSelector and decodeSelector: the controller reads an encode selector only beside both, and refuses one beside either alone" -}}
 {{- end }}
+{{- include "smg.grandCentralDiscoveryNames" . }}
 {{- $owned := list "--discovery-provider" "--service-discovery" "--selector" "--encode-selector" "--prefill-selector" "--decode-selector" "--service-discovery-port" "--service-discovery-namespace" "--kv-connector-annotation" "--kv-engine-id-annotation" "--pairing-protocol-label" "--model-id-from" }}
 {{- range $controller.extraArgs }}
 {{- $flag := first (splitList "=" (toString .)) }}
