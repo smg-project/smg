@@ -285,7 +285,7 @@ def _serve(
     make, status, quoted = TRANSPORT_FAILURES[failure]
     outcome = make()
     if client == "prometheus" and isinstance(outcome, urllib.error.HTTPError):
-        outcome.read = Mock()
+        outcome.fp.read = Mock()
 
     def urlopen(request, timeout):
         if isinstance(outcome, Exception):
@@ -314,7 +314,7 @@ def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, clien
         expected = quoted if client == "github" else reply.reason
         assert str(raised.value).endswith(f"-> {status}: {expected!r}")
         if client == "prometheus":
-            reply.read.assert_not_called()
+            reply.fp.read.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
