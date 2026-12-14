@@ -420,6 +420,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         let (first, outcomes) = workers
             .observe(
                 killed..outage.end,
+                killed_wall,
                 addresses,
                 local_pick,
                 picked,
