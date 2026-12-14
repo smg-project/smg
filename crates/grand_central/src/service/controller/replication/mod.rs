@@ -1515,8 +1515,8 @@ impl Feed {
         let heartbeat = self.beat + BEAT;
         // A page can belong to an older set. Its age includes this scan too.
         let (wake, now) = if self.rate_limit_copies {
-            if self.sample_again_at.is_some_and(|again| now < again) {
-                return Step::Idle;
+            if let Some(again) = self.sample_again_at.filter(|&again| now < again) {
+                return self.idle_until(again);
             }
             match self.source.sample(self.term, now, false, clock) {
                 Ok(samples) => (samples.wake(heartbeat), clock()),

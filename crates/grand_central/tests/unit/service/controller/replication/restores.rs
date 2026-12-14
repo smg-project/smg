@@ -260,7 +260,7 @@ pub(super) fn door_ahead() -> Arc<Generations> {
 
 /// A feed at `place` that takes copies through a door ahead of the
 /// leader's policy: every sample of the leader's limits is refused.
-fn unsampled_from(leader: &Leader, place: Position) -> Feed {
+pub(super) fn unsampled_from(leader: &Leader, place: Position) -> Feed {
     let mut feed = leader.feed(place, RING);
     feed.source = rate_limits::source(leader).telling(door_ahead());
     feed.rate_limit_copies = true;
