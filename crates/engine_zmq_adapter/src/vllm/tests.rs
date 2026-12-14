@@ -2570,13 +2570,13 @@ const TOO_MANY_STOP_IDS: &str = "Too many stop_token_ids: 129. The max number is
 #[test]
 fn at_most_128_distinct_stop_ids_pass() {
     let ids = |n: u32| (0..n).collect::<Vec<u32>>();
-    assert_eq!(refuse_too_many_stop_token_ids(&ids(128)), Ok(()));
+    assert_eq!(refuse_too_many_stop_token_ids(&ids(128), 128), Ok(()));
     assert_eq!(
-        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat()),
+        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat(), 128),
         Ok(())
     );
     assert_eq!(
-        refuse_too_many_stop_token_ids(&ids(129)),
+        refuse_too_many_stop_token_ids(&ids(129), 128),
         Err(TOO_MANY_STOP_IDS.to_string())
     );
 }
@@ -2676,6 +2676,37 @@ async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
             let error = result.err().expect("refused");
             assert_eq!(error.code(), tonic::Code::InvalidArgument, "{rid}");
             assert_eq!(error.message(), TOO_MANY_STOP_IDS, "{rid}");
+        }
+    }
+}
+
+/// A 0.35 engine whose cap the servicer set is held to that cap: a lowered
+/// one refuses what vLLM's default would send, and a raised one sends what
+/// the default would refuse.
+#[tokio::test]
+async fn a_0_35_engine_is_held_to_the_cap_the_servicer_sets() {
+    for (max, count, sent) in [(64, 65, false), (256, 129, true)] {
+        let (client, mut engine, _dir) =
+            connected_pair_declaring(RuntimeType::Vllm, ready_of("0.35.0")).await;
+        client.set_max_stop_token_ids(max);
+        let req = stop_ids_req("r", (2000..2000 + count).collect(), &[]);
+        let result = client.generate_vllm(req).await;
+        if sent {
+            let _stream = result.expect("sent");
+            assert_eq!(
+                received_stop_ids(&mut engine).await,
+                ("r".to_string(), count as usize)
+            );
+        } else {
+            let error = result.err().expect("refused");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(
+                error
+                    .message()
+                    .starts_with("Too many stop_token_ids: 65. The max number is 64."),
+                "{}",
+                error.message()
+            );
         }
     }
 }

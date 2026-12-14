@@ -1220,34 +1220,40 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
     Ok(())
 }
 
-/// The most distinct `stop_token_ids` a vLLM engine takes from 0.35 on: the
-/// default of its `VLLM_MAX_STOP_TOKEN_IDS` (vllm-project/vllm#54721). An
-/// engine started with another value is not followed, nor a build between
-/// the releases that reports 0.34 but has the cap (`0.34.1rc0`).
-const MAX_STOP_TOKEN_IDS: usize = 128;
+/// The most distinct `stop_token_ids` a vLLM engine takes from 0.35 on by
+/// default: the default of its `VLLM_MAX_STOP_TOKEN_IDS`
+/// (vllm-project/vllm#54721). A connection is held to it unless the servicer
+/// sets the engine's own value
+/// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
+/// The engine reports none, and the gateway may front engines it did not
+/// launch, so the gateway never reads its own environment for it, not even
+/// where it launched them (`smg serve`).
+pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
 
 /// Whether the requests of a connection to engines of `versions` are held to
-/// [`MAX_STOP_TOKEN_IDS`]: when any engine is of a release from 0.35 on, as
-/// the rank a request goes to is picked only as it is sent.
+/// a cap on distinct stop ids: when any engine is of a release from 0.35 on,
+/// as the rank a request goes to is picked only as it is sent. A build
+/// between the releases that reports 0.34 but has the cap (`0.34.1rc0`) is
+/// held to none.
 pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str>) -> bool {
     versions.any(|version| VllmLayout::release(version).is_some_and(|release| release >= (0, 35)))
 }
 
 /// vLLM's cap on a request's distinct stop ids (`SamplingParams` from 0.35),
-/// on the `stop_token_ids` the engine is sent. The engine applies it as it
+/// `max`, on the `stop_token_ids` the engine is sent. The engine applies it as it
 /// decodes the add-request, outside the handler that answers a refusal, so a
 /// request over it ends the engine's input thread and the engine takes no
 /// later request. The refusal is vLLM's message and then what was counted:
 /// a caller's own ids can be under the cap and the ids sent over it.
-pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32]) -> Result<(), String> {
+pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32], max: usize) -> Result<(), String> {
     // Never more distinct ids than ids: the common request is settled here.
-    if ids.len() <= MAX_STOP_TOKEN_IDS {
+    if ids.len() <= max {
         return Ok(());
     }
     let distinct = ids.iter().collect::<HashSet<_>>().len();
-    if distinct > MAX_STOP_TOKEN_IDS {
+    if distinct > max {
         return Err(format!(
-            "Too many stop_token_ids: {distinct}. The max number is {MAX_STOP_TOKEN_IDS}. \
+            "Too many stop_token_ids: {distinct}. The max number is {max}. \
              The count includes the model's EOS token ids and single-token stop strings, \
              which are sent as stop_token_ids."
         ));

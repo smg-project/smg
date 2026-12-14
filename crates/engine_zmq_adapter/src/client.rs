@@ -78,7 +78,7 @@ use crate::{
         refuse_greedy_choices, refuse_too_many_stop_token_ids,
         send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
         translate_request_with_media, translated_from_processed, validate_token_ids,
-        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
+        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds, MAX_STOP_TOKEN_IDS,
     },
 };
 
@@ -267,10 +267,14 @@ pub(crate) struct ZmqConnectionMeta {
     tokenspeed: TokenSpeedHandshakes,
     /// Shared by all requests on this connection when idle-child demotion is enabled.
     tokenspeed_session_cache: OnceLock<SessionCache>,
-    /// Whether the vLLM requests of this connection are held to the engine's
-    /// cap on distinct stop ids, read once from the releases the ranks
-    /// reported at their handshakes ([`caps_stop_token_ids`]).
+    /// Whether the vLLM requests of this connection are held to a cap on
+    /// distinct stop ids, read once from the releases the ranks reported at
+    /// their handshakes ([`caps_stop_token_ids`]).
     stop_token_ids_capped: bool,
+    /// That cap, where the servicer set the engine's own
+    /// ([`ZmqEngineClient::set_max_stop_token_ids`]); unset, vLLM's default
+    /// ([`MAX_STOP_TOKEN_IDS`]).
+    max_stop_token_ids: OnceLock<usize>,
     /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
     /// by the tests alone.
     #[cfg(test)]
@@ -759,6 +763,7 @@ impl ZmqEngineClient {
                 tokenizer_eos: OnceLock::new(),
                 structured_outputs: OnceLock::new(),
                 vocab_bounds: OnceLock::new(),
+                max_stop_token_ids: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
                 engine_truncates_long_prompts: OnceLock::new(),
@@ -922,6 +927,16 @@ impl ZmqEngineClient {
     /// The vocabulary bounds, once [`Self::set_vocab_size`] set them.
     pub(crate) fn vocab_bounds(&self) -> Option<VocabBounds> {
         self.meta.vocab_bounds.get().copied()
+    }
+
+    /// Hold the vLLM requests of this connection to the engine's own cap on
+    /// distinct stop ids, `max`, in place of vLLM's default of 128. The
+    /// engine reports none, so only the servicer calls this: it launched the
+    /// engine and reads its `VLLM_MAX_STOP_TOKEN_IDS` as vLLM's own frontend
+    /// does. It applies only to an engine of a release from 0.35 on. The
+    /// first call wins.
+    pub fn set_max_stop_token_ids(&self, max: usize) {
+        let _ = self.meta.max_stop_token_ids.set(max);
     }
 
     /// Note the engine's KV connector and role, as the servicer reports
@@ -1288,8 +1303,12 @@ impl ZmqEngineClient {
             // over the cap is refused on its first, before any is sent.
             if self.meta.stop_token_ids_capped {
                 if let Some(sp) = &request.sampling_params {
-                    refuse_too_many_stop_token_ids(&sp.stop_token_ids)
-                        .map_err(tonic::Status::invalid_argument)?;
+                    let max = self.meta.max_stop_token_ids.get().copied();
+                    refuse_too_many_stop_token_ids(
+                        &sp.stop_token_ids,
+                        max.unwrap_or(MAX_STOP_TOKEN_IDS),
+                    )
+                    .map_err(tonic::Status::invalid_argument)?;
                 }
             }
             request.trace_headers.clone_from(&trace_headers);

@@ -237,6 +237,24 @@ pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOut
     }
 }
 
+/// The cap on a request's distinct stop ids that `VLLM_MAX_STOP_TOKEN_IDS`,
+/// `value`, sets on a vLLM engine from 0.35 on, read as vLLM's `int()` reads
+/// a count: surrounding whitespace and underscores between digits are
+/// allowed. `None` when unset, so the client keeps vLLM's default. A value
+/// that is not a count fails the connection: vLLM refuses at startup one that
+/// `int()` cannot read, and a negative one makes it refuse every request.
+pub(super) fn max_stop_token_ids(value: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.trim().replace('_', "").parse() {
+        Ok(max) => Ok(Some(max)),
+        Err(_) => Err(format!(
+            "VLLM_MAX_STOP_TOKEN_IDS={value:?} is not a count of stop token ids"
+        )),
+    }
+}
+
 /// How to bind, where the engine dials in, and what to advertise.
 #[derive(Clone)]
 pub struct VllmServicerConfig {

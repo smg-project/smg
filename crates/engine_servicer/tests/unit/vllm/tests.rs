@@ -407,6 +407,27 @@ fn generate_request(id: &str, stream: bool, stop: Vec<String>) -> vllm::Generate
     }
 }
 
+/// `VLLM_MAX_STOP_TOKEN_IDS` is read as vLLM reads a count, lowered or
+/// raised. Unset, the client keeps vLLM's default. A value that is not a
+/// count fails the connection.
+#[test]
+fn vllm_max_stop_token_ids_is_read_as_a_count() {
+    for (value, max) in [
+        (None, Some(None)),
+        (Some("64"), Some(Some(64))),
+        (Some(" 256\n"), Some(Some(256))),
+        (Some("1_000"), Some(Some(1000))),
+        (Some("many"), None),
+        (Some("-1"), None),
+    ] {
+        assert_eq!(max_stop_token_ids(value).ok(), max, "{value:?}");
+    }
+    assert_eq!(
+        max_stop_token_ids(Some("-1")),
+        Err(r#"VLLM_MAX_STOP_TOKEN_IDS="-1" is not a count of stop token ids"#.to_string())
+    );
+}
+
 /// The request line logged for every `Generate` spells the Python servicer's
 /// words, so a reader of the worker's log (the PD media placement, the rank
 /// pin) serves both servicers: the input kind by its field name, Python
