@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use crate::cell::{Cell, Loaded, SPEC_FILE};
+use crate::cell::{Cell, Expectation, Loaded, Step, SPEC_FILE};
 
 const SCHEMA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -24,15 +24,6 @@ const KNOWN_GAPS: &str = "coverage-gaps.txt";
 /// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
 const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
 const CELLS_NAMED: usize = 3;
-const CELL_FILE_KINDS: [&str; 7] = [
-    "script[].send",
-    "script[].wait",
-    "script[].until",
-    "script[].state_load",
-    "expect[].answers",
-    "expect[].received",
-    "expect[].metric",
-];
 
 /// The cells that use each path and choice of the spec's schema and each
 /// kind of the cell file, beside the lines of the known gaps file.
@@ -64,8 +55,8 @@ impl Coverage {
             .map(|path| (path, Vec::new()))
             .collect();
         let mut cells_by_kind: BTreeMap<String, Vec<String>> = CELL_FILE_KINDS
-            .into_iter()
-            .map(|kind| (kind.to_string(), Vec::new()))
+            .iter()
+            .map(|&kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
             let spec = read_spec(cell)
@@ -78,8 +69,8 @@ impl Coverage {
             }
             for kind in kinds_of(&cell.cell) {
                 cells_by_kind
-                    .entry(kind)
-                    .or_default()
+                    .get_mut(kind)
+                    .with_context(|| format!("no coverage row for `{kind}`"))?
                     .push(cell.name.clone());
             }
         }
@@ -255,16 +246,62 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
     }
 }
 
-fn kinds_of(cell: &Cell) -> BTreeSet<String> {
-    let steps = cell
-        .script
-        .iter()
-        .map(|step| format!("script[].{}", step.word()));
-    let expectations = cell
-        .expect
-        .iter()
-        .map(|entry| format!("expect[].{}", entry.word()));
-    steps.chain(expectations).collect()
+/// A new step or expectation needs a row even before a cell uses it.
+macro_rules! cell_file_kinds {
+    (
+        script { $($step:pat => $step_kind:literal,)+ }
+        expect { $($expectation:pat => $expect_kind:literal,)+ }
+    ) => {
+        const CELL_FILE_KINDS: &[&str] = &[
+            $(concat!("script[].", $step_kind),)+
+            $(concat!("expect[].", $expect_kind),)+
+        ];
+
+        fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
+            let steps = cell.script.iter().map(|step| match step {
+                $($step => {
+                    debug_assert_eq!(step.word(), $step_kind);
+                    concat!("script[].", $step_kind)
+                },)+
+            });
+            let expectations = cell.expect.iter().map(|entry| match &entry.expectation {
+                $($expectation => {
+                    debug_assert_eq!(entry.word(), $expect_kind);
+                    concat!("expect[].", $expect_kind)
+                },)+
+            });
+            steps.chain(expectations).collect()
+        }
+    };
+}
+
+cell_file_kinds! {
+    script {
+        Step::Send(_) => "send",
+        Step::Wait(_) => "wait",
+        Step::Until(_) => "until",
+        Step::StateLoad(_) => "state_load",
+        Step::Mark(_) => "mark",
+        Step::Join(_) => "join",
+        Step::Leave(_) => "leave",
+        Step::Restart(_) => "restart",
+        Step::Pause(_) => "pause",
+        Step::Resume(_) => "resume",
+        Step::Kill(_) => "kill",
+        Step::Health(_) => "health",
+        Step::Reports(_) => "reports",
+        Step::Spec(_) => "spec",
+        Step::Load(_) => "load",
+        Step::LoadRate(_) => "load_rate",
+        Step::EndLoad(_) => "end_load",
+        Step::Together(_) => "together",
+    }
+    expect {
+        Expectation::Answers(_) => "answers",
+        Expectation::Received(_) => "received",
+        Expectation::Peak(_) => "peak",
+        Expectation::Metric(_) => "metric",
+    }
 }
 
 fn table<'a>(heading: &str, rows: impl Iterator<Item = (&'a str, &'a [String])> + Clone) -> String {

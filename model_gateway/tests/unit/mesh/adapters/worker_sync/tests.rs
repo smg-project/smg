@@ -841,18 +841,20 @@ async fn resync_publishes_local_skips_mesh_and_tombstones_stale() {
 }
 
 #[tokio::test]
-async fn published_state_names_this_node_as_owner() {
+async fn published_state_names_the_owner_and_keeps_worker_load_local() {
     let (ns, registry, adapter) = setup();
+    let worker = local_worker("http://local:8080");
+    let id = registry.register(worker.clone()).expect("new worker");
+    worker.increment_load();
 
-    let id = registry
-        .register(local_worker("http://local:8080"))
-        .unwrap();
     let mut published = HashMap::new();
     adapter.resync_local(&mut published);
 
     let stored: WorkerState =
         bincode::deserialize(&ns.get(&format!("worker:{}", id.as_str())).unwrap())
             .expect("published state decodes");
+    assert_eq!(worker.load(), 1);
+    assert_eq!(stored.load, 0.0);
     assert_eq!(stored.owner, "node-a", "a key names the node that owns it");
 }
 
