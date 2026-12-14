@@ -200,14 +200,14 @@ fn required_on_head<'a>(
     // Each root must take one path, so their common controls are certain before branching.
     let none = BTreeSet::new();
     let mut forced = BTreeSet::new();
-    let mut changes_controls = BTreeSet::new();
+    let mut paths = Vec::new();
     for &name in moved {
         let one = BTreeSet::from([name]);
         let shared = needed(&one, &none);
         let alone = needed(&none, &one);
         forced.extend(shared.intersection(&alone).copied());
         if shared != alone {
-            changes_controls.insert(name);
+            paths.push((name, shared, alone));
         }
     }
     let mut choices = vec![(forced, moved.clone())];
@@ -221,16 +221,33 @@ fn required_on_head<'a>(
             continue;
         }
         let before = (required.len(), possible.len());
-        required.extend(needed(&required, &(moved - &possible)));
+        let supported = needed(&required, &(moved - &possible));
+        required.extend(&supported);
         let reachable = needed(&possible, &(moved - &required));
         possible.retain(|name| reachable.contains(*name));
+        // An excluded control rules out every comparison that needs it on the head.
+        for (name, shared, alone) in &paths {
+            if !shared.is_subset(&possible) {
+                possible.remove(*name);
+            }
+            if !alone.is_subset(&possible) {
+                required.insert(*name);
+            }
+        }
         if !required.is_subset(&possible) {
             conflicts.extend(required.difference(&possible).copied());
             continue;
         }
         if before == (required.len(), possible.len()) {
-            let mut undecided = possible.difference(&required);
-            let Some(&name) = undecided.find(|&&name| changes_controls.contains(name)) else {
+            // Keep the rest on the base unless a control is added or loses its last consumer.
+            let unsupported = &required - &supported;
+            let mut undecided = paths
+                .iter()
+                .filter(|(name, ..)| possible.contains(*name) && !required.contains(*name));
+            let choice = undecided.find(|(_, shared, alone)| {
+                !alone.is_subset(&required) || !shared.is_disjoint(&unsupported)
+            });
+            let Some(&(name, ..)) = choice else {
                 if let Some(other) = solution {
                     let changed: Vec<_> = required.symmetric_difference(&other).collect();
                     bail!("ambiguous controls for cells moved to nightly: {changed:?}");

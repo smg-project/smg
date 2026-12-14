@@ -633,6 +633,67 @@ fn the_search_propagates_common_controls_and_never_branches_on_leaves() {
 }
 
 #[test]
+fn excluding_a_control_rules_out_comparisons_on_either_side_before_branching() {
+    // Rows give each cell's shared and base-only paths to moved controls. Prefixes vary search order.
+    let shared_needs_b = [
+        ("b", None, "a"),
+        ("p", Some("b"), "q"),
+        ("q", Some("b"), "p"),
+    ];
+    let base_needs_b = [
+        ("b", Some("q"), "a"),
+        ("p", Some("q"), "b"),
+        ("q", Some("a"), "p"),
+    ];
+    let least = Some(["a", "b", "q"]);
+    for (prefix, paths, linked, expected, walks_per_cell) in [
+        ("c", shared_needs_b, false, None, 6),
+        ("c", base_needs_b, false, least, 6),
+        ("aa", shared_needs_b, false, None, 12),
+        ("aa", base_needs_b, false, least, 12),
+        ("c", shared_needs_b, true, None, 6),
+        ("c", base_needs_b, true, None, 6),
+    ] {
+        let cycles: Vec<_> = (0..30).map(|i| format!("{prefix}{i}")).collect();
+        let mut controls = paths.to_vec();
+        let mut target = "a";
+        for name in cycles.iter().map(String::as_str) {
+            controls.push((name, Some(name), target));
+            if linked {
+                target = name;
+            }
+        }
+        let moved: CellNames<'_> = controls.iter().map(|row| row.0).chain(["a"]).collect();
+        let limit = walks_per_cell * moved.len();
+        let calls = Counter::new(0);
+        let plan = required_on_head(&moved, |both, alone| {
+            let walks = calls.get() + 1;
+            assert!(
+                walks <= limit,
+                "{paths:?} with {prefix} cycles, linked={linked}, took {walks} walks, limit {limit}"
+            );
+            calls.set(walks);
+            let mut needed = BTreeSet::new();
+            for &(name, shared, base) in &controls {
+                if both.contains(name) {
+                    needed.extend(shared);
+                }
+                if alone.contains(name) {
+                    needed.insert(base);
+                }
+            }
+            needed
+        });
+        if let Some(required) = expected {
+            assert_eq!(plan.expect("one minimal plan"), BTreeSet::from(required));
+        } else {
+            let error = plan.expect_err("two incomparable plans").to_string();
+            assert!(error.contains("ambiguous controls"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn a_moved_cell_cannot_be_required_only_by_the_control_it_would_replace() {
     let plain = cell("plain", LINE, "");
     let quiet = cell("quiet", LINE, "control = \"kept\"");
