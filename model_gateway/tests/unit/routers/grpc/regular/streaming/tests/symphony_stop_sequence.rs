@@ -1542,36 +1542,46 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         .process_tokens(&marked_ids("abcdef"))
         .expect("tokens");
     assert_eq!(decoder.matched_stop(), Some("d"));
-    let check = |chunk: ProtoGenerateStreamChunk, expected: &[&str]| {
+    // Row `n` of a list scores -(n + 0.5), so a published row names its source.
+    let check = |chunk: ProtoGenerateStreamChunk, scored: &str, published: &[usize]| {
         let counted = Arc::new(Marked::default());
         let tokenizer: Arc<dyn Tokenizer> = counted.clone();
-        let scores = PendingLogprobs::default()
-            .read(&chunk, 2, &decoder, &tokenizer, Some(1))
-            .expect("rows")
-            .into_chat(&tokenizer, Some(1));
-        assert_eq!(counted.decoded_ids.load(Ordering::Relaxed), expected.len());
+        let Some(scores) =
+            PendingLogprobs::default().read(&chunk, 2, &decoder, &tokenizer, Some(1))
+        else {
+            assert!(published.is_empty(), "{scored}: no rows");
+            return;
+        };
+        let scores = scores.into_chat(&tokenizer, Some(1));
+        assert_eq!(counted.decoded_ids.load(Ordering::Relaxed), published.len());
         let rows = serde_json::to_value(scores).expect("scores");
         let rows = rows["content"].as_array().expect("positions");
-        assert_eq!(rows.len(), expected.len());
-        for (row, &expected) in rows.iter().zip(expected) {
-            assert_eq!(row["token"], expected);
+        assert_eq!(rows.len(), published.len(), "{scored}");
+        for (row, &source) in rows.iter().zip(published) {
+            let expected = &scored[source..=source];
+            assert_eq!(row["token"], expected, "{scored}");
+            assert_eq!(row["logprob"], json!(-(source as f32) - 0.5), "{scored}");
             assert_eq!(row["bytes"], json!(expected.as_bytes()));
             assert_eq!(row["top_logprobs"].as_array().expect("candidates").len(), 1);
             assert_eq!(row["top_logprobs"][0]["token"], expected);
         }
     };
-    let both = &["c", "d"][..];
-    for (chunk, scored, expected) in [
-        ("cdef", "cdef", both),
-        ("cdef", "cdefg", both),
-        ("cdef", "def", &["d"]),
-        ("cdef", "cf", &["c"]),
+    for (chunk, scored, published) in [
+        ("cdef", "cdef", &[0, 1][..]),
+        ("cdef", "cdefg", &[0, 1]),
+        ("cdef", "def", &[0]),
+        ("cdef", "cf", &[0]),
+        // The chunk's own run wins over a later row repeating one of its IDs.
+        ("cdef", "cdefc", &[0, 1]),
+        // Rows before one no token of the chunk takes scored earlier chunks.
+        ("cdef", "cbd", &[2]),
+        ("cdef", "cbe", &[]),
     ] {
         let ids = marked_ids(scored);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
             token_ids: marked_ids(chunk),
             output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
-                token_logprobs: vec![-0.5; ids.len()],
+                token_logprobs: (0..ids.len()).map(|row| -(row as f32) - 0.5).collect(),
                 top_logprobs: ids
                     .iter()
                     .map(|&id| tokenspeed_proto::TopLogProbs {
@@ -1583,18 +1593,19 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, expected);
+        check(frame, scored, published);
     }
     let token_ids = marked_ids("cdef");
     let logprobs = token_ids
         .iter()
-        .map(|&token_id| trtllm_proto::TokenLogprob {
+        .enumerate()
+        .map(|(row, &token_id)| trtllm_proto::TokenLogprob {
             token_id,
+            logprob: -(row as f32) - 0.5,
             top_logprobs: vec![trtllm_proto::TopLogprob {
                 token_id,
                 logprob: -0.5,
             }],
-            ..Default::default()
         })
         .collect();
     let frame = ProtoGenerateStreamChunk::Trtllm(trtllm_proto::GenerateStreamChunk {
@@ -1602,7 +1613,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         logprobs,
         ..Default::default()
     });
-    check(frame, both);
+    check(frame, "cdef", &[0, 1]);
 }
 
 #[tokio::test]

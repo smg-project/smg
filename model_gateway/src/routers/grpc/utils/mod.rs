@@ -150,21 +150,31 @@ impl PendingLogprobs {
     }
 }
 
-// A worker may omit any score, and its list may hold rows of other chunks.
-// Match backward so a repeated ID waits for its last possible position; a row
-// that matches no remaining token of the chunk is never published.
+// A chunk's scores are its last run of rows equal to its IDs, else the list's
+// longest tail following its IDs in order, matched backward so a repeated ID
+// waits for its last position. Earlier rows scored other chunks: never published.
 fn scored_positions(ids: &[u32], scores: ProtoOutputLogProbs<'_>) -> Vec<(usize, usize)> {
+    let id_at = |row| scores.position(row).map(|score| score.token_id);
+    let whole_run = (0..=scores.len().saturating_sub(ids.len()))
+        .rev()
+        .find(|&start| {
+            ids.iter()
+                .enumerate()
+                .all(|(at, &id)| id_at(start + at) == Some(id))
+        });
+    if let Some(start) = whole_run {
+        return (0..ids.len()).map(|at| (start + at, at)).collect();
+    }
     let mut unmatched = ids.iter().enumerate().rev();
     let mut found = Vec::with_capacity(scores.len().min(ids.len()));
     for row in (0..scores.len()).rev() {
-        let Some(score) = scores.position(row) else {
-            continue;
+        let Some(id) = id_at(row) else {
+            break;
         };
-        let mut search = unmatched.clone();
-        if let Some((at, _)) = search.find(|&(_, &id)| id == score.token_id) {
-            found.push((row, at));
-            unmatched = search;
-        }
+        let Some((at, _)) = unmatched.find(|&(_, &token)| token == id) else {
+            break;
+        };
+        found.push((row, at));
     }
     found.reverse();
     found
