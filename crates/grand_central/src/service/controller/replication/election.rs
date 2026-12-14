@@ -648,8 +648,9 @@ pub(crate) struct ElectionNotifier {
 }
 
 impl ElectionNotifier {
-    /// If leadership depends on the clock, keep the leader until the clock
-    /// reaches the floor's successor. Only a lone take waits out that second too.
+    /// Where a lost record could let a later take repeat a term ahead of the
+    /// clock (a lone controller, or a Kubernetes Lease with no second record
+    /// of its term), keep the leader until the clock reaches the floor's successor.
     pub(crate) fn saw(&self, above: u64) -> Result<FloorDelivery, ElectError> {
         term_said(Some(above))?;
         let retry_second = above + 1;

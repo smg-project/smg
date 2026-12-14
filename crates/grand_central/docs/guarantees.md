@@ -574,6 +574,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby checks the expired renewal or the releasing holder's original term against the saved record.
   A mismatch or a pending take costs one renewal deadline before leading.
 
+- A standby that cannot read the saved term, or last saw a lower take held, counts as unsynced.
+  The unreadable file also fails its election step.
+
 - Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
   Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.
   Each new take exceeds the saved term even if the clock lags.

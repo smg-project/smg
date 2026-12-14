@@ -1649,11 +1649,15 @@ impl Elector {
         since.is_some_and(|since| unsynced.is_some_and(|unsynced| unsynced(since)))
     }
 
+    /// A run that cannot read the saved term, or saw a lower take held last, tells no take.
     fn last_issued(&mut self) -> Result<LeaseRecord, ElectError> {
         let Backend::Files { issued, .. } = &mut self.backend else {
             return Ok(LeaseRecord::default());
         };
-        let saved = issued.read_term()?;
+        let saved = issued.read_term().inspect_err(|_| self.doubt_take())?;
+        if self.last_held.is_some_and(|(term, _)| term < saved.term) {
+            self.doubt_take();
+        }
         self.highest_stored_term = self.highest_stored_term.max(saved.term);
         self.highest_stamp = self.highest_stamp.max(saved.renewed_at_micros);
         Ok(saved)
@@ -1688,13 +1692,24 @@ impl Elector {
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.waits_out_of_sync = false;
-        // A record below the saved term was restored, and an unreadable
-        // saved term proves nothing: neither shows this run in sync.
-        let last = self.last_issued();
-        let saved = last.as_ref().map_or(0, |saved| saved.term);
-        if last.is_err() || current.as_ref().is_some_and(|record| record.term < saved) {
-            self.doubt_take();
+        let landed = self.observed.as_ref().is_some_and(|seen| seen.pending);
+        // Even a lower competing save can hide a leader. Hand the wait on if a floor wins.
+        self.waits |= landed && matches!(self.backend, Backend::Files { .. });
+        if let Some(mine) = current
+            .as_ref()
+            .filter(|record| landed && record.term < self.floor)
+        {
+            self.attempted = None;
+            self.held = Some(mine.clone());
+            self.took();
+            self.took_unsynced = false;
+            self.hold = (!self.alone).then_some(now + mine.duration());
+            self.opens = Some(self.opening(self.waits, now));
+            return self.leave(current.clone(), mine);
         }
+        // Handing a landed take back needs no saved term. Every other step
+        // fails without it, before it waits or follows.
+        let last = self.last_issued()?;
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
             self.settings
@@ -1710,21 +1725,6 @@ impl Elector {
             if seen.saturating_duration_since(since) < duration.saturating_add(behind) {
                 return Ok(TickOutcome::Gone { term });
             }
-        }
-        let landed = self.observed.as_ref().is_some_and(|seen| seen.pending);
-        // Even a lower competing save can hide a leader. Hand the wait on if a floor wins.
-        self.waits |= landed && matches!(self.backend, Backend::Files { .. });
-        if let Some(mine) = current
-            .as_ref()
-            .filter(|record| landed && record.term < self.floor)
-        {
-            self.attempted = None;
-            self.held = Some(mine.clone());
-            self.took();
-            self.took_unsynced = false;
-            self.hold = (!self.alone).then_some(now + mine.duration());
-            self.opens = Some(self.opening(self.waits, now));
-            return self.leave(current.clone(), mine);
         }
         let adopted = match &current {
             // Never seen held, or waited out.
@@ -1808,7 +1808,6 @@ impl Elector {
             }
             current = Some(empty);
         }
-        let last = last?;
         let adopted = adopted.filter(|&(term, _)| {
             term > last.term.max(self.floor) && term >= self.highest_stored_term
         });

@@ -421,46 +421,94 @@ fn a_local_term_file_error_cannot_keep_a_standby_from_taking_over() -> Result<()
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_restored_release_below_the_saved_term_grants_no_synced_priority() -> Result<(), ElectError> {
+fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Result<(), ElectError> {
     use parking_lot::Mutex;
 
+    /// What happens between two looks of a standby that followed term 1.
+    #[derive(Clone, Copy, Debug)]
+    enum Between {
+        Renewal,
+        UnreadableSave,
+        MissedTakeThenDeleted,
+        MissedTakeThenRestored,
+        MissedTakeThenRestoredRaised,
+    }
     let settings = ElectionSettings::default();
     let now = Instant::now() + AHEAD;
     let opens = now + settings.renew_deadline;
     let later = opens + settings.renew_period;
-    let unsynced_wait = settings.renew_period * 2;
-    for restored in [false, true] {
+    let following = TickOutcome::Following {
+        holder: "a".to_owned(),
+        term: 1,
+    };
+    for (between, look, told_after) in [
+        (Between::Renewal, Some(following.clone()), Some(1)),
+        (Between::UnreadableSave, None, None),
+        (
+            Between::MissedTakeThenDeleted,
+            Some(TickOutcome::Gone { term: 1 }),
+            None,
+        ),
+        (
+            Between::MissedTakeThenRestored,
+            Some(TickOutcome::Gone { term: 1 }),
+            None,
+        ),
+        (
+            Between::MissedTakeThenRestoredRaised,
+            Some(TickOutcome::Gone { term: 5 }),
+            None,
+        ),
+    ] {
         let dir = tempfile::tempdir().expect("a lease directory");
         let path = dir.path().join("lease");
-        let mut leader = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
-        let mut standby = Elector::on_file(FileLease::new(&path), "b".to_owned(), settings)?;
+        let replica =
+            |name: &str| Elector::on_file(FileLease::new(&path), name.to_owned(), settings);
+        let mut leader = replica("a")?;
+        let mut standby = replica("b")?;
         let told = Arc::new(Mutex::new(None));
         let tell = Arc::clone(&told);
+        let read = Arc::clone(&told);
         standby.tells_take(move |lease| *tell.lock() = lease.map(|(_, term)| term));
-        standby.unsynced_at(move |_| *told.lock() != Some(1));
+        standby.unsynced_at(move |_| *read.lock() != Some(1));
         assert_eq!(leader.tick(now)?, TickOutcome::Acquired { term: 1 });
-        assert!(matches!(
-            standby.tick(now)?,
-            TickOutcome::Following { term: 1, .. }
-        ));
+        assert_eq!(standby.tick(now)?, following);
         assert_eq!(leader.tick(opens)?, TickOutcome::Renewed { term: 1 });
-        assert!(leader.release()?);
         let mut file = FileLease::new(&path);
-        let release = file.read()?;
-        if restored {
-            let mut missed = Elector::on_file(FileLease::new(&path), "c".to_owned(), settings)?;
-            assert_eq!(missed.tick(now)?, TickOutcome::Acquired { term: 2 });
-            let current = file.read()?;
-            let put_back = release.as_ref().expect("the release");
-            file.write(current.as_ref(), put_back)?;
-            assert_eq!(standby.tick(later)?, TickOutcome::Gone { term: 1 });
-            assert_eq!(
-                standby.tick(later + unsynced_wait)?,
-                TickOutcome::Acquired { term: 3 }
-            );
-        } else {
-            assert_eq!(standby.tick(later)?, TickOutcome::Acquired { term: 2 });
+        let saved = dir.path().join("lease.term");
+        let kept = dir.path().join("kept");
+        match between {
+            Between::Renewal | Between::UnreadableSave => {
+                assert_eq!(leader.tick(later)?, TickOutcome::Renewed { term: 1 });
+            }
+            missed => {
+                assert!(leader.release()?);
+                let release = file.read()?.expect("the release");
+                assert_eq!(replica("c")?.tick(now)?, TickOutcome::Acquired { term: 2 });
+                let current = file.read()?;
+                let put_back = match missed {
+                    Between::MissedTakeThenRestoredRaised => LeaseRecord { term: 5, ..release },
+                    _ => release,
+                };
+                if matches!(missed, Between::MissedTakeThenDeleted) {
+                    fs::remove_file(&path).expect("delete the lease");
+                } else {
+                    file.write(current.as_ref(), &put_back)?;
+                }
+            }
         }
+        if matches!(between, Between::UnreadableSave) {
+            fs::rename(&saved, &kept).expect("hide the saved term");
+            fs::create_dir(&saved).expect("make it unreadable");
+        }
+        let step = standby.tick(later);
+        if kept.exists() {
+            fs::remove_dir(&saved).expect("unblock");
+            fs::rename(&kept, &saved).expect("restore the saved term");
+        }
+        assert_eq!(step.as_ref().ok(), look.as_ref(), "{between:?}: {step:?}");
+        assert!(look.is_some() || matches!(step, Err(ElectError::Io { .. })));
+        assert_eq!(*told.lock(), told_after, "{between:?}");
     }
     Ok(())
 }
