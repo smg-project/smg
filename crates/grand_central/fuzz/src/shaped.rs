@@ -262,20 +262,12 @@ fn scalar(old: &Value, u: &mut Unstructured, bases: &Bases) -> Result<Value> {
     };
     Ok(match u.int_in_range(kinds)? {
         0 => {
-            // Zero, the largest sample (64) or a power of two at an integer width's bound, one
+            // Zero, or two to a power: 64, the largest sample, or an integer width's bound. One
             // either side, of either sign. One past 64 bits is written as the nearest double.
-            let bounds = [
-                0,
-                64,
-                1 << 8,
-                1 << 15,
-                1 << 16,
-                1 << 31,
-                1 << 32,
-                1 << 63,
-                1 << 64,
-            ];
-            let edge = *u.choose(&bounds)? + i128::from(u.int_in_range(-1..=1i8)?);
+            let edge = match *u.choose(&[0, 6, 8, 15, 16, 31, 32, 63, 64])? {
+                0 => 0,
+                bit => 1i128 << bit,
+            } + i128::from(u.int_in_range(-1..=1i8)?);
             let edge = if u.arbitrary()? { -edge } else { edge };
             let wide = u64::try_from(edge).map(Value::from);
             i64::try_from(edge)

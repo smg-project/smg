@@ -181,21 +181,19 @@ fn random_bytes_give_yaml_that_reaches_a_pick_under_each_plan_and_both_kinds_of_
             }
         }
     }
-    assert!(
-        single_picks > 0,
-        "some single documents reach a pick of one worker"
-    );
-    assert!(
-        pair_picks > 0,
-        "some pd-pair documents reach a pick of a pair"
-    );
-    assert!(
-        encode_pair_picks > 0,
-        "some epd documents reach a pick of a pair"
-    );
-    assert!(invalid > 0, "the validator refuses some documents");
-    assert!(
-        unread > 0,
-        "the reader refuses some documents by their shape"
-    );
+    for (count, expected) in [
+        (
+            single_picks,
+            "some single documents reach a pick of one worker",
+        ),
+        (pair_picks, "some pd-pair documents reach a pick of a pair"),
+        (
+            encode_pair_picks,
+            "some epd documents reach a pick of a pair",
+        ),
+        (invalid, "the validator refuses some documents"),
+        (unread, "the reader refuses some documents by their shape"),
+    ] {
+        assert!(count > 0, "{expected}");
+    }
 }

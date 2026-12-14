@@ -68,14 +68,9 @@ documents=documents/$label
 mkdir -p "$logs" "$artifacts" corpus
 
 if [ -z "$summary_only" ]; then
-  # `cargo fuzz build` takes one target or all of them.
-  if [ "${#targets[@]}" -eq "$(wc -l <<< "$listed")" ]; then
-    cargo +nightly fuzz build --sanitizer "$sanitizer" "${target_dir[@]}"
-  else
-    for target in "${targets[@]}"; do
-      cargo +nightly fuzz build --sanitizer "$sanitizer" "${target_dir[@]}" "$target"
-    done
-  fi
+  for target in "${targets[@]}"; do
+    cargo +nightly fuzz build --sanitizer "$sanitizer" "${target_dir[@]}" "$target"
+  done
 fi
 
 run_one() {

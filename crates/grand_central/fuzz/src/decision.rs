@@ -26,19 +26,13 @@ pub(crate) fn decide_once(
     engine: &Engine,
     placed: &mut EncodePlaced,
 ) -> Decision {
-    let (model, plan) = spec
-        .bindings
-        .first()
-        .map_or(("fuzz-model", PlanName::Single), |binding| {
-            // A prefix or suffix matches its literal part as a model id.
-            let model = binding.matcher.model.trim_matches('*');
-            let model = if model.is_empty() {
-                "fuzz-model"
-            } else {
-                model
-            };
-            (model, binding.plan.unwrap_or_default())
-        });
+    let binding = spec.bindings.first();
+    // A prefix or suffix matches its literal part as a model id.
+    let model = binding
+        .map(|binding| binding.matcher.model.trim_matches('*'))
+        .filter(|model| !model.is_empty())
+        .unwrap_or("fuzz-model");
+    let plan = binding.map_or(PlanName::Single, |binding| binding.plan.unwrap_or_default());
     let mut facts = RequestFacts::default();
     facts.model = model;
     facts.seed = 7;

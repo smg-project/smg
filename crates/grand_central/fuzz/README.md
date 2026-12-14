@@ -36,15 +36,7 @@ cd crates/grand_central/fuzz
 
 The build also needs `protoc`: Grand Central's `in-process` feature builds the worker's messages with `prost-build`.
 
-The script takes these options, and the targets to run after them:
-
-```text
-./run.sh [--minutes N] [--jobs J] [--sanitizer none|address] [--max-len BYTES] [--label NAME] [--summary-only] [target ...]
-```
-
-By default it runs every target for 10 minutes, one job at a time, with no sanitizer and inputs of at most 8192 bytes.
-`--label` names a run, and is `run` by default.
-`--summary-only` prints the table of a run already made.
+`./run.sh --help` lists the options and their defaults.
 
 `run.sh` builds the targets and seeds `corpus/spec_bytes/` from the spec fixtures, `../tests/specs/*.yaml`.
 It seeds nothing for `spec_shaped`, whose empty input is already the first base unedited.
