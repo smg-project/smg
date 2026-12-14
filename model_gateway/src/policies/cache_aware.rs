@@ -196,42 +196,139 @@ const POOL_TABLES_KEPT: usize = 8;
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
 /// Maximum age of a backend load report read by the per-candidate spill gate.
-/// Pushed load streams refresh every 100 ms (`load_tick`) with a 1 s
-/// heartbeat that backs off to 5 s (`heartbeat_backoff`) when an engine rank
-/// stays idle. Keeping the cutoff just above 5 s preserves idle peers as spill
-/// targets while rejecting default 10 s HTTP polls and failed-fetch carry-over
-/// so an idle holder does not keep spilling hits on stale readings.
+/// Pushed load streams refresh every 100 ms (`load_tick`) with a 1 s heartbeat
+/// that backs off to 5 s (`heartbeat_backoff`) when idle; a 6 s cutoff keeps
+/// idle peers eligible as spill baselines while rejecting 10 s HTTP polls and
+/// failed-fetch carry-over.
 const SPILL_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
 
-/// Pool-level load summary captured once per decision for the spill gate:
-/// the active backend load snapshot and capture instant (both `None` on dark
-/// fleets), the mean local in-flight load across all eligible or sampled
-/// workers, the mean effective request load across freshly reporting workers
-/// (`None` when none report), whether every eligible/sampled worker reported
-/// freshly, and the minimum estimated waiting backlog across fresh reporters
-/// (`None` when none report).
+/// Pool-level aggregate across workers with complete fresh DP-rank reports.
 #[derive(Clone, Copy)]
-struct SpillPoolContext<'a> {
-    loads: Option<&'a LoadSnapshot>,
-    now: Option<Instant>,
-    avg_local_load: f64,
-    avg_reported_load: Option<f64>,
-    reported_count: usize,
-    sampled_indices: Option<&'a [usize]>,
+struct ReportedPoolSummary {
+    avg_load: f64,
+    count: usize,
+    min_backlog: u64,
     all_reported: bool,
-    min_backlog: Option<u64>,
 }
 
-impl SpillPoolContext<'_> {
-    /// Summary fleet mean load exposed to selection policies (`RequestInputs`)
-    /// and trace metadata: reported mean when every eligible worker reported
-    /// freshly, else local mean.
+/// Pool-level load summary captured once per decision for the spill gate.
+#[derive(Clone, Copy)]
+struct SpillPoolContext<'a> {
+    loads: Option<(&'a LoadSnapshot, Instant)>,
+    avg_local_load: f64,
+    reported: Option<ReportedPoolSummary>,
+    sampled_indices: Option<&'a [usize]>,
+}
+
+impl<'a> SpillPoolContext<'a> {
+    #[cfg(test)]
+    fn dark(avg_local_load: f64) -> Self {
+        Self {
+            loads: None,
+            avg_local_load,
+            reported: None,
+            sampled_indices: None,
+        }
+    }
+
+    #[inline]
+    fn snapshot(self) -> Option<&'a LoadSnapshot> {
+        self.loads.map(|(loads, _)| loads)
+    }
+
+    #[inline]
+    fn all_reported(self) -> bool {
+        self.reported.is_some_and(|r| r.all_reported)
+    }
+
+    /// Fleet mean load exposed to selection policies (`RequestInputs`):
+    /// reported mean when every eligible worker reported freshly, else local.
     #[inline]
     fn summary_avg_load(self) -> f64 {
-        if self.all_reported {
-            self.avg_reported_load.unwrap_or(self.avg_local_load)
+        self.reported
+            .filter(|r| r.all_reported)
+            .map_or(self.avg_local_load, |r| r.avg_load)
+    }
+
+    #[inline]
+    fn fresh_load(self, worker: &Arc<dyn Worker>) -> Option<FreshRankLoad> {
+        self.loads
+            .and_then(|(loads, now)| fresh_rank_load_for(loads, now, worker, false))
+    }
+
+    /// Comparison mean for a candidate whose waiting requests were discounted
+    /// by deep-prefix protection, subtracting its own discount only when it
+    /// contributed to `reported.avg_load`.
+    #[inline]
+    fn adjusted_avg_reported_load(
+        self,
+        idx: usize,
+        local: usize,
+        fresh: FreshRankLoad,
+        eff: usize,
+    ) -> Option<f64> {
+        let r = self.reported?;
+        let baseline = fresh.effective_load(local, 0.0);
+        let contributed = self
+            .sampled_indices
+            .is_none_or(|sample| sample.binary_search(&idx).is_ok());
+        if contributed && fresh.all_fresh && eff < baseline {
+            Some((r.avg_load - (baseline - eff) as f64 / r.count as f64).max(0.0))
         } else {
-            self.avg_local_load
+            Some(r.avg_load)
+        }
+    }
+}
+
+/// Incremental builder for [`SpillPoolContext`] shared by full and sampled passes.
+struct SpillAccumulator {
+    local_sum: usize,
+    reported_sum: usize,
+    reported_count: usize,
+    min_backlog: u64,
+}
+
+impl SpillAccumulator {
+    fn new() -> Self {
+        Self {
+            local_sum: 0,
+            reported_sum: 0,
+            reported_count: 0,
+            min_backlog: u64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    fn observe(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        local: usize,
+        loads: Option<(&LoadSnapshot, Instant)>,
+    ) {
+        self.local_sum += local;
+        if let Some(fresh) = loads.and_then(|(s, now)| fresh_rank_load_for(s, now, worker, true)) {
+            self.reported_sum += fresh.effective_load(local, 0.0);
+            self.min_backlog = self.min_backlog.min(fresh.backlog(local));
+            self.reported_count += 1;
+        }
+    }
+
+    fn finish<'a>(
+        self,
+        eligible_count: usize,
+        loads: Option<(&'a LoadSnapshot, Instant)>,
+        sampled_indices: Option<&'a [usize]>,
+    ) -> SpillPoolContext<'a> {
+        SpillPoolContext {
+            loads,
+            avg_local_load: self.local_sum as f64 / eligible_count as f64,
+            reported: (self.reported_count > 0).then(|| ReportedPoolSummary {
+                avg_load: self.reported_sum as f64 / self.reported_count as f64,
+                count: self.reported_count,
+                min_backlog: self.min_backlog,
+                all_reported: self.reported_count == eligible_count,
+            }),
+            sampled_indices,
         }
     }
 }
@@ -246,9 +343,50 @@ struct FreshRankLoad {
     all_fresh: bool,
 }
 
-/// Resolve queued token-work for one worker's fresh rows: prefers a positive
-/// reported `waiting_uncached_tokens` sum, else estimates from `waiting_reqs`
-/// at `DEFAULT_MEAN_PREFILL_TOKENS` (matching `LeastLoadPolicy::queued_tokens`).
+impl FreshRankLoad {
+    #[inline]
+    fn reported_requests(self) -> usize {
+        usize::try_from(self.running_reqs.saturating_add(self.waiting_reqs)).unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    fn local_growth(self, local: usize) -> usize {
+        self.local_at_sample
+            .map_or(0, |baseline| local.saturating_sub(baseline))
+    }
+
+    /// Effective request load for the count gate: `max(local, reported + growth)`.
+    /// When a cache hit's `held_tokens` covers the worker's entire waiting-queue
+    /// token work, omit those short waiting requests so `over_queue_gate` governs
+    /// queue pressure without prematurely spilling deep cached prefixes.
+    #[inline]
+    fn effective_load(self, local: usize, held_tokens: f64) -> usize {
+        let reported = if held_tokens > 0.0
+            && self.waiting_reqs > 0
+            && (self.queued_tokens as f64) <= held_tokens
+        {
+            usize::try_from(self.running_reqs).unwrap_or(usize::MAX)
+        } else {
+            self.reported_requests()
+        };
+        local.max(reported.saturating_add(self.local_growth(local)))
+    }
+
+    /// Estimated waiting backlog in tokens for the pool baseline: reported
+    /// queued tokens plus unaccounted local in-flight work at `DEFAULT_MEAN_PREFILL_TOKENS`.
+    #[inline]
+    fn backlog(self, local: usize) -> u64 {
+        let unaccounted = local
+            .saturating_sub(self.reported_requests())
+            .max(self.local_growth(local)) as u64;
+        self.queued_tokens
+            .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
+    }
+}
+
+/// Resolve queued token-work for one worker's fresh rows: positive reported
+/// `waiting_uncached_tokens` wins, else `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`
+/// (matching `LeastLoadPolicy::queued_tokens`).
 #[inline]
 fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
     if waiting_tokens > 0 {
@@ -258,235 +396,97 @@ fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
     }
 }
 
-/// Aggregate request and waiting-queue counts over DP-rank entries sampled
-/// within `max_age` of `now`; `None` when every contributing rank is stale.
+/// Aggregate request and waiting-queue counts over rows sampled within
+/// `max_age` of `now`; `None` when empty, all rows are stale, or
+/// `require_complete` is set and the report is a rollup or missing/stale ranks.
 fn fresh_rank_load(
     report: &WorkerLoadResponse,
     local_at_sample: Option<usize>,
     now: Instant,
     fallback: Instant,
     max_age: Duration,
+    require_complete: bool,
 ) -> Option<FreshRankLoad> {
-    if report.loads.is_empty() {
+    let is_dp = report.ranks_are_dp_ranks();
+    if report.loads.is_empty() || (require_complete && (!is_dp || !report.lists_every_rank())) {
         return None;
     }
+    let pos_u64 = |v: i32| u64::from(v.max(0).cast_unsigned());
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let queued_tokens = if report.ranks_are_dp_ranks() {
-        let mut waiting_tokens = 0u64;
-        for rank in &report.loads {
-            let at = rank.sampled_at.unwrap_or(fallback);
-            if now.saturating_duration_since(at) <= max_age {
-                fresh_count += 1;
-                running_reqs = running_reqs
-                    .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-                waiting_reqs = waiting_reqs
-                    .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
-                waiting_tokens = waiting_tokens.saturating_add(
-                    u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
-                );
+    let mut waiting_tokens = 0u64;
+    // Multi-worker `/loads` rollups (`!is_dp`) resolve queued tokens per
+    // downstream worker so one token-reporting worker never masks another
+    // reqs-only worker; single-engine DP reports never allocate this map.
+    let mut per_worker: Option<rustc_hash::FxHashMap<Option<&str>, (u64, u64)>> =
+        (!is_dp).then(rustc_hash::FxHashMap::default);
+
+    for rank in &report.loads {
+        let at = rank.sampled_at.unwrap_or(fallback);
+        if now.saturating_duration_since(at) > max_age {
+            if require_complete {
+                return None;
             }
+            continue;
         }
-        resolve_worker_queued_tokens(waiting_reqs, waiting_tokens)
-    } else {
-        let mut per_worker: rustc_hash::FxHashMap<Option<&str>, (u64, u64)> =
-            rustc_hash::FxHashMap::default();
-        for rank in &report.loads {
-            let at = rank.sampled_at.unwrap_or(fallback);
-            if now.saturating_duration_since(at) <= max_age {
-                fresh_count += 1;
-                let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
-                let rank_tokens =
-                    u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
-                running_reqs = running_reqs
-                    .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-                waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
-                let entry = per_worker.entry(rank.worker.as_deref()).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(rank_waiting);
-                entry.1 = entry.1.saturating_add(rank_tokens);
-            }
+        fresh_count += 1;
+        let rank_waiting = pos_u64(rank.num_waiting_reqs);
+        let rank_tokens = pos_u64(rank.num_waiting_uncached_tokens);
+        running_reqs = running_reqs.saturating_add(pos_u64(rank.num_running_reqs));
+        waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
+        if let Some(map) = &mut per_worker {
+            let entry = map.entry(rank.worker.as_deref()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(rank_waiting);
+            entry.1 = entry.1.saturating_add(rank_tokens);
+        } else {
+            waiting_tokens = waiting_tokens.saturating_add(rank_tokens);
         }
-        per_worker.into_values().fold(0u64, |acc, (reqs, tokens)| {
-            acc.saturating_add(resolve_worker_queued_tokens(reqs, tokens))
-        })
-    };
+    }
     if fresh_count == 0 {
         return None;
     }
+    let queued_tokens = match per_worker {
+        Some(map) => map.into_values().fold(0u64, |acc, (reqs, tokens)| {
+            acc.saturating_add(resolve_worker_queued_tokens(reqs, tokens))
+        }),
+        None => resolve_worker_queued_tokens(waiting_reqs, waiting_tokens),
+    };
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
         queued_tokens,
         local_at_sample,
-        // Multi-worker `/loads` rollups from a nested gateway (`!ranks_are_dp_ranks`)
-        // omit downstream workers lacking snapshots while setting `dp_rank_count =
-        // loads.len()`, so only single-engine DP reports can prove completeness for
-        // the pool mean and `min_backlog` floor.
-        all_fresh: report.ranks_are_dp_ranks()
-            && fresh_count == report.loads.len()
-            && report.lists_every_rank(),
+        all_fresh: is_dp && fresh_count == report.loads.len() && report.lists_every_rank(),
     })
 }
 
-/// Fresh DP-rank load summary for `worker` within [`SPILL_REPORT_MAX_AGE`] of
-/// `now`; `None` when absent, from a replaced incarnation, or when every
-/// contributing rank is stale.
 #[inline]
 fn fresh_rank_load_for(
-    loads: Option<&LoadSnapshot>,
+    loads: &LoadSnapshot,
+    now: Instant,
     worker: &Arc<dyn Worker>,
-    now: Option<Instant>,
+    require_complete: bool,
 ) -> Option<FreshRankLoad> {
-    let now = now?;
-    let (report, sampled_at, local_at_sample) = loads?.report_for_worker(worker)?;
+    let (report, sampled_at, local_at_sample) = loads.report_for_worker(worker)?;
     fresh_rank_load(
         report,
         local_at_sample,
         now,
         sampled_at,
         SPILL_REPORT_MAX_AGE,
+        require_complete,
     )
 }
 
-/// Complete fresh DP-rank load summary for `worker` within
-/// [`SPILL_REPORT_MAX_AGE`], rejecting multi-worker rollups and partial
-/// reports before scanning rows or allocating per-worker maps.
-#[inline]
-fn complete_fresh_rank_load_for(
-    loads: Option<&LoadSnapshot>,
-    worker: &Arc<dyn Worker>,
-    now: Option<Instant>,
-) -> Option<FreshRankLoad> {
-    let now = now?;
-    let (report, sampled_at, local_at_sample) = loads?.report_for_worker(worker)?;
-    if !report.ranks_are_dp_ranks() || !report.lists_every_rank() {
-        return None;
-    }
-    fresh_rank_load(
-        report,
-        local_at_sample,
-        now,
-        sampled_at,
-        SPILL_REPORT_MAX_AGE,
-    )
-    .filter(|fresh| fresh.all_fresh)
-}
-
-/// Backend-reported concurrency (`running + waiting`) from a fresh rank summary.
-#[inline]
-fn reported_requests(fresh: FreshRankLoad) -> usize {
-    usize::try_from(fresh.running_reqs.saturating_add(fresh.waiting_reqs)).unwrap_or(usize::MAX)
-}
-
-/// Request load the spill gate reads for one worker: when a fresh backend
-/// report (complete or partial lower bound) is present, the larger of this
-/// router's local in-flight count and
-/// `fresh_running + fresh_waiting + local.saturating_sub(local_at_sample)`,
-/// so multi-replica routers observe real engine concurrency, post-sample local
-/// growth shows up immediately even between slower polls, and completed
-/// requests drop out as soon as `local` decrements.
-#[inline]
-fn effective_load(local: usize, fresh: Option<FreshRankLoad>) -> usize {
-    effective_load_for_candidate(local, fresh, 0.0)
-}
-
-/// Adjust `spill.avg_reported_load` for a candidate whose waiting requests were
-/// discounted by `effective_load_for_candidate` so its own excluded queue does
-/// not inflate the comparison mean it is judged against. Only applied when the
-/// candidate actually contributed to `avg_reported_load` (always true in full
-/// pool scans; checked via binary search on `sampled_indices` in large sampled
-/// pools so an unsampled cache holder never subtracts its own queue from peers'
-/// mean).
-#[inline]
-fn adjusted_avg_reported_load(
-    spill: SpillPoolContext<'_>,
-    idx: usize,
-    local: usize,
-    fresh: FreshRankLoad,
-    eff: usize,
-) -> Option<f64> {
-    let avg = spill.avg_reported_load?;
-    let baseline_eff = effective_load(local, Some(fresh));
-    let contributed = spill
-        .sampled_indices
-        .is_none_or(|sample| sample.binary_search(&idx).is_ok());
-    if contributed && fresh.all_fresh && spill.reported_count > 0 && eff < baseline_eff {
-        let discount = (baseline_eff - eff) as f64;
-        Some((avg - discount / spill.reported_count as f64).max(0.0))
-    } else {
-        Some(avg)
-    }
-}
-
-/// Candidate-aware request load for the count gate: when a cache hit holds
-/// `held_tokens` exceeding the worker's entire reported waiting-queue token
-/// work (`fresh.queued_tokens <= held_tokens`), omit those short waiting
-/// requests from the unweighted request-count term so `over_queue_gate`
-/// governs waiting-queue pressure without prematurely spilling deep cached
-/// prefixes (e.g., high-hit agentic turns), while active `running_reqs`,
-/// post-sample local growth, and local in-flight load remain fully visible.
-#[inline]
-fn effective_load_for_candidate(
-    local: usize,
-    fresh: Option<FreshRankLoad>,
-    held_tokens: f64,
-) -> usize {
-    match fresh {
-        Some(fresh) => {
-            let growth = fresh
-                .local_at_sample
-                .map_or(0, |baseline| local.saturating_sub(baseline));
-            let reported = if held_tokens > 0.0
-                && fresh.waiting_reqs > 0
-                && (fresh.queued_tokens as f64) <= held_tokens
-            {
-                usize::try_from(fresh.running_reqs).unwrap_or(usize::MAX)
-            } else {
-                reported_requests(fresh)
-            };
-            local.max(reported.saturating_add(growth))
-        }
-        None => local,
-    }
-}
-
-/// Queued token-work stated by fresh DP ranks (resolved inside
-/// [`fresh_rank_load`]).
-#[inline]
-fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
-    fresh.map_or(0, |fresh| fresh.queued_tokens)
-}
-
-/// Estimated waiting backlog in tokens for a fully-fresh reporting worker's
-/// pool baseline: reported queued token-work plus any local in-flight requests
-/// not yet reflected in the report (including net local growth since publish),
-/// priced at `DEFAULT_MEAN_PREFILL_TOKENS`.
-#[inline]
-fn worker_backlog(local: usize, fresh: FreshRankLoad) -> u64 {
-    let growth = fresh
-        .local_at_sample
-        .map_or(0, |baseline| local.saturating_sub(baseline));
-    let unaccounted = local.saturating_sub(reported_requests(fresh)).max(growth) as u64;
-    fresh
-        .queued_tokens
-        .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
-}
-
-/// Whether a worker's excess reported waiting queue warrants spilling past
-/// `held_tokens` (0 for decode, misses and spill targets): the worker must be
-/// actively queueing above the pool's least-backlogged worker by more than
-/// both the cached prefix a spill target would recompute and one mean prefill
-/// (`DEFAULT_MEAN_PREFILL_TOKENS`), keeping transient single-request blips
-/// and uniformly saturated pools from thrashing cache affinity.
+/// Whether a worker's waiting queue exceeds the reporting pool's least-backlogged
+/// worker by more than both `held_tokens` (0 for decode, misses and spill targets)
+/// and one mean prefill (`DEFAULT_MEAN_PREFILL_TOKENS`).
 #[inline]
 fn over_queue_gate(queued_tokens: u64, min_backlog: u64, held_tokens: f64) -> bool {
-    if queued_tokens <= min_backlog {
-        return false;
-    }
-    let excess = (queued_tokens - min_backlog) as f64;
-    let floor = held_tokens.max(f64::from(DEFAULT_MEAN_PREFILL_TOKENS));
-    excess > floor
+    queued_tokens > min_backlog
+        && (queued_tokens - min_backlog) as f64
+            > held_tokens.max(f64::from(DEFAULT_MEAN_PREFILL_TOKENS))
 }
 
 /// What a decision's prefix lengths count: the token tree and the event
@@ -939,15 +939,6 @@ impl CacheAwarePolicy {
         (!snapshot.is_empty()).then_some(snapshot)
     }
 
-    #[cfg(test)]
-    fn is_kv_imbalanced(&self, workers: &[Arc<dyn Worker>], healthy_indices: &[usize]) -> bool {
-        if !self.kv_pressure_gate_configured() {
-            return false;
-        }
-        let loads = self.active_load_snapshot();
-        self.is_kv_imbalanced_with_loads(workers, healthy_indices, loads.as_deref())
-    }
-
     /// True when backend KV pressure demands abandoning cache affinity.
     ///
     /// Two triggers, OR'd together, both requiring a backend `token_usage`
@@ -969,7 +960,7 @@ impl CacheAwarePolicy {
     /// thresholds admit a single deep queue sitting under them). Count
     /// pressure is instead applied per request, to the selected candidate,
     /// in [`Self::candidate_requires_spill`].
-    fn is_kv_imbalanced_with_loads(
+    fn is_kv_imbalanced(
         &self,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
@@ -1826,68 +1817,31 @@ impl CacheAwarePolicy {
         // one LeastLoad call after affinity is resolved
         // (`select_expected_wait` says what its write guard covers).
         let loads = self.active_load_snapshot();
-        let loads_ref = loads.as_deref();
-        let now = loads_ref.map(|_| Instant::now());
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
         let mut healthy_indices: Vec<usize> = Vec::with_capacity(workers.len());
-        let mut local_sum = 0usize;
-        let mut reported_sum = 0usize;
-        let mut reported_count = 0usize;
-        let mut min_backlog = u64::MAX;
-        if loads_ref.is_none() {
-            for (idx, worker) in workers.iter().enumerate() {
-                let state = worker.routing_state();
-                let eligible = info.admits(state);
-                if cache_trace::enabled() && !eligible {
-                    cache_trace::gate(serde_json::json!({
-                        "phase": "eligibility", "worker": worker.redacted_url(),
-                        "load": state.load, "overloaded": state.overloaded,
-                        "eligible": false,
-                    }));
-                }
-                if eligible {
-                    healthy_indices.push(idx);
-                    local_sum += state.load;
-                }
+        let mut spill_acc = SpillAccumulator::new();
+        for (idx, worker) in workers.iter().enumerate() {
+            let state = worker.routing_state();
+            let eligible = info.admits(state);
+            if cache_trace::enabled() && !eligible {
+                cache_trace::gate(serde_json::json!({
+                    "phase": "eligibility", "worker": worker.redacted_url(),
+                    "load": state.load, "overloaded": state.overloaded,
+                    "eligible": false,
+                }));
             }
-        } else {
-            for (idx, worker) in workers.iter().enumerate() {
-                let state = worker.routing_state();
-                let eligible = info.admits(state);
-                if cache_trace::enabled() && !eligible {
-                    cache_trace::gate(serde_json::json!({
-                        "phase": "eligibility", "worker": worker.redacted_url(),
-                        "load": state.load, "overloaded": state.overloaded,
-                        "eligible": false,
-                    }));
-                }
-                // The overload veto costs nothing here: `state` is the word this
-                // pass already loaded for health, circuit breaker and load.
-                if eligible {
-                    healthy_indices.push(idx);
-                    local_sum += state.load;
-                    if let Some(fresh) = complete_fresh_rank_load_for(loads_ref, worker, now) {
-                        reported_sum += effective_load(state.load, Some(fresh));
-                        min_backlog = min_backlog.min(worker_backlog(state.load, fresh));
-                        reported_count += 1;
-                    }
-                }
+            // The overload veto costs nothing here: `state` is the word this
+            // pass already loaded for health, circuit breaker and load.
+            if eligible {
+                healthy_indices.push(idx);
+                spill_acc.observe(worker, state.load, load_ctx);
             }
         }
 
         if healthy_indices.is_empty() {
             return None;
         }
-        let spill = SpillPoolContext {
-            loads: loads_ref,
-            now,
-            avg_local_load: local_sum as f64 / healthy_indices.len() as f64,
-            avg_reported_load: (reported_count > 0)
-                .then(|| reported_sum as f64 / reported_count as f64),
-            reported_count,
-            sampled_indices: None,
-            all_reported: reported_count == healthy_indices.len(),
-            min_backlog: (reported_count > 0).then_some(min_backlog),
-        };
+        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, None);
 
         // Determine the model for this set of workers (router pre-filters by model)
         // All workers should be from the same model
@@ -1902,7 +1856,7 @@ impl CacheAwarePolicy {
         // Abandon cache affinity fleet-wide only under backend KV pressure;
         // request-count and waiting-queue pressure are applied per request to
         // the selected candidate inside each affinity path.
-        if self.is_kv_imbalanced_with_loads(workers, &healthy_indices, loads_ref) {
+        if self.is_kv_imbalanced(workers, &healthy_indices, loads.as_deref()) {
             return self.select_worker_fallback(workers, info, &healthy_indices, model_id);
         }
 
@@ -1971,54 +1925,26 @@ impl CacheAwarePolicy {
             return Sampled::Scan;
         };
         let loads = self.active_load_snapshot();
-        let loads_ref = loads.as_deref();
-        let now = loads_ref.map(|_| Instant::now());
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
         let mut sample = [0usize; FLEET_SAMPLE];
         let mut sampled = 0usize;
-        let mut local_sum = 0usize;
-        let mut reported_sum = 0usize;
-        let mut reported_count = 0usize;
-        let mut min_backlog = u64::MAX;
+        let mut spill_acc = SpillAccumulator::new();
         let mut rng = rand::rng();
-        if loads_ref.is_none() {
-            // Draws with replacement, repeats dropped: above twice the sample
-            // size a repeat costs a slot and nothing else.
-            for _ in 0..2 * FLEET_SAMPLE {
-                if sampled == FLEET_SAMPLE {
-                    break;
-                }
-                let idx = rng.random_range(0..workers.len());
-                if sample[..sampled].contains(&idx) {
-                    continue;
-                }
-                let state = workers[idx].routing_state();
-                if info.admits(state) {
-                    sample[sampled] = idx;
-                    sampled += 1;
-                    local_sum += state.load;
-                }
+        // Draws with replacement, repeats dropped: above twice the sample
+        // size a repeat costs a slot and nothing else.
+        for _ in 0..2 * FLEET_SAMPLE {
+            if sampled == FLEET_SAMPLE {
+                break;
             }
-        } else {
-            for _ in 0..2 * FLEET_SAMPLE {
-                if sampled == FLEET_SAMPLE {
-                    break;
-                }
-                let idx = rng.random_range(0..workers.len());
-                if sample[..sampled].contains(&idx) {
-                    continue;
-                }
-                let state = workers[idx].routing_state();
-                if info.admits(state) {
-                    sample[sampled] = idx;
-                    sampled += 1;
-                    local_sum += state.load;
-                    if let Some(fresh) = complete_fresh_rank_load_for(loads_ref, &workers[idx], now)
-                    {
-                        reported_sum += effective_load(state.load, Some(fresh));
-                        min_backlog = min_backlog.min(worker_backlog(state.load, fresh));
-                        reported_count += 1;
-                    }
-                }
+            let idx = rng.random_range(0..workers.len());
+            if sample[..sampled].contains(&idx) {
+                continue;
+            }
+            let state = workers[idx].routing_state();
+            if info.admits(state) {
+                sample[sampled] = idx;
+                sampled += 1;
+                spill_acc.observe(&workers[idx], state.load, load_ctx);
             }
         }
         if sampled == 0 {
@@ -2026,17 +1952,7 @@ impl CacheAwarePolicy {
         }
         let sample = &mut sample[..sampled];
         sample.sort_unstable();
-        let spill = SpillPoolContext {
-            loads: loads_ref,
-            now,
-            avg_local_load: local_sum as f64 / sampled as f64,
-            avg_reported_load: (reported_count > 0)
-                .then(|| reported_sum as f64 / reported_count as f64),
-            reported_count,
-            sampled_indices: Some(sample),
-            all_reported: reported_count == sampled,
-            min_backlog: (reported_count > 0).then_some(min_backlog),
-        };
+        let spill = spill_acc.finish(sampled, load_ctx, Some(sample));
         // The sample's first worker names the index the decision reads; on a
         // pool of one model that is the pool's own.
         let model_id = normalize_model_key(workers[sample[0]].model_id());
@@ -2284,9 +2200,11 @@ impl CacheAwarePolicy {
         &self,
         spill: SpillPoolContext<'a>,
     ) -> Option<&'a LoadSnapshot> {
-        (self.config.overlap_decay > 0.0)
-            .then_some(spill.loads)
-            .flatten()
+        if self.config.overlap_decay > 0.0 {
+            spill.snapshot()
+        } else {
+            None
+        }
     }
 
     /// Request inputs for the tree paths: units are tokens (token tree) or
@@ -2425,7 +2343,7 @@ impl CacheAwarePolicy {
     /// Count-pressure comparison using separated fresh-reporter and local-pool
     /// baselines so an expired peer never drags the reported mean down, while
     /// local load still spills across mixed or dark fleets without falsely
-    /// spilling balanced multi-replica pools where every peer reports.
+    /// spilling balanced all-reporting multi-replica pools.
     #[inline]
     fn over_dual_count_gate(
         &self,
@@ -2436,22 +2354,21 @@ impl CacheAwarePolicy {
         held_tokens: f64,
         priced_held: f64,
     ) -> bool {
-        if let Some(fresh) = fresh {
-            let eff = effective_load_for_candidate(local, Some(fresh), held_tokens);
-            let reported_over = adjusted_avg_reported_load(spill, idx, local, fresh, eff)
-                .is_some_and(|avg| self.over_count_pressure_gate(eff as f64, avg, priced_held));
-            let local_over = !spill.all_reported
-                && self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
-            reported_over || local_over
-        } else {
-            self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held)
-        }
+        let Some(fresh) = fresh else {
+            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        };
+        let eff = fresh.effective_load(local, held_tokens);
+        let reported_over = spill
+            .adjusted_avg_reported_load(idx, local, fresh, eff)
+            .is_some_and(|avg| self.over_count_pressure_gate(eff as f64, avg, priced_held));
+        let local_over = !spill.all_reported()
+            && self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        reported_over || local_over
     }
 
-    /// The spill gate's comparison alone, with no trace record: a worker trips
-    /// when its count clears the dual count-pressure gate OR when its fresh
-    /// reported waiting queue exceeds the reporting pool's least-backlogged
-    /// worker by more than both `held_tokens` and one mean prefill.
+    /// Spill gate without tracing: trips when the worker clears the dual
+    /// count-pressure gate OR its fresh waiting queue exceeds `min_backlog` by
+    /// more than `max(held_tokens, DEFAULT_MEAN_PREFILL_TOKENS)`.
     fn over_spill_gate(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2466,32 +2383,19 @@ impl CacheAwarePolicy {
         if spill.loads.is_none() {
             return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
         }
-        let report = fresh_rank_load_for(spill.loads, worker, spill.now);
+        let report = spill.fresh_load(worker);
         if self.over_dual_count_gate(idx, local, report, spill, held_tokens, priced_held) {
             return true;
         }
-        let Some(min_backlog) = spill.min_backlog else {
-            return false;
-        };
-        let queued = reported_queued_tokens(report);
-        over_queue_gate(queued, min_backlog, held_tokens)
+        spill.reported.zip(report).is_some_and(|(r, fresh)| {
+            over_queue_gate(fresh.queued_tokens, r.min_backlog, held_tokens)
+        })
     }
 
-    /// Per-request spill predicate: over `balance_rel_threshold` times the
-    /// relevant pool mean AND the absolute margin above it (reported effective
-    /// load among fresh reporters, plus local in-flight across all eligible
-    /// workers whenever any peer lacks a fresh report), OR actively queueing
-    /// above the reporting pool's least-backlogged worker by more than both
-    /// `held_tokens` and one mean prefill. When tripped, the request spills to
-    /// the expected-wait worker instead. Affinity paths insert for the spill
-    /// target, so a prefix whose home saturates gains an additional tenant —
-    /// hot prefixes replicate instead of queueing behind one engine. Both
-    /// count margins must clear so the count gate neither fires on
-    /// steady-state variance (relative alone would, at low means) nor stays
-    /// blind to a deep queue (absolute alone would, at high means). Outside
-    /// the fleet-wide KV-pressure fallback, a request with no holder is routed
-    /// among the workers under the same gate ([`Self::ungated_candidates`]),
-    /// so a burst of misses is bounded by the margins a hit spills at.
+    /// Per-request spill predicate (dual count gate OR waiting-queue gate).
+    /// When tripped, the request spills to the expected-wait worker and affinity
+    /// paths insert for the spill target so hot prefixes replicate instead of
+    /// queueing behind one engine.
     fn candidate_requires_spill(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2503,33 +2407,42 @@ impl CacheAwarePolicy {
         if !cache_trace::enabled() {
             return self.over_spill_gate(workers, selected, spill, held_tokens, price_held);
         }
+        self.trace_spill_gate(workers, selected, spill, held_tokens, price_held)
+    }
+
+    #[cold]
+    fn trace_spill_gate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        selected: usize,
+        spill: SpillPoolContext<'_>,
+        held_tokens: f64,
+        price_held: bool,
+    ) -> bool {
         let worker = &workers[selected];
         let local = worker.load();
         let priced_held = if price_held { held_tokens } else { 0.0 };
-        let report = fresh_rank_load_for(spill.loads, worker, spill.now);
-        let reported = report.map_or(0, reported_requests);
-        let eff = effective_load_for_candidate(local, report, held_tokens);
-        let load = eff as f64;
+        let report = spill.fresh_load(worker);
+        let eff = report.map_or(local, |f| f.effective_load(local, held_tokens));
         let count_spill =
             self.over_dual_count_gate(selected, local, report, spill, held_tokens, priced_held);
-        let queued = reported_queued_tokens(report);
-        let queue_spill = spill
-            .min_backlog
-            .is_some_and(|min_backlog| over_queue_gate(queued, min_backlog, held_tokens));
+        let queued = report.map_or(0, |f| f.queued_tokens);
+        let min_backlog = spill.reported.map(|r| r.min_backlog);
+        let queue_spill = min_backlog.is_some_and(|min| over_queue_gate(queued, min, held_tokens));
         let requires_spill = count_spill || queue_spill;
         let trace_avg = report
-            .and_then(|fresh| adjusted_avg_reported_load(spill, selected, local, fresh, eff))
+            .and_then(|f| spill.adjusted_avg_reported_load(selected, local, f, eff))
             .unwrap_or(spill.avg_local_load);
         cache_trace::gate(serde_json::json!({
-            "worker": workers[selected].redacted_url(), "load": load, "local_load": local,
-            "reported_requests": reported,
+            "worker": worker.redacted_url(), "load": eff as f64, "local_load": local,
+            "reported_requests": report.map_or(0, FreshRankLoad::reported_requests),
             "average_load": trace_avg, "average_local_load": spill.avg_local_load,
             "relative_threshold": self.config.balance_rel_threshold,
             "absolute_threshold": self.config.balance_abs_threshold,
             "held_tokens": held_tokens,
             "prefix_margin_tokens": self.config.balance_prefix_margin_tokens,
             "absolute_margin": self.absolute_margin(trace_avg, priced_held),
-            "queued_tokens": queued, "min_backlog": spill.min_backlog,
+            "queued_tokens": queued, "min_backlog": min_backlog,
             "count_spill": count_spill, "queue_spill": queue_spill, "spill": requires_spill,
         }));
         requires_spill
@@ -2787,8 +2700,14 @@ impl CacheAwarePolicy {
             if priced
                 && safe_affinity.iter().all(|&idx| {
                     let worker = &workers[idx];
-                    let report = fresh_rank_load_for(spill.loads, worker, spill.now);
-                    self.over_dual_count_gate(idx, worker.load(), report, spill, 0.0, 0.0)
+                    self.over_dual_count_gate(
+                        idx,
+                        worker.load(),
+                        spill.fresh_load(worker),
+                        spill,
+                        0.0,
+                        0.0,
+                    )
                 })
             {
                 Metrics::record_cache_aware_prefix_margin_held();
@@ -3732,7 +3651,7 @@ impl CacheAwarePolicy {
 
         // Backend KV pressure sheds fleet-wide ahead of any spill gate, as the
         // tree path does for every request it routes.
-        if self.is_kv_imbalanced_with_loads(workers, healthy_indices, spill.loads) {
+        if self.is_kv_imbalanced(workers, healthy_indices, spill.snapshot()) {
             return self.hash_expected_wait(
                 workers,
                 info,

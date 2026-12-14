@@ -469,7 +469,8 @@ fn all_healthy(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
 }
 
 fn imbalanced(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>]) -> bool {
-    policy.is_kv_imbalanced(workers, &all_healthy(workers))
+    let loads = policy.active_load_snapshot();
+    policy.is_kv_imbalanced(workers, &all_healthy(workers), loads.as_deref())
 }
 
 #[test]
@@ -6597,16 +6598,7 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
         &table,
         &case.indexer,
         &SelectWorkerInfo::default(),
-        SpillPoolContext {
-            loads: None,
-            now: None,
-            avg_local_load: 0.0,
-            avg_reported_load: None,
-            reported_count: 0,
-            sampled_indices: None,
-            all_reported: false,
-            min_backlog: None,
-        },
+        SpillPoolContext::dark(0.0),
     );
     let grown_behind = case.workers[2].warmup_growth(thin);
     assert_eq!(
@@ -6802,1153 +6794,663 @@ fn backend_queue_load(running: i32, waiting: i32, waiting_uncached: i32) -> Work
     }
 }
 
-#[test]
-fn a_holder_loaded_across_router_replicas_spills_from_reported_concurrency() {
-    // 12 prefill workers, 9 idle, 2 with 1 running each, and holder w0 with
-    // 5 running reported across router replicas while this replica only sees
-    // local load = 1 (below the floor of 4 on its own). Effective mean is
-    // 7/12 ≈ 0.58; w0 at 5 clears 0.58 * 1.5 and 0.58 + 4.0 and spills.
-    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let tokens: Vec<u32> = (0..256).collect();
+fn backend_queue_load_at(
+    running: i32,
+    waiting: i32,
+    waiting_uncached: i32,
+    at: Instant,
+) -> WorkerLoadResponse {
+    let mut load = backend_queue_load(running, waiting, waiting_uncached);
+    load.sampled_at = Some(at);
+    load
+}
 
-    // Without a load snapshot, local load = 1 stays below the spill floor.
-    let dark = CacheAwarePolicy::with_config(launcher_defaults());
-    seed_token_tenants(&dark, &workers, &tokens, &[urls[0].as_str()]);
-    workers[0].increment_load();
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
+fn rank_row(
+    worker: Option<&str>,
+    dp_rank: i32,
+    running: i32,
+    waiting: i32,
+    waiting_uncached: i32,
+    at: Instant,
+) -> SchedulerLoadSnapshot {
+    SchedulerLoadSnapshot {
+        worker: worker.map(str::to_string),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        num_waiting_uncached_tokens: waiting_uncached,
+        sampled_at: Some(at),
         ..Default::default()
-    };
-    assert_eq!(
-        dark.select_worker(&workers, &info),
-        Some(0),
-        "without backend reports, diluted local load stays under the gate"
-    );
-
-    // With backend reports showing 5 running requests on w0, the spill gate
-    // sees the true concurrency and moves the request off w0.
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    seed_token_tenants(&policy, &workers, &tokens, &[urls[0].as_str()]);
-    let mut loads = HashMap::new();
-    loads.insert(urls[0].clone(), backend_queue_load(5, 0, 0));
-    loads.insert(urls[1].clone(), backend_queue_load(1, 0, 0));
-    loads.insert(urls[2].clone(), backend_queue_load(1, 0, 0));
-    for url in &urls[3..] {
-        loads.insert(url.clone(), backend_queue_load(0, 0, 0));
     }
-    let _feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    _feed.publish(&loads);
+}
 
-    let picked = policy.select_worker(&workers, &info).unwrap();
-    assert_ne!(
-        picked, 0,
-        "backend-reported concurrency must spill even when local in-flight is diluted across replicas"
-    );
+fn dp_report(
+    dp_rank_count: i32,
+    sampled_at: Instant,
+    loads: Vec<SchedulerLoadSnapshot>,
+) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count,
+        sampled_at: Some(sampled_at),
+        loads,
+        ..Default::default()
+    }
+}
+
+struct SpillFixture {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    feed: TestFeed,
+    prompt: Vec<u32>,
+    role: WorkerRole,
+}
+
+impl SpillFixture {
+    fn new(count: usize, role: WorkerRole, cached_len: usize, tail_len: usize) -> Self {
+        let worker_type = match role {
+            WorkerRole::Single => WorkerType::Regular,
+            WorkerRole::Prefill => WorkerType::Prefill,
+            WorkerRole::Decode => WorkerType::Decode,
+        };
+        let workers: Vec<Arc<dyn Worker>> = (0..count)
+            .map(|i| worker_of(&format!("http://p{i}:8000"), worker_type))
+            .collect();
+        let policy = CacheAwarePolicy::with_config(launcher_defaults());
+        let cached: Vec<u32> = (0..cached_len as u32).collect();
+        seed_token_tenants(&policy, &workers, &cached, &[workers[0].url()]);
+        let mut prompt = cached;
+        prompt.extend(100_000..100_000 + tail_len as u32);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        Self {
+            policy,
+            workers,
+            feed,
+            prompt,
+            role,
+        }
+    }
+
+    fn sampled_event_pool(count: usize, prompt_len: usize) -> Self {
+        let workers: Vec<Arc<dyn Worker>> = (0..count)
+            .map(|i| worker_of(&format!("http://p{i}:8000"), WorkerType::Prefill))
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            block_size: 16,
+            ..launcher_defaults()
+        });
+        let prompt: Vec<u32> = (0..prompt_len as u32).collect();
+        let monitor = Arc::new(KvEventMonitor::new());
+        let indexer = Arc::new(KvIndex::chain());
+        let holder = indexer.intern_worker(workers[0].url()).unwrap();
+        store_blocks(&indexer, holder, &prompt, 16, 1);
+        monitor.indexers.insert(
+            normalize_model_key(workers[0].model_id()).to_string(),
+            indexer,
+        );
+        policy.set_kv_event_monitor(Some(monitor));
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        Self {
+            policy,
+            workers,
+            feed,
+            prompt,
+            role: WorkerRole::Prefill,
+        }
+    }
+
+    fn info(&self) -> SelectWorkerInfo<'_> {
+        SelectWorkerInfo {
+            tokens: Some(&self.prompt),
+            role: self.role,
+            ..Default::default()
+        }
+    }
+
+    fn select(&self) -> Option<usize> {
+        self.policy.select_worker(&self.workers, &self.info())
+    }
+
+    fn add_load(&self, idx: usize, count: usize) {
+        for _ in 0..count {
+            self.workers[idx].increment_load();
+        }
+    }
+
+    fn load_map(
+        &self,
+        base: Option<WorkerLoadResponse>,
+        overrides: &[(usize, WorkerLoadResponse)],
+    ) -> HashMap<String, WorkerLoadResponse> {
+        let mut map: HashMap<String, WorkerLoadResponse> = match base {
+            Some(default) => self
+                .workers
+                .iter()
+                .map(|w| (w.url().to_string(), default.clone()))
+                .collect(),
+            None => HashMap::new(),
+        };
+        for (idx, load) in overrides {
+            map.insert(self.workers[*idx].url().to_string(), load.clone());
+        }
+        map
+    }
+
+    fn publish_all(&self, base: WorkerLoadResponse, overrides: &[(usize, WorkerLoadResponse)]) {
+        self.feed.publish(&self.load_map(Some(base), overrides));
+    }
+
+    fn publish_only(&self, entries: &[(usize, WorkerLoadResponse)]) {
+        self.feed.publish(&self.load_map(None, entries));
+    }
+
+    fn publish_all_with_workers(
+        &self,
+        base: WorkerLoadResponse,
+        overrides: &[(usize, WorkerLoadResponse)],
+    ) {
+        self.feed
+            .publish_with_workers(&self.workers, &self.load_map(Some(base), overrides));
+    }
 }
 
 #[test]
-fn a_queueing_holder_spills_below_the_four_request_count_floor() {
-    // 12 prefill workers, 11 idle; w0 holds a 4,096-token prefix and has
-    // 1 running + 1 waiting with 32,768 waiting uncached tokens (total 2
-    // requests, well under the 4-request count margin). Excess queued tokens
-    // (32,768) beat held tokens (4,096), so w0 spills to an idle peer.
-    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..4_096).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &[urls[0].as_str()]);
-    workers[0].increment_load();
+fn backend_spill_gate_decisions() {
+    type Load = (i32, i32, i32);
+    let (prefill, decode, idle) = (WorkerRole::Prefill, WorkerRole::Decode, (0, 0, 0));
 
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    let mut loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
-        .collect();
-    loads.insert(urls[0].clone(), backend_queue_load(1, 0, 0));
-    feed.publish(&loads);
-
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
+    // Dark-fleet control: diluted local load=1 on a 12-worker pool stays under the gate
+    // both with an empty snapshot and with no load receiver wired.
+    let dark = SpillFixture::new(12, prefill, 256, 0);
+    dark.add_load(0, 1);
+    assert_eq!(dark.select(), Some(0), "empty snapshot stays on dark path");
+    dark.policy.set_load_receiver(None);
     assert_eq!(
-        policy.select_worker(&workers, &info),
+        dark.select(),
         Some(0),
-        "a holder with no waiting requests keeps affinity below the count floor"
+        "unwired receiver stays on dark path"
     );
 
-    loads.insert(urls[0].clone(), backend_queue_load(1, 1, 32_768));
-    feed.publish(&loads);
-    let picked = policy.select_worker(&workers, &info).unwrap();
-    assert_ne!(
-        picked, 0,
-        "heavy waiting uncached tokens must spill even when total requests stay under four"
+    let run = |n,
+               role,
+               (cached, tail),
+               local: &[(usize, usize)],
+               base: Load,
+               over: &[(usize, Load)],
+               spill,
+               msg| {
+        let fx = SpillFixture::new(n, role, cached, tail);
+        for &(idx, delta) in local {
+            fx.add_load(idx, delta);
+        }
+        let map: Vec<_> = over
+            .iter()
+            .map(|&(i, (r, w, t))| (i, backend_queue_load(r, w, t)))
+            .collect();
+        fx.publish_all(backend_queue_load(base.0, base.1, base.2), &map);
+        let picked = fx.select().unwrap();
+        assert_eq!(picked != 0, spill, "{msg}: got worker {picked}");
+    };
+
+    run(
+        12,
+        prefill,
+        (256, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (5, 0, 0)), (1, (1, 0, 0)), (2, (1, 0, 0))],
+        true,
+        "multi-replica reported concurrency spills despite diluted local load",
+    );
+    run(
+        12,
+        prefill,
+        (4_096, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (1, 0, 0))],
+        false,
+        "no waiting queue below count floor holds affinity",
+    );
+    run(
+        12,
+        prefill,
+        (4_096, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (1, 1, 32_768))],
+        true,
+        "heavy waiting uncached tokens spill below four-request count floor",
+    );
+    run(
+        4,
+        prefill,
+        (512, 0),
+        &[],
+        idle,
+        &[(0, (1, 1, 0))],
+        false,
+        "reqs-only backend holds at one waiting request floor",
+    );
+    run(
+        4,
+        prefill,
+        (512, 0),
+        &[],
+        idle,
+        &[(0, (1, 2, 0))],
+        true,
+        "reqs-only backend spills past one waiting request",
+    );
+    run(
+        2,
+        prefill,
+        (65_536, 0),
+        &[],
+        idle,
+        &[(0, (1, 1, 4_096))],
+        false,
+        "deep 64K cached prefix resists smaller 4K waiting queue",
+    );
+    run(
+        2,
+        prefill,
+        (65_536, 0),
+        &[],
+        idle,
+        &[(0, (1, 2, 131_072))],
+        true,
+        "128K waiting queue spills past 64K cached prefix",
+    );
+    run(
+        4,
+        prefill,
+        (1_024, 0),
+        &[],
+        (2, 2, 32_768),
+        &[],
+        false,
+        "uniformly queueing pool keeps cache affinity",
+    );
+    run(
+        2,
+        decode,
+        (65_536, 0),
+        &[],
+        (4, 0, 0),
+        &[(0, (4, 2, 0))],
+        true,
+        "decode pick spills on backend queue regardless of held prefix",
+    );
+    run(
+        2,
+        prefill,
+        (256, 0),
+        &[],
+        idle,
+        &[(0, (0, 0, 8_192))],
+        true,
+        "positive waiting_uncached_tokens with waiting_reqs=0 still spills",
+    );
+    run(
+        12,
+        prefill,
+        (24_576, 1_024),
+        &[],
+        idle,
+        &[(0, (1, 5, 5_120))],
+        false,
+        "agentic 24K cached prefix resists short-tail waiting burst",
+    );
+    run(
+        12,
+        prefill,
+        (24_576, 1_024),
+        &[],
+        idle,
+        &[(0, (1, 3, 32_768))],
+        true,
+        "agentic 24K cached prefix spills when queued tokens exceed prefix",
     );
 }
 
 #[test]
-fn a_reqs_only_backend_spills_past_one_waiting_request_and_holds_at_one() {
-    // A reqs-only backend (waiting_uncached_tokens = 0) prices each waiting
-    // request at DEFAULT_MEAN_PREFILL_TOKENS (1024). One waiting request stays
-    // at the floor (no flapping on a single-tick blip); two waiting requests
-    // (2048 > 1024) spill when an idle peer exists.
-    let urls = [
-        "http://p0:8000",
-        "http://p1:8000",
-        "http://p2:8000",
-        "http://p3:8000",
-    ];
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..512).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &[urls[0]]);
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
+fn freshness_partial_ranks_and_rollups_govern_spill_baselines() {
+    let now = Instant::now();
+    let stale_at = now - Duration::from_secs(10);
+    let backoff_at = now - Duration::from_secs(4);
+    let idle = backend_queue_load_at(0, 0, 0, now);
+    let check =
+        |r: &WorkerLoadResponse| fresh_rank_load(r, None, now, now, SPILL_REPORT_MAX_AGE, false);
+
+    let partial_idle_rollup = dp_report(
+        1,
+        now,
+        vec![rank_row(Some("http://downstream-0:8000"), 0, 0, 0, 0, now)],
+    );
+    let mixed_rollup = dp_report(
+        2,
+        now,
+        vec![
+            rank_row(Some("http://downstream-a:8000"), 0, 1, 2, 0, now),
+            rank_row(Some("http://downstream-b:8000"), 0, 0, 1, 1, now),
+        ],
+    );
+    let single_worker_two_ranks = dp_report(
+        2,
+        now,
+        vec![
+            rank_row(None, 0, 1, 1, 0, now),
+            rank_row(None, 1, 0, 1, 1, now),
+        ],
+    );
+
+    assert_eq!(
+        check(&WorkerLoadResponse::default()),
+        None,
+        "empty report must not fabricate zero-backlog floor"
+    );
+    assert!(
+        !check(&partial_idle_rollup)
+            .expect("rollup contributes lower-bound stats")
+            .all_fresh,
+        "rollup cannot confirm completeness"
+    );
+    assert_eq!(
+        check(&mixed_rollup).expect("mixed rollup").queued_tokens,
+        2 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1
+    );
+    assert_eq!(
+        check(&single_worker_two_ranks)
+            .expect("two-rank report")
+            .queued_tokens,
+        1
+    );
+
+    let run = |count, entries: &[(usize, WorkerLoadResponse)], expect_spill, msg| {
+        let fx = SpillFixture::new(count, WorkerRole::Prefill, 512, 0);
+        fx.publish_only(entries);
+        let picked = fx.select().unwrap();
+        assert_eq!(picked != 0, expect_spill, "{msg}: got worker {picked}");
     };
 
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    let mut loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| ((*u).to_string(), backend_queue_load(0, 0, 0)))
-        .collect();
-
-    loads.insert(urls[0].to_string(), backend_queue_load(1, 1, 0));
-    feed.publish(&loads);
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "one waiting request with no token count stays at the floor"
+    run(
+        3,
+        &[
+            (0, backend_queue_load_at(1, 1, 8_192, now)),
+            (1, backend_queue_load_at(1, 1, 8_192, now)),
+        ],
+        false,
+        "missing peer report does not drop queue baseline to zero",
     );
-
-    loads.insert(urls[0].to_string(), backend_queue_load(1, 2, 0));
-    feed.publish(&loads);
-    assert_ne!(
-        policy.select_worker(&workers, &info).unwrap(),
-        0,
-        "two waiting requests on a reqs-only backend spill to an idle peer"
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 16_384, stale_at)),
+            (1, backend_queue_load_at(0, 0, 0, stale_at)),
+        ],
+        false,
+        "stale reports older than 6s are ignored",
     );
-}
-
-#[test]
-fn a_deep_cached_prefix_keeps_its_holder_against_a_smaller_waiting_queue_and_spills_past_it() {
-    let workers = vec![
-        worker_of("http://p0:8000", WorkerType::Prefill),
-        worker_of("http://p1:8000", WorkerType::Prefill),
-    ];
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..65_536).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &["http://p0:8000"]);
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    feed.publish(&HashMap::from([
-        (
-            "http://p0:8000".to_string(),
-            backend_queue_load(1, 1, 4_096),
-        ),
-        ("http://p1:8000".to_string(), backend_queue_load(0, 0, 0)),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "a 65,536-token cached prefix must not spill to avoid a 4,096-token queue"
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 16_384, now)),
+            (1, backend_queue_load_at(0, 0, 0, backoff_at)),
+        ],
+        true,
+        "idle peer within 5s heartbeat backoff stays eligible as spill baseline",
     );
-
-    feed.publish(&HashMap::from([
-        (
-            "http://p0:8000".to_string(),
-            backend_queue_load(1, 2, 131_072),
-        ),
-        ("http://p1:8000".to_string(), backend_queue_load(0, 0, 0)),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
-        "a 131,072-token queue outweighs recomputing 65,536 tokens on an idle peer"
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(32, 0, 0, now)),
+            (1, backend_queue_load_at(32, 0, 0, stale_at)),
+        ],
+        false,
+        "expired peer report does not drag down fresh-reporter mean",
     );
-}
-
-#[test]
-fn a_uniformly_queueing_pool_keeps_cache_affinity() {
-    let urls = [
-        "http://p0:8000",
-        "http://p1:8000",
-        "http://p2:8000",
-        "http://p3:8000",
-    ];
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..1_024).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &[urls[0]]);
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    let loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| ((*u).to_string(), backend_queue_load(2, 2, 32_768)))
-        .collect();
-    feed.publish(&loads);
-
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "when every worker carries the same waiting queue, spilling destroys cache for no gain"
+    run(
+        2,
+        &[
+            (
+                0,
+                dp_report(
+                    2,
+                    now,
+                    vec![
+                        rank_row(None, 0, 0, 0, 0, now),
+                        rank_row(None, 1, 4, 2, 32_768, stale_at),
+                    ],
+                ),
+            ),
+            (1, idle.clone()),
+        ],
+        false,
+        "stale busy DP rank does not stay alive behind a fresh idle rank",
     );
-}
-
-#[test]
-fn a_decode_pick_spills_on_backend_queue_regardless_of_held_prefix() {
-    let workers = vec![
-        worker_of("http://d0:8000", WorkerType::Decode),
-        worker_of("http://d1:8000", WorkerType::Decode),
-    ];
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..65_536).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &["http://d0:8000"]);
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Decode,
-        ..Default::default()
-    };
-
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    feed.publish(&HashMap::from([
-        ("http://d0:8000".to_string(), backend_queue_load(4, 2, 0)),
-        ("http://d1:8000".to_string(), backend_queue_load(4, 0, 0)),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
-        "decode workers prefill nothing again, so a held prefix does not block a queue spill"
+    run(
+        2,
+        &[
+            (
+                0,
+                dp_report(
+                    2,
+                    now,
+                    vec![
+                        rank_row(None, 0, 2, 2, 32_768, now),
+                        rank_row(None, 1, 0, 0, 0, stale_at),
+                    ],
+                ),
+            ),
+            (1, idle.clone()),
+        ],
+        true,
+        "fresh busy DP rank spills as lower bound despite stale sibling rank",
+    );
+    run(
+        2,
+        &[(0, mixed_rollup), (1, idle.clone())],
+        true,
+        "mixed multi-worker rollup spills when per-worker queue exceeds floor",
+    );
+    run(
+        2,
+        &[(0, single_worker_two_ranks), (1, idle)],
+        false,
+        "single-worker DP ranks keep affinity when summed tokens fit under floor",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 32_768, now)),
+            (
+                1,
+                dp_report(
+                    4,
+                    now,
+                    vec![
+                        rank_row(None, 0, 0, 0, 0, now),
+                        rank_row(None, 1, 0, 0, 0, now),
+                    ],
+                ),
+            ),
+        ],
+        false,
+        "partial DP peer omitting ranks does not set pool min_backlog to zero",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(0, 5, 5_000, now)),
+            (1, partial_idle_rollup),
+        ],
+        false,
+        "partial idle nested-gateway rollup never sets pool min_backlog to zero",
     );
 }
 
 #[test]
 fn a_queued_holder_does_not_spill_onto_a_peer_hiding_in_transit_requests() {
-    let workers = vec![
-        worker_of("http://p0:8000", WorkerType::Prefill),
-        worker_of("http://p1:8000", WorkerType::Prefill),
-    ];
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let tokens: Vec<u32> = (0..512).collect();
-    seed_token_tenants(&policy, &workers, &tokens, &["http://p0:8000"]);
-    // p1 hides four in-transit requests (4,096 tokens of unaccounted backlog),
-    // which exceeds p0's 2,048 reported waiting tokens.
-    for _ in 0..4 {
-        workers[1].increment_load();
-    }
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    feed.publish(&HashMap::from([
-        (
-            "http://p0:8000".to_string(),
-            backend_queue_load(1, 1, 2_048),
-        ),
-        ("http://p1:8000".to_string(), backend_queue_load(0, 0, 0)),
-    ]));
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
+    let fx = SpillFixture::new(2, WorkerRole::Prefill, 512, 0);
+    // Peer 1 hides four in-transit requests (4,096 tokens > holder's 2,048 queued).
+    fx.add_load(1, 4);
+    fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 1, 2_048))],
+    );
     assert_eq!(
-        policy.select_worker(&workers, &info),
+        fx.select(),
         Some(0),
         "a peer's unaccounted local in-flight work floors the pool backlog baseline"
     );
 }
 
 #[test]
-fn a_sampled_large_pool_spills_from_backend_waiting_queue() {
+fn sampled_large_pool_spill_gate_respects_fresh_peer_reports() {
     // Pool larger than 2 * FLEET_SAMPLE (32) exercises select_worker_sampled.
-    let urls: Vec<String> = (0..40).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-        block_size: 16,
-        ..launcher_defaults()
-    });
-    let model = normalize_model_key(workers[0].model_id()).to_string();
-    let tokens: Vec<u32> = (0..1_024).collect();
-    let monitor = Arc::new(KvEventMonitor::new());
-    let indexer = Arc::new(KvIndex::chain());
-    let holder = indexer.intern_worker(&urls[0]).unwrap();
-    store_blocks(&indexer, holder, &tokens, 16, 1);
-    monitor.indexers.insert(model, indexer);
-    policy.set_kv_event_monitor(Some(monitor));
+    let fx = SpillFixture::sampled_event_pool(40, 1_024);
 
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    let mut loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
-        .collect();
-    feed.publish(&loads);
+    // Only holder 0 reports: unmeasured peers must not fabricate min_backlog=0.
+    fx.publish_only(&[(0, backend_queue_load(10, 2, 32_768))]);
+    for _ in 0..8 {
+        assert_eq!(
+            fx.select(),
+            Some(0),
+            "a sample with no fresh peer reports must not spill holder onto unmeasured peers"
+        );
+    }
 
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
+    // Once all 40 peers report idle, holder 0 keeps hits while idle and spills when queueing.
+    fx.publish_all(backend_queue_load(0, 0, 0), &[]);
     assert_eq!(
-        policy.select_worker(&workers, &info),
+        fx.select(),
         Some(0),
-        "idle holder must win the cache hit before queueing"
+        "idle holder wins cache hit before queueing"
     );
-
-    loads.insert(urls[0].clone(), backend_queue_load(1, 2, 32_768));
-    feed.publish(&loads);
-    let picked = policy.select_worker(&workers, &info).unwrap();
+    fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 2, 32_768))],
+    );
     assert_ne!(
-        picked, 0,
+        fx.select(),
+        Some(0),
         "sampled large pools must spill a queueing holder using backend load reports"
     );
 }
 
 #[test]
 fn completed_post_sample_requests_do_not_inflate_effective_load_or_backlog() {
-    // Part A: Twelve workers each report 10 running requests. Holder 0 holds
-    // 10 active local requests from before the sample while eight short
-    // requests start and finish before the next report: because effective_load
-    // reads live local in-flight rather than accumulating post-sample tally
-    // completions, holder 0 stays at 10 and keeps its prefix affinity.
-    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    let holder = policy.select_worker(&workers, &info).unwrap();
-    for _ in 0..10 {
-        workers[holder].increment_load();
-    }
-
-    std::thread::sleep(Duration::from_millis(2));
-    let loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(10, 0, 0)))
-        .collect();
-    feed.publish_with_workers(&workers, &loads);
-
+    // Part A: Completed post-sample requests drop out with live local load.
+    let fx = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    fx.add_load(0, 10);
+    fx.publish_all_with_workers(backend_queue_load(10, 0, 0), &[]);
     for _ in 0..8 {
-        let picked = policy.select_worker(&workers, &info).unwrap();
+        let picked = fx.select().unwrap();
         assert_eq!(
-            picked, holder,
-            "completed post-sample requests must not push a balanced holder over the spill gate"
+            picked, 0,
+            "completed post-sample requests must not spill a balanced holder"
         );
-        workers[picked].increment_load();
-        workers[picked].decrement_load();
+        fx.workers[picked].increment_load();
+        fx.workers[picked].decrement_load();
     }
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(holder),
-        "holder concurrency remained 10 so the 9th hit must still stay on holder"
-    );
+    assert_eq!(fx.select(), Some(0), "holder concurrency stayed 10");
 
-    // Now simulate 10 active post-sample local dispatches on top of 10
-    // external requests (local_at_sample = 0 on a fresh pool): net growth
-    // raises effective load to 20 and spills immediately even before the next
-    // poll arrives.
-    let burst_workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let burst_policy = CacheAwarePolicy::with_config(launcher_defaults());
-    burst_policy.init_workers(&burst_workers);
-    let burst_feed = TestFeed::attached_to(|rx| burst_policy.set_load_receiver(rx));
-    let burst_holder = burst_policy.select_worker(&burst_workers, &info).unwrap();
-    burst_feed.publish_with_workers(&burst_workers, &loads);
-    let mut spilled = false;
-    for _ in 0..10 {
-        let picked = burst_policy.select_worker(&burst_workers, &info).unwrap();
-        burst_workers[picked].increment_load();
-        if picked != burst_holder {
-            spilled = true;
-            break;
-        }
-    }
+    // Active post-sample local dispatches stack on top of reported concurrency and spill immediately.
+    let burst = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    burst.publish_all_with_workers(backend_queue_load(10, 0, 0), &[]);
+    let spilled = (0..10).any(|_| {
+        let picked = burst.select().unwrap();
+        burst.workers[picked].increment_load();
+        picked != 0
+    });
     assert!(
         spilled,
-        "active post-sample local growth must stack on reported concurrency and spill before the next poll"
+        "active post-sample local growth must stack and spill before the next poll"
     );
 
-    // Part B: A large post-sample request that already finished on an idle
-    // peer must not leave phantom backlog that blocks a queued holder from
-    // spilling onto that peer.
-    let two_workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let p2 = CacheAwarePolicy::with_config(launcher_defaults());
-    p2.init_workers(&two_workers);
-    let f2 = TestFeed::attached_to(|rx| p2.set_load_receiver(rx));
-
-    two_workers[1].increment_load();
-    assert_eq!(p2.select_worker(&two_workers, &info), Some(0));
-    two_workers[1].decrement_load();
-
-    std::thread::sleep(Duration::from_millis(2));
-    f2.publish(&HashMap::from([
-        (
-            two_workers[0].url().to_string(),
-            backend_queue_load(1, 1, 2_048),
-        ),
-        (
-            two_workers[1].url().to_string(),
-            backend_queue_load(0, 0, 0),
-        ),
-    ]));
-    // A 16,384-token request is routed onto peer 1 and finishes before the
-    // next load tick, leaving peer 1 with local=0.
+    // Part B: A finished post-sample request on an idle peer leaves no phantom backlog.
+    let pair = SpillFixture::new(2, WorkerRole::Prefill, 512, 0);
+    pair.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 1, 2_048))],
+    );
     let big_prompt: Vec<u32> = (10_000..26_384).collect();
     let big_info = SelectWorkerInfo {
         tokens: Some(&big_prompt),
         role: WorkerRole::Prefill,
         ..Default::default()
     };
-    assert_eq!(p2.select_worker(&two_workers, &big_info), Some(1));
+    assert_eq!(pair.policy.select_worker(&pair.workers, &big_info), Some(1));
     assert_eq!(
-        p2.select_worker(&two_workers, &info),
+        pair.select(),
         Some(1),
         "a finished post-sample request on an idle peer must not block a queued holder from spilling"
     );
 }
 
 #[test]
-fn a_missing_report_does_not_pull_down_the_reporting_pools_queue_baseline() {
-    // Reporting workers all carry 8,192 queued tokens; one peer missed its
-    // poll with zero local load. That missing report must not pull min_backlog
-    // down to 0 and spill short-prefix holders exclusively onto the dark peer.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000", "http://p2:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    // Warm prefix on worker 0 while workers 1 and 2 are busier locally.
-    workers[1].increment_load();
-    workers[2].increment_load();
-    let prompt: Vec<u32> = (0..256).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-    workers[2].decrement_load();
-
-    // Workers 0 and 1 report identical 8,192-token queues; worker 2 has no report.
-    std::thread::sleep(Duration::from_millis(2));
-    feed.publish(&HashMap::from([
-        (
-            workers[0].url().to_string(),
-            backend_queue_load(1, 1, 8_192),
-        ),
-        (
-            workers[1].url().to_string(),
-            backend_queue_load(1, 1, 8_192),
-        ),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "a peer missing its report must not drop the reporting pool's queue baseline to zero"
-    );
-}
-
-#[test]
-fn a_waiting_token_report_without_waiting_request_count_still_spills() {
-    // Before vLLM's first scheduler sample, unreported_entry publishes positive
-    // num_waiting_uncached_tokens while num_waiting_reqs is still 0.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    workers[1].increment_load();
-    let prompt: Vec<u32> = (0..256).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    std::thread::sleep(Duration::from_millis(2));
-    feed.publish(&HashMap::from([
-        (
-            workers[0].url().to_string(),
-            backend_queue_load(0, 0, 8_192),
-        ),
-        (workers[1].url().to_string(), backend_queue_load(0, 0, 0)),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
-        "positive waiting_uncached_tokens must spill even when waiting_reqs is 0"
-    );
-}
-
-#[test]
-fn a_stale_backend_report_is_ignored_by_the_spill_gate() {
-    // Under slow polling (e.g. default 10s HTTP poll), a report older than
-    // SPILL_REPORT_MAX_AGE must fall back to local in-flight count so an idle
-    // holder does not lose cache hits on stale busy numbers.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    workers[1].increment_load();
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    let now = Instant::now();
-    let stale_at = now - Duration::from_secs(10);
-    let mut busy_stale = backend_queue_load(2, 2, 16_384);
-    busy_stale.sampled_at = Some(stale_at);
-    let mut idle_stale = backend_queue_load(0, 0, 0);
-    idle_stale.sampled_at = Some(stale_at);
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), busy_stale),
-        (workers[1].url().to_string(), idle_stale),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "stale backend reports must not spill hits off an idle holder"
-    );
-
-    // An idle peer whose last push heartbeat was 4 s ago (within the servicer's
-    // 5 s idle heartbeat backoff) must still count as fresh so a queueing
-    // holder can spill onto it.
-    let mut busy_fresh = backend_queue_load(2, 2, 16_384);
-    busy_fresh.sampled_at = Some(now);
-    let mut idle_backoff_peer = backend_queue_load(0, 0, 0);
-    idle_backoff_peer.sampled_at = Some(now - Duration::from_secs(4));
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), busy_fresh),
-        (workers[1].url().to_string(), idle_backoff_peer),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
-        "idle peer within the 5 s heartbeat backoff must remain eligible as a spill baseline"
-    );
-}
-
-#[test]
-fn fresh_dp_rank_queue_survives_stale_peer_rank_and_mixed_rollup_rows_resolve_per_row() {
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    workers[1].increment_load();
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    // Part A: Rank 0 has a fresh 32,768-token waiting queue while rank 1 went
-    // stale 10 s ago. The fresh rank's queued work must survive as a lower
-    // bound and spill the short-prefix hit onto the fully reported idle peer.
-    let now = Instant::now();
-    let stale_at = now - Duration::from_secs(10);
-    let fresh_queue_with_stale_rank = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 2,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 32_768,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 0,
-                sampled_at: Some(stale_at),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let mut idle_peer = backend_queue_load(0, 0, 0);
-    idle_peer.sampled_at = Some(now);
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), fresh_queue_with_stale_rank),
-        (workers[1].url().to_string(), idle_peer.clone()),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
-        "one stale DP rank must not hide a fresh rank's 32,768-token waiting queue"
-    );
-
-    // Part B: A multi-row fleet rollup mixing one reqs-only row (2 waiting,
-    // 0 tokens) and one token-reporting row (1 waiting, 1 token) must resolve
-    // per row (2,049 tokens) rather than hiding the reqs-only row behind the
-    // 1-token row. Use a fresh policy so worker 0 is the sole prefix holder.
-    let mixed_policy = CacheAwarePolicy::with_config(launcher_defaults());
-    mixed_policy.init_workers(&workers);
-    let mixed_feed = TestFeed::attached_to(|rx| mixed_policy.set_load_receiver(rx));
-    workers[1].increment_load();
-    assert_eq!(mixed_policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    let mixed_rollup = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                worker: Some("http://downstream-a:8000".to_string()),
-                dp_rank: 0,
-                num_running_reqs: 1,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 0,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                worker: Some("http://downstream-b:8000".to_string()),
-                dp_rank: 0,
-                num_running_reqs: 0,
-                num_waiting_reqs: 1,
-                num_waiting_uncached_tokens: 1,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    assert_eq!(
-        fresh_rank_load(&mixed_rollup, None, now, now, SPILL_REPORT_MAX_AGE)
-            .expect("fresh mixed rollup")
-            .queued_tokens,
-        2 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1
-    );
-    mixed_feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), mixed_rollup),
-        (workers[1].url().to_string(), idle_peer.clone()),
-    ]));
-    assert_eq!(
-        mixed_policy.select_worker(&workers, &info),
-        Some(1),
-        "one downstream worker's positive token count must not suppress another worker's reqs-only queue"
-    );
-
-    // Part C: Within a single worker's DP ranks (worker: None), summing
-    // across ranks before checking > 0 matches LeastLoadPolicy::queued_tokens:
-    // rank 0 (1 waiting, 0 tokens) + rank 1 (1 waiting, 1 token) = 1 queued
-    // token, keeping the 512-token hit on worker 0.
-    let dp_policy = CacheAwarePolicy::with_config(launcher_defaults());
-    dp_policy.init_workers(&workers);
-    let dp_feed = TestFeed::attached_to(|rx| dp_policy.set_load_receiver(rx));
-    workers[1].increment_load();
-    assert_eq!(dp_policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-    let single_worker_two_ranks = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 1,
-                num_waiting_reqs: 1,
-                num_waiting_uncached_tokens: 0,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 0,
-                num_waiting_reqs: 1,
-                num_waiting_uncached_tokens: 1,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    assert_eq!(
-        fresh_rank_load(
-            &single_worker_two_ranks,
-            None,
-            now,
-            now,
-            SPILL_REPORT_MAX_AGE
-        )
-        .expect("fresh multi-rank report")
-        .queued_tokens,
-        1
-    );
-    dp_feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), single_worker_two_ranks),
-        (workers[1].url().to_string(), idle_peer),
-    ]));
-    assert_eq!(
-        dp_policy.select_worker(&workers, &info),
-        Some(0),
-        "single-worker DP ranks should sum tokens before fallback, matching LeastLoadPolicy"
-    );
-}
-
-#[test]
-fn an_expired_peer_report_does_not_drag_down_the_reported_pool_mean() {
-    // Two workers each hold 32 running requests from other gateways (local=0).
-    // When worker 1's report expires, comparing worker 0 against fresh
-    // reporters alone keeps the reported mean at 32 instead of dropping to 16
-    // and spilling worker 0 onto the equally busy expired peer.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    workers[1].increment_load();
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    std::thread::sleep(Duration::from_millis(2));
-    let mut fresh = backend_queue_load(32, 0, 0);
-    fresh.sampled_at = Some(Instant::now());
-    let mut expired = backend_queue_load(32, 0, 0);
-    expired.sampled_at = Some(Instant::now() - Duration::from_secs(10));
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), fresh),
-        (workers[1].url().to_string(), expired),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "an expired peer report must not drag the fresh-reporter mean down and spill the holder"
-    );
-}
-
-#[test]
-fn a_stale_dp_rank_sample_expires_the_whole_workers_aggregate_report() {
-    // A fresh heartbeat from DP rank 0 updates report.sampled_at, while DP rank
-    // 1 still carries a stale 32,768-token queue from 5s ago. The spill gate
-    // must apply the freshness cutoff to the oldest contributing rank sample
-    // instead of keeping rank 1's stale queue alive.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    workers[1].increment_load();
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    let now = Instant::now();
-    let stale_at = now - Duration::from_secs(10);
-    let multi_rank_with_stale = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                num_waiting_uncached_tokens: 0,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 4,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 32_768,
-                sampled_at: Some(stale_at),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let mut idle = backend_queue_load(0, 0, 0);
-    idle.sampled_at = Some(now);
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), multi_rank_with_stale),
-        (workers[1].url().to_string(), idle),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "a stale DP rank sample must expire the aggregate report even when another rank pushed freshly"
-    );
-}
-
-#[test]
-fn a_sampled_pool_without_fresh_reports_does_not_spill_a_reporting_holder() {
-    // Pool larger than 2 * FLEET_SAMPLE (32) exercises select_worker_sampled.
-    // Only holder 0 carries a fresh report (running=10, waiting=2, 32,768
-    // tokens); every other worker lacks a fresh report. When the sample
-    // contains no fresh reporter, the gate must not assume min_backlog == 0 or
-    // spill holder 0 onto unmeasured peers.
-    let urls: Vec<String> = (0..40).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-        block_size: 16,
-        ..launcher_defaults()
-    });
-    let model = normalize_model_key(workers[0].model_id()).to_string();
-    let tokens: Vec<u32> = (0..1_024).collect();
-    let monitor = Arc::new(KvEventMonitor::new());
-    let indexer = Arc::new(KvIndex::chain());
-    let holder = indexer.intern_worker(&urls[0]).unwrap();
-    store_blocks(&indexer, holder, &tokens, 16, 1);
-    monitor.indexers.insert(model, indexer);
-    policy.set_kv_event_monitor(Some(monitor));
-
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    feed.publish(&HashMap::from([(
-        urls[0].clone(),
-        backend_queue_load(10, 2, 32_768),
-    )]));
-
-    let info = SelectWorkerInfo {
-        tokens: Some(&tokens),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    for _ in 0..8 {
-        assert_eq!(
-            policy.select_worker(&workers, &info),
-            Some(0),
-            "a sample with no fresh peer reports must not fabricate an empty queue baseline"
-        );
-    }
-}
-
-#[test]
-fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
-    // Worker 0 (holder) is fully reported with a 32,768-token waiting queue.
-    // Worker 1 declares dp_rank_count == 4 but only lists two fresh idle ranks,
-    // omitting ranks 2 and 3. Its incomplete report must NOT participate in the
-    // pool's min_backlog baseline or draw spills away from worker 0.
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    workers[1].increment_load();
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    let now = Instant::now();
-    let mut full_holder = backend_queue_load(2, 2, 32_768);
-    full_holder.sampled_at = Some(now);
-    let partial_peer = WorkerLoadResponse {
-        dp_rank_count: 4,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), full_holder.clone()),
-        (workers[1].url().to_string(), partial_peer),
-    ]));
-
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "a partial DP report omitting ranks must not set pool min_backlog to 0"
-    );
-}
-
-#[test]
-fn agentic_deep_cached_prefix_resists_small_turn_burst_and_spills_when_queue_outweighs_prefix() {
-    // 12 prefill workers, default launcher config (balance_prefix_margin_tokens = 0).
-    // Holder 0 caches a 24,576-token agentic prefix (e.g., system + tools + repo
-    // context, ~96% hit rate with 1,024-token turn tails).
-    //
-    // A burst of 6 concurrent turns (1 running + 5 waiting = 5,120 queued tokens)
-    // across router replicas must stay on holder 0 rather than spilling to an idle
-    // peer and recomputing 24,576 tokens. Once heavy uncached tails push the queue
-    // past 24,576 tokens (e.g. 32,768 queued tokens), the queue gate spills.
-    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    let cached_prefix: Vec<u32> = (0..24_576).collect();
-    seed_token_tenants(&policy, &workers, &cached_prefix, &[urls[0].as_str()]);
-
-    let mut prompt = cached_prefix;
-    prompt.extend(100_000..101_024);
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-    let mut loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
-        .collect();
-
-    // 6 concurrent tiny-tail agentic turns (5,120 queued << 24,576 held).
-    loads.insert(urls[0].clone(), backend_queue_load(1, 5, 5_120));
-    feed.publish(&loads);
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "a small burst of short cached agentic turns must not spill a 24K cached prefix"
-    );
-
-    // Heavy uncached tails (32,768 queued > 24,576 held) must still spill via queue gate.
-    loads.insert(urls[0].clone(), backend_queue_load(1, 3, 32_768));
-    feed.publish(&loads);
-    let picked = policy.select_worker(&workers, &info).unwrap();
-    assert_ne!(
-        picked, 0,
-        "waiting uncached tokens exceeding the held 24K prefix must still spill"
-    );
-}
-
-#[test]
 fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_holder() {
-    // 12 workers each hold 10 running requests. On holder 0, 10 local requests
-    // are in flight at `sampled_at`, finish before `publish_with_workers`, and
-    // 10 replacements start afterward. Reconciling `local_at_sample` at
-    // `sampled_at` keeps the baseline at 10 (not 0), so effective load stays 10
-    // and holder 0 keeps affinity instead of double-counting to 20 and spilling.
-    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers: Vec<Arc<dyn Worker>> = urls
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    let prompt: Vec<u32> = (0..512).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    let holder = policy.select_worker(&workers, &info).unwrap();
-    workers[holder].enable_load_timeline();
-
-    for _ in 0..10 {
-        workers[holder].increment_load();
-    }
+    let fx = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    fx.workers[0].enable_load_timeline();
+    fx.add_load(0, 10);
     std::thread::sleep(Duration::from_millis(2));
     let sampled_at = Instant::now();
     std::thread::sleep(Duration::from_millis(2));
     for _ in 0..10 {
-        workers[holder].decrement_load();
+        fx.workers[0].decrement_load();
     }
 
-    let loads: HashMap<String, WorkerLoadResponse> = urls
-        .iter()
-        .map(|u| {
-            let mut r = backend_queue_load(10, 0, 0);
-            r.sampled_at = Some(sampled_at);
-            (u.clone(), r)
-        })
-        .collect();
-    feed.publish_with_workers(&workers, &loads);
-
-    for _ in 0..10 {
-        workers[holder].increment_load();
-    }
+    fx.publish_all_with_workers(backend_queue_load_at(10, 0, 0, sampled_at), &[]);
+    fx.add_load(0, 10);
     assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(holder),
-        "completions between sampled_at and publish followed by replacements must not double-count to 20 and spill"
+        fx.select(),
+        Some(0),
+        "completions between sampled_at and publish followed by replacements must not double-count"
     );
 }
 
 #[test]
 fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder() {
-    // 1) Overloaded running holder (5 running, 11 idle peers): adding 7 short
-    // cached waiting requests whose queued tokens fit in its 16K prefix must
-    // NOT inflate the comparison mean and shut off the spill gate.
-    let urls12: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
-    let workers12: Vec<Arc<dyn Worker>> = urls12
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy12 = CacheAwarePolicy::with_config(launcher_defaults());
-    policy12.init_workers(&workers12);
-    let feed12 = TestFeed::attached_to(|rx| policy12.set_load_receiver(rx));
-
-    let prefix16k: Vec<u32> = (0..16_384).collect();
-    let mut prompt = prefix16k.clone();
-    prompt.extend(16_384..16_896);
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    let holder12 = policy12.select_worker(&workers12, &info).unwrap();
-
-    let mut loads12: HashMap<String, WorkerLoadResponse> = urls12
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
-        .collect();
-    loads12.insert(urls12[holder12].clone(), backend_queue_load(5, 7, 3_584));
-    feed12.publish(&loads12);
+    // 1) Overloaded running holder (5 running + 7 short waits fitting in 16K prefix) must still spill.
+    let fx12 = SpillFixture::new(12, WorkerRole::Prefill, 16_384, 512);
+    fx12.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(5, 7, 3_584))],
+    );
     assert_ne!(
-        policy12.select_worker(&workers12, &info),
-        Some(holder12),
-        "adding cached waiting requests to an already-overloaded holder must not prevent spilling"
+        fx12.select(),
+        Some(0),
+        "adding cached waiting requests to an overloaded holder must not shut off spilling"
     );
 
-    // 2) Multi-replica case (4 workers, 3 routers): holder caches 16K tokens,
-    // has local=7 on this router, and reports 2 running + 20 waiting short
-    // turns (10,240 queued tokens <= 16,384 held) while 3 peers are idle.
-    // Discounting the holder's 20 waiting requests from its comparison mean
-    // yields avg = 7/4 = 1.75, so local=7 still clears both gates and spills.
-    let urls4: Vec<String> = (0..4).map(|i| format!("http://q{i}:8000")).collect();
-    let workers4: Vec<Arc<dyn Worker>> = urls4
-        .iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
-        .collect();
-    let policy4 = CacheAwarePolicy::with_config(launcher_defaults());
-    policy4.init_workers(&workers4);
-    let feed4 = TestFeed::attached_to(|rx| policy4.set_load_receiver(rx));
-    let holder4 = policy4.select_worker(&workers4, &info).unwrap();
-
-    for _ in 0..7 {
-        workers4[holder4].increment_load();
-    }
-    let mut loads4: HashMap<String, WorkerLoadResponse> = urls4
-        .iter()
-        .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
-        .collect();
-    loads4.insert(urls4[holder4].clone(), backend_queue_load(2, 20, 10_240));
-    feed4.publish_with_workers(&workers4, &loads4);
+    // 2) Multi-replica holder (local=7, 2 running + 20 short waits <= 16K prefix) above 3 idle peers.
+    let fx4 = SpillFixture::new(4, WorkerRole::Prefill, 16_384, 512);
+    fx4.add_load(0, 7);
+    fx4.publish_all_with_workers(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(2, 20, 10_240))],
+    );
     assert_ne!(
-        policy4.select_worker(&workers4, &info),
-        Some(holder4),
+        fx4.select(),
+        Some(0),
         "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
     );
 }
 
 #[test]
 fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean() {
-    // 16 sampled peers each run 6 requests (avg_reported_load = 6.0). An
-    // unsampled cache holder (idx = 20, outside sampled_indices 0..16) also
-    // runs 6 requests plus 96 short waits whose queued tokens fit inside its
-    // 16K held prefix. Because idx = 20 did not contribute to the sampled mean,
-    // `adjusted_avg_reported_load` must keep avg = 6.0 (not subtract 96/16 = 6
-    // down to 0.0) so the balanced holder does not falsely spill.
     let policy = CacheAwarePolicy::with_config(launcher_defaults());
     let sampled: Vec<usize> = (0..16).collect();
     let spill = SpillPoolContext {
         loads: None,
-        now: None,
         avg_local_load: 0.0,
-        avg_reported_load: Some(6.0),
-        reported_count: 16,
+        reported: Some(ReportedPoolSummary {
+            avg_load: 6.0,
+            count: 16,
+            min_backlog: 0,
+            all_reported: true,
+        }),
         sampled_indices: Some(&sampled),
-        all_reported: true,
-        min_backlog: Some(0),
     };
     let holder_fresh = FreshRankLoad {
         running_reqs: 6,
@@ -7960,65 +7462,5 @@ fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean()
     assert!(
         !policy.over_dual_count_gate(20, 0, Some(holder_fresh), spill, 16_384.0, 0.0),
         "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
-    );
-}
-
-#[test]
-fn nested_gateway_rollup_stays_lower_bound_and_never_sets_pool_min_backlog() {
-    let workers = vec![
-        worker_of("http://holder:8000", WorkerType::Prefill),
-        worker_of("http://nested-gw:8000", WorkerType::Prefill),
-    ];
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
-    policy.init_workers(&workers);
-    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-
-    let prompt: Vec<u32> = (0..1_024).collect();
-    let info = SelectWorkerInfo {
-        tokens: Some(&prompt),
-        role: WorkerRole::Prefill,
-        ..Default::default()
-    };
-    workers[1].increment_load();
-    assert_eq!(policy.select_worker(&workers, &info), Some(0));
-    workers[1].decrement_load();
-
-    // Downstream gateway rollup omits idle-unknown workers while reporting one
-    // idle downstream worker (`dp_rank_count: 1`). It must have `all_fresh: false`
-    // so it neither pulls `min_backlog` to 0 nor lowers `avg_reported_load`.
-    let partial_idle_rollup = WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            worker: Some("http://downstream-0:8000".to_string()),
-            dp_rank: 0,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let now = Instant::now();
-    let empty_rollup = WorkerLoadResponse::default();
-    assert_eq!(
-        fresh_rank_load(&empty_rollup, None, now, now, SPILL_REPORT_MAX_AGE),
-        None,
-        "empty report must not fabricate an all_fresh zero-backlog floor"
-    );
-    assert!(
-        !fresh_rank_load(&partial_idle_rollup, None, now, now, SPILL_REPORT_MAX_AGE)
-            .expect("rollup still contributes lower-bound stats")
-            .all_fresh,
-        "multi-worker fleet rollup cannot confirm all downstream workers reported"
-    );
-
-    feed.publish(&HashMap::from([
-        (
-            workers[0].url().to_string(),
-            backend_queue_load(0, 5, 5_000),
-        ),
-        (workers[1].url().to_string(), partial_idle_rollup),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(0),
-        "partial idle nested-gateway rollup must not set min_backlog=0 and force a spill"
     );
 }

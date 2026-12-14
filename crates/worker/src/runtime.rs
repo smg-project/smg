@@ -180,15 +180,10 @@ pub(super) fn routing_state_series(
     }
 }
 
-/// Maximum number of `(Instant, load)` transitions retained per worker so
-/// [`WorkerRuntime::load_at_window`] can reconcile a delayed load report's
-/// sample window against this router's in-flight count at that instant.
+/// Maximum `(Instant, load)` transitions retained per worker for sample-window reconciliation.
 const LOAD_TIMELINE_CAP: usize = 512;
 
-/// Bounded, chronologically ordered log of this router's `load_counter`
-/// transitions on one worker. Empty and bypassed until load monitoring enables
-/// timeline recording on the worker (zero lock, clock, or heap cost on dark
-/// fleets).
+/// Bounded log of `load_counter` transitions on one worker; stays empty until enabled.
 #[derive(Debug, Default)]
 struct LoadTimeline {
     entries: VecDeque<(Instant, usize)>,
@@ -208,11 +203,8 @@ impl LoadTimeline {
         self.entries.push_back((at, load));
     }
 
-    /// Return the local in-flight count throughout `[start, end]` when retained
-    /// history covers `start` and the count did not change across `(start, end]`.
-    /// Returns `None` if `start` predates retained history (before recording
-    /// started or evicted after wrapping `LOAD_TIMELINE_CAP`) or if local load
-    /// changed across a multi-instant sample window.
+    /// Local in-flight count across `[start, end]`, or `None` if `start`
+    /// predates retained history or the count changed during `(start, end]`.
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
         let start_idx = self.entries.partition_point(|&(at, _)| at <= start);
         if start_idx == 0 {
@@ -223,15 +215,10 @@ impl LoadTimeline {
             return Some(baseline);
         }
         let end_idx = self.entries.partition_point(|&(at, _)| at <= end);
-        if self
-            .entries
+        self.entries
             .range(start_idx..end_idx)
             .all(|&(_, load)| load == baseline)
-        {
-            Some(baseline)
-        } else {
-            None
-        }
+            .then_some(baseline)
     }
 }
 
@@ -244,13 +231,9 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
-    /// Activated lazily when a load monitor or publisher reads this worker's
-    /// sample-time load baseline; stays `false` on dark fleets so load counter
-    /// transitions skip the mutex and clock behind one atomic check.
+    /// Lazily enabled when load monitoring reads sample-time baselines; dark
+    /// fleets skip the mutex and clock behind one atomic check.
     load_timeline_enabled: AtomicBool,
-    /// Recent `(Instant, load_counter)` transitions so delayed load reports
-    /// reconcile their local in-flight baseline at `sampled_at` rather than
-    /// publish time.
     load_timeline: Mutex<LoadTimeline>,
     /// Bootstrap rooms the PD admission gate has claimed on this worker and
     /// not yet released. Separate from `load_counter` because admission must
@@ -1203,19 +1186,12 @@ impl WorkerRuntime {
         self.load_counter.load(Ordering::Relaxed)
     }
 
-    /// Enable bounded `(Instant, load_counter)` transition recording on this
-    /// worker and seed an initial anchor at the current instant if empty.
+    /// Enable bounded transition recording and seed an anchor if empty.
     ///
-    /// Samples dated earlier than this initial anchor (such as a pushed record
-    /// arriving right around stream activation whose backdated timestamp
-    /// precedes the anchor) return `None` from [`Self::load_at_window`] and fall
-    /// back safely to `max(local, reported)` without additive post-sample growth.
-    ///
-    /// Synchronizes with concurrent `load_counter` RMWs via `SeqCst`: the
-    /// enabled flag is published under the timeline lock before reading the
-    /// initial counter, while counter updates perform a `SeqCst` RMW before
-    /// reading the flag. Every racing update is therefore either visible in
-    /// the initial anchor or observes `true` and records behind the lock.
+    /// Samples older than the anchor return `None` from [`Self::load_at_window`].
+    /// Synchronizes with `load_counter` RMWs via `SeqCst` (flag published under
+    /// the lock before reading the counter; counter RMW precedes reading the
+    /// flag) so no racing update is missed.
     pub fn enable_load_timeline(&self) {
         if self.load_timeline_enabled.load(Ordering::Acquire) {
             return;
@@ -2373,90 +2349,46 @@ mod tests {
     }
 
     #[test]
-    fn load_at_reconciles_completions_and_arrivals_around_sample_instant() {
+    fn load_timeline_reconciles_windows_and_evicts_past_cap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut tl = LoadTimeline::default();
+        tl.record(ms(10), 0);
+        tl.record(ms(20), 10);
+        tl.record(ms(20), 10); // same-instant coalesce
+        tl.record(ms(30), 0);
+        tl.record(ms(50), 8);
+
+        for (start, end, want, msg) in [
+            (ms(5), ms(5), None, "before anchor yields None"),
+            (ms(15), ms(15), Some(0), "prior to first arrival was 0"),
+            (ms(25), ms(25), Some(10), "post-sample completions keep 10"),
+            (ms(15), ms(25), None, "window spanning change yields None"),
+            (ms(35), ms(45), Some(0), "unchanged window keeps baseline"),
+            (ms(40), ms(40), Some(0), "post-sample arrivals keep 0"),
+        ] {
+            assert_eq!(tl.load_at_window(start, end), want, "{msg}");
+        }
+
+        // Wrapping LOAD_TIMELINE_CAP evicts older instants so they return None.
+        for i in 0..LOAD_TIMELINE_CAP as u64 {
+            tl.record(ms(60 + i), (i % 2) as usize);
+        }
+        assert_eq!(tl.load_at_window(ms(25), ms(25)), None, "evicted instant");
+
+        // WorkerRuntime stays inert until enabled, then records inc/dec.
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
-        let before_enable = Instant::now();
-        assert_eq!(
-            runtime.load_at_window(before_enable, before_enable),
-            None,
-            "disabled timeline must return None without recording"
-        );
-
+        let before = Instant::now();
+        assert_eq!(runtime.load_at_window(before, before), None, "disabled");
         runtime.enable_load_timeline();
-        thread::sleep(Duration::from_millis(2));
-        let before_any = Instant::now();
-        assert_eq!(runtime.load_at_window(before_any, before_any), Some(0));
-
-        // 10 local requests start before `sampled_at`, then finish afterward.
-        for _ in 0..10 {
-            runtime.increment_load();
-        }
-        thread::sleep(Duration::from_millis(2));
-        let sampled_at = Instant::now();
-        thread::sleep(Duration::from_millis(2));
-        for _ in 0..10 {
-            assert!(runtime.try_decrement_load());
-        }
-        assert_eq!(runtime.load(), 0);
-        assert_eq!(
-            runtime.load_at_window(before_any, before_any),
-            Some(0),
-            "before the first arrival, historical load was 0"
-        );
-        assert_eq!(
-            runtime.load_at_window(sampled_at, sampled_at),
-            Some(10),
-            "completions after sampled_at must not lower the reconciled sample load"
-        );
-        assert_eq!(
-            runtime.load_at_window(before_any, sampled_at),
-            None,
-            "a sample window spanning load changes must return None"
-        );
-
-        // 8 new arrivals after a second sample must not raise that sample's load.
-        thread::sleep(Duration::from_millis(2));
-        let idle_sample = Instant::now();
-        thread::sleep(Duration::from_millis(2));
-        let idle_sample_end = Instant::now();
-        assert_eq!(
-            runtime.load_at_window(idle_sample, idle_sample_end),
-            Some(0),
-            "a sample window with no load changes preserves its exact baseline"
-        );
-        thread::sleep(Duration::from_millis(2));
-        for _ in 0..8 {
-            runtime.increment_load();
-        }
-        assert_eq!(runtime.load(), 8);
-        assert_eq!(
-            runtime.load_at_window(idle_sample, idle_sample),
-            Some(0),
-            "arrivals after sampled_at must not inflate the reconciled sample load"
-        );
-
-        // Wrapping the 512-entry history must return None for instants older
-        // than the oldest retained entry instead of returning a post-sample load.
-        for _ in 0..8 {
-            assert!(runtime.try_decrement_load());
-        }
-        for _ in 0..10 {
-            runtime.increment_load();
-        }
-        thread::sleep(Duration::from_millis(2));
-        let pre_wrap_sample = Instant::now();
-        thread::sleep(Duration::from_millis(2));
-        for _ in 0..10 {
-            assert!(runtime.try_decrement_load());
-        }
-        for _ in 0..LOAD_TIMELINE_CAP {
-            runtime.increment_load();
-            assert!(runtime.try_decrement_load());
-        }
-        assert_eq!(
-            runtime.load_at_window(pre_wrap_sample, pre_wrap_sample),
-            None,
-            "a sample predating wrapped timeline history must yield an unknown baseline"
-        );
+        let anchor = Instant::now();
+        assert_eq!(runtime.load_at_window(anchor, anchor), Some(0));
+        assert!(runtime.try_increment_load(10));
+        runtime.increment_load();
+        let at_two = Instant::now();
+        assert_eq!(runtime.load_at_window(at_two, at_two), Some(2));
+        assert!(runtime.try_decrement_load());
+        let at_one = Instant::now();
+        assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
     }
 }

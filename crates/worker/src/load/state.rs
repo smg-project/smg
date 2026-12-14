@@ -83,14 +83,8 @@ struct LoadEntry {
     /// process's clock: the report's own instant, else the publish instant
     /// (the latest the sample can have been taken).
     sampled_at: Instant,
-    /// This router's reconciled local in-flight baseline for the report:
-    /// captured via [`Worker::load_at_window`] across the busy ranks' sample
-    /// instants on fresh updates, preserved across idle-only DP heartbeats
-    /// with unchanged rank membership, and cleared to `None` when an idle DP
-    /// rank disappears while `prev > 0`, when retained timeline history does
-    /// not cover the sample, or when busy ranks span distinct instants across a
-    /// local load change (`None` also for synthetic snapshots without live
-    /// workers; skips additive post-sample credit).
+    /// Reconciled local in-flight baseline for this sample (or `None` when
+    /// unknown or built from synthetic test fixtures without live workers).
     local_at_sample: Option<usize>,
     /// The exact worker the report came from, so an eviction removes only
     /// its own incarnation's entry and never a same-URL replacement's fresh
@@ -117,6 +111,14 @@ impl LoadEntry {
 
     fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
+    }
+
+    fn matches_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
+            return true;
+        }
+        self.came_from(worker)
     }
 }
 
@@ -166,23 +168,19 @@ impl LoadSnapshot {
         self.sample_for(worker).map(|(load, at, _)| (load, at))
     }
 
-    /// A worker's report with its sample instant and this router's reconciled
-    /// local in-flight baseline for that sample (`None` for synthetic snapshots
-    /// built without live workers). Matches `entry.source` against `worker`'s
-    /// incarnation so a stale report from a replaced worker at the same URL is
-    /// ignored until evicted; synthetic test fixtures (`no_source`) match by URL.
+    /// Live report of `worker` with its sample instant and reconciled local
+    /// in-flight baseline, verified against `worker`'s incarnation.
     #[inline]
     pub fn report_for_worker(
         &self,
         worker: &Arc<dyn Worker>,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
         let entry = self.entries.get(worker.url())?;
-        let sample = (&*entry.load, entry.sampled_at, entry.local_at_sample);
-        #[cfg(any(test, feature = "test-util"))]
-        if Weak::ptr_eq(&entry.source, &Self::no_source()) {
-            return Some(sample);
-        }
-        entry.came_from(worker).then_some(sample)
+        entry.matches_worker(worker).then_some((
+            &*entry.load,
+            entry.sampled_at,
+            entry.local_at_sample,
+        ))
     }
 
     /// A worker's report as [`Self::report`] gives it, and where the
@@ -218,12 +216,9 @@ impl LoadSnapshot {
             .entries
             .get(url)
             .or_else(|| self.kept.get(url).map(|kept| &kept.entry))?;
-        let sample = (&*entry.load, entry.sampled_at, entry.publication);
-        #[cfg(any(test, feature = "test-util"))]
-        if Weak::ptr_eq(&entry.source, &Self::no_source()) {
-            return Some(sample);
-        }
-        entry.came_from(worker).then_some(sample)
+        entry
+            .matches_worker(worker)
+            .then_some((&*entry.load, entry.sampled_at, entry.publication))
     }
 
     fn entry_or_kept(&self, url: &str) -> Option<&LoadEntry> {
@@ -313,35 +308,37 @@ impl TestFeed {
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
     }
 
-    /// Publish `loads` while reconciling each live worker's `local_at_sample`
+    /// Publish `loads` while reconciling each worker's `local_at_sample`
     /// against its load timeline, matching `LoadState::publish`.
     pub fn publish_with_workers(
         &self,
         workers: &[Arc<dyn Worker>],
         loads: &HashMap<String, WorkerLoadResponse>,
     ) {
-        for worker in workers {
-            worker.enable_load_timeline();
-        }
+        let by_url: FxHashMap<&str, &Arc<dyn Worker>> = workers
+            .iter()
+            .inspect(|w| w.enable_load_timeline())
+            .map(|w| (w.url(), w))
+            .collect();
         let published_at = Instant::now();
         let publication = next_publication();
-        let workers_by_url: FxHashMap<&str, &Arc<dyn Worker>> =
-            workers.iter().map(|w| (w.url(), w)).collect();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
-                let local_at_sample = workers_by_url
+                let local = by_url
                     .get(url.as_str())
                     .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
-                let entry = LoadEntry::new(
-                    LoadSnapshot::no_source(),
-                    Arc::new(load.clone()),
-                    sampled_at,
-                    local_at_sample,
-                    publication,
-                );
-                (Arc::<str>::from(url.as_str()), entry)
+                (
+                    Arc::<str>::from(url.as_str()),
+                    LoadEntry::new(
+                        LoadSnapshot::no_source(),
+                        Arc::new(load.clone()),
+                        sampled_at,
+                        local,
+                        publication,
+                    ),
+                )
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
@@ -463,6 +460,8 @@ impl<G: Generation> LoadState<G> {
             .filter(|(worker, _)| self.is_current_incarnation(worker))
             .map(|(worker, load)| {
                 worker.enable_load_timeline();
+                // Sample after `enable_load_timeline` so a newly seeded anchor
+                // does not postdate `sampled_at` on the first poll.
                 let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
                 let local_at_sample = reconcile_local_at_sample(&worker, &load, sampled_at);
                 let entry = LoadEntry::new(
@@ -558,28 +557,11 @@ impl<G: Generation> LoadState<G> {
                 match entries.entry(url) {
                     Entry::Occupied(mut slot) => {
                         if Weak::ptr_eq(&slot.get().source, &entry.source) {
-                            match local_baseline_action(&slot.get().load, &entry.load) {
-                                LocalBaselineAction::Refresh => {}
-                                LocalBaselineAction::Preserve => {
-                                    // Unchanged (or purely growing) rank set with only idle
-                                    // updates: keep the prior baseline so completions and
-                                    // replacements on a retained busy rank do not double-count.
-                                    entry.local_at_sample = slot.get().local_at_sample;
-                                }
-                                LocalBaselineAction::ClearUnknown => {
-                                    // A previously idle rank disappeared while busy ranks kept
-                                    // their older stamps. When the prior baseline was already 0,
-                                    // no local completions could have happened on either rank, so
-                                    // preserving `Some(0)` retains post-sample growth credit;
-                                    // otherwise an unpinned grouped worker cannot attribute local
-                                    // completions between the dropped and surviving ranks, so
-                                    // clear the baseline to `None` until a surviving rank refreshes.
-                                    entry.local_at_sample = match slot.get().local_at_sample {
-                                        Some(0) => Some(0),
-                                        _ => None,
-                                    };
-                                }
-                            }
+                            entry.local_at_sample = resolve_local_at_sample(
+                                slot.get(),
+                                &entry.load,
+                                entry.local_at_sample,
+                            );
                         }
                         let old = slot.insert(entry);
                         if !Weak::ptr_eq(&old.source, &slot.get().source) {
@@ -757,18 +739,14 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
-/// Reconcile this router's local in-flight baseline against `load`'s sample
-/// window.
-///
-/// For DP-rank reports, uses the span `[min_at, max_at]` across ranks that
-/// report load (running/waiting requests or queued tokens) — falling back to
-/// `sampled_at` when all ranks are idle or omit per-rank timestamps. That way:
-/// - a merged earlier idle push + newer busy poll reconciles at the busy
-///   polled rank's instant rather than the earlier push's instant (preventing
-///   double-counting dispatches that arrived between the two), and
-/// - a merged report whose busy ranks span distinct instants returns `None`
-///   whenever local load changed in between (skipping additive credit instead
-///   of guessing rank attribution).
+fn row_is_busy(row: &crate::worker::SchedulerLoadSnapshot) -> bool {
+    row.num_running_reqs > 0 || row.num_waiting_reqs > 0 || row.num_waiting_uncached_tokens > 0
+}
+
+/// Reconcile local in-flight baseline against `load`'s busy-rank sample window
+/// (or `sampled_at` when all ranks are idle / non-DP). Preserves `Some(0)` when
+/// local load was 0 at every busy rank's sample instant despite an intervening
+/// transient request.
 fn reconcile_local_at_sample(
     worker: &Arc<dyn Worker>,
     load: &WorkerLoadResponse,
@@ -776,16 +754,8 @@ fn reconcile_local_at_sample(
 ) -> Option<usize> {
     let mut busy_window: Option<(Instant, Instant)> = None;
     let mut all_busy_zero = true;
-    let mut any_busy = false;
     if load.ranks_are_dp_ranks() {
-        for row in &load.loads {
-            let is_busy = row.num_running_reqs > 0
-                || row.num_waiting_reqs > 0
-                || row.num_waiting_uncached_tokens > 0;
-            if !is_busy {
-                continue;
-            }
-            any_busy = true;
+        for row in load.loads.iter().filter(|r| row_is_busy(r)) {
             let at = row.sampled_at.unwrap_or(sampled_at);
             busy_window = Some(match busy_window {
                 Some((lo, hi)) => (lo.min(at), hi.max(at)),
@@ -797,84 +767,56 @@ fn reconcile_local_at_sample(
         }
     }
     let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
-    if let Some(baseline) = worker.load_at_window(start, end) {
-        return Some(baseline);
-    }
-    // If local load was 0 at every contributing busy rank's sample instant,
-    // none of those ranks can include any currently active or subsequent local
-    // dispatch even if a transient request started and finished between them.
-    if any_busy && all_busy_zero {
-        return Some(0);
-    }
-    None
+    worker
+        .load_at_window(start, end)
+        .or_else(|| (busy_window.is_some() && all_busy_zero).then_some(0))
 }
 
-/// How [`LoadState::publish`] updates `local_at_sample` when a same-incarnation
-/// worker republishes a DP-rank load report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalBaselineAction {
-    /// A busy rank updated, appeared, or disappeared (or the report is empty,
-    /// non-DP, or polled without per-rank timestamps): replace with the new
-    /// sample's reconciled local count.
-    Refresh,
-    /// Every previously listed rank remains present, at least one rank keeps
-    /// its prior `Some(sampled_at)`, and all updated/added ranks are idle:
-    /// keep the prior baseline unchanged.
-    Preserve,
-    /// Every previously busy rank stayed present and unchanged and all
-    /// updated/added ranks are idle, but at least one previously idle rank
-    /// disappeared: clear the baseline to `None` so additive credit is skipped
-    /// rather than guessing which rank absorbed local completions.
-    ClearUnknown,
-}
-
-fn local_baseline_action(
-    old: &WorkerLoadResponse,
+/// Resolve `local_at_sample` across a same-incarnation DP republish:
+/// - refresh to `fresh` whenever any busy rank changed/appeared/departed or no
+///   prior rank kept its `Some(sampled_at)`;
+/// - preserve `old.local_at_sample` across idle-only updates with no dropped
+///   ranks;
+/// - when an idle rank disappeared while busy ranks kept old stamps, keep
+///   `Some(0)` and clear non-zero baselines to `None` to avoid double-counting.
+fn resolve_local_at_sample(
+    old: &LoadEntry,
     new: &WorkerLoadResponse,
-) -> LocalBaselineAction {
-    if old.loads.is_empty()
+    fresh: Option<usize>,
+) -> Option<usize> {
+    if old.load.loads.is_empty()
         || new.loads.is_empty()
         || !new.ranks_are_dp_ranks()
-        || !old.ranks_are_dp_ranks()
+        || !old.load.ranks_are_dp_ranks()
     {
-        return LocalBaselineAction::Refresh;
+        return fresh;
     }
-    let is_busy = |r: &crate::worker::SchedulerLoadSnapshot| {
-        r.num_running_reqs > 0 || r.num_waiting_reqs > 0 || r.num_waiting_uncached_tokens > 0
-    };
     let mut dropped_idle = false;
-    for or in &old.loads {
+    for or in &old.load.loads {
         if !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank) {
-            if is_busy(or) {
-                return LocalBaselineAction::Refresh;
+            if row_is_busy(or) {
+                return fresh;
             }
             dropped_idle = true;
         }
     }
     let mut kept_older = false;
     for nr in &new.loads {
-        match old.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
+        match old.load.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
             Some(or) if nr.sampled_at.is_some() && nr.sampled_at == or.sampled_at => {
                 kept_older = true;
             }
-            Some(or) => {
-                if is_busy(nr) || is_busy(or) {
-                    return LocalBaselineAction::Refresh;
-                }
-            }
-            None => {
-                if is_busy(nr) {
-                    return LocalBaselineAction::Refresh;
-                }
-            }
+            Some(or) if row_is_busy(nr) || row_is_busy(or) => return fresh,
+            None if row_is_busy(nr) => return fresh,
+            _ => {}
         }
     }
     if !kept_older {
-        LocalBaselineAction::Refresh
+        fresh
     } else if dropped_idle {
-        LocalBaselineAction::ClearUnknown
+        (old.local_at_sample == Some(0)).then_some(0)
     } else {
-        LocalBaselineAction::Preserve
+        old.local_at_sample
     }
 }
 
@@ -1266,303 +1208,123 @@ mod tests {
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(1));
     }
 
-    #[test]
-    fn idle_rank_heartbeat_preserves_local_at_sample_while_busy_update_refreshes_it() {
+    fn dp_report(
+        sampled_at: Option<Instant>,
+        ranks: &[(i32, i32, Option<Instant>)],
+    ) -> Arc<WorkerLoadResponse> {
+        Arc::new(WorkerLoadResponse {
+            dp_rank_count: ranks.len() as i32,
+            sampled_at,
+            loads: ranks
+                .iter()
+                .map(
+                    |&(dp_rank, num_running_reqs, row_at)| SchedulerLoadSnapshot {
+                        dp_rank,
+                        num_running_reqs,
+                        sampled_at: row_at,
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn adjust_load(worker: &Arc<dyn Worker>, delta: isize) {
+        for _ in 0..delta.unsigned_abs() {
+            if delta > 0 {
+                worker.increment_load();
+            } else {
+                worker.decrement_load();
+            }
+        }
+    }
+
+    fn publish_baseline(
+        state: &LoadState,
+        worker: &Arc<dyn Worker>,
+        report: Arc<WorkerLoadResponse>,
+    ) -> Option<Option<usize>> {
+        let _ = state.publish_group(&[], vec![(Arc::clone(worker), report)]);
+        state.snapshot().report_for_worker(worker).map(|r| r.2)
+    }
+
+    fn setup_timeline_worker(url: &str) -> (Arc<WorkerRegistry>, LoadState, Arc<dyn Worker>) {
         let (registry, state) = setup();
-        let worker = ready_worker("http://w1:8080", "m");
+        let worker = ready_worker(url, "m");
         worker.enable_load_timeline();
         registry.register(Arc::clone(&worker)).unwrap();
+        (registry, state, worker)
+    }
 
+    fn tick() -> Instant {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Instant::now()
+    }
+
+    #[test]
+    fn idle_rank_heartbeat_preserves_local_at_sample_while_busy_update_refreshes_it() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
         let t0 = Instant::now();
-        let initial = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t0),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t0),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t0),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), initial)]);
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let pub_bl = |at, ranks: &[(i32, i32, Option<Instant>)]| {
+            publish_baseline(&state, &worker, dp_report(at, ranks))
+        };
+
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            pub_bl(Some(t0), &[(0, 10, Some(t0)), (1, 0, Some(t0))]),
             Some(Some(0))
         );
 
-        // 10 local dispatches arrive before rank 1 sends an idle-only heartbeat.
-        for _ in 0..10 {
-            worker.increment_load();
-        }
-        let t1 = t0 + std::time::Duration::from_millis(100);
-        let idle_heartbeat = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t1),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t0),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t1),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), idle_heartbeat)]);
+        // +10 local dispatches: idle heartbeat, idle sibling swap, and identical replay keep 0.
+        adjust_load(&worker, 10);
+        let swapped = dp_report(Some(ms(150)), &[(0, 10, Some(t0)), (2, 0, Some(ms(150)))]);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(0)),
-            "an idle-only sibling heartbeat must preserve the previous local_at_sample baseline"
+            pub_bl(Some(ms(100)), &[(0, 10, Some(t0)), (1, 0, Some(ms(100)))]),
+            Some(Some(0))
+        );
+        assert_eq!(
+            publish_baseline(&state, &worker, swapped.clone()),
+            Some(Some(0))
+        );
+        assert_eq!(
+            publish_baseline(&state, &worker, Arc::new((*swapped).clone())),
+            Some(Some(0))
         );
 
-        // Replacing an idle sibling ([0 busy, 1 idle] -> [0 busy, 2 idle])
-        // while busy rank 0 keeps its timestamp must also preserve the baseline.
-        let t1b = t1 + std::time::Duration::from_millis(50);
-        let replaced_idle_sibling = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t1b),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t0),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 2,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t1b),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(
-            &[],
-            vec![(Arc::clone(&worker), replaced_idle_sibling.clone())],
-        );
+        // Fresh busy rank refreshes baseline to 10 even while idle sibling keeps its stamp.
+        let t2 = ms(200);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(0)),
-            "replacing an idle sibling rank while a busy rank keeps its sample must preserve local_at_sample"
+            pub_bl(Some(t2), &[(0, 20, Some(t2)), (2, 0, Some(ms(150)))]),
+            Some(Some(10))
         );
 
-        // Re-publishing a separately allocated report with the exact same
-        // per-rank timestamps must also preserve the baseline instead of
-        // resetting it.
-        let replayed_sibling = Arc::new((*replaced_idle_sibling).clone());
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replayed_sibling)]);
+        // Completions (10 -> 0): unchanged-membership idle heartbeat keeps 10; dropping idle rank clears to None.
+        adjust_load(&worker, -10);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(0)),
-            "re-publishing unchanged per-rank timestamps must preserve local_at_sample"
+            pub_bl(Some(ms(220)), &[(0, 20, Some(t2)), (2, 0, Some(ms(220)))]),
+            Some(Some(10))
         );
+        assert_eq!(pub_bl(Some(t2), &[(0, 20, Some(t2))]), Some(None));
 
-        // Once rank 0 publishes a fresh sample while rank 2 keeps its prior
-        // timestamp `t1b`, the busy-rank update forces local_at_sample to 10.
-        let t2 = t1 + std::time::Duration::from_millis(100);
-        let serving_refresh = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t2),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 20,
-                    sampled_at: Some(t2),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 2,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t1b),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), serving_refresh)]);
+        // Retracting a busy rank refreshes baseline upward (5 -> 8).
+        adjust_load(&worker, 5);
+        let t2b = ms(250);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(10)),
-            "a fresh sample on a serving rank must refresh local_at_sample even when an idle sibling keeps its timestamp"
-        );
-
-        // If those 10 local requests finish (worker.load() -> 0) and idle
-        // sibling rank 2 sends a heartbeat with unchanged rank membership,
-        // the baseline must stay at 10 so 10 replacement sends do not
-        // double-count against rank 0's retained row.
-        for _ in 0..10 {
-            worker.decrement_load();
-        }
-        let t2_idle_hb = t2 + std::time::Duration::from_millis(20);
-        let idle_hb_after_finish = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t2_idle_hb),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 20,
-                    sampled_at: Some(t2),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 2,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t2_idle_hb),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), idle_hb_after_finish)]);
-        assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(10)),
-            "an idle sibling heartbeat with unchanged rank membership must preserve the prior baseline after completions"
-        );
-
-        // Once the idle sibling actually disappears while retaining rank 0's
-        // exact row (20 running @ t2), an unpinned grouped worker cannot tell
-        // whether local completions happened on rank 0 or the dropped rank, so
-        // the baseline clears to None (skipping additive credit rather than
-        // double-counting replacements on rank 0).
-        let dropped_idle_sibling = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 1,
-            sampled_at: Some(t2),
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 20,
-                sampled_at: Some(t2),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), dropped_idle_sibling)]);
-        assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(None),
-            "dropping an idle rank while retaining a busy row must clear local_at_sample to None"
-        );
-
-        // Retracting a busy rank ([0 busy, 1 idle] -> [1 idle, 2 idle]) must
-        // refresh local_at_sample upward to current load (5 -> 8) even when
-        // rank 1 keeps its timestamp and rank 2 arrives idle.
-        for _ in 0..5 {
-            worker.increment_load();
-        }
-        let t2b = t2 + std::time::Duration::from_millis(50);
-        let two_ranks = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t2b),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t2b),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t2b),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), two_ranks)]);
-        assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            pub_bl(Some(t2b), &[(0, 10, Some(t2b)), (1, 0, Some(t2b))]),
             Some(Some(5))
         );
-        for _ in 0..3 {
-            worker.increment_load();
-        }
-        let t3 = t2b + std::time::Duration::from_millis(50);
-        let retracted_rank0 = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t3),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t2b),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 2,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t3),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), retracted_rank0)]);
+        adjust_load(&worker, 3);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(8)),
-            "retracting a busy rank must refresh local_at_sample to current load"
+            pub_bl(Some(ms(300)), &[(1, 0, Some(t2b)), (2, 0, Some(ms(300)))]),
+            Some(Some(8))
         );
-        for _ in 0..8 {
-            worker.decrement_load();
-        }
+        adjust_load(&worker, -8);
 
-        // Pure polled snapshots omit per-rank sampled_at (None); adding a newly
-        // idle rank must NOT treat None == None as an unchanged rank.
-        let poll1 = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 0,
-                sampled_at: None,
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), poll1)]);
-        for _ in 0..5 {
-            worker.increment_load();
-        }
-        let poll2 = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 5,
-                    sampled_at: None,
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 0,
-                    sampled_at: None,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), poll2)]);
-        assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(5)),
-            "polled rows with sampled_at: None must always refresh local_at_sample"
-        );
+        // Polled rows with `sampled_at: None` never match as unchanged and always refresh.
+        let _ = pub_bl(None, &[(0, 0, None)]);
+        adjust_load(&worker, 5);
+        assert_eq!(pub_bl(None, &[(0, 5, None), (1, 0, None)]), Some(Some(5)));
     }
 
     #[test]
@@ -1584,194 +1346,87 @@ mod tests {
 
     #[test]
     fn delayed_publish_reconciles_local_at_sample_at_sample_instant() {
-        let (registry, state) = setup();
-        let worker = ready_worker("http://w1:8080", "m");
-        worker.enable_load_timeline();
-        registry.register(Arc::clone(&worker)).unwrap();
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
 
-        // 10 local requests are in flight at `sampled_at`, then finish before
-        // `publish` runs. The baseline must stay 10 (not 0) so 10 replacements
-        // do not double-count to 20.
-        for _ in 0..10 {
-            worker.increment_load();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let sampled_at = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        for _ in 0..10 {
-            worker.decrement_load();
-        }
-        let delayed = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 1,
-            sampled_at: Some(sampled_at),
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 10,
-                sampled_at: Some(sampled_at),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), delayed)]);
+        // Completions after `sampled_at` must keep baseline at 10.
+        adjust_load(&worker, 10);
+        let sampled_at = tick();
+        let _ = tick();
+        adjust_load(&worker, -10);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(sampled_at), &[(0, 10, Some(sampled_at))])
+            ),
             Some(Some(10)),
-            "completions between sampled_at and publish must not lower local_at_sample"
+            "completions after sampled_at must not lower local_at_sample"
         );
 
-        // Conversely, 8 local requests arriving after `sampled_at2` and before
-        // `publish` must leave `local_at_sample` at 0 so they count as growth.
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let sampled_at2 = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        for _ in 0..8 {
-            worker.increment_load();
-        }
-        let external = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 1,
-            sampled_at: Some(sampled_at2),
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 10,
-                sampled_at: Some(sampled_at2),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), external)]);
+        // Arrivals after `sampled_at2` must keep baseline at 0.
+        let sampled_at2 = tick();
+        let _ = tick();
+        adjust_load(&worker, 8);
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(sampled_at2), &[(0, 10, Some(sampled_at2))])
+            ),
             Some(Some(0)),
-            "arrivals between sampled_at and publish must not be absorbed into local_at_sample"
+            "arrivals after sampled_at must not inflate local_at_sample"
         );
     }
 
     #[test]
     fn merged_push_and_poll_reconciles_against_busy_rank_sample() {
-        let (registry, state) = setup();
-        let worker = ready_worker("http://w1:8080", "m");
-        worker.enable_load_timeline();
-        registry.register(Arc::clone(&worker)).unwrap();
-
-        // Rank 0 pushed idle at t_push while local load was 0. Then 10 local
-        // requests arrive and are already counted on polled rank 1 at t_poll.
-        // `monitor.rs` dates the merged response at the earlier push (`t_push`),
-        // but reconciling against the busy rank's sample (`t_poll`) keeps the
-        // baseline at 10 instead of 0 so those 10 dispatches are not counted twice.
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t_push = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        for _ in 0..10 {
-            worker.increment_load();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t_poll = Instant::now();
-
-        let merged_idle_push_busy_poll = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t_push),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 0,
-                    sampled_at: Some(t_push),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t_poll),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), merged_idle_push_busy_poll)]);
+        // Earlier idle push + newer busy poll after +10 load reconciles at the busy rank (10).
+        let (_r1, s1, w1) = setup_timeline_worker("http://w1:8080");
+        let t_push = tick();
+        let _ = tick();
+        adjust_load(&w1, 10);
+        let t_poll = tick();
         assert_eq!(
-            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            publish_baseline(
+                &s1,
+                &w1,
+                dp_report(Some(t_push), &[(0, 0, Some(t_push)), (1, 10, Some(t_poll))])
+            ),
             Some(Some(10)),
-            "merged earlier idle push + newer busy poll must reconcile at the busy rank's sample"
+            "merged earlier idle push + newer busy poll reconciles at busy rank"
         );
 
-        // When both ranks are busy at distinct timestamps and local load
-        // changed between them, the baseline must clear to None rather than
-        // guessing rank attribution.
-        let (registry2, state2) = setup();
-        let worker2 = ready_worker("http://w2:8080", "m");
-        worker2.enable_load_timeline();
-        registry2.register(Arc::clone(&worker2)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t2_push = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        for _ in 0..10 {
-            worker2.increment_load();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t2_poll = Instant::now();
-        let merged_two_busy_ranks = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t2_push),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 5,
-                    sampled_at: Some(t2_push),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 10,
-                    sampled_at: Some(t2_poll),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state2.publish_group(&[], vec![(Arc::clone(&worker2), merged_two_busy_ranks)]);
+        // Two busy ranks spanning a local load change yield None.
+        let (_r2, s2, w2) = setup_timeline_worker("http://w2:8080");
+        let t2_a = tick();
+        let _ = tick();
+        adjust_load(&w2, 10);
+        let t2_b = tick();
         assert_eq!(
-            state2.snapshot().report_for_worker(&worker2).map(|r| r.2),
+            publish_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(t2_a), &[(0, 5, Some(t2_a)), (1, 10, Some(t2_b))])
+            ),
             Some(None),
-            "merged busy ranks spanning a local load change must yield an unknown baseline"
+            "merged busy ranks spanning load change yield unknown baseline"
         );
 
-        // If local load was 0 at every contributing busy rank's sample instant,
-        // a transient local request that started and finished between t0 and t1
-        // must still preserve a 0 baseline so subsequent dispatches count as growth.
-        let (registry3, state3) = setup();
-        let worker3 = ready_worker("http://w3:8080", "m");
-        worker3.enable_load_timeline();
-        registry3.register(Arc::clone(&worker3)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t3_a = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        worker3.increment_load();
-        worker3.decrement_load();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let t3_b = Instant::now();
-        let external_both_zero = Arc::new(WorkerLoadResponse {
-            dp_rank_count: 2,
-            sampled_at: Some(t3_a),
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    num_running_reqs: 5,
-                    sampled_at: Some(t3_a),
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    num_running_reqs: 5,
-                    sampled_at: Some(t3_b),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let _ = state3.publish_group(&[], vec![(Arc::clone(&worker3), external_both_zero)]);
+        // Zero local load at every busy rank's sample preserves 0 across a transient request.
+        let (_r3, s3, w3) = setup_timeline_worker("http://w3:8080");
+        let t3_a = tick();
+        let _ = tick();
+        w3.increment_load();
+        w3.decrement_load();
+        let t3_b = tick();
         assert_eq!(
-            state3.snapshot().report_for_worker(&worker3).map(|r| r.2),
+            publish_baseline(
+                &s3,
+                &w3,
+                dp_report(Some(t3_a), &[(0, 5, Some(t3_a)), (1, 5, Some(t3_b))])
+            ),
             Some(Some(0)),
-            "zero local load at every busy rank's sample instant must preserve a 0 baseline across a transient request"
+            "zero local load at every busy rank preserves 0 across transient request"
         );
     }
 }

@@ -3918,24 +3918,24 @@ mod tests {
         let count = 4_u32;
         let dir = tempfile::tempdir().unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
-        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let ranks = (0..count).map(|index| {
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ranks = (0..count).map(|i| {
             connect_to_frontend(
-                &handshake,
-                EngineId::from_engine_index(index),
+                &hs,
+                EngineId::from_engine_index(i),
                 EngineCoreReadyResponse {
-                    data_parallel_rank: index,
+                    data_parallel_rank: i,
                     ..default_ready_response()
                 },
             )
         });
         let (client, engines) = tokio::join!(
             ZmqEngineClient::connect(
-                &handshake,
-                &input,
-                &output,
+                &hs,
+                &inp,
+                &out,
                 count as usize,
-                "org/repo".to_string(),
+                "org/repo".into(),
                 EosTokenIds::default(),
                 RuntimeType::TokenSpeed,
                 Duration::from_secs(10),
@@ -3943,23 +3943,19 @@ mod tests {
             futures::future::join_all(ranks),
         );
         let client = client.expect("adapter connect");
-        let mut engines: Vec<MockEngine> = engines
-            .into_iter()
-            .map(|engine| engine.expect("mock engine"))
-            .collect();
+        let mut engines: Vec<MockEngine> = engines.into_iter().map(Result::unwrap).collect();
+        async fn send_idle(engine: &mut MockEngine, engine_index: u32) {
+            let msg = BatchTokenIDOutSlim {
+                engine_index,
+                kv_total_pages: 1,
+                ..Default::default()
+            };
+            let bytes = bytes::Bytes::from(encode_msgpack(&msg).unwrap());
+            engine.send_output(vec![bytes]).await.unwrap();
+        }
 
-        // Only rank 0 reports idle: both get_loads and get_loads_by_rank must
-        // advertise dp_rank_count == 4 so lists_every_rank() stays false.
-        let report0 = BatchTokenIDOutSlim {
-            engine_index: 0,
-            num_running: 0,
-            kv_total_pages: 1,
-            ..Default::default()
-        };
-        engines[0]
-            .send_output(vec![bytes::Bytes::from(encode_msgpack(&report0).unwrap())])
-            .await
-            .unwrap();
+        // Rank 0 alone: both getters advertise dp_rank_count == 4 so lists_every_rank() is false.
+        send_idle(&mut engines[0], 0).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while client.engine_load(0).is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3967,37 +3963,28 @@ mod tests {
         })
         .await
         .expect("rank 0 load arrives");
+        for read in [client.get_loads(), client.get_loads_by_rank()] {
+            assert_eq!(
+                (
+                    read.loads.len(),
+                    read.dp_rank_count,
+                    read.lists_every_rank()
+                ),
+                (1, 4, false)
+            );
+        }
 
-        let partial = client.get_loads();
-        assert_eq!(partial.loads.len(), 1);
-        assert_eq!(partial.dp_rank_count, 4);
-        assert!(!partial.lists_every_rank());
-
-        let partial_by_rank = client.get_loads_by_rank();
-        assert_eq!(partial_by_rank.loads.len(), 1);
-        assert_eq!(partial_by_rank.dp_rank_count, 4);
-        assert!(!partial_by_rank.lists_every_rank());
-
-        for (index, engine) in (1..count).zip(&mut engines[1..]) {
-            let report = BatchTokenIDOutSlim {
-                engine_index: index,
-                num_running: 0,
-                kv_total_pages: 1,
-                ..Default::default()
-            };
-            engine
-                .send_output(vec![bytes::Bytes::from(encode_msgpack(&report).unwrap())])
-                .await
-                .unwrap();
+        // Remaining ranks arrive: both getters report complete.
+        for (i, engine) in (1..count).zip(&mut engines[1..]) {
+            send_idle(engine, i).await;
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while (0..count).any(|index| client.engine_load(index).is_none()) {
+            while (0..count).any(|i| client.engine_load(i).is_none()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("all rank loads arrive");
-
         assert!(client.get_loads().lists_every_rank());
         assert!(client.get_loads_by_rank().lists_every_rank());
     }
