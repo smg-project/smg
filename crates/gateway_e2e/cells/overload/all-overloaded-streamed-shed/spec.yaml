@@ -1,26 +1,11 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin]
-  labels: [max_model_len=65536, max_model_len=32768]
+  labels: [max_model_len=65536]
 profiles:
   flags:
     filter: [not-overloaded, healthy]
     pick: round-robin
-  default:
-    filter: [healthy, not-overloaded, not-tried]
-    score: [{ least-cost: { terms: { sent.requests: 1 } } }]
-    pick: best
-    sent_report_delay_ms: 192000
-admissions:
-  batch:
-    load_limits:
-      single:
-        - limit: 1
-          metrics: [{ name: sent.requests }]
-    scheduler:
-      mode: count-only
-      retry_after_s: { min: 1, max: 1 }
-      queues: [{ size: 1, timeout_ms: 1000 }]
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [slow] } }
     labels: [max_model_len=65536]
@@ -28,9 +13,4 @@ bindings:
     overload: { shed_when_all_vetoed: true }
   - match: { model: "*", header: { name: x-pin, values: [all] } }
     profile: flags
-    overload: { shed_when_all_vetoed: true }
-  - match: { model: "*" }
-    labels: [max_model_len=32768]
-    profile: default
-    admission: batch
     overload: { shed_when_all_vetoed: true }

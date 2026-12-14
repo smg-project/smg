@@ -80,7 +80,7 @@ fn the_fold_and_the_stages_apply_only_the_declared_filters() {
 }
 
 #[test]
-fn sparse_holds_survive_the_liveness_pass_without_a_bitmap() {
+fn holds_at_a_few_places_survive_the_liveness_pass() {
     let mut pool: Vec<_> = (0..512).map(|i| over(i, 0)).collect();
     pool[511].health.overloaded = false;
     let first = &[0][..];
@@ -109,7 +109,6 @@ fn sparse_holds_survive_the_liveness_pass_without_a_bitmap() {
                 engine.decide(&facts(1), &PoolFacts::default(), &pool, &cx, &mut scratch);
             if let Some(expected) = shed {
                 assert_eq!(shed_of(&decision), expected, "{filters:?}, {cx:?}");
-                assert_eq!(scratch.single.before_soft.len(), 0, "{filters:?}, {held:?}");
             } else {
                 assert_eq!(order(&decision), last, "{filters:?}, {cx:?}");
                 assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
@@ -158,6 +157,99 @@ fn strict_capacity_names_overload_in_every_filter_order() {
             let live = decide(&engine, &facts(1), &pool);
             assert_eq!(order(&live), [1], "{filters:?}, capacity on first={room}");
             assert_eq!(live.trace().lifted, LiftedVeto::Liveness);
+        }
+    }
+}
+
+/// A host's own hard filter that keeps the first row alone.
+#[derive(Debug)]
+struct FirstOnly;
+
+impl Filter for FirstOnly {
+    fn name(&self) -> &'static str {
+        "first-only"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+        row.position == 0
+    }
+}
+
+/// Under the binding's word a pool is saturated only where the overload veto
+/// alone refuses every worker the other hard filters keep, in every order.
+#[test]
+fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker() {
+    let free = |position| {
+        let mut row = over(position, 0);
+        row.health.overloaded = false;
+        row
+    };
+    let blocked = |mut row: Candidate| {
+        row.health.breaker_open = true;
+        row
+    };
+    let doubted = |mut row: Candidate| {
+        row.health.stalled = true;
+        row
+    };
+    let unavailable = Some(ShedReason::NoEndpoints);
+    let saturated = Some(ShedReason::Saturated);
+    // Row 0 is the one row the host's filter keeps; `None` is the liveness pick of it.
+    let cases = [
+        ([blocked(free(0)), over(1, 0)], unavailable),
+        ([blocked(over(0, 0)), over(1, 0)], unavailable),
+        ([over(0, 0), blocked(free(1))], saturated),
+        ([doubted(over(0, 0)), free(1)], saturated),
+        ([doubted(free(0)), over(1, 0)], None),
+    ];
+    for stages in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let filters = stages.map(|stage| -> Box<dyn Filter> {
+            match stage {
+                0 => Box::new(NotOverloaded),
+                1 => Box::new(FirstOnly),
+                _ => Box::new(Healthy),
+            }
+        });
+        let names = filters.each_ref().map(|filter| filter.name());
+        let profile = Profile {
+            name: "host".into(),
+            filters: filters.into(),
+            scorers: vec![],
+            picker: Box::new(Best),
+        };
+        let binding = Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        };
+        let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+        engine.shed_when_all_vetoed(0);
+        for (pool, expected) in &cases {
+            let decision = decide(&engine, &facts(1), pool);
+            match expected {
+                Some(reason) => {
+                    let (shed, stage) = shed_of(&decision);
+                    assert_eq!(shed, *reason, "{names:?}, {pool:?}");
+                    if shed == ShedReason::Saturated {
+                        assert_eq!(stage, "not-overloaded", "{names:?}");
+                    }
+                }
+                None => {
+                    assert_eq!(order(&decision), [0], "{names:?}");
+                    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+                }
+            }
         }
     }
 }

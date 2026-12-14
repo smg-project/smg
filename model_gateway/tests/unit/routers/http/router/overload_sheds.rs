@@ -616,12 +616,8 @@ const EMPTY_POOL: &str = "inference_pool_unavailable";
 async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
     use openai_protocol::worker::WorkerStatus;
 
-    let saturated = r#"smg_policy_sheds_total{reason="saturated",name="not-overloaded"} "#;
     let excluded = r#"smg_policy_sheds_total{reason="no-endpoints",name="admits"} "#;
-    for (policy, empty_shed) in [
-        (PolicyConfig::Random, saturated),
-        (PolicyConfig::RoundRobin, excluded),
-    ] {
+    for policy in [PolicyConfig::Random, PolicyConfig::RoundRobin] {
         let document = shedding_policy(policy);
         let (busy, busy_taken, busy_go) = holding_worker().await;
         let (down, down_taken, down_go) = holding_worker().await;
@@ -638,11 +634,7 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
         let router = Arc::new(router);
         overload_all(&router);
         assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
-        assert_eq!(
-            engine_rows(&router, empty_shed),
-            2,
-            "one decision per request under {empty_shed}"
-        );
+        assert_eq!(engine_rows(&router, excluded), 2, "one shed per request");
         for (pool, code) in [("down", NO_AVAILABLE_WORKERS_CODE), ("busy", SHED.1)] {
             assert_pool_refusal(&router, pool, code).await;
         }
@@ -654,6 +646,40 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
         worker.set_status(WorkerStatus::NotReady);
         assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
         assert_eq!(at_workers(&[busy_taken, down_taken]), 0);
+    }
+}
+
+/// A pool rule asked only at the pick does not let another pool's worker turn a shed into overload.
+#[cfg(feature = "gateway-api")]
+#[tokio::test(start_paused = true)]
+async fn an_overload_shed_requires_a_ready_worker_of_the_binding_in_the_requested_pool() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let blocked_url = "http://127.0.0.1:9";
+    let busy_url = "http://127.0.0.1:11";
+    for filters in [LOAD_FIRST, HEALTH_FIRST] {
+        let document = shedding_in_order(filters, "random", Some("tier=gold"));
+        let blocked = pool_member(blocked_url, "ml/p")
+            .label("tier", "gold")
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                ..Default::default()
+            });
+        let idle = pool_member("http://127.0.0.1:10", "ml/p").label("tier", "silver");
+        let busy = pool_member(busy_url, "ml/q").label("tier", "gold");
+        let workers = vec![blocked.build(), idle.build(), busy.build()];
+        let router = Arc::new(under_spec(workers, true, &document).await);
+        let registry = &router.worker_registry;
+        let busy = registry.get_by_url(busy_url).expect("the busy gold worker");
+        assert!(registry.set_worker_overloaded(&busy, true));
+        let blocked = registry
+            .get_by_url(blocked_url)
+            .expect("the blocked gold worker");
+        blocked.record_circuit_breaker_outcome(false);
+        assert!(!blocked.circuit_breaker_can_execute());
+        assert_pool_refusal(&router, "p", NO_AVAILABLE_WORKERS_CODE).await;
+        assert_pool_refusal(&router, "q", SHED.1).await;
     }
 }
 
