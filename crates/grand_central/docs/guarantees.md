@@ -576,6 +576,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A standby that cannot read the saved term, or last saw a lower take held, counts as unsynced.
   The unreadable file also fails its election step.
+  A nomination it matched before the failure still waives its wait.
 
 - Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
   Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.

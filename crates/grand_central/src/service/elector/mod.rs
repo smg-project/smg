@@ -1472,6 +1472,11 @@ impl Elector {
             self.strangers = 0;
             return;
         };
+        // Kept at the read: a step that fails after it loses no match.
+        let matched = record.is_released() && self.named_leave(record, now);
+        if let Some(word) = self.named.as_mut().filter(|_| matched) {
+            word.matched = true;
+        }
         self.highest_stored_term = self.highest_stored_term.max(record.term);
         self.highest_stamp = self
             .highest_stamp
@@ -1746,9 +1751,6 @@ impl Elector {
                 let since = self.observed.as_ref().map_or(seen, |o| o.since);
                 let waited = seen.saturating_duration_since(since);
                 let named = self.named_leave(record, seen);
-                if let Some(word) = self.named.as_mut().filter(|_| named) {
-                    word.matched = true;
-                }
                 let successor = named && self.named.is_some_and(|word| word.successor);
                 unsynced &= !successor;
                 let wait = if named {

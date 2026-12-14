@@ -429,6 +429,7 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
     enum Between {
         Renewal,
         UnreadableSave,
+        Release,
         MissedTakeThenDeleted,
         MissedTakeThenRestored,
         MissedTakeThenRestoredRaised,
@@ -437,27 +438,38 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
     let now = Instant::now() + AHEAD;
     let opens = now + settings.renew_deadline;
     let later = opens + settings.renew_period;
+    let unsynced_wait = settings.renew_period * 2;
     let following = TickOutcome::Following {
         holder: "a".to_owned(),
         term: 1,
     };
-    for (between, look, told_after) in [
-        (Between::Renewal, Some(following.clone()), Some(1)),
-        (Between::UnreadableSave, None, None),
+    // The look at `later`, the take it tells, and the take that follows the look.
+    for (between, look, told_after, takes) in [
+        (Between::Renewal, Some(following.clone()), Some(1), None),
+        (Between::UnreadableSave, None, None, None),
+        (
+            Between::Release,
+            Some(TickOutcome::Acquired { term: 2 }),
+            Some(2),
+            None,
+        ),
         (
             Between::MissedTakeThenDeleted,
             Some(TickOutcome::Gone { term: 1 }),
             None,
+            Some((settings.duration + unsynced_wait, 3)),
         ),
         (
             Between::MissedTakeThenRestored,
             Some(TickOutcome::Gone { term: 1 }),
             None,
+            Some((unsynced_wait, 3)),
         ),
         (
             Between::MissedTakeThenRestoredRaised,
             Some(TickOutcome::Gone { term: 5 }),
             None,
+            Some((unsynced_wait, 6)),
         ),
     ] {
         let dir = tempfile::tempdir().expect("a lease directory");
@@ -481,6 +493,7 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
             Between::Renewal | Between::UnreadableSave => {
                 assert_eq!(leader.tick(later)?, TickOutcome::Renewed { term: 1 });
             }
+            Between::Release => assert!(leader.release()?),
             missed => {
                 assert!(leader.release()?);
                 let release = file.read()?.expect("the release");
@@ -509,6 +522,68 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
         assert_eq!(step.as_ref().ok(), look.as_ref(), "{between:?}: {step:?}");
         assert!(look.is_some() || matches!(step, Err(ElectError::Io { .. })));
         assert_eq!(*told.lock(), told_after, "{between:?}");
+        if let Some((wait, term)) = takes {
+            let step = standby.tick(later + wait)?;
+            assert_eq!(step, TickOutcome::Acquired { term }, "{between:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_named_release_seen_while_the_saved_term_is_unreadable_is_taken_once_it_reads(
+) -> Result<(), ElectError> {
+    use parking_lot::Mutex;
+
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + AHEAD;
+    let seen = start + settings.renew_deadline;
+    let word = seen + settings.renew_period / 2;
+    // The looks that fail run past the word's lapse.
+    for failed_looks in [0, 2] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let replica =
+            |name: &str| Elector::on_file(FileLease::new(&path), name.to_owned(), settings);
+        let mut leader = replica("a")?;
+        let mut standby = replica("b")?;
+        let told = Arc::new(Mutex::new(None));
+        let tell = Arc::clone(&told);
+        standby.tells_take(move |lease| *tell.lock() = lease.map(|(_, term)| term));
+        standby.unsynced_at(move |_| *told.lock() != Some(1));
+        assert_eq!(leader.tick(start)?, TickOutcome::Acquired { term: 1 });
+        assert_eq!(leader.tick(seen)?, TickOutcome::Renewed { term: 1 });
+        let step = standby.tick(seen)?;
+        assert!(
+            matches!(step, TickOutcome::Following { term: 1, .. }),
+            "{step:?}"
+        );
+        let take = FileLease::new(&path)
+            .read()?
+            .expect("the held lease")
+            .take();
+        assert!(leader.names_a_successor());
+        assert!(leader.step_down(None, word)?);
+        standby.named_successor_under(1, &take);
+        let saved = dir.path().join("lease.term");
+        let kept = dir.path().join("kept");
+        fs::rename(&saved, &kept).expect("hide the saved term");
+        fs::create_dir(&saved).expect("make it unreadable");
+        let mut now = word;
+        for _ in 0..failed_looks {
+            let step = standby.tick(now);
+            assert!(matches!(step, Err(ElectError::Io { .. })), "{step:?}");
+            now += settings.renew_period;
+        }
+        fs::remove_dir(&saved).expect("unblock");
+        fs::rename(&kept, &saved).expect("restore the saved term");
+        assert_eq!(
+            standby.tick(now)?,
+            TickOutcome::Acquired { term: 2 },
+            "after {failed_looks} failed looks"
+        );
+        assert_eq!(standby.fence().leader_term(now), Some(2));
     }
     Ok(())
 }
