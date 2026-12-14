@@ -4585,10 +4585,10 @@ impl KeptKernels {
     /// in place of waiting for another request's. Nothing that can panic
     /// runs while they are held (compares, moves of slots, an `Arc` clone):
     /// should a holder panic all the same, every slot is still whole, so a
-    /// poisoned lock is read as it stands. Its callers, `find` and `keep`,
-    /// end the guard's scope before they return, and what they return
-    /// (`Found`, the pushed-out sets) owns no guard, so nothing that runs
-    /// over the kernels holds the lock.
+    /// poisoned lock is read as it stands. Its callers, `find`, `keep` and
+    /// `shared`, end the guard's scope before they return, and what they
+    /// return (`Found`, the pushed-out sets, a kept set's `Arc`) owns no
+    /// guard, so nothing that runs over the kernels holds the lock.
     fn try_state(&self) -> Option<MutexGuard<'_, KeptState>> {
         match self.state.try_lock() {
             Ok(state) => Some(state),
