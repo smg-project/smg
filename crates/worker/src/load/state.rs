@@ -551,9 +551,11 @@ impl<G: Generation> LoadState<G> {
             for (url, mut entry) in admitted {
                 entry.publication = publication;
                 // No look-up of a fresh row's URL while nothing is kept.
-                if !kept.is_empty() {
-                    kept.remove(&url);
-                }
+                let kept_old = if kept.is_empty() {
+                    None
+                } else {
+                    kept.remove(&url).map(|retained| retained.entry)
+                };
                 match entries.entry(url) {
                     Entry::Occupied(mut slot) => {
                         if Weak::ptr_eq(&slot.get().source, &entry.source) {
@@ -569,6 +571,13 @@ impl<G: Generation> LoadState<G> {
                         }
                     }
                     Entry::Vacant(slot) => {
+                        if let Some(old) = kept_old
+                            .as_ref()
+                            .filter(|old| Weak::ptr_eq(&old.source, &entry.source))
+                        {
+                            entry.local_at_sample =
+                                resolve_local_at_sample(old, &entry.load, entry.local_at_sample);
+                        }
                         slot.insert(entry);
                     }
                 }
@@ -1319,6 +1328,49 @@ mod tests {
         let _ = pub_bl(None, &[(0, 0, None)]);
         adjust_load(&worker, 5);
         assert_eq!(pub_bl(None, &[(0, 5, None), (1, 0, None)]), Some(Some(5)));
+    }
+
+    #[test]
+    fn kept_entry_preserves_local_at_sample_across_failed_poll_and_timeline_wrap() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w1:8080");
+        adjust_load(&worker, 5);
+        let t0 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t0), &[(0, 10, Some(t0)), (1, 0, Some(t0))])
+            ),
+            Some(Some(5))
+        );
+
+        // Failed fallback poll moves the busy entry into `kept`.
+        let _ = state.publish(
+            &[worker.url().to_string()],
+            Vec::new(),
+            &[Arc::clone(&worker)],
+        );
+        assert!(state.snapshot().report_for_worker(&worker).is_none());
+
+        // Wrap the 512-entry load timeline so `t0` is evicted (`fresh == None`).
+        adjust_load(&worker, -5);
+        while worker.load_at_window(t0, t0).is_some() {
+            worker.increment_load();
+            worker.decrement_load();
+        }
+        assert_eq!(worker.load_at_window(t0, t0), None);
+        let t1 = tick();
+        // Idle sibling push hits `Entry::Vacant` and recovers the `kept` baseline (5).
+        assert_eq!(
+            publish_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t1), &[(0, 10, Some(t0)), (1, 0, Some(t1))])
+            ),
+            Some(Some(5)),
+            "idle sibling push after failed poll must recover kept local_at_sample"
+        );
     }
 
     #[test]

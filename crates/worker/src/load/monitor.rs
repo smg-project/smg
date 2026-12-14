@@ -1692,17 +1692,34 @@ impl<G: Generation> WorkerMonitor<G> {
                     load.loads.insert(at, row);
                 }
             }
-            // The rank count is never below the rows the report carries or the
-            // learned rank width when pushed rows extend the answer; a larger
-            // count of the poll's own stands, so a partial report stays partial.
-            if load.loads.len() > polled_rows {
-                let expected = file
-                    .as_deref()
-                    .map_or(0, |file| file.expected_dp_ranks)
-                    .max(load.loads.len());
+            // Keep `dp_rank_count` at or above the rows carried and any learned
+            // unpinned per-rank width (already updated by `lay_polled` on
+            // confirmed shrinks), so incomplete/zero-capacity polls stay partial.
+            let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+            let mut min_count = if load.loads.len() > polled_rows {
+                load.loads.len()
+            } else {
+                0
+            };
+            if worker.dp_rank().is_none()
+                && load.ranks_are_dp_ranks()
+                && carries_per_rank_telemetry(is_grpc, load)
+            {
+                let learned = match file.as_deref() {
+                    Some(file) => file.expected_dp_ranks.max(file.report.loads.len()),
+                    None => self
+                        .polled_dp_ranks
+                        .lock()
+                        .get(worker.url())
+                        .filter(|(w, _)| same_worker_weak(w, worker))
+                        .map_or(0, |(_, width)| *width),
+                };
+                min_count = min_count.max(learned);
+            }
+            if min_count > 0 {
                 load.dp_rank_count = load
                     .dp_rank_count
-                    .max(i32::try_from(expected).unwrap_or(i32::MAX));
+                    .max(i32::try_from(min_count).unwrap_or(i32::MAX));
             }
             if let (Some(classic), Some(version)) = (&self.classic, version) {
                 classic.judge_poll(worker, load, file.as_deref(), pushed, version);
@@ -8222,13 +8239,15 @@ mod native_loads_tests {
         }
 
         // Zero-capacity gRPC replies (`max_tokens=0`, e.g. unprofiled or older-servicer partial
-        // 1/1) must NOT shrink an established 4-rank width or retract pushed ranks.
+        // 1/1) must NOT shrink an established 4-rank width, retract pushed ranks, or emit 1/1.
         let pre_zcap = reg_worker(&reg, "grpc://zcap-pre.invalid:50051", vllm);
         let _ = mon.apply_polled_load(pre_zcap.url(), &dp_poll(4, &[], 0), t0);
-        let _ = mon.apply_polled_load(
-            pre_zcap.url(),
-            &dp_poll(1, &[0], 0),
-            t0 + Duration::from_secs(1),
+        let mut pre_eng = vec![(Arc::clone(&pre_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut pre_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(pre_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "emitted pre-push zero-capacity 1/1 gRPC poll stays floored to width 4"
         );
         assert_eq!(
             shape(&push_snap(
@@ -8244,10 +8263,12 @@ mod native_loads_tests {
 
         let active_zcap = reg_worker(&reg, "grpc://zcap-active.invalid:50051", vllm);
         let _ = push_snap(&mon, &active_zcap, &[0, 1, 2, 3], &idle, t0);
-        let _ = mon.apply_polled_load(
-            active_zcap.url(),
-            &dp_poll(1, &[0], 0),
-            t0 + Duration::from_secs(1),
+        let mut active_eng = vec![(Arc::clone(&active_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut active_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(active_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "emitted active zero-capacity 1/1 gRPC poll stays floored to width 4"
         );
         assert_eq!(
             shape(&push_snap(
@@ -8291,8 +8312,9 @@ mod native_loads_tests {
         let busy = PushedRecord::requests(10, 0);
 
         let early = reg_worker(&reg, "grpc://push-early.invalid:50051", grpc);
+        let before_enable = Instant::now();
         early.enable_load_timeline();
-        let _ = push_snap(&mon, &early, &[0], &busy, Instant::now());
+        let _ = push_snap(&mon, &early, &[0], &busy, before_enable);
         assert_eq!(
             mon.load_state
                 .snapshot()

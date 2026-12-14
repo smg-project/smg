@@ -6847,6 +6847,16 @@ struct SpillFixture {
 
 impl SpillFixture {
     fn new(count: usize, role: WorkerRole, cached_len: usize, tail_len: usize) -> Self {
+        Self::with_config(count, role, cached_len, tail_len, launcher_defaults())
+    }
+
+    fn with_config(
+        count: usize,
+        role: WorkerRole,
+        cached_len: usize,
+        tail_len: usize,
+        config: CacheAwareConfig,
+    ) -> Self {
         let worker_type = match role {
             WorkerRole::Single => WorkerType::Regular,
             WorkerRole::Prefill => WorkerType::Prefill,
@@ -6855,7 +6865,7 @@ impl SpillFixture {
         let workers: Vec<Arc<dyn Worker>> = (0..count)
             .map(|i| worker_of(&format!("http://p{i}:8000"), worker_type))
             .collect();
-        let policy = CacheAwarePolicy::with_config(launcher_defaults());
+        let policy = CacheAwarePolicy::with_config(config);
         let cached: Vec<u32> = (0..cached_len as u32).collect();
         seed_token_tenants(&policy, &workers, &cached, &[workers[0].url()]);
         let mut prompt = cached;
@@ -7400,6 +7410,13 @@ fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_h
     }
 
     fx.publish_all_with_workers(backend_queue_load_at(10, 0, 0, sampled_at), &[]);
+    assert_eq!(
+        fx.policy
+            .active_load_snapshot()
+            .and_then(|s| s.report_for_worker(&fx.workers[0]).map(|r| r.2)),
+        Some(Some(10)),
+        "reconciled baseline at sampled_at must be Some(10), not None"
+    );
     fx.add_load(0, 10);
     assert_eq!(
         fx.select(),
@@ -7443,6 +7460,45 @@ fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder(
     assert!(
         fx4.select().is_some_and(|idx| idx != 0),
         "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
+    );
+
+    // 3) Partial report (all_fresh = false) must not omit waiting_reqs under deep-prefix protection.
+    let partial = FreshRankLoad {
+        running_reqs: 1,
+        waiting_reqs: 5,
+        queued_tokens: 5_120,
+        local_at_sample: None,
+        all_fresh: false,
+    };
+    assert_eq!(partial.effective_load(0, 24_576.0), 6);
+    assert_eq!(
+        FreshRankLoad {
+            all_fresh: true,
+            ..partial
+        }
+        .effective_load(0, 24_576.0),
+        1
+    );
+
+    // 4) Deep-prefix waiting-request protection keeps holder even at price=0, so
+    // enabling balance_prefix_margin_tokens must not over-count prefix_margin_held.
+    let priced_fx =
+        SpillFixture::with_config(12, WorkerRole::Prefill, 24_576, 1_024, priced_defaults());
+    priced_fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 5, 5_120))],
+    );
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    assert_eq!(
+        metrics::with_local_recorder(&recorder, || priced_fx.select()),
+        Some(0)
+    );
+    assert!(
+        !handle
+            .render()
+            .contains("smg_cache_aware_prefix_margin_held_total"),
+        "deep-prefix waiting-request protection must not be counted as prefix_margin_held"
     );
 }
 

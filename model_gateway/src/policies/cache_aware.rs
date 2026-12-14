@@ -356,12 +356,13 @@ impl FreshRankLoad {
     }
 
     /// Effective request load for the count gate: `max(local, reported + growth)`.
-    /// When a cache hit's `held_tokens` covers the worker's entire waiting-queue
-    /// token work, omit those short waiting requests so `over_queue_gate` governs
-    /// queue pressure without prematurely spilling deep cached prefixes.
+    /// When a complete fresh report's entire waiting-queue token work fits within
+    /// `held_tokens`, omit those short waiting requests so `over_queue_gate`
+    /// governs queue pressure without prematurely spilling deep cached prefixes.
     #[inline]
     fn effective_load(self, local: usize, held_tokens: f64) -> usize {
-        let reported = if held_tokens > 0.0
+        let reported = if self.all_fresh
+            && held_tokens > 0.0
             && self.waiting_reqs > 0
             && (self.queued_tokens as f64) <= held_tokens
         {
@@ -1841,7 +1842,7 @@ impl CacheAwarePolicy {
         if healthy_indices.is_empty() {
             return None;
         }
-        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, None);
+        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
 
         // Determine the model for this set of workers (router pre-filters by model)
         // All workers should be from the same model
@@ -2699,13 +2700,17 @@ impl CacheAwarePolicy {
             // would have spilled every safe holder.
             if priced
                 && safe_affinity.iter().all(|&idx| {
+                    let held_tokens = affinity_candidates
+                        .iter()
+                        .find(|&&(holder, _)| holder == idx)
+                        .map_or(0.0, |&(_, held)| held);
                     let worker = &workers[idx];
                     self.over_dual_count_gate(
                         idx,
                         worker.load(),
                         spill.fresh_load(worker),
                         spill,
-                        0.0,
+                        held_tokens,
                         0.0,
                     )
                 })
