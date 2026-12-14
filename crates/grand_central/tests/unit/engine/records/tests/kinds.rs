@@ -3,7 +3,7 @@
 //! ([`PoolRecords::meeting`]).
 
 use super::*;
-use crate::engine::demands::References;
+use crate::engine::demands::{References, RouteSupport};
 
 /// What a worker states for a request's hard demands: whether it takes
 /// images, and its facts.
@@ -293,12 +293,7 @@ fn a_request_held_to_places_is_judged_of_them_in_their_order() {
     assert_eq!(among(&[]), (None, vec![]));
 }
 
-/// Each demand is judged of a kind as it is of a worker. Under each, a
-/// list of two kinds keeps the places of the kind that meets the demand
-/// and answers the demand the other fails: a worker that takes images, one
-/// that processes media by reference, one that does so by the pipeline the
-/// request names, a window wide enough, a way to decide a constraint, and
-/// a worker that takes a realtime session.
+/// A list of two kinds keeps the one that meets the demand and names what the other lacks.
 #[test]
 fn each_demand_is_judged_once_a_kind() {
     let none = Demands::default();
@@ -312,7 +307,7 @@ fn each_demand_is_judged_once_a_kind() {
         references: true,
         ..nothing
     };
-    let rows: [(Demands, Stated, Stated, UnmetDemand); 7] = [
+    let rows: [(Demands, Stated, Stated, UnmetDemand); 8] = [
         (
             Demands {
                 vision: true,
@@ -348,6 +343,24 @@ fn each_demand_is_judged_once_a_kind() {
             (false, by_worker),
             (false, by_host),
             UnmetDemand::Pipeline,
+        ),
+        (
+            Demands {
+                extra_key: true,
+                ..none
+            },
+            (
+                false,
+                DemandFacts {
+                    support: RouteSupport {
+                        extra_key: true,
+                        ..RouteSupport::default()
+                    },
+                    ..nothing
+                },
+            ),
+            (false, nothing),
+            UnmetDemand::CachePartition,
         ),
         (
             Demands {
@@ -420,6 +433,13 @@ fn stated_of(word: u64) -> Stated {
         window: [0, 64, 4_096][(word >> 8) as usize % 3],
         decoding: [0, 3][(word >> 12) as usize % 2],
         realtime: bit(3),
+        support: RouteSupport {
+            cache_salt: bit(24),
+            extra_key: bit(25),
+            stripped_decode: bit(26),
+            media_hints: bit(27),
+            media_detail: bit(28),
+        },
     };
     (bit(0), facts)
 }
@@ -442,6 +462,12 @@ fn demands_of(word: u64) -> Demands {
         output_window: [0, 50, 5_000][(word >> 16) as usize % 3],
         decoding: [0, 3, 4][(word >> 20) as usize % 3],
         realtime: bit(1),
+        cache_salt: bit(24),
+        extra_key: bit(25),
+        prefill_vision: bit(26),
+        references_unless_stripped: references[(word >> 2) as usize % 4],
+        media_hints: bit(28),
+        media_detail: bit(29),
     }
 }
 

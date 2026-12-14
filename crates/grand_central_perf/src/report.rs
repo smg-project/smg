@@ -1,5 +1,5 @@
-//! The pages of a run: the summary, the `## Numbers` tables, the gate's verdicts and the
-//! speed bar.
+//! The pages of a run: the summary, the `## Numbers` tables, the gate's verdicts, the
+//! speed bar, and the rows that fail the run.
 //!
 //! The summary is the page a reviewer reads first: the gated metrics of every cell at
 //! every pool size in one table, the rows over a gate first and the rows within every
@@ -68,13 +68,13 @@ pub const METRICS: [Metric; 12] = [
     Metric {
         key: "allocation_calls_per_decision",
         title: "allocation calls per decision",
-        decimals: 2,
+        decimals: 3,
         relative: false,
     },
     Metric {
         key: "allocation_calls_added_per_decision",
         title: "allocation calls a part adds to its control's decision",
-        decimals: 2,
+        decimals: 3,
         relative: false,
     },
     Metric {
@@ -260,6 +260,52 @@ pub fn gate_page(results: &Results, gates: Option<&Path>) -> Result<(String, i32
     Ok((gate::markdown(results, &rows), code))
 }
 
+/// The metrics whose gate fails a run. A run that names none fails on every gated
+/// metric; one that names some reports the verdicts of the others and fails on none of
+/// them.
+#[derive(Clone, Debug, Default)]
+pub struct FailingMetrics(Vec<String>);
+
+impl FailingMetrics {
+    pub fn new(metrics: Vec<String>) -> Self {
+        Self(metrics)
+    }
+
+    /// Whether a row fails the run: it regressed or is missing on the head, by the gate
+    /// of a metric the run fails on.
+    pub fn fails_the_run(&self, row: &Row) -> bool {
+        let named = self.0.iter().any(|name| is_of_metric(row, name));
+        row.fails() && (self.0.is_empty() || named)
+    }
+
+    /// Refuses a named metric that no gate judges against a base in the run's rows: the
+    /// run could never fail by it, while naming it keeps the unnamed gates from failing it.
+    fn each_judged_in(&self, rows: &[Row]) -> Result<()> {
+        let judged = |name: &String| {
+            rows.iter()
+                .any(|row| row.gate.is_some() && !row.base.is_empty() && is_of_metric(row, name))
+        };
+        if let Some(name) = self.0.iter().find(|name| !judged(name)) {
+            bail!("--fail-on names {name}, which no gate judges against a base in this run: the run cannot fail by it");
+        }
+        Ok(())
+    }
+
+    fn sentence(&self) -> String {
+        if self.0.is_empty() {
+            return "Every gated metric fails the run.".to_string();
+        }
+        format!(
+            "Of the gates, only those of {} fail the run; the verdicts of the others are reported.",
+            self.0.join(", ")
+        )
+    }
+}
+
+fn is_of_metric(row: &Row, metric: &str) -> bool {
+    parts(&row.bench_id).is_some_and(|(_, _, key)| key == metric)
+}
+
 /// The first columns of the summary: a gated metric each, by its key and its heading. A
 /// run counts instructions by one counter at most, so it has one of the first two.
 const SUMMED: [(&str, &str); 4] = [
@@ -299,7 +345,7 @@ fn standing(verdict: &str) -> (Standing, &'static str) {
     }
 }
 
-/// The summary's column of a metric: [`SUMMED`]'s in its order, then any other metric a
+/// The summary's column of a metric: `SUMMED`'s in its order, then any other metric a
 /// gate judges, under its table's title. A metric of neither has none.
 fn column(metric: &str, gated: bool) -> Option<(usize, String)> {
     if let Some(at) = SUMMED.iter().position(|(key, _)| *key == metric) {
@@ -315,8 +361,22 @@ fn threshold_text(threshold: f64) -> String {
     format!("gate {} %", (threshold * 1000.0).round() / 10.0)
 }
 
+/// A row's base middle, head middle and change, as its metric's table prints them.
+fn row_entry(row: &Row) -> String {
+    let metric = parts(&row.bench_id)
+        .and_then(|(_, _, key)| METRICS.iter().find(|metric| metric.key == key));
+    let (decimals, relative) = metric.map_or((1, true), |m| (m.decimals, m.relative));
+    let (base, head) = (&row.base, &row.pr);
+    entry(
+        decimals,
+        relative,
+        (!base.is_empty()).then_some(base),
+        (!head.is_empty()).then_some(head),
+    )
+}
+
 /// The summary of a run's verdicts: a row a cell at a pool size, a column a metric of
-/// [`SUMMED`] or one a gate judges, each entry the base's middle, the head's and the
+/// `SUMMED` or one a gate judges, each entry the base's middle, the head's and the
 /// change. The rows over a gate stand first, then the rows that moved, in `order` each;
 /// the rows within every gate fold under them.
 pub fn summary(order: &[&str], rows: &[Row]) -> String {
@@ -366,15 +426,7 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
                 };
                 let (stand, words) = standing(&row.verdict);
                 stands = stands.min(stand);
-                let metric = METRICS.iter().find(|metric| metric.key == key);
-                let (decimals, relative) = metric.map_or((1, true), |m| (m.decimals, m.relative));
-                let (base, head) = (&row.base, &row.pr);
-                let shown = entry(
-                    decimals,
-                    relative,
-                    (!base.is_empty()).then_some(base),
-                    (!head.is_empty()).then_some(head),
-                );
+                let shown = row_entry(row);
                 let own = row
                     .gate
                     .as_ref()
@@ -477,14 +529,48 @@ fn fewer_runs(results: &Results, rows: &[Row]) -> String {
     )
 }
 
+/// What fails the run: a line for each row, with the id (its cell, pool size and metric),
+/// the base's middle, the head's, the change and the gate; and a missed speed bar.
+fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String {
+    let lines: Vec<String> = rows
+        .iter()
+        .filter(|row| failing.fails_the_run(row))
+        .map(|row| {
+            let gate = threshold_text(row.gate.as_ref().map_or(0.0, |gate| gate.threshold));
+            let (_, words) = standing(&row.verdict);
+            format!("- `{}`: {}, {gate}{words}", row.bench_id, row_entry(row))
+        })
+        .collect();
+    let mut page = vec![
+        format!(
+            "### Grand Central perf: {} over a gate that fails the run",
+            lines.len()
+        ),
+        String::new(),
+        failing.sentence(),
+    ];
+    if !lines.is_empty() {
+        page.push(String::new());
+        page.extend(lines);
+    }
+    if bar_missed {
+        page.push(String::new());
+        page.push(
+            "A speed bar is missed, which fails the run too: the speed bar's table names it."
+                .to_string(),
+        );
+    }
+    page.join("\n") + "\n"
+}
+
 /// The pages of a run, and its exit code by their verdicts.
 pub struct Pages {
     pub summary: String,
     pub numbers: String,
     pub gate: String,
     pub bars: String,
-    /// 1 where a gated id regressed or is missing on the head, or a bar is missed, else
-    /// 0.
+    pub failures: String,
+    /// 1 where a row fails the run or a bar is missed, else 0.
     pub code: i32,
 }
 
@@ -497,9 +583,11 @@ pub fn pages(
     differing: &[String],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<Pages> {
     let rows = verdicts(results, gates)?;
-    let gate_code = i32::from(rows.iter().any(Row::fails));
+    failing.each_judged_in(&rows)?;
+    let gate_code = i32::from(rows.iter().any(|row| failing.fails_the_run(row)));
     let gate = gate::markdown(results, &rows);
     let bars = match bars {
         Some(path) => Bars::load(path)?,
@@ -522,8 +610,13 @@ pub fn pages(
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
         numbers: numbers(results, order) + &turned,
-        gate: gate + &fewer_runs(results, &rows) + &turned,
+        gate: format!(
+            "{gate}{}{turned}\n{}\n",
+            fewer_runs(results, &rows),
+            failing.sentence()
+        ),
         bars,
+        failures: failures(&rows, failing, bars_code == 1),
         code: gate_code.max(bars_code),
     })
 }

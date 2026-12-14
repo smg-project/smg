@@ -6,15 +6,14 @@
 //! worker's own count. The statement stands until a later one replaces it
 //! or `DELETE` clears it.
 //!
-//! One registry holds what is stated, by the worker's name, while the worker
-//! serves ([`Registration`]), and each road lays it over the snapshot it is
-//! about to report ([`Current::overlay`]). A process in which no test ever
-//! stated a load reads one flag a report.
+//! The admin API finds a worker's statement by name. A gRPC stream keeps
+//! the same source from its [`Registration`] to avoid a fleet lookup on
+//! each tick. Each report takes one [`Current`] for all its ranks.
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, OnceLock, PoisonError, RwLock,
     },
 };
@@ -133,26 +132,43 @@ struct StatedLoad {
     ranks: Option<Vec<Fields>>,
 }
 
-/// A registered worker: the ranks it reports by, what is stated for it, and
-/// whether anything was stated for it since it started.
 struct Worker {
-    /// Which registration holds the entry ([`Registration`]).
-    id: u64,
     ranks: usize,
-    stated: Option<Arc<StatedLoad>>,
-    stated_once: bool,
+    source: Arc<Source>,
 }
 
-type Workers = BTreeMap<String, Worker>;
+/// A stream keeps its registration's source even if another worker takes the port.
+#[derive(Default)]
+pub(crate) struct Source {
+    load: OnceLock<RwLock<Current>>,
+}
+
+impl Source {
+    pub(crate) fn current(&self) -> Current {
+        self.load.get().map_or_else(Current::default, |load| {
+            load.read().unwrap_or_else(PoisonError::into_inner).clone()
+        })
+    }
+
+    fn replace(&self, stated: Option<Arc<StatedLoad>>) {
+        let mut load = self
+            .load
+            .get_or_init(RwLock::default)
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        load.once |= stated.is_some();
+        load.stated = stated;
+    }
+}
+
+type Workers = HashMap<String, Worker>;
 
 fn registry() -> &'static RwLock<Workers> {
     static WORKERS: OnceLock<RwLock<Workers>> = OnceLock::new();
     WORKERS.get_or_init(RwLock::default)
 }
 
-/// Whether a test has stated a load in this process, ever. A report reads it
-/// first: in a process where none has, this module costs a report that one
-/// read.
+/// Reports that look up a worker by name can skip the registry until the first POST.
 static EVER_STATED: AtomicBool = AtomicBool::new(false);
 
 /// A worker's place in the registry, held while the worker serves. Its end
@@ -163,7 +179,13 @@ static EVER_STATED: AtomicBool = AtomicBool::new(false);
 #[must_use = "the worker leaves the registry where this is dropped"]
 pub(crate) struct Registration {
     worker: String,
-    id: u64,
+    source: Arc<Source>,
+}
+
+impl Registration {
+    pub(crate) fn source(&self) -> Arc<Source> {
+        Arc::clone(&self.source)
+    }
 }
 
 impl Drop for Registration {
@@ -171,7 +193,7 @@ impl Drop for Registration {
         let mut workers = registry().write().unwrap_or_else(PoisonError::into_inner);
         if workers
             .get(&self.worker)
-            .is_some_and(|entry| entry.id == self.id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.source, &self.source))
         {
             workers.remove(&self.worker);
         }
@@ -185,13 +207,10 @@ impl Drop for Registration {
 /// load. Registered ahead of the script's name, which lists the worker in
 /// the fleet: a test that finds the worker there can state its load.
 pub(crate) fn register(worker: &str, ranks: usize) -> Registration {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let source = Arc::new(Source::default());
     let entry = Worker {
-        id,
         ranks,
-        stated: None,
-        stated_once: false,
+        source: Arc::clone(&source),
     };
     registry()
         .write()
@@ -199,7 +218,7 @@ pub(crate) fn register(worker: &str, ranks: usize) -> Registration {
         .insert(worker.to_string(), entry);
     Registration {
         worker: worker.to_string(),
-        id,
+        source,
     }
 }
 
@@ -208,12 +227,15 @@ pub(crate) fn register(worker: &str, ranks: usize) -> Registration {
 /// name no worker of the process has.
 fn answer(workers: &Workers, name: &str) -> Option<Value> {
     let row = |name: &str, worker: &Worker| {
-        let stated = worker.stated.as_ref().map(|stated| &stated.body);
+        let load = worker.source.current();
+        let stated = load.stated.as_ref().map(|stated| &stated.body);
         json!({ "worker": name, "stated": stated })
     };
     if name == "all" {
-        let rows: Vec<_> = workers
-            .iter()
+        let mut entries: Vec<_> = workers.iter().collect();
+        entries.sort_unstable_by_key(|&(name, _)| name);
+        let rows: Vec<_> = entries
+            .into_iter()
             .map(|(name, worker)| row(name, worker))
             .collect();
         Some(json!({ "workers": rows }))
@@ -237,32 +259,43 @@ pub(crate) fn status(worker: &str) -> Option<Value> {
 pub(crate) fn replace(name: &str, body: Option<Value>) -> Result<Option<Value>, String> {
     let stated = body.map(StatedLoad::parse).transpose()?.map(Arc::new);
     let mut workers = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let selected = |worker: &str| name == "all" || name == worker;
-    if let Some(ranks) = stated.as_ref().and_then(|stated| stated.ranks.as_ref()) {
-        for (worker, entry) in workers.iter() {
-            if selected(worker) && ranks.len() != entry.ranks {
-                return Err(format!(
-                    "ranks: {worker} reports {} ranks, got {}",
-                    entry.ranks,
-                    ranks.len()
-                ));
-            }
+    if let Some(ranks) = stated.as_ref().and_then(|load| load.ranks.as_ref()) {
+        let mismatch = if name == "all" {
+            workers
+                .iter()
+                .filter(|(_, entry)| entry.ranks != ranks.len())
+                .min_by_key(|&(worker, _)| worker)
+        } else {
+            workers
+                .get_key_value(name)
+                .filter(|(_, entry)| entry.ranks != ranks.len())
+        };
+        if let Some((worker, entry)) = mismatch {
+            return Err(format!(
+                "ranks: {worker} reports {} ranks, got {}",
+                entry.ranks,
+                ranks.len()
+            ));
         }
+    }
+    if name == "all" {
+        for entry in workers.values_mut() {
+            entry.source.replace(stated.clone());
+        }
+    } else {
+        let Some(entry) = workers.get_mut(name) else {
+            return Ok(None);
+        };
+        entry.source.replace(stated.clone());
     }
     if stated.is_some() {
         EVER_STATED.store(true, Ordering::SeqCst);
-    }
-    for (worker, entry) in workers.iter_mut() {
-        if selected(worker) {
-            entry.stated.clone_from(&stated);
-            entry.stated_once |= stated.is_some();
-        }
     }
     Ok(answer(&workers, name))
 }
 
 /// What is stated for a worker at the moment a report is made.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Current {
     stated: Option<Arc<StatedLoad>>,
     once: bool,
@@ -278,10 +311,7 @@ pub(crate) fn current(worker: &str) -> Current {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(worker)
-        .map_or_else(Current::default, |entry| Current {
-            stated: entry.stated.clone(),
-            once: entry.stated_once,
-        })
+        .map_or_else(Current::default, |entry| entry.source.current())
 }
 
 impl Current {
@@ -466,6 +496,7 @@ mod tests {
     fn a_name_registered_again_starts_with_nothing_stated() {
         let worker = "overlay:again";
         let first = register(worker, 1);
+        let old_source = first.source();
         replace(worker, Some(json!({"num_running_reqs": 3})))
             .unwrap()
             .expect("registered worker");
@@ -484,6 +515,16 @@ mod tests {
         // and the end of that one takes the name out.
         drop(first);
         assert_eq!(status(worker), clean);
+        replace(worker, Some(json!({"num_running_reqs": 5})))
+            .expect("valid statement")
+            .expect("registered worker");
+        old_source.current().overlay(0, &mut snapshot, Vec::new);
+        assert_eq!(snapshot.num_running_reqs, 3);
+        second
+            .source()
+            .current()
+            .overlay(0, &mut snapshot, Vec::new);
+        assert_eq!(snapshot.num_running_reqs, 5);
         drop(second);
         assert_eq!(status(worker), None);
         assert_eq!(replace(worker, Some(json!({}))), Ok(None));

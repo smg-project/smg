@@ -557,7 +557,7 @@ pub(super) fn paired_member(
     name: &str,
     role: Role,
     transport: &str,
-    stated: DemandFacts,
+    stated: DemandFacts<()>,
 ) -> WorkerId {
     let key = format!("http://{name}:8000");
     let descriptor = PairingDescriptor {

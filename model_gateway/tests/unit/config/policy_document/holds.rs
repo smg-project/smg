@@ -5,6 +5,7 @@
 //! read by field, value and reason.
 
 use super::*;
+use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
 
 /// A spec of one admission a binding. Each of `admissions` is a name, a
 /// mode and a cap, and the binding that names it matches the model of that
@@ -13,7 +14,7 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
             r#""{name}":{{
-                "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":4}}],
+                "load_limits":{{"single":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}},
                 "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
                     "queues":[{{"priority":-1,"size":{cap},"timeout_ms":1000}}]}}}}"#
         )
@@ -140,7 +141,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":1}}],
+                    "load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
                         "queues":[{{"priority":0,"size":1,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
@@ -192,4 +193,57 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(true, false, 0), None);
     assert_eq!(room(false, false, 256), None);
     assert_eq!(room(false, true, 256), None);
+}
+
+/// Only a gateway whose router settings name a watch promises a count.
+///
+#[test]
+fn a_share_of_auto_is_taken_by_every_gateway() {
+    let sharing = |share: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"batch":{{"share":{share},"rate_limits":
+                    [{{"requests_per_minute":600}}]}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
+        );
+        serde_json::from_str(&text).expect("a policy spec")
+    };
+    let discovering = |selector: &[(&str, &str)]| {
+        let pairs = selector
+            .iter()
+            .map(|&(label, value)| (label.to_owned(), value.to_owned()));
+        let kubernetes = KubernetesDiscoveryConfig {
+            router_selector: pairs.collect(),
+            ..Default::default()
+        };
+        RouterConfig {
+            discovery: Some(DiscoveryConfig::Kubernetes(kubernetes)),
+            ..RouterConfig::default()
+        }
+    };
+    let alone = RouterConfig::default();
+    let watching = discovering(&[("role", "router")]);
+    let unselected = discovering(&[]);
+    let under_a_controller = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    let started = |config: &RouterConfig, spec: &PolicySpec| {
+        let stages = config.stage_table(None);
+        config.hosted_policy(spec, &stages).map(|_| ())
+    };
+
+    let auto = sharing(r#""auto""#);
+    let half = sharing("0.5");
+    for config in [&alone, &watching, &unselected, &under_a_controller] {
+        assert_eq!(started(config, &auto), Ok(()));
+        assert_eq!(started(config, &half), Ok(()));
+    }
+
+    let watch = watching.router_watch().expect("the watch's settings");
+    assert_eq!(watch.router_selector["role"], "router");
+    for config in [&alone, &unselected, &under_a_controller] {
+        assert!(config.router_watch().is_none());
+    }
 }

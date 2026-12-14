@@ -19,7 +19,7 @@ fn a_removal_stops_when_the_count_is_below_the_keys_removed_and_left() {
     ];
     for (count, removed, left, stops) in cases {
         let table = SessionTable::new(0);
-        table.held.keys.store(count, Ordering::Relaxed);
+        table.room.keys.store(count, Ordering::Relaxed);
         let shard: FxHashMap<u64, Entry> = (0..left).map(|key| (key, Entry::default())).collect();
         let removal = catch_unwind(AssertUnwindSafe(|| table.uncount(removed, &shard)));
         assert_eq!(
@@ -37,7 +37,7 @@ fn a_removal_from_a_count_below_the_keys_held_stops_in_a_debug_build() {
     let table = SessionTable::new(0);
     table.lookup(s(1), 10, &RULE);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 10);
-    table.held.keys.store(0, Ordering::Relaxed);
+    table.room.keys.store(0, Ordering::Relaxed);
     table.forget_workers(&[WorkerId(1)]);
 }
 
@@ -51,11 +51,11 @@ fn a_withdrawn_first_claim_beside_a_claim_stops_a_dispatch_in_a_debug_build() {
         pins: [WorkerId(1), WorkerId(0)],
         claim: WorkerId(5),
         leased: WorkerId(9),
-        over: Over::Led,
+        tie: ClaimTie::WithdrawnReturnsToFirstPin,
         ..Entry::default()
     };
     table.shard(key).lock().insert(key, entry);
-    table.held.keys.store(1, Ordering::Relaxed);
+    table.room.keys.store(1, Ordering::Relaxed);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
 }
 

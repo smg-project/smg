@@ -1,0 +1,128 @@
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+const BLOCK_BITS: u32 = 9;
+const BLOCK: usize = 1 << BLOCK_BITS;
+
+/// A synthetic refusal set shared by the picker tests and the benchmark.
+#[derive(Debug)]
+pub(crate) struct RefusedSet {
+    words: Box<[AtomicU64]>,
+    places: u32,
+    count: AtomicU32,
+}
+
+impl RefusedSet {
+    /// Starts open. Panics if the list is too long for its `u32` count.
+    #[must_use]
+    pub fn new(places: usize) -> Self {
+        assert!(u32::try_from(places).is_ok(), "place count exceeds u32");
+        let words = places.div_ceil(64) + places.saturating_sub(1) / BLOCK;
+        Self {
+            words: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            places: places as u32,
+            count: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns whether `place` changed from open to refused.
+    pub fn refuse(&self, place: usize) -> bool {
+        self.set(place, true)
+    }
+
+    /// Returns whether `place` changed from refused to open.
+    pub fn open(&self, place: usize) -> bool {
+        self.set(place, false)
+    }
+
+    fn set(&self, place: usize, refused: bool) -> bool {
+        if place >= self.places as usize {
+            return false;
+        }
+        let (word, bit) = (&self.words[place / 64], 1 << (place % 64));
+        let previous = if refused {
+            word.fetch_or(bit, Ordering::Relaxed)
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed)
+        };
+        if (previous & bit != 0) == refused {
+            return false;
+        }
+        let delta = if refused { 1 } else { u64::MAX };
+        if self.places as usize > BLOCK {
+            let counts = &self.words[(self.places as usize).div_ceil(64)..];
+            let mut block = place / BLOCK;
+            // Fenwick counts for complete 512-place blocks follow the bit words.
+            while let Some(count) = counts.get(block) {
+                count.fetch_add(delta, Ordering::Relaxed);
+                block |= block + 1;
+            }
+        }
+        self.count.fetch_add(delta as u32, Ordering::Relaxed);
+        true
+    }
+}
+
+impl super::RefusedPlaces for RefusedSet {
+    fn list_size(&self) -> usize {
+        self.places as usize
+    }
+
+    fn refused_count(&self) -> usize {
+        self.count.load(Ordering::Relaxed) as usize
+    }
+
+    fn open_at(&self, except: Option<usize>, mut rank: usize) -> Result<usize, usize> {
+        let drawn = rank;
+        let places = self.places as usize;
+        let (bits, counts) = self.words.split_at(places.div_ceil(64));
+        let mut first = 0;
+        if !counts.is_empty() {
+            let skip = except.filter(|&p| {
+                p < places && bits[p / 64].load(Ordering::Relaxed) & (1 << (p % 64)) == 0
+            });
+            // Resolve the high 23 bits of a u32 position, then inspect at most eight words.
+            for bit in (BLOCK_BITS..u32::BITS).rev() {
+                let width = 1 << bit;
+                let middle = first + width;
+                if let Some(count) = counts.get(middle / BLOCK - 1) {
+                    let omitted = skip.is_some_and(|p| (first..middle).contains(&p));
+                    let refused = count.load(Ordering::Relaxed) as usize;
+                    let open = (width - usize::from(omitted)).saturating_sub(refused);
+                    if rank >= open {
+                        rank -= open;
+                        first = middle;
+                    }
+                }
+            }
+        }
+        for (offset, word) in bits[first / 64..].iter().take(BLOCK / 64).enumerate() {
+            let start = first + offset * 64;
+            let mut open = !word.load(Ordering::Relaxed);
+            if places - start < 64 {
+                open &= (1 << (places - start)) - 1;
+            }
+            if let Some(except) = except.filter(|&at| at / 64 == start / 64) {
+                open &= !(1 << (except % 64));
+            }
+            let here = open.count_ones() as usize;
+            if rank < here {
+                return Ok(start + nth_set_bit(open, rank as u32));
+            }
+            rank -= here;
+        }
+        Err(drawn - rank)
+    }
+}
+
+fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
+    let mut at = 0;
+    for width in [32, 16, 8, 4, 2, 1] {
+        let low = (word & ((1 << width) - 1)).count_ones();
+        if rank >= low {
+            rank -= low;
+            word >>= width;
+            at += width;
+        }
+    }
+    at
+}

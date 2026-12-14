@@ -77,9 +77,7 @@ fn a_lanes_dispatches_are_held_by_instant_and_let_go_through_one() {
     dispatches.hold(20, SendSize::stated(2));
     dispatches.hold(30, SendSize::stated(3));
     assert_eq!(dispatches.oldest(), Some(20));
-    // One dated earlier is the oldest now.
     dispatches.hold(10, SendSize::stated(1));
-    // One dated between lands between, one at a held instant behind it.
     dispatches.hold(25, SendSize::stated(4));
     dispatches.hold(20, SendSize::stated(5));
     assert_eq!((dispatches.oldest(), dispatches.len()), (Some(10), 5));
@@ -237,13 +235,11 @@ fn a_read_between_a_releases_writes_adds_no_estimate_of_a_dispatch_let_go() {
     for at in 1..=u64::from(HELD) {
         row.record(at, SendSize::estimated(EACH));
     }
-    // The dispatches let go so far.
     let mut gone = 0;
     let mut held_lanes = row.lock_lanes();
     for dispatches in &mut held_lanes {
         while let Some((_, size)) = dispatches.let_go(u64::from(HELD)) {
             let unpriced = row.unprice(size);
-            // An instant ahead of every dispatch releases none.
             let read = row.counts_through(0);
             let counts = DispatchCounts {
                 requests: HELD - gone,
@@ -451,13 +447,11 @@ fn a_mixed_lane_reads_back_to_nothing_by_a_release_and_by_a_folds_release() {
         row.record(at, size);
     }
     assert_eq!(row.words_for_test(), (12, 3, 1, 101));
-    // An instant ahead of every dispatch releases none.
     let read = row.counts_through(0);
     assert_eq!((read.requests, read.tokens), (3, 113));
     let sent = row.sent_through(0);
     assert_eq!((sent.requests, sent.tokens), (3, 12));
     assert_eq!(sent.unsized_requests, 1);
-    // A release, one dispatch at a time.
     row.counts_through(1);
     assert_eq!(row.words_for_test(), (5, 2, 1, 101));
     row.counts_through(2);
@@ -930,7 +924,6 @@ fn a_row_whose_folds_hold_their_most_dispatches_lets_its_oldest_go_at_each_settl
     }
     assert_eq!(waiting, 232);
     assert_eq!(row.singles_for_test() as u64, KEPT + waiting);
-    // A copy reads the row behind a settle.
     let copy = Credits::default();
     copy.copy_fullest(std::iter::once(&standing));
     let copied = copy.entry((worker, 0)).expect("the rank's entry");

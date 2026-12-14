@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.scheduler.queues[1].priority"
+  - "a priority that no earlier queue states"

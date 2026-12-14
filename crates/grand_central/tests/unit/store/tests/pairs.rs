@@ -1356,21 +1356,28 @@ fn an_undo_takes_back_its_own_issue_of_a_decode_side_and_no_other() {
     assert_eq!(file().1, [1, 0, 1]);
     assert!(store.take_back_decode(gateway, id, ReleaseReason::Abandoned));
     assert_eq!(file(), chosen);
-    assert!(!store.unissue_decode(gateway, id, first), "its issue ended");
+    assert!(store.tell_through(heard));
+    drop(told_sides());
+    let late = ReleaseReason::LateDecision;
+    let undo = |issue| store.unissue_decode(gateway, id, issue, late);
+    assert!(!undo(first), "its issue ended");
     assert_eq!(file(), chosen);
     let second = call();
     let issued = file();
     assert_eq!(issued.1, [1, 0, 1]);
-    assert!(!store.unissue_decode(gateway, id, first), "another's issue");
+    assert!(!undo(first), "another's issue");
     assert_eq!(file(), issued);
-    assert!(store.unissue_decode(gateway, id, second));
+    assert!(told_sides().is_empty());
+    assert!(undo(second));
     assert_eq!(file(), chosen);
-    assert!(!store.unissue_decode(gateway, id, second), "undone once");
+    assert!(!undo(second), "undone once");
+    let told: Vec<_> = told_sides().into_iter().map(|(_, said)| said).collect();
+    assert_eq!(told, [Said::Released(Some(Side::Decode), late)]);
     // Behind the prefill's end.
     let third = call();
     let gone = ReleaseReason::ClientGone;
     assert!(store.released(gateway, id, Some(Side::Prefill), gone));
     assert!(file().0.is_some(), "the issued decode stands");
-    assert!(store.unissue_decode(gateway, id, third));
+    assert!(undo(third));
     assert_eq!(file(), (None, vec![0, 0, 0]));
 }

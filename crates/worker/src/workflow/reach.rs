@@ -133,8 +133,18 @@ pub(super) async fn http_reachable_with(
     api_key: Option<&str>,
 ) -> Result<(), String> {
     let health_url = http_health_url(url)?;
+    reachable_at(&health_url, timeout_secs, client, api_key).await
+}
+
+/// The health probe of [`http_reachable_with`], sent to `health_url` as it stands.
+async fn reachable_at(
+    health_url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
     let timeout = Duration::from_secs(timeout_secs);
-    let mut request = client.get(&health_url).timeout(timeout);
+    let mut request = client.get(health_url).timeout(timeout);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     }
@@ -156,6 +166,63 @@ pub(super) async fn http_reachable_with(
     }
 
     Ok(())
+}
+
+/// The health route of `url`, parsed: `/health` joined to the address's path, the userinfo
+/// kept. The caller refuses a keyed address with a query or a fragment, so the route is the one
+/// the worker's later health checks use. A scheme the HTTP probe does not take is refused.
+fn parsed_health_url(url: &str) -> Result<url::Url, String> {
+    // It refuses any scheme but HTTP's and HTTPS's, the address masked.
+    http_health_url(url)?;
+    let address = match url_scheme(url) {
+        Some(_) => url.to_owned(),
+        None => format!("http://{url}"),
+    };
+    let mut health = url::Url::parse(&address).map_err(|_| {
+        format!(
+            "Health check failed: invalid URL {}",
+            Endpoint::redacted_str(url)
+        )
+    })?;
+    health.set_fragment(None);
+    let path = format!("{}/health", health.path().trim_end_matches('/'));
+    health.set_path(&path);
+    Ok(health)
+}
+
+/// Whether an HTTP server, not a gRPC one, answers `health` with any status. The request
+/// carries no credential: no key, no userinfo and no query.
+async fn answers_http(health: &url::Url, timeout_secs: u64, client: &Client) -> Result<(), String> {
+    let mut health = health.clone();
+    // Setting them fails only on an address that cannot hold a userinfo, which has none.
+    let _ = health.set_username("");
+    let _ = health.set_password(None);
+    health.set_query(None);
+    let answer = client
+        .get(health)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
+    Ok(())
+}
+
+/// The keyed probe of an address that names no transport: a keyless request first learns that
+/// an HTTP server, not a gRPC one, answers the health route, so a registration learns the
+/// transport before it sends a credential; then the request with `api_key` goes to that same
+/// route, both built from one parsed URL.
+pub(super) async fn http_reachable_where_answered(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: &str,
+) -> Result<(), String> {
+    let health = parsed_health_url(url)?;
+    answers_http(&health, timeout_secs, client).await?;
+    reachable_at(health.as_str(), timeout_secs, client, Some(api_key)).await
 }
 
 /// One gRPC health RPC to the engine at `grpc_url`, spoken to as `runtime`

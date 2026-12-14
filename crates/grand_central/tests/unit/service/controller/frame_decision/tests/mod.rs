@@ -429,7 +429,7 @@ fn stating_member(
     name: &str,
     role: Role,
     only: Option<GatewayId>,
-    stated: DemandFacts,
+    stated: DemandFacts<()>,
 ) -> WorkerId {
     let key = format!("http://{name}:8000");
     let facts = WorkerFacts {
@@ -915,7 +915,7 @@ fn keys_on<const N: usize>(objects: &Objects<Members>, names: [&str; N]) -> [usi
 fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
     let now = Instant::now();
     // A store under `plan` with one worker a role, and its prefill.
-    let fleet = |plan: AppliedSpec, stated: DemandFacts| {
+    let fleet = |plan: AppliedSpec, stated: DemandFacts<()>| {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
         store.apply(plan).expect("above the unbound start");
@@ -941,7 +941,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         let sides = |target: &Target| (target.id, target.pair.map(|pair| pair.decode_id));
         pick.targets.iter().map(sides).collect()
     };
-    let answers = |stated: DemandFacts| {
+    let answers = |stated: DemandFacts<()>| {
         let asking = (GATEWAY, now);
         // Under the pair plan: a single request, a pair at its prefill and
         // a decode call behind a prefill that was sent.
@@ -974,6 +974,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         window: 16,
         decoding: 3,
         realtime: true,
+        support: (),
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }
