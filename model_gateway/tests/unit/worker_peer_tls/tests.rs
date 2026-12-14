@@ -30,7 +30,9 @@ use smg_worker::{
 };
 use tokio::sync::{watch, Notify};
 
-use super::{demote_refused, keep_refused_out, put_back, Dialled, Waits, WorkerPeerRules};
+use super::{
+    demote_if_refused, demote_refused, keep_refused_out, put_back, Dialled, Waits, WorkerPeerRules,
+};
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
@@ -587,6 +589,69 @@ async fn a_worker_put_back_and_refused_again_is_dialled_again() {
     assert!(
         is_put_back(&worker, every(&worker) / 2).await,
         "the wait that was over is counted still: no wait dials the worker"
+    );
+}
+
+/// The registry tells of a worker that another has replaced by the time
+/// the watch looks. The two share their status and their revision, so the
+/// worker that stands is known by itself: it is not taken out for the
+/// refusal of the one it replaced, and no wait is counted for that one. Its
+/// own turn takes it out, where this side refuses its own certificate.
+#[tokio::test(start_paused = true)]
+async fn the_event_of_a_replaced_worker_leaves_the_one_that_stands() {
+    let refused = Engine::refused();
+    let (registry, id, replaced) = registry_over(&refused);
+    let waits = Arc::new(Waits::new());
+
+    // Laid in its place with a connection of its own, which passes.
+    let passing = unchecked_worker_stated(&Engine::default(), WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&passing)));
+    assert_eq!(replaced.status(), WorkerStatus::Ready, "one status");
+    assert_eq!(replaced.revision(), passing.revision(), "one revision");
+
+    demote_if_refused(&registry, &waits, &id, &replaced);
+    assert_eq!(
+        passing.status(),
+        WorkerStatus::Ready,
+        "a worker that passes was taken out for the one it replaced"
+    );
+    assert!(
+        waits.waiting.lock().is_empty(),
+        "a wait was counted for a worker that stands no more"
+    );
+
+    // Laid there over the refused connection: its own turn takes it out,
+    // and the wait is its own.
+    let adopting = unchecked_worker_stated(&refused, WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&adopting)));
+    demote_if_refused(&registry, &waits, &id, &passing);
+    assert_eq!(adopting.status(), WorkerStatus::Ready);
+    demote_if_refused(&registry, &waits, &id, &adopting);
+    assert_eq!(adopting.status(), WorkerStatus::NotReady);
+    assert!(
+        !waits.begins(&id, &adopting),
+        "no wait was counted for the worker that was taken out"
+    );
+}
+
+/// The mesh raises a worker's revision in place while the worker is looked
+/// at, between the read of that revision and the worker's lock. The worker
+/// goes on as it is, and this side refuses its certificate still: it is
+/// taken out all the same.
+#[test]
+fn a_revision_raised_before_the_lock_keeps_no_refused_worker_in() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+
+    registry.with_another_write_before_the_lock(
+        |_| demote_if_refused(&registry, &waits, &id, &worker),
+        |_| worker.raise_revision_to(worker.revision() + 7),
+    );
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "a refused worker stayed in routing over a revision raised in place"
     );
 }
 

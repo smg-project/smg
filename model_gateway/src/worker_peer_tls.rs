@@ -96,8 +96,9 @@ impl Waits {
     /// Counts a wait for `worker`, which stands under `id`, unless one
     /// dials it already. Whether a wait is to start.
     ///
-    /// The caller has taken the worker out by now. A wait that looks at
-    /// its worker after this sees that, and goes on ([`Self::ends`]).
+    /// The caller holds the worker's lock, and takes the worker out as it
+    /// lets go. A wait that looks at its worker meanwhile finds it ready
+    /// and refused still, and goes on ([`Self::ends`]).
     fn begins(&self, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
         let own = Arc::downgrade(worker);
         let mut waiting = self.waiting.lock();
@@ -357,8 +358,16 @@ fn demote_refused(registry: &Arc<WorkerRegistry>, waits: &Arc<Waits>) {
     }
 }
 
-/// [`demote_refused`] for one worker: `worker`, as `registry` holds it
-/// under `id`.
+/// [`demote_refused`] for one worker: `worker`, as `registry` held it
+/// under `id` a moment ago, or as an event of the registry carried it.
+///
+/// Another worker may stand under `id` by now. One laid in this one's
+/// place over the same address shares its status and its revision, so
+/// neither tells the two apart. The worker is known by itself, under its
+/// lock, where its status and this side's refusal are read in one step
+/// with the write ([`under_its_lock`]). One that stands there no more is
+/// left alone: the registry tells of the worker that does, and that one is
+/// judged by its own connection.
 ///
 /// A worker whose health checks are off may be taken out here again and
 /// again while one wait dials it: another states it ready at each turn.
@@ -369,27 +378,30 @@ fn demote_if_refused(
     id: &WorkerId,
     worker: &Arc<dyn Worker>,
 ) {
-    if worker.status() != WorkerStatus::Ready {
-        return;
-    }
-    let Some(refusal) = worker.peer_refusal() else {
-        return;
-    };
-    // By the revision read above: a worker laid in this one's place since
-    // has a connection of its own, which was not judged here.
-    let revision = worker.revision();
-    let moved = registry.transition_status_if_revision(id, revision, WorkerStatus::NotReady);
-    if moved.is_none() {
-        return;
-    }
     let health = &worker.metadata().health_config;
     // The reload runs inside the gateway's runtime: on its blocking
     // threads from the watch, on a task's from a caller of its own.
     let runtime = Handle::try_current();
-    // Asked after the worker is out, and only where a wait can start: a
-    // wait counted and never started would keep every later one away.
-    let waited_for = health.disable_health_check && runtime.is_ok() && !waits.begins(id, worker);
-    if waited_for {
+    // Only where a wait can start: a wait counted and never started would
+    // keep every later one away.
+    let dialled_here = health.disable_health_check && runtime.is_ok();
+    let taken_out = under_its_lock(registry, id, worker, |standing| {
+        if !Arc::ptr_eq(standing, worker) || standing.status() != WorkerStatus::Ready {
+            return (None, None);
+        }
+        let Some(refusal) = standing.peer_refusal() else {
+            return (None, None);
+        };
+        // Counted under the lock that takes the worker out, which a
+        // replacement takes too: a count that landed after another worker
+        // was laid here would take that worker's place in it.
+        let begins = dialled_here && waits.begins(id, worker);
+        (Some((refusal, begins)), Some(WorkerStatus::NotReady))
+    });
+    let Some((refusal, begins)) = taken_out.flatten() else {
+        return;
+    };
+    if dialled_here && !begins {
         debug!(
             worker = worker.redacted_url(),
             refusal,
@@ -424,6 +436,36 @@ fn demote_if_refused(
         waits.changed.subscribe(),
         every,
     ));
+}
+
+/// Runs `step` on the worker that stands under `id`, under that worker's
+/// lock, and writes the status `step` asks for
+/// ([`WorkerRegistry::apply_if_revision`]). `step` says itself whether the
+/// worker it is given is `worker`. `None` where no worker stands under
+/// `id`, or one that shares nothing with `worker`.
+///
+/// The registry asks for a revision, which is no name for a worker: the
+/// mesh raises it in place at each of its passes, for a worker that goes
+/// on as it is. One raised between its read here and the lock is read
+/// again, for as long as `worker` stands: a step dropped there would
+/// leave a refused worker in routing, with no event to look at it again.
+fn under_its_lock<T>(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+    step: impl Fn(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
+) -> Option<T> {
+    loop {
+        if let Some((answer, _)) = registry.apply_if_revision(id, worker.revision(), &step) {
+            return Some(answer);
+        }
+        let stands = registry
+            .get(id)
+            .is_some_and(|standing| Arc::ptr_eq(&standing, worker));
+        if !stands {
+            return None;
+        }
+    }
 }
 
 /// Puts back in service a worker that [`demote_refused`] took out and that
