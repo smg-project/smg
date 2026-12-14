@@ -558,8 +558,7 @@ expect:
         let refused = refusal(&with(words));
         assert!(
             refused.contains(
-                "`gateway.args` names `--retry-max-retries`, which the harness sets for a cell \
-                 with open requests to the gateway"
+                "`gateway.args` names `--retry-max-retries`, which the harness sets for this cell"
             ),
             "{words}: {refused}"
         );
@@ -567,6 +566,48 @@ expect:
         // retries its own words name.
         let to_a_worker = with(words).replace("count: 2, open", "to: only, count: 2, open");
         assert!(!parse(&to_a_worker).unwrap().opens_to_gateway(), "{words}");
+    }
+}
+
+/// The harness sets one attempt for a cell that opens requests to the
+/// gateway and its tokenizer for a cell of gRPC workers; the cell names
+/// neither in its own words.
+#[test]
+fn the_gateway_flags_the_harness_sets_follow_the_cell_and_are_not_its_own() {
+    let text = |wire: &str, steps: &str, args: &str| {
+        format!(
+            "
+shows: A cell.
+gateway: {{ args: [{args}] }}
+workers: [{{ name: only{wire} }}, {{ name: other{wire} }}]
+script: [{steps}{{ send: {{ as: read, body: {{}} }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        )
+    };
+    let open = "{ send: { as: held, count: 2, open: true } }, ";
+    let grpc = ", wire: grpc";
+    let rows: [(&str, &str, &[HarnessFlag]); 4] = [
+        ("", "", &[]),
+        ("", open, &[HarnessFlag::OneAttempt]),
+        (grpc, "", &[HarnessFlag::Tokenizer]),
+        (
+            grpc,
+            open,
+            &[HarnessFlag::OneAttempt, HarnessFlag::Tokenizer],
+        ),
+    ];
+    for (wire, steps, flags) in rows {
+        let cell = parse(&text(wire, steps, "")).unwrap();
+        let set: Vec<_> = cell.harness_flags().collect();
+        assert_eq!(set, flags, "{wire} {steps}");
+        for flag in flags {
+            let word = flag.word();
+            let refused = refusal(&text(wire, steps, &format!("\"{word}=x\"")));
+            let named =
+                format!("`gateway.args` names `{word}`, which the harness sets for this cell");
+            assert!(refused.contains(&named), "{refused}");
+        }
     }
 }
 

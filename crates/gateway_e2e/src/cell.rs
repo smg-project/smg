@@ -67,10 +67,28 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
-/// The gateway's word for how many attempts a request gets. For a cell that
-/// leaves requests to the gateway open the harness sets it to one itself,
-/// and the gateway refuses a command line that holds the word twice.
-pub const ATTEMPTS: &str = "--retry-max-retries";
+/// A gateway flag the harness sets itself for a cell. The gateway refuses a
+/// command line that holds a flag twice, so the cell's own words name none
+/// of those the harness sets for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessFlag {
+    /// One attempt a request, for a cell that leaves requests to the
+    /// gateway open: each then reaches one worker, once.
+    OneAttempt,
+    /// The harness's tokenizer, for a cell with a gRPC worker: the gateway
+    /// loads it for a worker whose model info names no tokenizer.
+    Tokenizer,
+}
+
+impl HarnessFlag {
+    /// The flag's word on the gateway's command line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::OneAttempt => "--retry-max-retries",
+            Self::Tokenizer => "--tokenizer-path",
+        }
+    }
+}
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -305,6 +323,18 @@ impl Cell {
             .any(|step| matches!(step, Step::Send(send) if send.open && send.to.is_none()))
     }
 
+    /// The gateway flags the harness sets for this cell, in the order it
+    /// sets them.
+    pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
+        let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
+        [
+            (self.opens_to_gateway(), HarnessFlag::OneAttempt),
+            (tokenizes, HarnessFlag::Tokenizer),
+        ]
+        .into_iter()
+        .filter_map(|(sets, flag)| sets.then_some(flag))
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
@@ -316,13 +346,16 @@ impl Cell {
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
-        // The harness names that limit itself for such a cell, and the
-        // gateway refuses a command line that holds the word twice.
-        let limit = |word: &String| word.starts_with(ATTEMPTS);
-        ensure!(
-            !(self.opens_to_gateway() && self.gateway.args.iter().any(limit)),
-            "`gateway.args` names `{ATTEMPTS}`, which the harness sets for a cell with open requests to the gateway"
-        );
+        let named = |flag: &HarnessFlag| {
+            let word = flag.word();
+            self.gateway.args.iter().any(|own| own.starts_with(word))
+        };
+        if let Some(flag) = self.harness_flags().find(named) {
+            bail!(
+                "`gateway.args` names `{}`, which the harness sets for this cell",
+                flag.word()
+            );
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {

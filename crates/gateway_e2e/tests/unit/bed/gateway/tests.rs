@@ -177,3 +177,26 @@ async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
     let refused = format!("{:#}", waited.unwrap_err());
     assert!(refused.contains("/readiness not ready"), "{refused}");
 }
+
+/// A gRPC worker's model info may name no tokenizer, so the gateway of a
+/// cell with one is handed the harness's, among the harness's own words.
+#[test]
+fn a_gateway_of_grpc_workers_is_handed_the_harness_tokenizer() {
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let cell = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<_> = command.as_std().get_args().collect();
+    let urls = words
+        .iter()
+        .position(|word| *word == "--worker-urls")
+        .unwrap();
+    assert_eq!(words[urls - 2..urls], ["--tokenizer-path", TOKENIZER]);
+}
