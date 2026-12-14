@@ -27,12 +27,12 @@ mod routing_key_override;
 mod short_rings;
 
 /// The settings of a gateway that sets none, as its configuration
-/// defaults them, with the overload protection off: the document they mean
-/// is the `random` preset, with no load limit. The overload cases state
-/// theirs.
+/// defaults them, with no overload threshold: the document they mean is the
+/// `random` preset, with no load limit. The overload cases state theirs.
 fn defaults() -> RoutingSettings {
     RoutingSettings {
-        worker_overload_protection: false,
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
         ..RoutingSettings::default()
     }
 }

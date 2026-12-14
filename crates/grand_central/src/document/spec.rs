@@ -43,7 +43,6 @@ mod digest;
 mod presets;
 mod rate_limit;
 mod refusal;
-mod report_age;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -1886,16 +1885,15 @@ impl AdmissionLoadLimit {
     /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
-    /// A limit of `limit` on the one metric `name`, with no headroom and
-    /// the default reopen.
-    pub(crate) fn on_one(name: &str, limit: f64) -> Self {
+    /// A flag's threshold has no headroom or reopen band.
+    pub(crate) fn for_threshold(name: &str, limit: f64) -> Self {
         Self {
             limit: Some(Capacity::Fixed(limit)),
             metrics: vec![LoadLimitMetric {
                 name: name.to_owned(),
                 multiplier: LoadLimitMetric::one(),
             }],
-            reopen_at_percent: Self::REOPEN_AT_PERCENT,
+            reopen_at_percent: 100.0,
             headroom_percent: 0.0,
             pool: None,
             used: None,

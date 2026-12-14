@@ -1,6 +1,6 @@
 //! Cases of the overload settings: the two thresholds as load limits of
-//! each binding's roles, the report age they read reports under, and the
-//! shed word, in the settings' own document and beside a given one.
+//! each binding's roles, and the shed word, in the settings' own document
+//! and beside a given one.
 
 use super::*;
 
@@ -23,20 +23,18 @@ fn limits_of(document: &PolicySpec, plan: &str) -> Value {
     serde_json::to_value(admission).expect("an admission serializes")
 }
 
-/// One limit of `limit` on the report field `name`. A worker over it is
-/// back as soon as it is under it, as under a worker's threshold.
+/// A flag's threshold reopens as soon as the load drops below it.
 fn limit(name: &str, limit: u32) -> Value {
     json!({ "limit": f64::from(limit), "metrics": [{ "name": name }], "reopen_at_percent": 100.0 })
 }
 
 /// The settings that set none, overload protection at its defaults, write
 /// the `random` preset with the two thresholds as two limits of the single
-/// role: 8 waiting requests, and the usage of 0.8 as 800 permille. A report
-/// three polls old is stale.
+/// role: 8 waiting requests, and the usage of 0.8 as 800 permille. The view
+/// states no report age.
 #[test]
 fn the_default_thresholds_are_two_single_load_limits() {
     let expected = edited(preset("random"), |document| {
-        document["view"]["max_report_age_ms"] = json!(30_000);
         document["admissions"] = json!({
             "worker_load_single": { "load_limits": { "single": [
                 limit("load.queued", 8),
@@ -115,10 +113,9 @@ fn the_pair_and_epd_limits_follow_their_roles() {
         .all(|binding| binding.admission.is_some()));
     assert_eq!(validated(&document).err(), None);
 
-    let labelled = config(at_flag_defaults("random"));
     let labelled = RoutingSettings {
-        worker_overload_protection: true,
-        ..labelled
+        policy: at_flag_defaults("random"),
+        ..protected(Some(8), Some(0.8))
     };
     let document = with_labels(&labelled, &[("m", "round_robin")]).expect("the labelled document");
     assert_eq!(document.bindings.len(), 2);
@@ -128,16 +125,20 @@ fn the_pair_and_epd_limits_follow_their_roles() {
     assert_eq!(validated(&document).err(), None);
 }
 
-/// With the protection off, and with both thresholds at none, the document
-/// is the preset with no limit and no report age. One threshold at none
-/// writes the other's limit alone.
+/// With the protection off the document is the preset with its overload
+/// block switched off, and with both thresholds at none the preset itself:
+/// neither writes a limit or a report age. One threshold at none writes the
+/// other's limit alone.
 #[test]
 fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
     let off = RoutingSettings {
         worker_overload_protection: false,
         ..protected(Some(8), Some(0.8))
     };
-    assert_eq!(off.policy_document(), Ok(preset("random")));
+    let switched_off = edited(preset("random"), |document| {
+        document["bindings"][0]["overload"] = json!({ "enabled": false });
+    });
+    assert_eq!(off.policy_document(), Ok(switched_off));
     assert_eq!(
         protected(None, None).policy_document(),
         Ok(preset("random"))
@@ -153,7 +154,7 @@ fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
             limits_of(&document, "single"),
             json!({ "load_limits": { "single": [alone] } })
         );
-        assert_eq!(document.view.max_report_age_ms, Some(30_000));
+        assert_eq!(document.view.max_report_age_ms, None);
     }
 }
 
@@ -174,47 +175,34 @@ fn a_usage_flag_reads_active_kv_in_permille() {
     }
 }
 
-/// A load limit reads a report up to three polls old, within the bound of
-/// the view's report age.
-#[test]
-fn the_report_age_is_three_load_polls() {
-    for (interval, age) in [(250, 750), (10_000, 30_000), (3_600_000, 3_599_999)] {
-        let settings = RoutingSettings {
-            load_monitor_interval_ms: interval,
-            ..protected(Some(8), None)
-        };
-        let document = settings.policy_document().expect("the document");
-        assert_eq!(document.view.max_report_age_ms, Some(age), "{interval}");
-    }
-}
-
-/// The shed word lands on every binding beside the limits, and alone with
-/// the protection off.
+/// The shed word lands on every binding beside the limits, and with the
+/// protection off beside the block's switch, off.
 #[test]
 fn the_shed_word_lands_on_every_binding() {
-    let sheds = OverloadSpec {
-        shed_when_all_vetoed: true,
-        ..OverloadSpec::default()
-    };
     for protection in [true, false] {
         let settings = RoutingSettings {
             worker_overload_shed: true,
             worker_overload_protection: protection,
-            ..many_routers(defaults())
+            ..many_routers(protected(Some(8), Some(0.8)))
         };
         let document = settings.policy_document().expect("the document");
         assert!(document.bindings.len() > 1);
+        let block = OverloadSpec {
+            enabled: protection,
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        };
         for binding in &document.bindings {
-            assert_eq!(binding.overload.as_ref(), Some(&sheds), "{protection}");
+            assert_eq!(binding.overload.as_ref(), Some(&block), "{protection}");
             assert_eq!(binding.admission.is_some(), protection);
         }
     }
 }
 
 /// Beside a given document, a threshold off its default is refused by its
-/// name: the document states its own limits. At their defaults, and at
-/// another poll interval, the given document is in force, as is one that
-/// states the limits the defaults write.
+/// name: the document states its own limits. At their defaults the given
+/// document is in force, as is one that states the limits the defaults
+/// write.
 #[test]
 fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
     let given = preset("least_load");
@@ -223,16 +211,10 @@ fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
         ..settings
     };
     let own = RoutingSettings::default();
-    let polled = RoutingSettings {
-        load_monitor_interval_ms: 250,
-        ..own.clone()
-    };
-    for settings in [own.clone(), polled] {
-        assert_eq!(
-            beside(settings).policy_document_in_force(&own),
-            Ok(given.clone())
-        );
-    }
+    assert_eq!(
+        beside(own.clone()).policy_document_in_force(&own),
+        Ok(given.clone())
+    );
     let printed = RoutingSettings {
         policy: at_flag_defaults("least_load"),
         ..own.clone()

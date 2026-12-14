@@ -631,17 +631,19 @@ fn six_role_limits_fit_and_a_seventh_is_refused() {
 }
 
 #[test]
-fn a_report_limit_without_an_age_names_the_missing_age() {
+fn a_report_limit_is_taken_with_or_without_an_age() {
     let mut document = holding(reports_only());
-    document.view.max_report_age_ms = None;
-    let missing = bad("view.max_report_age_ms", "unset");
-    assert_eq!(refused_field(&document), missing);
-    document.view.max_report_age_ms = Some(1);
-    assert!(taken_where_built(&document, &StageRegistry::builtin()));
+    for age in [None, Some(1)] {
+        document.view.max_report_age_ms = age;
+        assert!(
+            taken_where_built(&document, &StageRegistry::builtin()),
+            "{age:?}"
+        );
+    }
 }
 
 #[test]
-fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
+fn a_load_limit_needs_an_age_limit_only_where_it_reads_a_signal() {
     let under = |signals: Value, admissions: Value| -> PolicySpec {
         let written = json!({
             "apiVersion": "smg.policy/v1",
@@ -654,10 +656,7 @@ fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
     let metrics = |read: &str| json!([{ "name": read }, { "name": "sent.requests" }]);
     let reads_load = load_limit(json!({ "metrics": metrics("load.queued") }));
     let no_limit = under(json!({}), json!({ "held": reads_load.clone() }));
-    assert_eq!(
-        refused_field(&no_limit),
-        bad("view.max_report_age_ms", "unset")
-    );
+    assert!(no_limit.validate().is_ok());
     assert!(listing(reads_load).validate().is_ok());
     let aged = json!({ "room": { "unit": "tokens", "max_age_ms": 4000 } });
     let ageless = json!({ "room": { "unit": "tokens" } });
@@ -672,7 +671,6 @@ fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
         assert_eq!(refused_field(&no_limit), told, "{read}");
         assert!(under(aged.clone(), admissions).validate().is_ok(), "{read}");
     }
-    // A stale report closes nothing here: a worker's registration states its window too.
     let by_window = load_limit(json!({ "limit": "load.max_running" }));
     let no_age = under(json!({}), json!({ "held": by_window }));
     assert!(no_age.validate().is_ok());

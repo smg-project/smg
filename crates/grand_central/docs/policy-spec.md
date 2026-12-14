@@ -707,8 +707,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A load limit that reads a `load.` name needs `view.max_report_age_ms`.
-  One that reads a signal needs that signal's `max_age_ms`.
+- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+  A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
 
@@ -1792,12 +1792,12 @@ The second binding takes none of them.
 ### Overload
 
 A binding's `overload` block switches a standalone controller's default overload thresholds on or off.
-A gateway builds its workers with no threshold, so its spec's load limits alone judge overload there.
+A gateway drops thresholds at local registration and judges overload by its spec's load limits.
 The block also says what a decision does when the overload veto refuses every usable worker.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Whether a standalone controller's default thresholds veto a worker. A gateway reads no switch, and warns once by its path where a binding turns it off. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.

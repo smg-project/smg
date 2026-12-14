@@ -116,8 +116,8 @@ An SMG gateway runs this spec: start it with `--grand-central on --policy-spec F
 
 The spec takes the place of the gateway's routing flags, and the start refuses each of them beside it.
 To keep the routing that you run now, start from the spec that your flags mean: `--print-policy-spec` prints it.
-Add the `admissions` block to that file, and name the admission on each binding whose requests may wait.
-A load limit that reads a `load.` name needs `view.max_report_age_ms` there too.
+Extend the printed admissions or add an `admissions` block if there is none.
+Name the admission on each binding whose requests may wait.
 
 ## Keep each worker under its size
 
@@ -525,8 +525,9 @@ Some rules of a load limit:
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
 - To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
-- A load limit that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
-  A report no older than that is *fresh*.
+- `view.max_report_age_ms` sets the oldest report that counts.
+  Without it a report counts at any age.
+  A report that still counts is *fresh*.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 - A load limit counts only the workers of its pool that a decision could pick.
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is not counted, and a worker that `not-overloaded` would drop still counts.

@@ -19,7 +19,7 @@ const ADDRESS: &str = "http://worker:8000";
 /// Rank 1 pushes one waiting request at `start`, before rank 0 starts.
 fn pushing(url: &str, start: Instant) -> (Room, Arc<WorkerMonitor>) {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 100.0, None)], 0);
-    room.workers = [ready(reporting(url))].into();
+    room.workers = [ready_worker(url, MODEL)].into();
     let worker = &room.workers[0];
     room.ids.push(worker_id(worker.as_ref()));
     let registry = Arc::new(WorkerRegistry::new());
@@ -153,7 +153,7 @@ fn a_poll_can_change_the_ranks_without_moving_either_instant() {
 
 #[test]
 fn admission_reads_each_change_at_the_last_push_instant_once() {
-    let worker = ready(reporting(ADDRESS));
+    let worker = ready_worker(ADDRESS, MODEL);
     let mut held = Held::of(&worker);
     let clock = DecisionClock::new();
     let pushed = Instant::now() + Duration::from_secs(1);

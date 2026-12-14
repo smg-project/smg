@@ -64,6 +64,30 @@ pub(super) fn sheds_all_overloaded(
     word_of(block, own.chain(canary_names(binding)), profiles)
 }
 
+impl PolicySpec {
+    /// Paths that ask to refuse overloaded pools without a load limit.
+    /// An implicit binding takes its refusal from the sole profile.
+    #[must_use]
+    pub fn refusals_without_load_limits(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        if self.bindings.is_empty() && implicit_binding_sheds(&self.profiles) == Ok(true) {
+            paths.extend(self.profiles.keys().map(|name| format!("profiles.{name}")));
+        }
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let admission = binding
+                .admission
+                .as_ref()
+                .and_then(|name| self.admissions.get(name));
+            if admission.is_none_or(|admission| admission.load_limits.is_empty())
+                && sheds_all_overloaded(binding, &self.profiles) == Ok(true)
+            {
+                paths.push(format!("bindings[{at}]"));
+            }
+        }
+        paths
+    }
+}
+
 /// [`sheds_all_overloaded`] for the binding of a document that states
 /// none: its one profile decides every request.
 ///

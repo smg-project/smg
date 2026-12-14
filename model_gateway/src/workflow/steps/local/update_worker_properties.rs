@@ -276,6 +276,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             } else {
                 worker.status()
             };
+            let (overrides, defaults) = app_context
+                .registration_settings
+                .overload_for(worker.metadata().spec.overload);
             let mut builder = BasicWorkerBuilder::carrying(worker)
                 .labels(updated_labels)
                 .models(models)
@@ -283,15 +286,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 .health_config(updated_health_config.clone())
                 .priority(updated_priority)
                 .cost(updated_cost)
-                // The effective overload thresholds re-resolve against the
-                // same gateway defaults registration used. Under Grand
-                // Central the worker's own block was dropped at registration.
-                .overload_defaults(
-                    app_context
-                        .router_config
-                        .worker_overload_thresholds()
-                        .unwrap_or_default(),
-                )
+                .overload(overrides)
+                .overload_defaults(defaults)
                 .status(next_status);
             if refresh {
                 // A connector or role the operator configured none of follows

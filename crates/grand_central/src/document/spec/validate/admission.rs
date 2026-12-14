@@ -777,16 +777,9 @@ fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {
     check_bounds(range, at)
 }
 
-/// One load limit under `at`, of the role `role`: its metrics, its limit
-/// and its two percents. The answer is whether the load limit counts the
-/// engine's own sends: whether one of its metrics is a `sent.` one.
-///
-/// A load limit reads the workers of a role and nothing of one request, so
-/// a name of a request's own value or of a candidate's is refused. A report
-/// that grew stale closes the load limit's gate, so a load limit that reads
-/// a load report needs the view's age limit, and one that reads a signal
-/// needs that signal's. The running window as a limit needs neither: a
-/// worker's registration states it beside its report.
+/// Returns whether the limit counts sends. It reads a role's workers, so
+/// request and candidate fields are invalid. Only signals require an age
+/// bound. The running window comes from registration.
 fn check_load_limit(
     load_limit: &AdmissionLoadLimit,
     role: &str,
@@ -851,10 +844,8 @@ fn check_load_limit(
         if !(multiplier > 0.0 && multiplier <= COST_PARAMETER_LIMIT) {
             return Err(at.bad("multiplier", multiplier, ABOVE_ZERO));
         }
-        match term {
-            Some(Named::Field(field)) if field.reads_load() => needs_view_age(spec)?,
-            Some(Named::Field(_)) | None => {}
-            Some(Named::Signal(_)) => needs_signal_age(spec, name)?,
+        if let Some(Named::Signal(_)) = term {
+            needs_signal_age(spec, name)?;
         }
         counts_sends |= sends;
     }
@@ -908,19 +899,6 @@ pub(super) fn whole_percent(percent: f64, mut range: RangeInclusive<u8>) -> Opti
     // A zero written with a sign is zero.
     let percent = percent + 0.0;
     range.find(|&whole| f64::from(whole).to_bits() == percent.to_bits())
-}
-
-/// A load limit that reads a load report needs the view's age limit of reports.
-fn needs_view_age(spec: &PolicySpec) -> Result<(), SpecError> {
-    if spec.view.max_report_age_ms.is_some() {
-        return Ok(());
-    }
-    Err(SpecError::BadField {
-        path: "view.max_report_age_ms".to_owned(),
-        value: UNSET.to_owned(),
-        reason:
-            "an age limit: an admission's load limit reads a load report, and a stale one closes its gate",
-    })
 }
 
 /// A load limit that reads the signal `written` names (`signal.<name>`) needs

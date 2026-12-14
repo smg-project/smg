@@ -1452,7 +1452,7 @@ fn a_supplied_documents_strict_pairing_forms_no_pair_of_an_unknown_transport() {
     assert!(!can_pair(smg_grand_central::document::Pairing::Strict));
 }
 
-fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
+pub(super) fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
     let typed: Vec<_> = workers
         .iter()
         .map(|(url, connection, runtime)| (*url, WorkerType::Regular, *connection, *runtime))

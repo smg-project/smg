@@ -201,6 +201,10 @@ impl PoolMembers {
         let engine = spec.engine();
         let admitted = engine.admitted()?;
         let (admission, every, labels) = engine.admission_for(model, phase)?;
+        // An empty pool has no verdicts. Only a scheduler needs its membership.
+        if self.workers.is_empty() && !admitted.schedules(admission) {
+            return None;
+        }
         let load_limits = admitted.load_limits(admission, model)?;
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);

@@ -321,10 +321,10 @@ A refusal says which stage or check removed the last worker.
 - Where no worker is left, the admission's low-priority requests wait, up to their longest wait.
 - `smg_policy_admission_load_limit_workers` then reads 0 for that load limit.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
-- The age limit does not reach the overload check: its verdicts can still rest on older reports.
+- The age bound applies to load limits.
+  A standalone controller's worker thresholds can still use older reports.
 
 Without `view.max_report_age_ms`, a report counts at any age.
-The validator, which checks a spec before a program runs it, refuses a spec whose load limit reads a load report while the spec sets no `view.max_report_age_ms`.
 
 ## A plugin fails
 

@@ -202,7 +202,7 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::RuntimeType};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     limits::{self, Limit, SLACK},
@@ -439,18 +439,6 @@ fn running_window(
     let reported = fresh.map(|(row, _)| row.max_running);
     let reported = reported.filter(|&window| window != 0);
     reported.or_else(|| worker.max_running_requests().map(u32::from))
-}
-
-/// Whether `worker`'s runtime may serve no load report: an endpoint of
-/// another party's API (the `external` runtime), a backend whose engine
-/// was not identified (`generic`), or one of no runtime stated. A runtime
-/// known to report load has no such pass: it has no capacity until its
-/// first report.
-fn serves_no_report(worker: &dyn Worker) -> bool {
-    matches!(
-        worker.metadata().spec.runtime_type,
-        RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified
-    )
 }
 
 /// One load limit as its document writes it.
@@ -1493,7 +1481,6 @@ impl Held {
         let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
-        let silent = report.is_none() && serves_no_report(&**worker);
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1521,14 +1508,7 @@ impl Held {
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-                    // A worker of a runtime that may serve no load report is
-                    // not judged by a limit of reports alone until it reports:
-                    // a report's load fields and its signals alike.
-                    let unheard = silent && rule.reads_report() && !rule.reads_sends();
-                    if !unheard
-                        && (!load_limits.counts_nothing(rule)
-                            || load_limits.needs_reports_to_hold())
-                    {
+                    if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
                     continue;
@@ -2296,8 +2276,13 @@ impl Admitted {
         self.valid_through.store(0, Release);
     }
 
-    /// The load limits of `admission` for `model`, made at the model's first
-    /// ask: an admission keeps its load limits' counts for each model.
+    pub(crate) fn schedules(&self, admission: usize) -> bool {
+        self.admissions
+            .get(admission)
+            .is_some_and(|of| of.bands.0 <= of.bands.1)
+    }
+
+    /// Creates this admission's limits for the model on first use and shares them on later calls.
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
@@ -2306,30 +2291,23 @@ impl Admitted {
             return Some(Arc::clone(&known.load_limits));
         }
         let counts = of.counts.load_full();
+        let first = self.first.get_or_init(FirstPass::default);
         let made = |own: &Weak<LoadLimits>| {
             LoadLimits::new(
                 &of.name,
                 of.bands,
                 &of.rules,
                 of.hold,
-                (
-                    &counts,
-                    &self.owes,
-                    self.first.get_or_init(FirstPass::default),
-                ),
+                (&counts, &self.owes, first),
                 (model, own),
             )
         };
         let load_limits = Arc::new_cyclic(made);
-        // Under a host that hears no load report they bear the word from
-        // their making: their first restate says no turn of a load limit
-        // that reads one.
+        // A follower leaves report limits to its controller from the first restate.
         if self.hears_no_report.load(Relaxed) {
             load_limits.hear_no_report();
         }
-        // Under a hold that follows the count of hosts they start at the
-        // part in force: a turn holds the lock held here, so none is
-        // missed between the read and the entry below.
+        // The same lock protects share changes and insertion, so no turn is missed.
         if of.hold.follows() {
             load_limits.share_among(of.part.load(Relaxed));
         }

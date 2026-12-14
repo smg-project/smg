@@ -120,7 +120,7 @@ fn a_setting_of_the_binding_lands_on_both_bindings_of_many_routers() {
         .expect("the document of many routers");
     assert_eq!(both.bindings.len(), 2);
     for binding in &both.bindings {
-        // One shed word stands for the pools of each family.
+        // One switch and one shed word stand for the pools of each family.
         assert_eq!(binding.overload, regular.overload);
     }
     assert_eq!(both.view.routing_key, single.view.routing_key);

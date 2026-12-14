@@ -441,14 +441,9 @@ The scheduler uses only those that count sends.
   At zero or less, that worker is left out.
 
 - **The running window as a limit.**
-  `limit: load.max_running` takes each worker's own running window as its limit: the most requests that it runs at once.
-  Each worker is judged by its own window, as under any limit.
-  The window is the one that the worker's fresh load report states.
-  Where no fresh report states one, it is the one that the worker's registration states by a label, `max_num_seqs` or `max_running_requests`.
-  A label has no age, so it binds a worker from its registration on, ahead of its first report.
-  The headroom is kept free of each worker's own window.
-  Such a limit needs no `view.max_report_age_ms` of its own: a stale report closes nothing there.
-  Where the spec writes none, a report never turns stale, and its window stands until the worker's next report.
+  `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
+  A positive reported window applies within `view.max_report_age_ms` or at any age by default.
+  Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies without expiring.
 
 - **A worker that states no window is counted and not bound.**
   Its ceiling is infinite, so the limit never finds it overloaded: it always has capacity under that limit.
@@ -655,14 +650,11 @@ A report ends the count of the sends before it, and such a load limit reads noth
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 
-**Missing or stale measurements close the limits that need them.**
-A failed poll leaves the last sample and its original time intact.
-A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
+**A spec can bound the age of a measurement.**
+A `load.` limit reads the latest record at any age unless the spec sets `view.max_report_age_ms`.
+A failed HTTP poll leaves the last sample and its original time intact.
+A signal has its own `max_age_ms`.
 A limit on sends alone needs neither.
-So a worker with no report yet, such as one just registered, is overloaded under a `load.` limit; with no scheduler, no request waits for that report.
-So is a worker whose report went stale.
-A worker of the `external` runtime serves no load report, and one of the `generic` runtime or of no runtime stated may serve none: until it reports, a limit that reads reports alone does not judge it.
-Once it has reported, a report gone stale leaves it overloaded.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.
@@ -1789,7 +1781,7 @@ A flag passes three steps, each in a release of its own:
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a load limit bounds the pool. | Bound each worker: a profile may pick an overloaded worker where another has capacity. Hold a request for one worker's slot. | It stays until a load limit can bound one worker, which is a design of its own. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
-| 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
+| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints each active threshold as a load limit. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
 - **Three clocks, one behind the other.**

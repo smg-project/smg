@@ -1188,8 +1188,7 @@ impl AppContextBuilder {
             None => monitor,
         });
         policy_registry.set_load_receiver(Some(monitor.subscribe()));
-        // The overload shed advertises the poll interval as Retry-After — the
-        // veto cannot clear between polls.
+        // Retry-After uses the configured interval even when gRPC pushes load.
         overload::set_shed_retry_after_secs(shed_retry_after_secs(config.load_monitor_interval()));
         // The shed word in force: a supplied document's own where Grand
         // Central runs one, else the configuration's.
@@ -1325,15 +1324,14 @@ impl AppContextBuilder {
         config
             .supplied_shed_word()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        for warning in config.report_age_warnings(&document) {
+        for warning in config.overload_warnings() {
             tracing::warn!("Grand Central: {warning}");
         }
         Ok(Some((document, spec)))
     }
 
-    /// A start's whole check of its policy spec, and nothing else of a
-    /// start: the spec in force with its checked form, and the overload
-    /// veto's two words behind it ([`Self::policy_in_force`]). A host's
+    /// Checks the spec and the gateway's shed setting as at startup
+    /// ([`Self::policy_in_force`]). A host's
     /// table is made the gateway's first, with this gateway's own words
     /// (`RouterConfig::stage_table`): it lends its ring, states a request's
     /// caller and says what a caller can be. The table comes back for the
@@ -1635,11 +1633,8 @@ impl AppContextBuilder {
     /// number. A refused edit is logged and counted rejected by the crate's
     /// watch, and the spec in force stays.
     ///
-    /// Two words of a spec are read by this gateway at its start alone: the
-    /// `overload` blocks' switch, which every worker object's default
-    /// thresholds are made under, and the pair plan's `pairing`, which the
-    /// routes derive a pair's classes under. An edit that turns either is
-    /// refused in words that name both: a restart turns them.
+    /// The routes derive their pair classes at startup, so changing
+    /// `plans.pd-pair.pairing` requires a restart.
     ///
     /// The layer that states a request's own id is laid at a start alone
     /// too, where the start's spec asks that id: it keeps a sample of its

@@ -41,8 +41,7 @@ pub(crate) fn with_flag_limits(
 }
 
 /// `spec` with the load limits the overload thresholds of `config` write,
-/// on every role of each binding's plan, read under a report age of three
-/// of its load polls.
+/// on every role of each binding's plan.
 pub(crate) fn with_limits(
     spec: smg_grand_central::document::PolicySpec,
     config: &super::RouterConfig,
@@ -66,8 +65,6 @@ pub(crate) fn with_limits(
         return spec;
     }
     let mut document = serde_json::to_value(&spec).expect("a document serializes");
-    let age = config.load_monitor_interval().as_millis().saturating_mul(3);
-    document["view"]["max_report_age_ms"] = json!(u64::try_from(age).unwrap_or(u64::MAX));
     let bindings = document["bindings"].as_array_mut().expect("bindings");
     let mut admissions = serde_json::Map::new();
     for binding in bindings {
@@ -90,12 +87,11 @@ pub(crate) fn with_limits(
 }
 
 impl super::RouterConfig {
-    /// This configuration with the overload protection off, for a case whose
-    /// workers report no load: the load limits of the flags' spec would hold
-    /// each of them overloaded.
+    /// Fixtures without a load source use only the workers' own flags.
     pub(crate) fn unreported(&self) -> Self {
         Self {
-            worker_overload_protection: false,
+            worker_overload_waiting_requests: None,
+            worker_overload_token_usage: None,
             ..self.clone()
         }
     }

@@ -5,37 +5,22 @@
 
 use std::collections::HashMap;
 
-use openai_protocol::{
-    model_card::ModelCard,
-    worker::{HealthCheckConfig, WorkerLoadResponse},
-};
-use smg_worker::{
-    identity::basic::ConnectionMode,
-    load::state::{one_rank_load_reqs_only, TestFeed},
-    worker::RuntimeType,
-};
+use openai_protocol::worker::WorkerLoadResponse;
+use smg_worker::load::state::{one_rank_load_reqs_only, TestFeed};
 
-use super::*;
-use crate::routers::{
-    common::overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
-    grpc::backend_client::BasicWorkerBuilder,
+use super::{super::tests::registry_with, *};
+use crate::routers::common::{
+    overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, snapshot::WorkerMonitor,
 };
 
 /// The spec of a gateway that sets only its overload flags, round robin
 /// over its workers: the shed flag as `shed` says, the thresholds at their
 /// defaults of 8 waiting requests and a KV usage of 0.8.
 fn flags_spec(shed: bool) -> PolicySpec {
-    polled_spec(shed, None)
-}
-
-/// [`flags_spec`] under a load poll of `poll_ms`, where given: a report
-/// three polls old is stale.
-fn polled_spec(shed: bool, poll_ms: Option<u64>) -> PolicySpec {
     let config = RouterConfig {
         grand_central: true,
         policy: PolicyConfig::RoundRobin,
         worker_overload_shed: shed,
-        load_monitor_interval_ms: poll_ms,
         ..RouterConfig::default()
     };
     config.policy_document_in_force().expect("the flags' spec")
@@ -72,24 +57,111 @@ fn gateway(urls: &[&str], spec: &PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegi
     (registry, policies, feed)
 }
 
-#[tokio::test]
-async fn a_flags_gateway_passes_over_a_worker_at_its_waiting_threshold() {
-    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
-    feed.publish(&reports(&[("http://w:1", 8), ("http://w:2", 0)]));
-    until("w:1 left out", || {
-        placed(&registry, &policies, 4) == ["http://w:2"; 4]
-    })
-    .await;
-    feed.publish(&reports(&[("http://w:1", 7), ("http://w:2", 0)]));
-    until("w:1 reopened under 90% of its limit", || {
-        placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
-    })
-    .await;
+fn usage(engine: &InProcess) -> Vec<(u32, f64, f64)> {
+    let mut limits = Vec::new();
+    engine.admission_load_limits(|row| limits.push((row.workers, row.used, row.ceiling)));
+    limits
 }
 
-/// A worker that joins after the spec took force is judged by its role's
-/// limits, and so is one that leaves and comes back at its address.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn unserved_models_leave_no_lists_or_load_limits_behind() {
+    for shed in [false, true] {
+        let (registry, policies, feed) = gateway(&[], &flags_spec(shed));
+        let empty = registry.get_routing_snapshot(MODEL);
+        let before = Arc::weak_count(empty.pool(POOL));
+        for model in [MODEL, MODEL, "another", MODEL, "another"] {
+            let inputs = PlacementInputs::default();
+            let miss = select_single(&registry, &policies, model, POOL, None, inputs, bulk)
+                .expect_err("no worker serves the model");
+            assert!(matches!(
+                single_failure(&registry, model, POOL, None, miss),
+                PlacementFailure::NoCandidates
+            ));
+        }
+        assert_eq!(Arc::weak_count(empty.pool(POOL)), before);
+        let engine = policies.engine().expect("the gateway's engine");
+        assert!(usage(engine).is_empty());
+
+        let worker = pd_registry(&[("http://w:1", WorkerType::Regular, None)]).get_all()[0].clone();
+        registry
+            .register(worker)
+            .expect("a worker joins the empty pool");
+        feed.publish(&reports(&[("http://w:1", 2)]));
+        until("both limits count the new worker", || {
+            ask(&registry, &policies, None).is_ok()
+                && usage(engine) == [(1, 2.0, 8.0), (1, 100.0, 800.0)]
+        })
+        .await;
+    }
+}
+
+/// The gRPC stream carries idle records without an HTTP load endpoint.
+#[tokio::test(start_paused = true)]
+async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
+    use smg_grpc_client::common_proto::EngineLoad;
+
+    let urls = ["grpc://w:1", "grpc://w:2"];
+    for runtime in [
+        RuntimeType::External,
+        RuntimeType::Generic,
+        RuntimeType::Unspecified,
+    ] {
+        let workers = urls.map(|url| (url, ConnectionMode::Grpc, runtime));
+        let registry = Arc::new(registry_with(&workers));
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let engine = engine_under(&registry, &flags_spec(true));
+        policies.set_engine(engine);
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            10,
+            false,
+            false,
+        ));
+        engine.set_loads(monitor.subscribe());
+        let idle = EngineLoad::default();
+        for worker in registry.get_all() {
+            monitor.apply_pushed_load(&worker, 0, &idle, Instant::now());
+        }
+        monitor.flush_pushed_for_test();
+        until("idle workers contribute capacity to both limits", || {
+            ask(&registry, &policies, None).is_ok()
+                && usage(engine) == [(2, 0.0, 16.0), (2, 0.0, 1600.0)]
+        })
+        .await;
+        let mut served = placed(&registry, &policies, 4);
+        served.sort();
+        served.dedup();
+        assert_eq!(served, urls, "{runtime:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_flag_excludes_at_the_threshold_and_reopens_just_below_it() {
+    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
+    for (at, below) in [((8, 0.1), (7, 0.1)), ((0, 0.8), (0, 0.799))] {
+        let publish = |(queued, usage)| {
+            let mut loads = reports(&[("http://w:2", 0)]);
+            loads.insert(
+                "http://w:1".into(),
+                one_rank_load_reqs_only(queued, usage, 100.0),
+            );
+            feed.publish(&loads);
+        };
+        publish(at);
+        until("w:1 left out", || {
+            placed(&registry, &policies, 4) == ["http://w:2"; 4]
+        })
+        .await;
+        publish(below);
+        until("w:1 reopened under its limit", || {
+            placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_worker_that_joins_later_is_judged_by_the_flags_limits() {
     let (registry, policies, feed) = gateway(&["http://w:1"], &flags_spec(false));
     let joined = |url: &str| {
@@ -105,11 +177,6 @@ async fn a_worker_that_joins_later_is_judged_by_the_flags_limits() {
 
     registry.remove_by_url("http://w:2").expect("w:2 leaves");
     joined("http://w:2");
-    until("w:2 back and still left out", || {
-        registry.get_by_url("http://w:2").is_some()
-            && placed(&registry, &policies, 4) == ["http://w:1"; 4]
-    })
-    .await;
     feed.publish(&reports(&[("http://w:1", 0), ("http://w:2", 0)]));
     until("w:2 placed once under its limit", || {
         placed(&registry, &policies, 4).contains(&"http://w:2".to_owned())
@@ -117,14 +184,14 @@ async fn a_worker_that_joins_later_is_judged_by_the_flags_limits() {
     .await;
 }
 
-/// With the shed flag, a pool whose every worker is over a threshold is
-/// refused with the overload answer, by no worker's flag.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_flags_gateway_with_the_shed_flag_refuses_a_pool_over_everywhere() {
     let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(true));
     feed.publish(&reports(&[("http://w:1", 8), ("http://w:2", 9)]));
-    until("the pool refused", || {
-        ask(&registry, &policies, None).is_err()
+    let engine = policies.engine().expect("the gateway's engine");
+    until("both queues counted", || {
+        let _placement = ask(&registry, &policies, None);
+        usage(engine) == [(2, 17.0, 16.0), (2, 200.0, 1600.0)]
     })
     .await;
     let miss = ask(&registry, &policies, None).expect_err("every worker is over");
@@ -143,77 +210,4 @@ async fn a_flags_gateway_with_the_shed_flag_refuses_a_pool_over_everywhere() {
         .filter(|w| w.is_overloaded())
         .count();
     assert_eq!(flagged, 0, "no worker carries the old flag");
-}
-
-/// Workers of the `external` runtime serve no load report, and those of the
-/// `generic` runtime (an engine that was not identified) may serve none: a
-/// limit of reports alone does not judge them before their first report, so
-/// under the shed flag their pool is served, not refused.
-#[tokio::test]
-async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
-    for runtime in [RuntimeType::External, RuntimeType::Generic] {
-        let registry = Arc::new(WorkerRegistry::new());
-        for url in ["http://w:1", "http://w:2"] {
-            let worker = BasicWorkerBuilder::new(url)
-                .model(ModelCard::new(MODEL))
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(runtime)
-                .health_config(HealthCheckConfig {
-                    disable_health_check: true,
-                    ..Default::default()
-                })
-                .build();
-            registry
-                .register(Arc::new(worker))
-                .expect("worker registers");
-        }
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        policies.set_engine(engine_under(&registry, &flags_spec(true)));
-        let mut served = placed(&registry, &policies, 4);
-        served.sort();
-        served.dedup();
-        assert_eq!(served, ["http://w:1", "http://w:2"], "{runtime:?}");
-    }
-}
-
-/// A worker of a runtime that reports load has no capacity until its first
-/// report: a joiner takes nothing while a worker that reported has room.
-#[tokio::test]
-async fn a_joiner_has_no_capacity_until_its_first_report() {
-    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
-    feed.publish(&reports(&[("http://w:1", 0)]));
-    until("w:2 unreported and left out", || {
-        placed(&registry, &policies, 4) == ["http://w:1"; 4]
-    })
-    .await;
-    feed.publish(&reports(&[("http://w:1", 0), ("http://w:2", 0)]));
-    until("w:2 placed once it reports", || {
-        placed(&registry, &policies, 4).contains(&"http://w:2".to_owned())
-    })
-    .await;
-}
-
-/// A worker whose last report is older than three load polls is
-/// overloaded, and passed over while another reports.
-#[tokio::test]
-async fn a_worker_whose_report_went_stale_is_passed_over() {
-    let spec = polled_spec(false, Some(100));
-    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &spec);
-    // w:1 at its limit, then under it: the engine has read w:1's reports.
-    feed.publish(&reports(&[("http://w:1", 8), ("http://w:2", 0)]));
-    until("w:1 at its limit", || {
-        placed(&registry, &policies, 4) == ["http://w:2"; 4]
-    })
-    .await;
-    until("w:1 placed under its limit", || {
-        feed.publish(&reports(&[("http://w:1", 0), ("http://w:2", 0)]));
-        placed(&registry, &policies, 4).contains(&"http://w:1".to_owned())
-    })
-    .await;
-    until("w:1 stale and left out", || {
-        feed.publish(&reports(&[("http://w:2", 0)]));
-        placed(&registry, &policies, 4) == ["http://w:2"; 4]
-    })
-    .await;
 }

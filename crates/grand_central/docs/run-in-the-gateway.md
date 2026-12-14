@@ -113,10 +113,19 @@ That covers:
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
 A supplied spec states its own load limits.
-Without one, each threshold becomes a load limit of each binding's roles, under an admission named `worker_load_<plan>`.
-A load limit there reads a report up to three load polls old, and `--print-policy-spec` shows both.
+Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
+`--print-policy-spec` shows these limits.
+They use the worker's latest load record at any age.
+The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
 
-A worker over such a limit is back as soon as it is under it (`reopen_at_percent: 100`), as under the old thresholds.
+With protection off, the generated spec writes `overload.enabled: false` on each binding and omits the limits.
+The gateway ignores this switch in supplied overload blocks, even where it defaults to true.
+One startup warning names all such switches.
+If a spec asks to refuse overloaded pools without a load limit, the gateway names the binding or, for an implicit binding, its profile.
+
+Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
+
 The command line refuses a replaced flag once you type it, even at its default value.
 For example, `--policy round_robin` with `--policy-spec` stops the start with exit 2:
 

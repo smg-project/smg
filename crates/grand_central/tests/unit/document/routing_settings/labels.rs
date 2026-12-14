@@ -685,10 +685,15 @@ fn a_labels_binding_is_the_one_its_policy_gets_as_the_main_policy() {
         settings.routing_key_override.headers = vec!["x-session".to_owned()];
     };
     let plain = |_: &mut RoutingSettings| {};
-    let protected = |settings: &mut RoutingSettings| settings.worker_overload_protection = true;
-    let ways: [Way<'_>; 6] = [
+    let limited = |settings: &mut RoutingSettings| {
+        settings.worker_overload_waiting_requests = Some(8);
+        settings.worker_overload_token_usage = Some(0.8);
+    };
+    let unprotected = |settings: &mut RoutingSettings| settings.worker_overload_protection = false;
+    let ways: [Way<'_>; 7] = [
         ("as set by none", &plain),
-        ("the overload protection on", &protected),
+        ("the overload thresholds", &limited),
+        ("the overload protection off", &unprotected),
         ("a warm-up of seven seconds", &warm),
         ("a configured header", &headed),
         ("the sticky override", &sticky),
@@ -752,16 +757,18 @@ fn a_labels_binding_is_the_one_its_policy_gets_as_the_main_policy() {
             assert!(validated(&document).is_ok(), "{name}, {way}");
         }
     }
-    // The settings' shed word stands on a label's binding.
-    let mut shedding = config(main_beside("random"));
-    shedding.worker_overload_shed = true;
-    let document = with_labels(&shedding, &[("m", "random")]).expect("a labelled one");
-    let sheds = Some(OverloadSpec {
+    // The settings' overload block stands on a label's binding.
+    let mut exposed = config(main_beside("random"));
+    unprotected(&mut exposed);
+    exposed.worker_overload_shed = true;
+    let document = with_labels(&exposed, &[("m", "random")]).expect("a labelled one");
+    let block = Some(OverloadSpec {
+        enabled: false,
         shed_when_all_vetoed: true,
         ..OverloadSpec::default()
     });
-    assert_eq!(document.bindings[0].overload, sheds);
-    assert_eq!(document.bindings[1].overload, sheds);
+    assert_eq!(document.bindings[0].overload, block);
+    assert_eq!(document.bindings[1].overload, block);
     // The warm-up setting is in the labelled profile, not the preset's.
     let mut warmed = config(main_beside("cache_aware"));
     warm(&mut warmed);

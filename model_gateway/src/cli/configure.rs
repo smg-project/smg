@@ -1204,8 +1204,6 @@ impl CliArgs {
             .worker_overload_waiting_requests(Some(self.routing.worker_overload_waiting_requests))
             .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
-            .load_monitor_interval_secs(self.workers.load_monitor_interval)
-            .load_monitor_interval_ms(self.workers.load_monitor_interval_ms)
             .tenant_header_name(&self.serving.tenant_header_name)
             .trust_tenant_header(self.serving.trust_tenant_header)
             .priority_scheduler_default_max_class(
@@ -1309,6 +1307,8 @@ impl CliArgs {
             .encode_dp_aware(self.routing.encode_dp_aware)
             .job_queue_capacity(self.routing.job_queue_capacity)
             .job_queue_concurrency(self.routing.job_queue_concurrency)
+            .load_monitor_interval_secs(self.workers.load_monitor_interval)
+            .load_monitor_interval_ms(self.workers.load_monitor_interval_ms)
             .worker_stall_secs(self.workers.worker_stall_secs)
             .worker_wedge_secs(self.workers.worker_wedge_secs)
             .worker_stale_secs(self.workers.worker_stale_secs)

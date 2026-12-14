@@ -475,26 +475,22 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
-    /// Worker overload protection (the default; kept so existing command
-    /// lines still parse). A worker whose load report is at or above
-    /// --worker-overload-waiting-requests or --worker-overload-token-usage is
-    /// left out of routing while another worker is under them; when every
-    /// worker is over them the request goes to the least-loaded one, unless
-    /// --worker-overload-shed asks for a 503 instead. Unless
-    /// --worker-overload-shed is set, a cache-aware prefill pool of gRPC and
-    /// HTTP prefill/decode pair placement is not steered by them: its spill
-    /// gate balances it; nor is a regular request that consistent_hashing
-    /// places by its routing key, which stays on its ring owner.
-    /// Evaluated once per load report, never per request. Per-worker `overload` blocks on a
-    /// WorkerSpec override the gateway values per signal. Under --grand-central the two
-    /// thresholds are load limits of each role in the policy spec, and a worker's own
-    /// block is not read
+    /// Worker overload protection is on by default. Steer away from workers at or above
+    /// --worker-overload-waiting-requests or --worker-overload-token-usage.
+    /// Under --grand-central each threshold becomes a load limit for every role.
+    /// Local registration drops worker overrides. A worker regains capacity as
+    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// picks one unless --worker-overload-shed asks for a 503.
+    /// Classic routing checks each report against the gateway thresholds with
+    /// per-signal WorkerSpec overrides. Without shedding it falls back to the
+    /// least-loaded worker. The cache-aware prefill spill gate still balances
+    /// HTTP and gRPC pairs, and consistent_hashing keeps a keyed request on its owner
     #[arg(long, default_value_t = true, help_heading = "Routing Policy")]
     worker_overload_protection: bool,
 
-    /// Switch worker overload protection off: no worker is ever left out of
-    /// routing for its waiting queue or KV usage (per-worker `overload` blocks
-    /// on a WorkerSpec still apply)
+    /// Disable the gateway thresholds. Classic routing still applies worker
+    /// overrides. Under --grand-central the generated spec sets overload.enabled
+    /// to false and omits the load limits
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     disable_worker_overload_protection: bool,
 
@@ -514,13 +510,10 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 0.8, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
     worker_overload_token_usage: f64,
 
-    /// Refuse a request with a 503 (worker_overload_protection_shed,
-    /// Retry-After the load poll interval) when every worker it could use is
-    /// overloaded, instead of routing it to the least-loaded one (or, for a
-    /// cache-aware prefill pool or a regular request that consistent_hashing
-    /// places by its routing key, by its policy); also sheds a worker that
-    /// crossed a threshold between selection and dispatch. Off by default:
-    /// steering never turns a load signal into an outage
+    /// Return 503 (worker_overload_protection_shed) when all usable workers
+    /// are overloaded. Retry-After uses the configured load monitor interval.
+    /// Classic routing also checks the chosen worker at dispatch. Grand Central
+    /// checks the limits only at placement. Off by default
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     worker_overload_shed: bool,
 

@@ -67,10 +67,7 @@ pub struct Row {
 }
 
 impl Row {
-    /// The document a gateway's routing settings give for the row
-    /// ([`RoutingSettings::policy_document`]): the row's policy with every
-    /// setting at its flag's default, under the sticky override with the
-    /// row's assignment. Or the settings' refusal, in its own words.
+    /// The policy's defaults under the row's sticky assignment, or the settings' refusal.
     fn spec(&self) -> Result<PolicySpec, String> {
         self.spec_at(14_400, 60)
     }
@@ -122,8 +119,7 @@ impl Row {
             .collect()
     }
 
-    /// The settings' document for the row's policy, with every setting of
-    /// the policy at its flag's default.
+    /// The replay supplies overload through worker flags, so no limit may replace their verdict.
     fn document(
         &self,
         overridden: bool,
@@ -176,6 +172,8 @@ impl Row {
         };
         let settings = RoutingSettings {
             policy,
+            worker_overload_waiting_requests: None,
+            worker_overload_token_usage: None,
             routing_key_override: RoutingKeyOverrideSettings {
                 enabled: overridden,
                 headers: vec![HEADER.into()],

@@ -13,11 +13,11 @@ fn ring_flags() -> RoutingSettings {
     }
 }
 
-/// The settings of a gateway that sets none, with no load limit: the
-/// overload here is each worker's flag.
+/// The worker flags supply the only overload verdict in these cases.
 fn unlimited() -> RoutingSettings {
     RoutingSettings {
-        worker_overload_protection: false,
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
         ..RoutingSettings::default()
     }
 }

@@ -57,10 +57,10 @@ use crate::{
 ///   this module reads them, so a configuration at them is the preset
 ///   itself.
 /// - The two overload thresholds land as load limits of each binding's
-///   roles, one admission a plan, read under an age of three load polls.
-///   The shed word lands on every binding. The pairing mode lands on the
-///   pair plan, the index settings under
-///   every model, and the block size and the cache boundaries in the view.
+///   roles, one admission a plan. The overload switch and the shed word
+///   land on every binding. The pairing mode lands on the pair plan, the
+///   index settings under every model, and the block size and the cache
+///   boundaries in the view.
 /// - The manual policy's settings land in the binding's session rule.
 /// - The keyed policies' key sources land once, for every binding. The two
 ///   rings name them in the view, under `view.routing_key`. The manual
@@ -102,14 +102,13 @@ use crate::{
 /// What the gateway keeps for itself under the controller is no part of the
 /// document. That is the pools and their addresses, discovery, the probes
 /// and the load poll, retries and the breaker, the prefill queue and the
-/// decode rooms. The load poll's interval is read for one thing: the age
-/// at which a load limit's report is stale. The pin of a sticky key
-/// to one engine of a grouped worker is the dispatch's as well: it runs
-/// behind the decision, on the worker the decision names. Its key is the
-/// gateway's own, read from the routing-key headers. A supplied document
-/// names its own key sources, which need not be that key, so the pin is
-/// refused beside one. The copy of the cache boundaries at the top of the
-/// configuration decides nothing either: each policy reads its own.
+/// decode rooms. The pin of a sticky key to one engine of a grouped worker
+/// is the dispatch's as well: it runs behind the decision, on the worker
+/// the decision names. Its key is the gateway's own, read from the
+/// routing-key headers. A supplied document names its own key sources,
+/// which need not be that key, so the pin is refused beside one. The copy
+/// of the cache boundaries at the top of the configuration decides nothing
+/// either: each policy reads its own.
 ///
 /// The record is closed, so a gateway can name every setting in one literal:
 /// a setting that joins then stops its build until the gateway states it. A
@@ -160,7 +159,8 @@ pub struct RoutingSettings {
     /// The sticky override, and the headers a request's routing key is read
     /// from.
     pub routing_key_override: RoutingKeyOverrideSettings,
-    /// The overload thresholds become load limits.
+    /// The overload thresholds become load limits. Off, every binding's
+    /// overload block is switched off.
     pub worker_overload_protection: bool,
     /// The waiting requests at which a worker counts as overloaded. None
     /// writes no limit of them.
@@ -168,9 +168,6 @@ pub struct RoutingSettings {
     /// The KV-cache token usage at which a worker counts as overloaded. None
     /// writes no limit of it.
     pub worker_overload_token_usage: Option<f64>,
-    /// How often the gateway reads each worker's load report, in
-    /// milliseconds. A load limit reads a report up to three of these old.
-    pub load_monitor_interval_ms: u64,
     /// A request is refused where every worker it could use is overloaded.
     pub worker_overload_shed: bool,
 }
@@ -183,8 +180,7 @@ impl Default for RoutingSettings {
     /// The warm-up numbers are the ones the controller's stages run at when
     /// a document names none, so settings at them write none into a
     /// document. The overload thresholds are the worker crate's two
-    /// defaults, 8 queued requests and a usage of 0.8, polled every ten
-    /// seconds.
+    /// defaults, 8 queued requests and a usage of 0.8.
     fn default() -> Self {
         Self {
             mode: ModeSettings::Regular,
@@ -207,7 +203,6 @@ impl Default for RoutingSettings {
             // 0.8 a configuration writes. This module builds without that
             // crate, so the number is written out here.
             worker_overload_token_usage: Some(0.8),
-            load_monitor_interval_ms: 10_000,
             worker_overload_shed: false,
         }
     }
@@ -1088,11 +1083,9 @@ impl RoutingSettings {
     /// another value. A conflict names the first difference and the two
     /// values.
     ///
-    /// The load poll's interval is no part of the comparison: it is the
-    /// gateway's own, and a supplied document states its own report age.
-    /// The overload switch and thresholds are: off their defaults they are
-    /// refused by the name of the first that differs. At their defaults the
-    /// limits they write are left out, as a document states its own.
+    /// The overload switch and thresholds off their defaults are refused
+    /// by the name of the first that differs. At their defaults the limits
+    /// they write are left out, as a document states its own.
     ///
     /// Both launchers refuse a routing setting beside a document before
     /// this runs, so the comparison judges a configuration built by hand.
@@ -1140,7 +1133,6 @@ impl RoutingSettings {
             mode: self.mode.with_defaults(),
             enable_igw: self.enable_igw,
             connection_mode: self.connection_mode,
-            load_monitor_interval_ms: self.load_monitor_interval_ms,
             ..defaults.clone()
         };
         let overload = |settings: &Self| {
@@ -1156,7 +1148,8 @@ impl RoutingSettings {
         // The thresholds at their defaults write limits a supplied document
         // states for itself: the rest of the two documents is compared.
         let unlimited = |settings: &Self| Self {
-            worker_overload_protection: false,
+            worker_overload_waiting_requests: None,
+            worker_overload_token_usage: None,
             ..settings.clone()
         };
         let mut said = unlimited(self).policy_document_in(stages)?;

@@ -529,25 +529,29 @@ impl RouterConfig {
         AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
     }
 
-    /// What a start warns of the document's overload reading: each binding
-    /// that switches its `overload` block off, a switch no gateway reads,
-    /// and the load limits whose report age this gateway's polls outrun. A
-    /// controller polls its workers on its own schedule.
-    pub(crate) fn report_age_warnings(&self, document: &PolicySpec) -> Vec<String> {
-        let unread = document
+    /// Only supplied documents have paths the operator can edit.
+    pub(crate) fn overload_warnings(&self) -> Vec<String> {
+        let Some(document) = &self.policy_spec else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        let switches: Vec<_> = document
             .bindings
             .iter()
             .enumerate()
-            .filter_map(|(at, binding)| {
-                let off = binding
-                    .overload
-                    .as_ref()
-                    .is_some_and(|block| !block.enabled);
-                off.then(|| format!("bindings[{at}].overload.enabled {UNREAD_SWITCH}"))
-            });
-        let mut warnings: Vec<String> = unread.collect();
-        if self.grand_central_address.is_none() {
-            warnings.extend(document.load_limit_age_warnings(self.load_monitor_interval()));
+            .filter(|(_, binding)| binding.overload.is_some())
+            .map(|(at, _)| format!("bindings[{at}].overload.enabled"))
+            .collect();
+        if !switches.is_empty() {
+            warnings.push(format!(
+                "The gateway ignores {} and uses the spec's load limits",
+                switches.join(", ")
+            ));
+        }
+        for path in document.refusals_without_load_limits() {
+            warnings.push(format!(
+                "{path} requests overload refusal but states no load limit. Add a load limit to refuse overloaded pools"
+            ));
         }
         warnings
     }
@@ -805,15 +809,10 @@ impl RouterConfig {
             worker_overload_protection: self.worker_overload_protection,
             worker_overload_waiting_requests: self.worker_overload_waiting_requests,
             worker_overload_token_usage: self.worker_overload_token_usage,
-            load_monitor_interval_ms: u64::try_from(self.load_monitor_interval().as_millis())
-                .unwrap_or(u64::MAX),
             worker_overload_shed: self.worker_overload_shed,
         }
     }
 }
-
-/// What a start says of a binding that switches its `overload` block off.
-const UNREAD_SWITCH: &str = "is read by no gateway: the spec's load limits judge overload";
 
 /// Why the bindings of a gateway's document say the shed word once.
 const ONE_SHED_WORD: &str = "a gateway's routes read one shed word for the process";
@@ -954,8 +953,8 @@ mod holds;
 mod audit_names;
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/policy_document/report_age.rs"]
-mod report_age;
+#[path = "../../tests/unit/config/policy_document/overload_warnings.rs"]
+mod overload_warnings;
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/e2e_cells.rs"]
@@ -1536,7 +1535,6 @@ mod tests {
                 worker_overload_waiting_requests: Some(13),
                 worker_overload_token_usage: Some(0.625),
                 worker_overload_shed: true,
-                load_monitor_interval_ms: 10_000,
             }
         );
 

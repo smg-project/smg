@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::{
     health::overload::OverloadThresholds,
-    worker::{HealthCheckConfig, WorkerType},
+    worker::{HealthCheckConfig, OverloadUpdate, WorkerType},
 };
 
 /// Which Failed workers the health checker removes. Mesh-imported workers
@@ -181,6 +181,14 @@ impl Default for RoleDpAwareness {
 }
 
 impl RegistrationSettings {
+    /// A rebuild can carry a peer's overrides. Apply the local policy to both builder inputs.
+    pub fn overload_for(&self, overrides: OverloadUpdate) -> (OverloadUpdate, OverloadThresholds) {
+        match self.overload_defaults {
+            Some(defaults) => (overrides, defaults),
+            None => Default::default(),
+        }
+    }
+
     /// Regular workers always expose routable ranks.
     pub fn dp_aware_for(&self, role: WorkerType) -> bool {
         match role {

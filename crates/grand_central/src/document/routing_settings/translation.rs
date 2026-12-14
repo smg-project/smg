@@ -20,7 +20,7 @@ use crate::{
         SpillParams, ViewSpec, WarmupSliceParams, MANUAL_SESSION_HEADER, MAX_HEADERS,
         MAX_KEY_SOURCES,
     },
-    engine::view::{threshold_permille, MAX_LOAD_REPORT_AGE_MS},
+    engine::view::threshold_permille,
     policies::{
         bucket,
         cache_aware::{
@@ -263,9 +263,9 @@ pub(super) fn written_from((planned, bindings): &Planned<'_>, document: &PolicyS
 /// Writes the configuration's settings over a planned document: each side's
 /// policy into its profile, what the sides of a binding share into that
 /// binding, and what every side shares into the places the document holds
-/// once. The shed word lands on every binding, and the overload thresholds
-/// as load limits of each binding's roles. `lends_rings` is the
-/// host's word that it lends its ring to every request a ring places
+/// once. The overload switch and the shed word land on every binding, and
+/// the thresholds as load limits of each binding's roles. `lends_rings` is
+/// the host's word that it lends its ring to every request a ring places
 /// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
 pub(super) fn written<'a>(
     config: &'a RoutingSettings,
@@ -588,20 +588,23 @@ pub(super) fn written_with<'a>(
     // wrote: none where no side reads a key, and none where the manual
     // policy's rules name the headers themselves.
     document.view.routing_key = key.list.filter(|_| key.in_view);
-    let shed = OverloadSpec {
+    // A standalone controller reads the switch: with the protection off its
+    // workers take no default threshold.
+    let overload = OverloadSpec {
+        enabled: config.worker_overload_protection,
         shed_when_all_vetoed: config.worker_overload_shed,
         ..OverloadSpec::default()
     };
-    let shed = unless(shed, OverloadSpec::default());
+    let overload = unless(overload, OverloadSpec::default());
     for binding in &mut document.bindings {
-        binding.overload.clone_from(&shed);
+        binding.overload.clone_from(&overload);
     }
     if config.worker_overload_protection {
         let thresholds = (
             config.worker_overload_waiting_requests,
             config.worker_overload_token_usage,
         );
-        write_overload_limits(thresholds, config.load_monitor_interval_ms, &mut document);
+        write_overload_limits(thresholds, &mut document);
     }
     Ok(document)
 }
@@ -1797,39 +1800,27 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
     })
 }
 
-/// The gateway's overload thresholds as load limits: each threshold a limit
-/// of its own, under one admission a plan, over the roles that plan fills.
-/// Every binding names its plan's admission. The view reads a report up to
-/// three polls of `poll_ms` old. A worker over a limit is back as soon as
-/// it is under it, as a worker's threshold had it: no reopen band. Nothing
-/// is written with both thresholds at none.
+/// Bindings of the same plan share one admission with a limit per threshold on each role.
 fn write_overload_limits(
     (waiting, usage): (Option<usize>, Option<f64>),
-    poll_ms: u64,
     document: &mut PolicySpec,
 ) {
     let limits: Vec<AdmissionLoadLimit> = [
         waiting.map(|waiting| {
             let waiting = u32::try_from(waiting).unwrap_or(u32::MAX);
-            AdmissionLoadLimit::on_one("load.queued", f64::from(waiting))
+            AdmissionLoadLimit::for_threshold("load.queued", f64::from(waiting))
         }),
         usage.map(|usage| {
             let permille = threshold_permille(usage);
-            AdmissionLoadLimit::on_one("load.active_kv_permille", f64::from(permille))
+            AdmissionLoadLimit::for_threshold("load.active_kv_permille", f64::from(permille))
         }),
     ]
     .into_iter()
     .flatten()
-    .map(|limit| AdmissionLoadLimit {
-        reopen_at_percent: 100.0,
-        ..limit
-    })
     .collect();
     if limits.is_empty() {
         return;
     }
-    let age = poll_ms.saturating_mul(3);
-    document.view.max_report_age_ms = Some(age.clamp(1, u64::from(MAX_LOAD_REPORT_AGE_MS)));
     for binding in &mut document.bindings {
         let plan = binding.plan.unwrap_or_default();
         let name = format!("worker_load_{}", plan.name().replace('-', "_"));

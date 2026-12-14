@@ -1,4 +1,5 @@
 mod label_refresh;
+mod overload;
 
 use std::{collections::HashMap, time::Duration};
 
@@ -25,9 +26,13 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::AppContext,
+    app_context::{testing::app_context_for_tests, AppContext},
+    config::RouterConfig,
     routers::{
-        common::kv_transfer::{connector_mode_for_worker, KvConnectorMode},
+        common::{
+            kv_transfer::{connector_mode_for_worker, KvConnectorMode},
+            snapshot::WorkerRegistry,
+        },
         grpc::{
             backend_client::BackendClient,
             zmq_client::{EosTokenIds, ZmqEngineClient},
@@ -38,11 +43,6 @@ use crate::{
 };
 
 fn make_app_context(workers: &[Arc<dyn Worker>]) -> Arc<AppContext> {
-    use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig,
-        routers::common::snapshot::WorkerRegistry,
-    };
-
     let router_config = RouterConfig::builder()
         .worker_startup_timeout_secs(1)
         .build_unchecked();

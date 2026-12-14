@@ -615,10 +615,10 @@ async fn a_labelled_models_key_is_counted_by_the_models_own_policy() {
 #[test]
 fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     let mut overridden = settings(PolicyConfig::RoundRobin, None, true);
-    let document = overridden.policy_document();
+    overridden.worker_overload_protection = true;
+    let document = overridden.unreported().policy_document();
     let document = document.expect("the settings' own document");
     overridden.policy_spec = Some(document.clone());
-    overridden.worker_overload_protection = true;
     let own = gained(&gateway(&overridden, false), false);
     assert_eq!(own, counted(2, 1), "the gateway's own policy");
     let engine = gained(&gateway(&overridden, true), false);

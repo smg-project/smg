@@ -27,8 +27,7 @@ use super::{Outcome, Row};
 
 const MODEL: &str = "m";
 
-/// The engine of the settings' document for `policy` at its flags'
-/// defaults, with the sticky override on or off.
+/// The same policy runs with and without the sticky override.
 fn engine(policy: &str, overridden: bool) -> InProcess {
     let row = Row {
         name: policy.into(),
@@ -40,6 +39,13 @@ fn engine(policy: &str, overridden: bool) -> InProcess {
     };
     let document = if overridden { row.spec() } else { row.alone() };
     let document = document.expect("the settings' document");
+    assert!(
+        document
+            .admissions
+            .values()
+            .all(|a| a.load_limits.is_empty()),
+        "a load limit would override the worker flag"
+    );
     InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
 }
 
