@@ -454,7 +454,10 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use crate::test_support::BasicWorkerBuilder;
+    use crate::{
+        test_support::BasicWorkerBuilder,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
 
     fn worker_with_capacity(url: &str, reported: Option<u16>) -> Arc<dyn Worker> {
         let mut labels = HashMap::new();
@@ -528,6 +531,30 @@ mod tests {
         let (capacity, source) = recompute(&settings, &workers);
         assert_eq!(capacity, 3 * 64);
         assert_eq!(source, CapacitySource::Mixed);
+    }
+
+    #[test]
+    fn test_recompute_counts_a_worker_whose_record_states_a_window() {
+        let settings = CapacityTrackerSettings {
+            slots_per_worker: 64,
+            ..Default::default()
+        };
+        let worker = worker_with_capacity("http://w1", None);
+        let workers = [Arc::clone(&worker)];
+        assert_eq!(recompute(&settings, &workers), (64, CapacitySource::Mixed));
+
+        worker.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            recompute(&settings, &workers),
+            (32, CapacitySource::WorkerReported)
+        );
     }
 
     #[test]

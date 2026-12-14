@@ -17,8 +17,8 @@ use tokio::{
     time,
 };
 
-use super::metadata::http_route_url;
-pub use super::metadata::WorkerMetadata;
+use super::{metadata::http_route_url, running_window::ReportedWindow};
+pub use super::{metadata::WorkerMetadata, running_window::WINDOW_LABELS};
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
@@ -50,7 +50,9 @@ use crate::{
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
     },
-    worker::{EngineDial, ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
+    worker::{
+        EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
+    },
 };
 pub use crate::{
     load::inflight::{WorkerLoadGuard, WorkerRoutingKeyLoad},
@@ -100,35 +102,6 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .find(model_id)
         .or_else(|| models.primary())
         .and_then(|card| card.context_length)
-}
-
-/// The labels that name a worker's running window, the two spellings engines
-/// use for one count, in the order [`running_window`] prefers them: the order
-/// the servicer's load report reads them in, so the label and `GetLoads` agree.
-pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
-
-/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
-/// that holds a count above zero. Whoever builds a worker's metadata reads
-/// it here once, into [`WorkerMetadata::running_window`].
-pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
-    let window = WINDOW_LABELS.iter().find_map(|label| {
-        let value = labels.get(*label)?;
-        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
-        if window.is_none() {
-            tracing::warn!(
-                %worker,
-                %label,
-                value = %value.chars().take(32).collect::<String>(),
-                bytes = value.len(),
-                "skipped a running-window label with no count"
-            );
-        }
-        window
-    })?;
-    // A figure wider than the count (an explicit flag above 65535 on
-    // a large engine) saturates: a window that wide is the widest the
-    // gate and the capacity sum can use, not no window at all.
-    Some(u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 /// The labels that name a model's context window (one spelling per engine
@@ -458,9 +431,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Worker-reported in-flight capacity: the window [`running_window`]
-    /// read once at construction ([`WorkerMetadata::running_window`]).
-    /// `None` when no label of [`WINDOW_LABELS`] holds a count above zero.
+    /// Worker-reported in-flight capacity: the window the newest complete
+    /// load record states (see [`Self::record_running_window`]), else the
+    /// window the labels name ([`WorkerMetadata::running_window`]). `None`
+    /// when neither states one.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
@@ -469,6 +443,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     fn max_running_requests(&self) -> Option<u16> {
         self.metadata().running_window
     }
+
+    /// Keep the running window `load` states, for
+    /// [`Self::max_running_requests`]. No-op for implementations that keep
+    /// none.
+    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST
     /// relay). Reads the `realtime` label (`"true"`) populated via
@@ -1217,6 +1196,8 @@ pub struct BasicWorker {
     /// (a trip of a shared breaker behind a request in flight, a stall) marks
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
+    /// The running window this worker's newest complete load record states.
+    pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
     /// manager the instant the ZMQ handshake completes or a demoted worker
     /// is heard from again, and it says each move of the liveness veto. Set
@@ -1280,6 +1261,7 @@ impl Clone for BasicWorker {
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
+            reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
@@ -1896,6 +1878,14 @@ impl Worker for BasicWorker {
 
     fn enable_load_timeline(&self) {
         self.runtime.load().enable_load_timeline();
+    }
+
+    fn max_running_requests(&self) -> Option<u16> {
+        self.reported_window.get().or(self.metadata.running_window)
+    }
+
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        self.reported_window.record(load);
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
