@@ -1,0 +1,79 @@
+//! The loopback ports this process hands to its beds.
+
+use std::{
+    collections::BTreeSet,
+    net::TcpListener,
+    sync::{Mutex, PoisonError},
+};
+
+use anyhow::{Context, Result};
+
+use super::HOST;
+
+/// The ports handed to beds and not taken back. A port is free when it is
+/// picked, and the program it is for binds it a moment later. Until then the
+/// system may offer the same port again, and a bed that took it would answer
+/// in the first one's place.
+#[derive(Debug)]
+pub(super) struct Handed(Mutex<BTreeSet<u16>>);
+
+/// The ports this process has handed to its beds.
+pub(super) static HANDED: Handed = Handed::new();
+
+impl Handed {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    /// `count` loopback ports that are free now, each a different one and
+    /// none handed to a bed that still stands. Every port stays bound while
+    /// the others are picked, and so does a port another bed holds, so that
+    /// the system does not offer it twice.
+    pub(super) fn pick(&'static self, count: usize) -> Result<Ports> {
+        // Declared first, so that a failure gives the ports back once the
+        // lock below is let go.
+        let mut ports = Ports {
+            numbers: Vec::with_capacity(count),
+            from: self,
+        };
+        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = Vec::new();
+        while ports.numbers.len() < count {
+            let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
+            let port = listener.local_addr()?.port();
+            if handed.insert(port) {
+                ports.numbers.push(port);
+            }
+            listeners.push(listener);
+        }
+        Ok(ports)
+    }
+}
+
+/// The ports handed to one bed. They go back when the bed is gone.
+#[derive(Debug)]
+pub(super) struct Ports {
+    numbers: Vec<u16>,
+    /// Where they were handed, and where they go back.
+    from: &'static Handed,
+}
+
+impl Ports {
+    /// The port numbers, in the order they were picked.
+    pub(super) fn numbers(&self) -> &[u16] {
+        &self.numbers
+    }
+}
+
+impl Drop for Ports {
+    fn drop(&mut self) {
+        let mut handed = self.from.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for port in &self.numbers {
+            handed.remove(port);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/bed/ports/tests.rs"]
+mod tests;

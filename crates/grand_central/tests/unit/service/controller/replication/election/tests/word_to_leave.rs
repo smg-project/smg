@@ -323,6 +323,7 @@ fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
         acquired_at_micros: released.renewed_at_micros + 1,
         renewed_at_micros: released.renewed_at_micros + 1,
         duration_ms: 100,
+        ..LeaseRecord::default()
     };
     assert_eq!(
         lease.write(Some(&released), &ran_out).expect("a write"),
@@ -391,6 +392,7 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
         acquired_at_micros: later.renewed_at_micros + 1,
         renewed_at_micros: later.renewed_at_micros + 1,
         duration_ms: 60_000,
+        ..LeaseRecord::default()
     };
     assert_eq!(
         lease.write(Some(&later), &restored).expect("a write"),
