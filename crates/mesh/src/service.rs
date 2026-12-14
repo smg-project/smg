@@ -447,6 +447,16 @@ const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
 // after a byte for Ready still. A failed probe consumes the pod's report,
 // never this mark, so a later step from Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
+// How many pod ends this node has seen. No reply to a probe sent before one
+// counts, a join's included, and no gossiped version has to move for it.
+const POD_ENDS: &str = "pod-ends";
+
+fn pod_ends(own: &NodeState) -> u64 {
+    own.metadata
+        .get(POD_ENDS)
+        .and_then(|ends| ends.as_slice().try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
 
 /// The pod `name`'s socket: where this node last saw it Ready, else its discovery's.
 fn pod_socket<'a>(
@@ -609,6 +619,9 @@ fn note_probe_address(
         // terminate and again when it is gone, and a reply sent in between proves
         // nothing. A new pod always counts. Either voids every probe of the pod's socket.
         Write::Deleted(_) | Write::Replaced(_) => {
+            let ends = pod_ends(own).wrapping_add(1);
+            own.metadata
+                .insert(POD_ENDS.to_owned(), ends.to_le_bytes().to_vec());
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             own.metadata.remove(&format!("{POD_SEEN}{name}"));
             let member = format!("{PEER_PROBE}{name}");
@@ -683,29 +696,19 @@ fn current_restart<'a>(
         .filter(|hint| hint.address == target.address)
 }
 
-fn pod_report(table: &BTreeMap<String, NodeState>, self_name: &str, name: &str) -> Option<u64> {
-    let report = table
-        .get(self_name)?
-        .metadata
-        .get(&format!("{POD_PROBE}{name}"))?;
-    SocketReports::read(report).map(|(reports, _)| reports.first)
-}
-
 fn advertised(mut entry: NodeState) -> NodeState {
     entry.metadata.retain(|key, _| {
         !PROBE_SOURCES
             .iter()
-            .chain([&POD_SEEN])
+            .chain([&POD_SEEN, &POD_ENDS])
             .any(|&prefix| key.starts_with(prefix))
     });
     entry
 }
 
-/// A direct probe keeps its target's pod report generation, so a new pod of
-/// that name voids the reply while the member's entry stands.
 enum ProbeSource {
     Join,
-    Member(Option<u64>),
+    Member,
     Restart { key: String, reports: SocketReports },
 }
 
@@ -714,6 +717,7 @@ struct MemberAtDial {
     status: i32,
     version: u64,
     discovered: bool,
+    pod_ends: u64,
 }
 
 /// The responder's name is unknown until the socket answers.
@@ -729,13 +733,14 @@ impl<'a> Probe<'a> {
         table: &BTreeMap<String, NodeState>,
         self_name: &str,
     ) -> Self {
-        let member = ProbeSource::Member(pod_report(table, self_name, &target.name));
         let source = if is_live(target) && table.get(&target.name) == Some(target) {
-            member
+            ProbeSource::Member
         } else {
-            current_restart(table, self_name, target).map_or(member, |hint| ProbeSource::Restart {
-                key: hint.key.to_owned(),
-                reports: hint.reports,
+            current_restart(table, self_name, target).map_or(ProbeSource::Member, |hint| {
+                ProbeSource::Restart {
+                    key: hint.key.to_owned(),
+                    reports: hint.reports,
+                }
             })
         };
         Self::new(target, table, source)
@@ -758,6 +763,7 @@ impl<'a> Probe<'a> {
                     status: member.status,
                     version: member.version,
                     discovered: is_discovered(member),
+                    pod_ends: pod_ends(member),
                 };
                 (member.name.clone(), seen)
             })
@@ -774,8 +780,7 @@ impl<'a> Probe<'a> {
     }
 
     pub(crate) fn live_target(&self) -> Option<&NodeState> {
-        (matches!(self.source, ProbeSource::Member(_)) && is_live(self.target))
-            .then_some(self.target)
+        (matches!(self.source, ProbeSource::Member) && is_live(self.target)).then_some(self.target)
     }
 
     fn unchanged(&self, member: &NodeState) -> bool {
@@ -799,6 +804,10 @@ impl<'a> Probe<'a> {
         answer: &NodeUpdate,
     ) -> bool {
         let target = self.target;
+        let ends_at_dial = self.members.get(self_name).map(|own| own.pod_ends);
+        if ends_at_dial != table.get(self_name).map(pod_ends) {
+            return false;
+        }
         if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
             // A member's own answer can clear a newer suspicion at the same socket.
             return self.live_target().is_some_and(is_confirmed)
@@ -813,12 +822,7 @@ impl<'a> Probe<'a> {
         }
         match &self.source {
             ProbeSource::Join => true,
-            ProbeSource::Member(sent) => {
-                is_live(target)
-                    && table.get(&target.name) == Some(target)
-                    && sent
-                        .is_none_or(|sent| pod_report(table, self_name, &target.name) == Some(sent))
-            }
+            ProbeSource::Member => is_live(target) && table.get(&target.name) == Some(target),
             ProbeSource::Restart { key, reports } => current_restart(table, self_name, target)
                 .is_some_and(|hint| {
                     hint.key == key
@@ -1006,27 +1010,27 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
     }
 }
 
-/// Nothing a pod said counts after its end: its discovery retires Down with no
-/// alias at the next version, even if already Down, since only that version voids
-/// a join's reply. A deletion ends a live member under its name. A discovery away
-/// from the pod's socket is another pod's and stands.
+/// A pod's discovery retires Down with no alias, and a deletion ends a live member
+/// under its name. A discovery away from the pod's socket is another pod's and
+/// stands. A Down entry keeps its version, which another node may hold for a newer pod.
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, replaced: bool) -> Option<NodeState> {
     let ends = if is_discovered(held) {
         pod_socket(own, &held.name, Some(held)) == Some(held.address.as_str())
     } else {
         !replaced && is_live(held)
     };
-    ends.then(|| {
-        let mut entry = NodeState {
-            status: NodeStatus::Down as i32,
-            version: held.version.saturating_add(1),
-            ..held.clone()
-        };
-        if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
-            alias.clear();
-        }
-        entry
-    })
+    if !ends {
+        return None;
+    }
+    let mut entry = held.clone();
+    if status_of(held) != NodeStatus::Down {
+        entry.status = NodeStatus::Down as i32;
+        entry.version = held.version.saturating_add(1);
+    }
+    if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
+        alias.clear();
+    }
+    (entry != *held).then_some(entry)
 }
 
 fn ruled(

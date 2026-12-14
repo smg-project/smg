@@ -559,7 +559,9 @@ fn only_a_completed_list_withdraws_missing_pods_from_the_mesh() {
         assert_ne!(state.read()[&own.name], own, "list still open");
         apply(Event::InitDone);
         assert_eq!(status_of(&state.read()["r1"]), after);
-        assert_eq!(state.read()[&own.name], own, "no remaining pod sockets");
+        let mut left = state.read()[&own.name].clone();
+        left.metadata.remove("pod-ends");
+        assert_eq!(left, own, "no remaining pod sockets");
     }
 }
 

@@ -27,7 +27,8 @@ fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &
 /// outlive any probe: what is left are its reports of probe sockets.
 fn probe_reports(own: &NodeState) -> NodeState {
     let mut own = own.clone();
-    own.metadata.retain(|key, _| !key.starts_with("pod-seen:"));
+    own.metadata
+        .retain(|key, _| !key.starts_with("pod-seen:") && key != "pod-ends");
     own
 }
 
@@ -1133,7 +1134,7 @@ fn an_ordinary_answer_keeps_the_ready_socket_for_a_later_restart() {
             let members = MemberTable::new(Arc::clone(&state), "self");
             members.pod_deleted(target);
             assert!(controller.probe_targets().is_empty());
-            assert_eq!(state.read()["self"], own);
+            assert_eq!(probe_reports(&state.read()["self"]), probe_reports(&own));
         }
     }
 }

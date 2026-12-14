@@ -1195,11 +1195,11 @@ mod membership_rule {
                 }),
                 "---wwwwww",
             ),
-            ("a deleted pod", Box::new(ended(None, deleted)), "ww--wwww-"),
+            ("a deleted pod", Box::new(ended(None, deleted)), "ww--ww-w-"),
             (
                 "a deleted pod seen ready here",
                 Box::new(ended(Some(POD), deleted)),
-                "ww--wwww-",
+                "ww--ww-w-",
             ),
             (
                 "a deleted pod seen ready elsewhere",
@@ -1209,7 +1209,7 @@ mod membership_rule {
             (
                 "a replacement pod",
                 Box::new(ended(None, replaced)),
-                "----wwww-",
+                "----ww-w-",
             ),
             (
                 "a replacement pod seen ready elsewhere",
@@ -1339,7 +1339,7 @@ mod membership_rule {
         }
     }
 
-    /// A join probe keeps no report, so the discovery's next version voids its reply.
+    /// A pod's end voids a join's reply sent before it, with no new version.
     #[test]
     fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
         type End = fn(&MemberTable);
@@ -1389,6 +1389,40 @@ mod membership_rule {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A probe sent while the old pod was not ready keeps no report of it.
+    #[test]
+    fn a_replacement_voids_a_probe_sent_while_the_old_pod_was_not_ready() {
+        let (state, members, pod) = watched_pod();
+        confirm(&state, &pod, "r1", POD);
+        members.pod_not_ready("r1");
+        let held = state.read()["r1"].clone();
+        let pending = Probe::start(&held, &state.read(), "m");
+        members.pod_replaced("r1");
+        members.pod_ready("r1", POD.into());
+        let late = answer("r1", POD, NodeStatus::Leaving);
+        assert!(GossipController::record_in_table(&state, "m", &pending, &late).is_none());
+        assert_ne!(state.read()["r1"].status(), NodeStatus::Leaving);
+    }
+
+    /// Another gateway can hold a new pod at the same version as this node's Down one.
+    #[test]
+    fn a_late_deletion_leaves_a_down_discovery_at_its_version() {
+        let (state, members, _) = watched_pod();
+        members.pod_deleted("r1");
+        let down = state.read()["r1"].clone();
+        assert_eq!(down.status(), NodeStatus::Down);
+        members.pod_deleted("r1");
+        assert_eq!(state.read()["r1"], down);
+
+        let confirmed = NodeState {
+            version: down.version,
+            ..entry("r1", POD, NodeStatus::Alive, None)
+        };
+        let other = table(&[&entry("b", ELSEWHERE, NodeStatus::Alive, None), &confirmed]);
+        gossip(&other, "b").merge_state(vec![state.read()["r1"].clone()]);
+        assert_eq!(other.read()["r1"], confirmed);
     }
 
     /// Under any name and at the final removal too.
