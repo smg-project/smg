@@ -265,8 +265,9 @@ struct Measured {
 
 fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
     // Warm: the first pass pays for the decoder binding, the thread-local scratch and the
-    // processor's one-time tables; the pins hold the steady state.
-    {
+    // processor's one-time tables, the second keeps the resize kernels of the sizes it
+    // meets again; the pins hold the steady state.
+    for _ in 0..2 {
         let warm = frame(&class.bytes);
         ImageFrame::decode_all(std::slice::from_ref(&warm)).expect("decode");
         let image = warm.image().expect("image").clone();
@@ -324,7 +325,10 @@ fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
 ///   what one costs a caller that makes it.
 /// - preprocess: the calls of the resize, the layout and the wire write of one image, one
 ///   count per resize row path (`Calls`), and the large buffers among them (the same
-///   under either decoder and on either path: both hand the processor RGB8 pixels).
+///   under either decoder and on either path: both hand the processor RGB8 pixels). The
+///   Pillow-exact passes, which run these resizes on x86-64, keep the kernels of the
+///   resizes the process met again, so the counted pass builds none behind the warm ones:
+///   four calls fewer an axis that changes, and the width taps of the AVX2 or AVX-512 arm.
 /// - serialize: zero: the wire bytes move.
 struct Pin {
     class: &'static str,
@@ -447,9 +451,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 23,
             neon: 22,
-            portable: 21,
-            avx2: 21,
-            avx512: 21,
+            portable: 17,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 1,
@@ -467,9 +471,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 25,
-            avx2: 29,
-            avx512: 28,
+            portable: 17,
+            avx2: 18,
+            avx512: 18,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -487,9 +491,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 24,
-            avx2: 28,
-            avx512: 27,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -507,9 +511,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 25,
-            avx2: 29,
-            avx512: 28,
+            portable: 17,
+            avx2: 18,
+            avx512: 18,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -527,9 +531,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 22,
             neon: 21,
-            portable: 20,
-            avx2: 20,
-            avx512: 20,
+            portable: 16,
+            avx2: 16,
+            avx512: 16,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -943,16 +947,16 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
 /// The four-frame clip's pins: the calls per resize row path and the large buffers
 /// of its preprocess. A path's count is recorded with the other rows forced off (a
 /// host without the vector unit records the plain loops' count as it stands). On
-/// x86-64 the kernels of the resize are built once for the clip, so a frame behind
-/// the first adds a handful of calls; on the other targets every frame builds its own
-/// kernel, four calls.
+/// x86-64 the clip takes the kernels of the resize from the process's kept sets, which
+/// the warm clip filled, so it builds none and a frame behind the first adds a handful
+/// of calls; on the other targets every frame builds its own kernel, four calls.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
     scalar: 41,
     neon: 37,
-    portable: 25,
-    avx2: 25,
-    avx512: 25,
+    portable: 21,
+    avx2: 21,
+    avx512: 21,
 };
 const VIDEO_LARGE: usize = 4;
 
@@ -1251,6 +1255,9 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let mut failures = Vec::new();
     println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
     for (road, run) in &roads {
+        // The process keeps the resize kernels of the sizes it meets a second time: a
+        // call ahead of the first keeps them, so both counted calls run over them.
+        drop(run());
         let first = run();
         let values = floats(&first).to_vec();
         let tensor = size_of_val(values.as_slice());
@@ -1321,6 +1328,82 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     );
 }
 
+/// The Pillow-exact resize keeps the kernels of a size from the second time it meets it.
+/// The first call of a size builds its kernels for itself alone and makes the calls `main`
+/// makes for the resize (`FIRST_CALLS`, recorded on `main` per row path); the second builds
+/// the same kernels and keeps them, one call more, the block they are shared through; from
+/// the third on a call builds no kernel, fewer calls than the first. The counted calls
+/// follow a warm call of the transposed size, so the output's room and the pool are warm
+/// and the kernels are new to the process.
+/// The calls of the first resize of a size, per row path, as `main` makes them; a path
+/// this repository has no host to record on reads `None`.
+const FIRST_CALLS: FirstCalls = FirstCalls {
+    portable: Some(11),
+    avx2: Some(15),
+    avx512: None,
+    other: None,
+};
+
+/// A count per row path that may be unrecorded: the x86-64 arms, and every other path.
+struct FirstCalls {
+    portable: Option<usize>,
+    avx2: Option<usize>,
+    avx512: Option<usize>,
+    other: Option<usize>,
+}
+
+impl FirstCalls {
+    fn here(&self) -> Option<usize> {
+        match row_path() {
+            "portable" => self.portable,
+            "avx2" => self.avx2,
+            "avx512" => self.avx512,
+            _ => self.other,
+        }
+    }
+}
+
+#[test]
+fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let image = |width, height| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8])
+        }))
+    };
+    // Sizes no other test resizes.
+    let (width, height, out_w, out_h) = (613, 419, 287, 203);
+    drop(resize_bicubic_pil(&image(height, width), out_h, out_w));
+    let source = image(width, height);
+    let calls = [(); 4].map(|()| {
+        counted(|| resize_bicubic_pil(&source, out_w, out_h))
+            .1
+            .calls
+    });
+    let [first, second, third, fourth] = calls;
+    if let Some(on_main) = FIRST_CALLS.here() {
+        assert_eq!(
+            first, on_main,
+            "calls {calls:?}: a size met once makes the calls it makes on main"
+        );
+    }
+    assert_eq!(
+        second,
+        first + 1,
+        "calls {calls:?}: keeping a set adds one call"
+    );
+    assert!(
+        third < first,
+        "calls {calls:?}: a kept set builds no kernel"
+    );
+    assert_eq!(fourth, third, "calls {calls:?}");
+}
+
 /// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
 /// either buffer, gives that storage to its crops: against a call that finds none it
 /// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
@@ -1342,9 +1425,15 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
     // The views of the small images sent first return storage that holds the crops of
     // the next image, four or eight crops of 504 x 504 beside its one view.
     for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+        let next = pixels(width, height);
+        // The process keeps the resize kernels of the sizes it meets a second time: two
+        // calls ahead of the two counted ones keep them, so both counted calls run over
+        // them.
+        for _ in 0..2 {
+            drop(step3.preprocess(&[&next]).expect("preprocess"));
+        }
         // Nothing on the float pool's shelf ahead of the sent batch.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let next = pixels(width, height);
         let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
         let batch = vec![&small; sent_images];
         sent(step3.preprocess(&batch).expect("preprocess"));
@@ -1420,8 +1509,11 @@ fn a_pillow_resize_copies_no_rgb8_image() {
     for resize in [resize_bicubic_pil, resize_lanczos_pil, resize_bilinear_pil] {
         let mut counts = Vec::new();
         for image in [&rgb, &rgba] {
-            // Warm: the first pass pays for the thread-local scratch.
-            drop(resize(image, 320, 240));
+            // Warm: the first pass pays for the thread-local scratch, the second keeps
+            // the resize kernels.
+            for _ in 0..2 {
+                drop(resize(image, 320, 240));
+            }
             counts.push(counted(|| resize(image, 320, 240)).1);
         }
         assert_eq!(
