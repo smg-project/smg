@@ -119,7 +119,8 @@ impl PendingLogprobs {
         }
         let requested = Some(requested_alternatives(top));
         let decode = token_decoder(tokenizer);
-        let mut positions = scored_positions(ids, view, |id| {
+        let delta = chunk.chunk_semantics().is_delta();
+        let mut positions = scored_positions(ids, view, delta, |id| {
             decoder.stops_on_id(id) || engine_stop_ids.contains(&id)
         });
         if decoder.is_stopped() {
@@ -153,13 +154,15 @@ impl PendingLogprobs {
     }
 }
 
-// A chunk's scores are its last run of rows equal to its IDs, else the
-// longest tail of its list equal to the tail of its IDs. A row before a gap
-// may score an earlier chunk, and a last stop ID no ID of the chunk takes
-// scored a stop the worker trimmed: neither is published.
+// A chunk's scores are its last run of rows equal to its IDs. Otherwise a
+// delta list, scoring its own chunk alone, follows the IDs in order, a repeated
+// ID taking its last position; a cumulative list may lead with earlier chunks'
+// rows, so only its tail equal to the IDs' tail counts. A last stop ID no ID
+// of the chunk takes scored a trimmed stop and is never published.
 fn scored_positions(
     ids: &[u32],
     scores: ProtoOutputLogProbs<'_>,
+    delta: bool,
     stops_on: impl Fn(u32) -> bool,
 ) -> Vec<(usize, usize)> {
     let id_at = |row| scores.position(row).map(|score| score.token_id);
@@ -177,14 +180,21 @@ fn scored_positions(
         Some(last) if id_at(last).is_some_and(|id| stops_on(id) && !ids.contains(&id)) => last,
         _ => scores.len(),
     };
-    let matched = (0..tail_end)
+    let mut unmatched = ids.iter().enumerate().rev();
+    let mut found: Vec<_> = (0..tail_end)
         .rev()
-        .zip(ids.iter().rev())
-        .take_while(|&(row, &id)| id_at(row) == Some(id))
-        .count();
-    (0..matched)
-        .map(|back| (tail_end - matched + back, ids.len() - matched + back))
-        .collect()
+        .map_while(|row| {
+            let id = id_at(row)?;
+            let (at, _) = if delta {
+                unmatched.find(|&(_, &token)| token == id)?
+            } else {
+                unmatched.next().filter(|&(_, &token)| token == id)?
+            };
+            Some((row, at))
+        })
+        .collect();
+    found.reverse();
+    found
 }
 
 /// Like the engine, bill the whole chunk containing the stop. Publish only

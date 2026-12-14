@@ -1007,7 +1007,7 @@ fn scored_tokens(events: &[Value], index: u32) -> String {
 }
 
 #[tokio::test]
-async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
+async fn sparse_delta_scores_follow_generated_positions_across_a_local_stop() {
     use proto::generate_response::Response::Chunk;
 
     for (stop, chunks, expected, matched) in [
@@ -1018,7 +1018,7 @@ async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
         ("!", &[("a!x", "x")], "", true),
         ("!", &[("ab!x", "b!x")], "b!", true),
         ("!", &[("a!a", "a")], "", true),
-        ("!", &[("a!a", "a!")], "", true),
+        ("!", &[("a!a", "a!")], "a!", true),
         ("!", &[("a!a", "!a")], "!", true),
         ("!", &[("aa!x", "a!x")], "a!", true),
         ("!", &[("a!x", "yx")], "", true),
@@ -1035,7 +1035,7 @@ async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
         (
             "<",
             &[("a<t", "<t"), ("hink>bb</think>", "b"), ("<x", "")],
-            "<t",
+            "<tb",
             true,
         ),
     ] {
@@ -1579,42 +1579,60 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             assert_eq!(row["top_logprobs"][0]["token"], expected);
         }
     };
-    for (chunk, scored, published) in [
-        ("cdef", "cdef", &[0, 1][..]),
-        ("cdef", "cdefg", &[0, 1]),
-        ("cdef", "def", &[0]),
+    // A cumulative list may lead with an earlier chunk's rows; a delta list
+    // (vLLM) scores its own chunk alone.
+    for (chunk, scored, cumulative, delta) in [
+        ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
+        ("cdef", "cdefg", &[0, 1], &[0, 1]),
+        ("cdef", "def", &[0], &[0]),
         // The chunk's own run wins over a later row repeating one of its IDs.
-        ("cdef", "cdefc", &[0, 1]),
-        // A row before a gap in the chunk's IDs may score an earlier chunk.
-        ("cdef", "cf", &[]),
-        ("cdef", "cbd", &[]),
-        ("cdef", "cbe", &[]),
+        ("cdef", "cdefc", &[0, 1], &[0, 1]),
+        ("cdef", "cf", &[], &[0]),
+        ("cdef", "cbd", &[], &[2]),
+        ("cdef", "cbe", &[], &[]),
         // A last stop ID, the decoder's or the engine's alone, that no token of
-        // the chunk takes scored a stop the worker trimmed; any other such last
-        // row scored earlier chunks.
-        ("cd", "dg", &[0]),
-        ("cd", "bdg", &[1]),
-        ("cd", "dh", &[0]),
-        ("cd", "ch", &[]),
-        ("adef", "ab", &[]),
+        // the chunk takes scored a stop the worker trimmed.
+        ("cd", "dg", &[0], &[0]),
+        ("cd", "bdg", &[1], &[1]),
+        ("cd", "dh", &[0], &[0]),
+        ("cd", "ch", &[], &[0]),
+        ("adef", "ab", &[], &[]),
     ] {
         let ids = marked_ids(scored);
+        let token_logprobs: Vec<f32> = (0..ids.len()).map(|row| -(row as f32) - 0.5).collect();
+        let top = |id| (vec![-0.5, -1.5], vec![id, u32::from('z')]);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
             token_ids: marked_ids(chunk),
             output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
-                token_logprobs: (0..ids.len()).map(|row| -(row as f32) - 0.5).collect(),
+                token_logprobs: token_logprobs.clone(),
                 top_logprobs: ids
                     .iter()
-                    .map(|&id| tokenspeed_proto::TopLogProbs {
-                        values: vec![-0.5, -1.5],
-                        token_ids: vec![id, u32::from('z')],
+                    .map(|&id| {
+                        let (values, token_ids) = top(id);
+                        tokenspeed_proto::TopLogProbs { values, token_ids }
+                    })
+                    .collect(),
+                token_ids: ids.clone(),
+            }),
+            ..Default::default()
+        });
+        check(frame, scored, cumulative);
+        let frame = ProtoGenerateStreamChunk::Vllm(proto::GenerateStreamChunk {
+            token_ids: marked_ids(chunk),
+            output_logprobs: Some(proto::OutputLogProbs {
+                token_logprobs,
+                top_logprobs: ids
+                    .iter()
+                    .map(|&id| {
+                        let (values, token_ids) = top(id);
+                        proto::TopLogProbs { values, token_ids }
                     })
                     .collect(),
                 token_ids: ids,
             }),
             ..Default::default()
         });
-        check(frame, scored, published);
+        check(frame, scored, delta);
     }
     let token_ids = marked_ids("cdef");
     let logprobs = token_ids
