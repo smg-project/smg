@@ -4047,8 +4047,10 @@ fn q_byte_fallback_fuse() -> serde_json::Value {
 /// `C3`), and `N` spelled `<0x82>`, plain or special, ends `x <0xE2> N` as
 /// `x` (the end cuts that character short; the table saw no byte in `N`).
 /// Kept and skipped, through the stop-sequence decoder and an unseeded
-/// `Sequence`. `DecodeStream`'s flush reads by the table, as before:
-/// `x` and `x\u{FFFD}\u{FFFD}`.
+/// `Sequence`. A `DecodeStream` made with no prompt ids ends `x <0xC3>` the
+/// same way; `x <0xE2> N` it ends by the table (`x\u{FFFD}\u{FFFD}`), since
+/// its flush holds only the ids past its read offset and the run starts at
+/// the first of them.
 #[test]
 fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
     let b = spelled_byte;
@@ -4073,7 +4075,7 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
         );
         assert_eq!(
             decode_stream_text(&tokenizer, &[], &ids, skip),
-            "x",
+            "xok\u{FFFD}",
             "skip={skip}"
         );
     }
@@ -4214,4 +4216,80 @@ fn seeded_text(
         .collect();
     text.push_str(&sequence.finish().unwrap());
     text
+}
+
+/// The `ok\u{FFFD}` file of
+/// `an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback`.
+fn ok_replacement_file() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
+    spelled_byte_file(
+        &[],
+        serde_json::json!([{
+            "id": spelled_byte(0xC3), "content": "<0xC3>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }]),
+        serde_json::json!({"type": "Replace", "pattern": {"String": "<0xC3>"}, "content": "ok\u{FFFD}"}),
+        q_byte_fallback_fuse(),
+    )
+}
+
+/// With an id that has no token in the held ids, the end reads only the
+/// ids after the last such id: where they end in text (`ok\u{FFFD}`), it cuts
+/// nothing, so `x`, the missing id and `<0xC3>` end `xok\u{FFFD}`, as the
+/// decode reads, with the missing id first or twice too. Where nothing
+/// follows the missing id, or a byte ends the ids after it, the table reads,
+/// as before: `x <0xC3>` and the missing id end `xok\u{FFFD}` (the missing
+/// id splits the table's run), `x`, the missing id and `<0xE2>` end `x`.
+/// Kept and skipped.
+#[test]
+fn an_id_with_no_token_leaves_the_text_after_it_uncut() {
+    let b = spelled_byte;
+    let gap = 4_000;
+    let (_, tokenizer) = ok_replacement_file();
+    for skip in [false, true] {
+        for ids in [
+            vec![1, gap, b(0xC3)],
+            vec![gap, 1, b(0xC3)],
+            vec![1, gap, gap, b(0xC3)],
+        ] {
+            assert_eq!(
+                unseeded_text(&tokenizer, &ids, skip),
+                "xok\u{FFFD}",
+                "{ids:?}"
+            );
+        }
+        assert_eq!(
+            unseeded_text(&tokenizer, &[1, b(0xC3), gap], skip),
+            "xok\u{FFFD}"
+        );
+        assert_eq!(unseeded_text(&tokenizer, &[1, gap, b(0xE2)], skip), "x");
+    }
+}
+
+/// The two decoders the Go binding builds on one choice (the stop-sequence
+/// decoder where stops are set, else a `DecodeStream` with no prompt ids)
+/// end `x <0xC3>`, with a missing id or none, the same way: `xok\u{FFFD}`. A
+/// `DecodeStream` made with prompt ids ends by the table, as before, and so
+/// does an unprompted one whose trailing run starts at its first held id
+/// (`<0xE2> N`, with `N` spelled `<0x82>`: `\u{FFFD}\u{FFFD}`), since the ids
+/// before it are not in its window.
+#[test]
+fn an_unprompted_decode_stream_ends_as_the_stop_decoder_does() {
+    let b = spelled_byte;
+    let (_, tokenizer) = ok_replacement_file();
+    for skip in [false, true] {
+        for ids in [vec![1, b(0xC3)], vec![1, 4_000, b(0xC3)]] {
+            let [stop, stream] = steps_of_both_streams(&tokenizer, &ids, skip).map(|(_, all)| all);
+            assert_eq!(
+                (stop.as_str(), stream.as_str()),
+                ("xok\u{FFFD}", "xok\u{FFFD}"),
+                "{ids:?}"
+            );
+        }
+        assert_eq!(decode_stream_text(&tokenizer, &[1], &[b(0xC3)], skip), "");
+    }
+    let (_, tokenizer) = n_spelled_as_a_byte(q_byte_fallback_fuse(), true);
+    assert_eq!(
+        decode_stream_text(&tokenizer, &[], &[b(0xE2), 300], false),
+        "\u{FFFD}\u{FFFD}"
+    );
 }
