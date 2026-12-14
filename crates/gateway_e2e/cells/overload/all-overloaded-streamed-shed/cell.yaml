@@ -1,24 +1,21 @@
-shows: When both workers reach the policy's queue limit below the gateway threshold, the gateway sheds a streamed request once and answers 503 with Retry-After.
+shows: With one request open per worker and both overload flags clear, the policy sheds the next streamed request once with 503 and Retry-After.
 
 workers:
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
   - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
 
 script:
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 1 } }
-  - until:
-      gateway_reads: { worker: b, running: 1, waiting: 1 }
-  - until:
-      gateway_reads: { worker: a, running: 0 }
-  # An open send turns retries off, so the next request also streams.
+  # Open sends disable retries. The spec counts each send for 64 steps of 3 seconds.
   - send:
-      as: held-on-a
+      as: first
       open: true
       body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1 } }
-  - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: batch }, is: 1 }
+  - send:
+      as: second
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
   - send: { as: over }
 
 expect:
@@ -28,7 +25,11 @@ expect:
       code: worker_overload_protection_shed
       headers:
         retry-after: "1"
-  - received: { a: 1, b: 0 }
+  - received: { a: 1, b: 1 }
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: batch }
+      is: 1
   - metric:
       name: smg_policy_admission_load_limit_workers
       labels: { admission: batch }
@@ -36,7 +37,7 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 2
+      is: 3
   - metric:
       name: smg_policy_sheds_total
       labels: { reason: saturated, name: not-overloaded }

@@ -473,15 +473,27 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
             side: None,
         };
         let miss = placement::SingleMiss::from_call(&shed, None);
-        let refusal = router.selection_refusal("m", "m", None, miss);
+        let family = "smg_worker_overload_shed_total{";
+        let classify = async { router.selection_refusal("m", "m", None, miss.clone()) };
+        let (refusal, rows) = with_rows(family, classify).await;
+        assert!(rows.is_empty(), "the body may still name another model");
         let counted = (expected == SHED).then_some(SELECTION_SHED);
         assert_eq!(
             matches!(refusal, SelectionRefusal::AllOverloaded),
             counted.is_some()
         );
         let send = async { router.selection_answer(STREAMED_SITE, "m", refusal) };
-        let (answer, rows) = with_rows("smg_worker_overload_shed_total{", send).await;
+        let (answer, rows) = with_rows(family, send).await;
         assert_eq!(told(&answer), expected, "{reason:?} under {emptied_by}");
+        assert_eq!(rows, counted.as_slice());
+        let workers = router.worker_registry.get_all();
+        let audio = async { router.transcription_refusal("m", &workers, None, miss) };
+        let (answer, rows) = with_rows(family, audio).await;
+        assert_eq!(
+            told(&answer),
+            expected,
+            "audio {reason:?} under {emptied_by}"
+        );
         assert_eq!(rows, counted.as_slice());
     }
 }
@@ -554,8 +566,8 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
         assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
         assert_eq!(
             engine_rows(&router, empty_shed),
-            3,
-            "one streamed decision and two fresh buffered attempts under {empty_shed}"
+            2,
+            "one decision per request under {empty_shed}"
         );
         for (pool, code) in [("down", NO_AVAILABLE_WORKERS_CODE), ("busy", SHED.1)] {
             assert_pool_refusal(&router, pool, code).await;
@@ -586,14 +598,9 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
     let scope = Arc::new(InferencePoolScope::new(key, None));
     let sheds = || engine_rows(router, "smg_policy_sheds_total{");
     let empty = code == EMPTY_POOL;
-    let buffered = if empty {
-        router.retry_config.max_retries
-    } else {
-        1
-    };
     for (entry, attempts) in [
         (Entry::Streamed, 1),
-        (Entry::Buffered, buffered),
+        (Entry::Buffered, 1),
         (Entry::CarriedFromAnotherModel, u32::from(!empty)),
     ] {
         let before = sheds();
@@ -623,9 +630,7 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
             u64::from(attempts),
             "{pool} via {entry:?}"
         );
-        if entry != Entry::Buffered {
-            assert!(!is_retryable_response(&answer), "{pool} via {entry:?}");
-        }
+        assert!(!is_retryable_response(&answer), "{pool} via {entry:?}");
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(extract_error_code_from_response(&answer), code, "{pool}");
         match code {

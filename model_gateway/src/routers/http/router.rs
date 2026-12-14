@@ -41,7 +41,6 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
-use smg_grand_central::{engine::Filter, stages::NotOverloaded};
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -1355,26 +1354,20 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> SelectionRefusal {
-        use placement::SingleMiss;
+        use placement::MissVerdict;
 
         let pool = self.selection_candidates(drew_from, scope);
-        let candidates = pool.as_slice();
         let named = if miss.is_unbound() {
             drew_from
         } else {
             model_id
         };
-        let shed = matches!(miss, SingleMiss::Shed(_));
-        let failure = placement::miss_failure(miss, candidates, named, false);
-        // A controller hides the filter name. SingleMiss restores it from the shed reason.
-        let saturated =
-            matches!(failure, PlacementFailure::ShedUnder(name) if name == NotOverloaded.name());
-        if self.worker_registry.overload_shed_enabled()
-            && (saturated || matches!(failure, PlacementFailure::Unavailable))
-            && overload::selection_overloaded(candidates, saturated)
-        {
-            return SelectionRefusal::AllOverloaded;
-        }
+        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let shedding = self.worker_registry.overload_shed_enabled();
+        let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
+            MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
+            MissVerdict::Other(failure) => failure,
+        };
         let answer = placement_response(model_id, scope, failure);
         if shed {
             SelectionRefusal::OfModel(answer)

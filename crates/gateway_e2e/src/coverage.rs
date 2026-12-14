@@ -256,17 +256,22 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
 }
 
 fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
-    let steps = cell.script.iter().map(|step| match step {
-        Step::Send(_) => "script[].send",
-        Step::Wait(_) => "script[].wait",
-        Step::Until(_) => "script[].until",
-        Step::StateLoad(_) => "script[].state_load",
+    let steps = cell.script.iter().filter_map(|step| match step {
+        Step::Send(_) => Some("script[].send"),
+        Step::Wait(_) => Some("script[].wait"),
+        Step::Until(_) => Some("script[].until"),
+        Step::StateLoad(_) => Some("script[].state_load"),
+        _ => None,
     });
-    let expectations = cell.expect.iter().map(|expectation| match expectation {
-        Expectation::Answers(_) => "expect[].answers",
-        Expectation::Received(_) => "expect[].received",
-        Expectation::Metric(_) => "expect[].metric",
-    });
+    let expectations = cell
+        .expect
+        .iter()
+        .filter_map(|entry| match &entry.expectation {
+            Expectation::Answers(_) => Some("expect[].answers"),
+            Expectation::Received(_) => Some("expect[].received"),
+            Expectation::Metric(_) => Some("expect[].metric"),
+            Expectation::Peak(_) => None,
+        });
     steps.chain(expectations).collect()
 }
 
