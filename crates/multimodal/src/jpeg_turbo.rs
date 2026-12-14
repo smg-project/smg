@@ -1183,10 +1183,10 @@ enum AfterLevels {
 /// passed unread, as false: all three when `rc` is 0, `end_served` and
 /// `holds_sentinel` when `warned` is false, and `holds_sentinel` when the end
 /// is not served; the answer is the same whatever they would have read.
-/// A row still holding it after a warning cannot tell a write that a fatal
-/// error stopped short (which the RGB call refuses) from a written row that
-/// equals the sentinel (which it keeps), so that frame alone is decoded
-/// again.
+/// A row still holding the sentinel after a warning cannot tell a write
+/// that a fatal error stopped short (which the RGB call refuses) from a
+/// written row that equals the sentinel (which it keeps), so that frame
+/// alone is decoded again.
 fn after_levels(rc: c_int, warned: bool, end_served: bool, holds_sentinel: bool) -> AfterLevels {
     if rc == 0 {
         AfterLevels::Keep
@@ -2562,15 +2562,17 @@ mod gray_tests {
         decode_jpeg_rgb(&twin)
     }
 
-    /// A gray JPEG decodes to the pixels of the `TJPF_RGB` call, read live
-    /// from its twin, at every size of [`SIZES`]; each pixel's three bytes
-    /// are one level. The twin is kept only through the library's warning
-    /// reading, hence the guard.
+    /// A gray JPEG decodes to an RGB8 frame of its size whose every pixel's
+    /// three bytes are one level, at every size of [`SIZES`]. Where the
+    /// library reads a warning, the frame is also the pixels of the
+    /// `TJPF_RGB` call, read live from its twin: the twin is kept only
+    /// through that reading, so the comparison alone has that guard.
     #[test]
     fn a_gray_jpeg_decodes_to_the_rgb_roads_pixels() {
-        if !warned_decode_or_skip("the gray road's pixels test") {
+        if !turbojpeg_or_skip("the gray road's pixels test") {
             return;
         }
+        let twin_is_kept = warned_decode_or_skip("the gray road's twin comparison");
         for (w, h) in SIZES {
             let jpeg = gray_jpeg(w, h);
             let image = decode_jpeg_rgb(&jpeg).expect("a gray JPEG decodes");
@@ -2581,11 +2583,13 @@ mod gray_tests {
                     .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
                 "{w}x{h}: a pixel whose three bytes are not one level"
             );
-            let want = rgb_road(&jpeg).expect("the twin decodes");
-            assert!(
-                image.as_bytes() == want.as_bytes(),
-                "{w}x{h}: not the RGB road's pixels"
-            );
+            if twin_is_kept {
+                let want = rgb_road(&jpeg).expect("the twin decodes");
+                assert!(
+                    image.as_bytes() == want.as_bytes(),
+                    "{w}x{h}: not the RGB road's pixels"
+                );
+            }
         }
     }
 
@@ -2646,8 +2650,8 @@ mod gray_tests {
     /// with a pitch of its width, and keeps them when that call returns 0,
     /// with no second call; a gray decode that fails with no warning is
     /// refused after that one call, as the RGB call refuses it; every other
-    /// frame asks for RGB (or CMYK) alone; a gray header the
-    /// library warned about goes to RGB at once.
+    /// frame asks for RGB (or CMYK) alone. A gray header the library warned
+    /// about is `a_warned_gray_header_goes_to_the_rgb_call_at_once`'s.
     #[test]
     fn a_gray_jpeg_asks_for_its_levels_and_every_other_frame_for_rgb() {
         if !turbojpeg_or_skip("the gray road's calls test") {
