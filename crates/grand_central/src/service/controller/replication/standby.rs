@@ -275,9 +275,8 @@ impl Follower {
 
     fn awaiting_spending(&self, term: u64) -> bool {
         self.spending.lock().as_ref().is_some_and(|progress| {
-            let applied = self.log.head().seq;
             self.store
-                .with_snapshot(|world| !progress.complete(term, applied, world.spec()))
+                .with_snapshot(|world| !progress.complete(term, world.spec()))
         })
     }
 
@@ -293,6 +292,14 @@ impl Follower {
         let generations = self.generations.as_deref();
         generations.inspect(|generations| generations.streams_under(term));
         lag.applied(now);
+    }
+
+    /// A frame under the leader's `term` left this replica short of its head. The kept frame
+    /// stands, unless this is a stream's `first`, which replays, or a limit lacks its copy.
+    pub(crate) fn short_of_head(&self, lag: &LagWriter, term: u64, first: bool) {
+        if first || self.awaiting_spending(term) {
+            lag.forget();
+        }
     }
 
     /// One batch applied at `now`: each event at its position under the
@@ -1573,9 +1580,8 @@ impl Standby {
             if head == 0 || (place.term != 0 && head == place.seq) {
                 head = 0;
                 self.follower.at_head(&self.lag, term, now);
-            } else if first || self.follower.awaiting_spending(term) {
-                // A replay or a partial sample leaves the kept frame behind.
-                self.lag.forget();
+            } else {
+                self.follower.short_of_head(&self.lag, term, first);
             }
             first = false;
         }

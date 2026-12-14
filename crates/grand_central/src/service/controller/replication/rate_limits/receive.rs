@@ -85,8 +85,6 @@ pub(crate) struct Progress {
     drained_term: u64,
     term: u64,
     generation: u64,
-    // A single sample can change several limits and span several frames.
-    through: u64,
     copies: Vec<Received>,
 }
 
@@ -119,9 +117,10 @@ impl Progress {
         true
     }
 
-    pub(crate) fn complete(&self, term: u64, applied: u64, spec: &AppliedSpec) -> bool {
+    /// Whether every limit of `spec` holds an installed copy under `term`, or `spec` limits none.
+    pub(crate) fn complete(&self, term: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
-            applied >= self.through && self.copies.iter().all(|copy| *copy == Received::Installed)
+            self.copies.iter().all(|copy| *copy == Received::Installed)
         } else {
             limits(spec).next().is_none()
         }
@@ -130,7 +129,6 @@ impl Progress {
     pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
         self.term = at.term;
         self.generation = spec.generation();
-        self.through = at.seq;
         self.copies = vec![Received::Installed; installed];
         true
     }
@@ -146,12 +144,7 @@ impl Progress {
     ) -> Result<bool, Refused> {
         let spec = world.spec();
         let same = (self.term, self.generation) == (at.term, copy.generation);
-        if copy.source_seq != at.seq
-            || at.seq > head
-            || (same && head < self.through)
-            || copy.page != 0
-            || !copy.last_page
-        {
+        if copy.source_seq != at.seq || at.seq > head || copy.page != 0 || !copy.last_page {
             return Err(LIVE);
         }
         let (index, (_, _, limit)) = limits(spec)
@@ -197,7 +190,6 @@ impl Progress {
             self.generation = copy.generation;
             self.copies = vec![Received::Missing; limits(spec).count()];
         }
-        self.through = head;
         self.copies[index] = if next == 0 {
             Received::Installed
         } else {

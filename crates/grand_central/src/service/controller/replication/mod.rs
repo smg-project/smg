@@ -1021,6 +1021,9 @@ enum Why {
     /// standby adopts them.
     NoTerm,
     Sample,
+    /// An event after the standby's place copies spending of an earlier
+    /// term or policy, which this leader keeps no sample of.
+    Superseded,
 }
 
 impl fmt::Display for Why {
@@ -1037,6 +1040,9 @@ impl fmt::Display for Why {
             ),
             Self::NoTerm => f.write_str("the next events were written under no term"),
             Self::Sample => f.write_str("the leader could not keep the rest of a split sample"),
+            Self::Superseded => {
+                f.write_str("the next events copy spending of an earlier term or policy")
+            }
         }
     }
 }
@@ -1616,7 +1622,7 @@ impl Feed {
         let copies = samples.as_deref().map(|set| (set, clock()));
         let Some((events, last)) = fitting(first, head, &self.entries, bound, documents, copies)
         else {
-            return self.resync(Why::Place(self.place), now);
+            return self.resync(Why::Superseded, now);
         };
         if let (Some(set), Some(documents)) = (&samples, documents) {
             if !set.current(documents.generation()) {
@@ -1680,7 +1686,7 @@ fn follows(place: Position, entries: &[Entry]) -> bool {
 /// The events one batch from `first` holds of `entries`, and the position
 /// of the last: each in order while the batch stays within `bound` bytes on
 /// the wire, and the first whatever it weighs, so a batch always moves the
-/// place.
+/// place. `None` where an event copies spending of a sample no longer kept.
 fn fitting(
     first: Position,
     head: u64,

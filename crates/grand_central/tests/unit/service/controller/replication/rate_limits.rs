@@ -23,6 +23,8 @@ use crate::{
     tracking::lease::{Outcome, Said as LeaseEvent, TransportClass},
 };
 
+mod sync_with_copies;
+
 pub(super) const POLICY: &str = r#"apiVersion: smg.policy/v1
 profiles:
   turns:
@@ -163,8 +165,6 @@ fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
         ..live.clone()
     };
     follower.apply(&live, now).expect("the tenant limit");
-    follower.at_head(&writer, leader.term, now);
-    assert!(lag.unsynced_at(now), "the admission limit is still due");
     follower.apply(&last, now).expect("the admission limit");
     assert_eq!(follower.place(), leader.log.head());
     follower.at_head(&writer, leader.term, now);
@@ -816,7 +816,7 @@ fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
 }
 
 #[test]
-fn a_reconnect_cannot_shorten_the_tail_announced_with_the_first_limit() {
+fn a_redial_completes_the_copies_its_first_frame_left_out() {
     let leader = Leader::leading();
     let source = source(&leader);
     assert!(passes(&leader.store, 7, 10, leader.at));
@@ -833,14 +833,7 @@ fn a_reconnect_cannot_shorten_the_tail_announced_with_the_first_limit() {
     follower.expect_copies(true);
     let rest = batch(resumed.look(leader.at));
     assert_eq!(rest.events.len(), 2, "the admission copy and the worker");
-    let mut short = rest.clone();
-    short.events.truncate(1);
-    short.head_seq = short.first_seq;
-    assert!(matches!(
-        follower.apply(&short, leader.at),
-        Err(Halt::Unread(_))
-    ));
-    assert_eq!(follower.place(), before);
+    assert_eq!(rest.first_seq, before.seq + 1);
     let (writer, lag) = Lag::new(3 * BEAT);
     writer.follow();
     writer.of_one_take();

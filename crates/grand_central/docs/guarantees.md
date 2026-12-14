@@ -361,7 +361,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - Refill includes the time from sampling to send and from receipt through installation.
   All pages use the longest observed refill interval.
-  A split update suspends sync until the standby reaches the reported head.
+  A batch short of the head keeps sync while each limit holds a copy.
   Debt carries over.
   Charges and refunds after the last applied sample can be lost.
 

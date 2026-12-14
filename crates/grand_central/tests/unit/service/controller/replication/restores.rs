@@ -224,6 +224,22 @@ fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot(
     }
 }
 
+#[test]
+fn a_replay_through_an_earlier_policys_copy_restores_for_that_reason() {
+    use crate::service::controller::policy::generations::Format;
+
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let _sampled = rate_limits::follows_from(&source, &leader, START, true);
+    let changed = rate_limits::POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    let documents = source.documents.as_ref().expect("a policy");
+    documents
+        .apply(changed.into_bytes(), Format::Yaml)
+        .expect("the next policy");
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    assert_eq!(resync(&mut feed, leader.at), Why::Superseded);
+}
+
 /// A feed at `place` that takes copies through a door ahead of the
 /// leader's policy: every sample of the leader's limits is refused.
 fn unsampled_from(leader: &Leader, place: Position) -> Feed {
