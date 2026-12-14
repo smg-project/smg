@@ -1,6 +1,6 @@
 //! Shared fixtures for an in-process `PolicyPlugin` (`support::grpc_plugin`).
-//! To avoid racing a deadline, intentional misses use a plugin that stays silent
-//! or answers many frames late.
+//! To force a miss without racing the deadline, tests can silence the plugin
+//! or delay its answer by several frames.
 #![expect(
     clippy::expect_used,
     reason = "the served plugin, the certificates and the loads run inside the tests; a failure there is the test's failure"
@@ -118,9 +118,9 @@ const A_TICK: Duration = Duration::from_millis(1);
 /// A wake this late matches the I/O thread's stall threshold.
 const A_HOLD: Duration = Duration::from_millis(4);
 
-/// Measure runner delays on a separate thread. The plugin counts are under test,
-/// and the deciding thread normally waits off CPU for the plugin, so its off-CPU
-/// time tells us little here.
+/// Between rounds the deciding thread sleeps one tick, like the I/O thread, and measures
+/// how late it wakes. This checks for runner delays independently of the plugin counts under
+/// test. Time off CPU during a decision includes the normal wait for the plugin.
 #[derive(Debug, Default)]
 struct Wakes {
     slept: u32,
@@ -291,7 +291,7 @@ fn decide_short(engine: &Engine, candidates: &[Candidate], seed: u64) -> Decisio
     decide_with(engine, &short, candidates)
 }
 
-/// Count answers and misses only while the I/O thread was seen running.
+/// Count answers and misses, including `unread` misses too short to tell whether I/O ran.
 /// Cold streams, window refusals and I/O stalls provide no sample.
 fn decide_until_judged(
     engine: &Engine,

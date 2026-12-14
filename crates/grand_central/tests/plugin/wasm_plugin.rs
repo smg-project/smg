@@ -1,9 +1,8 @@
-//! WebAssembly plugin fixtures. Each decider keeps its own instances. A plugin's stages
-//! share one resource per decision and per side of a pair. Lifecycle events reach the
-//! plugin once per engine build.
-//! A decline keeps the instance. A trap, invalid answer or exhaustion of the plugin's
-//! own budget drops it and counts against the breaker. A call that runs out under
-//! the decision's shorter remainder drops the instance without a breaker charge.
+//! Each decider keeps its own WebAssembly instances. Stages in one binding share a resource per
+//! decision and per pair side. Profiles using one binder share one lifecycle observer per build.
+//! A decline keeps the instance. Traps and invalid answers drop it and count against the breaker.
+//! A run-out also drops it, but counts only if the call got a full frame or the plugin's own
+//! prior spend plus the call's grant reaches the decision budget.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -102,7 +101,8 @@ fn spec(name: &str, component: Vec<u8>, mode: u8) -> PluginSpec {
 /// Match the host's wall-clock deadline for `init`, which includes time off CPU.
 const INIT_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Required loads and warm-ups use `LOADS`. Tests of repeated short holds use `WINDOWS`.
+/// Attempt limit for cases sensitive to runner delays. The last try must assert even after a delay.
+/// `loaded` and `warmed` use `LOADS`. Windows of repeated short holds use `WINDOWS`.
 const TRIES: u32 = 3;
 
 const LOADS: u32 = 10;
@@ -186,7 +186,7 @@ fn load_slow(runtime: &Arc<Runtime>, name: &str, component: Vec<u8>, mode: u8) -
     loaded(runtime, spec)
 }
 
-/// Use only for the sole profile binding this plugin in an engine build.
+/// Each call creates a separate binder. To share one across profiles, use [`bound_profile`].
 fn plugin_profile(
     plugin: &Arc<Plugin>,
     filter_fallback: Option<Box<dyn smg_grand_central::engine::Filter>>,
@@ -580,8 +580,8 @@ fn held_counts_are_made_again(
     true
 }
 
-/// The host does not report lazy `init` timeouts. Another failure lasting as long can
-/// leave the same shortfall (`paid` instances for `begun` attempts), so the last try asserts.
+/// Retry before the last try if `paid < begun` (fewer instances than attempts) and
+/// `took >= INIT_FRAME`. Lazy `init` timeouts go unreported, so a slow failure can look like one.
 /// For a try or search pair, `took` is the shortest wall time among decisions missing an
 /// instance, or the longest timed decision if they cannot be distinguished. If an event
 /// failed to create an instance, pass the combined time of the events timed together.
@@ -614,7 +614,7 @@ fn thread_ticks_outside_and_inside_the_kernel() -> Option<(u64, u64)> {
 }
 
 /// `once` gets a one-based try number. Report suspected delays with [`made_again`] and
-/// return false to retry. The last try must assert even on a delay. See [`warnings`].
+/// return false to retry within the limit set by [`TRIES`]. See [`warnings`].
 fn tried(once: impl Fn(u32) -> bool) {
     assert!(
         (1..=TRIES).any(|made| {
@@ -839,7 +839,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// This scope runs on the deciding thread with the decider's plugin instance in use.
+/// Runs on the deciding thread even when the open breaker bypasses the plugin.
 struct ActsInside {
     plugin: Arc<Plugin>,
     tells: Arc<Engine>,
