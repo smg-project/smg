@@ -106,7 +106,10 @@ pub(crate) struct LateBoundModel {
 /// The merges of a read as ids, which the loader takes out of the read for
 /// the vocabulary seed while the read still holds them (the read goes with
 /// the file's model when that moves into the built tokenizer): behind a lock
-/// because the loading model is reached only by shared reference.
+/// because the loading model is reached only by shared reference. A plain
+/// field taken out by `&mut` before the model builds measures slower on
+/// load, on the loads that walk and on those that do not; the lock costs a
+/// load that ends in an error about one instruction a merge read.
 pub(crate) struct Pairs(Mutex<Option<Box<[[u32; 3]]>>>);
 
 impl Pairs {

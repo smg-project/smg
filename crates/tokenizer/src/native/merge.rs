@@ -899,9 +899,9 @@ impl MergeTable {
     /// the table, as far as a walk of `merges` (the merges the table was made
     /// of, in rank order: the file's read of them) proves it: the
     /// vocabulary seed takes a proven token's id as its ids without merging
-    /// its bytes (`NativeEncoder::vocabulary_seed`). A token the walk does
-    /// not prove is merged as before, so the set may miss tokens that merge
-    /// whole but holds none that does not.
+    /// its bytes (`NativeEncoder::vocabulary_seed_proven`), and merges the
+    /// bytes of every token the walk does not prove. The set may miss tokens
+    /// that merge whole; it holds none that does not.
     ///
     /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
     /// rank `r` proves its product when each half is a byte's token or was

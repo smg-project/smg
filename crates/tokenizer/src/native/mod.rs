@@ -2583,11 +2583,12 @@ impl NativeEncoder {
 
     /// Whether the vocabulary seed walks the merges for the entries they
     /// prove whole (see `MergeTable::tokens_merged_whole`): on the
-    /// byte-level path without `ignore_merges` (where the seed takes every
-    /// entry's own id), for a file whose read resolved the merges, and
-    /// where its first merges are in learned order
+    /// byte-level path, not under `ignore_merges` (where the seed takes
+    /// every entry's own id without a merge), for a file whose read resolved
+    /// the merges to ids, and where its first merges are in learned order
     /// (`MergeTable::merges_build_up`). Asked while the read is at hand,
-    /// before the model is built; holds nothing.
+    /// before the model is built; holds nothing. (A model with merge dropout
+    /// has no merge table here, so it is not walked.)
     ///
     /// Only a dense vocabulary walks: one spelling an id and every id below
     /// its length (`ReadBpe::dense`). The walk proves ids, each the product
@@ -2954,9 +2955,10 @@ impl NativeEncoder {
     /// the walk proved `whole` of the file's merges: a proven entry is seeded
     /// with its own id, any other merged over the table as there; the seed
     /// holds the same entries with the same ids, inserted in the same order.
-    /// Two plain functions rather than one generic over the proof, so that
-    /// `vocabulary_seed` is the same code whether the crate has the proof or
-    /// not; a fix to one belongs in the other.
+    ///
+    /// Two plain functions rather than one body shared by both seeds: one
+    /// shared body measures slower on load, on the loads that walk and on
+    /// those that do not. A fix to one belongs in the other.
     fn vocabulary_seed_proven(
         model: &ModelWrapper,
         listing: Option<&Listing>,
