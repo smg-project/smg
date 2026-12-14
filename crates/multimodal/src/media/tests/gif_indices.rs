@@ -336,6 +336,17 @@ fn by_the_image_decoder(
     Ok(apply_transparency(image, file, policy))
 }
 
+/// `read` is `expected`: the same width, height, colour type and bytes.
+fn assert_same_image(read: &image::DynamicImage, expected: &image::DynamicImage, what: &str) {
+    assert_eq!(
+        (read.width(), read.height()),
+        (expected.width(), expected.height()),
+        "{what}: the dimensions"
+    );
+    assert_eq!(read.color(), expected.color(), "{what}: the colour type");
+    assert!(read.as_bytes() == expected.as_bytes(), "{what}: the bytes");
+}
+
 /// The texts of a refusal and of each of its sources, as `{:#}` prints them
 /// on the gateway's worker path.
 fn chain(error: &MediaConnectorError) -> Vec<String> {
@@ -359,6 +370,11 @@ fn every_gif_decodes_as_the_image_decoder_decodes_it() {
             match (&decoded, &expected) {
                 (Ok(decoded), Ok(expected)) => {
                     assert_eq!(decoded.color(), expected.color(), "{name}, {policy:?}");
+                    assert_eq!(
+                        (decoded.width(), decoded.height()),
+                        (expected.width(), expected.height()),
+                        "{name}, {policy:?}"
+                    );
                     assert!(
                         decoded.as_bytes() == expected.as_bytes(),
                         "{name}, {policy:?}: the pixels"
@@ -447,7 +463,7 @@ fn a_gif_is_read_by_its_indices_and_a_frame_of_no_pixels_answers_as_the_image_de
                 by_the_image_decoder(file(name), policy),
             ) {
                 (Ok(Some(read)), Ok(expected)) => {
-                    assert!(read.as_bytes() == expected.as_bytes(), "{name}, {policy:?}");
+                    assert_same_image(&read, &expected, &format!("{name}, {policy:?}"));
                 }
                 (Err(read), Err(expected)) => {
                     assert_eq!(
@@ -534,10 +550,12 @@ fn the_gif_requirement_resolves_to_the_one_gif_of_the_lock() {
         Err(error) => panic!("the workspace's lock cannot be read: {error}"),
     };
     let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("the manifest");
-    let requirement = manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("gif = \"")?.strip_suffix('"'))
-        .expect("the gif requirement");
+    let requirement = gif_requirement(&manifest).unwrap_or_else(|| {
+        panic!(
+            "no gif requirement in crates/multimodal/Cargo.toml in a form this test reads: \
+             `gif = \"0.14.2\"` or `gif = {{ version = \"0.14.2\", .. }}`"
+        )
+    });
     let versions: Vec<&str> = lock
         .split("[[package]]")
         .filter_map(|package| {
@@ -546,24 +564,77 @@ fn the_gif_requirement_resolves_to_the_one_gif_of_the_lock() {
             lines.find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
         })
         .collect();
-    let numbers = |version: &str| -> Vec<u64> {
-        version
-            .split('.')
-            .map(|part| part.parse().expect("a version number"))
-            .collect()
-    };
-    let wanted = numbers(requirement);
-    // A caret requirement of 0.x: the same minor version, at least its patch.
-    let accepted = |version: &&str| {
-        let found = numbers(version);
-        found[..2] == wanted[..2] && found[2] >= wanted[2]
-    };
+    let accepted = |version: &&str| caret_accepts(&requirement, version);
     assert!(
         versions.len() == 1 && versions.iter().all(accepted),
         "the lock holds the gif versions {versions:?} for the requirement {requirement}: \
          move the gif requirement in crates/multimodal/Cargo.toml to the version image \
          resolves, so the lock holds one gif"
     );
+}
+
+/// The version of the `gif` requirement in a manifest, written as a string
+/// (`gif = "0.14.2"`) or as an inline table (`gif = { version = "0.14.2" }`).
+fn gif_requirement(manifest: &str) -> Option<String> {
+    manifest.lines().find_map(|line| {
+        let value = line
+            .trim()
+            .strip_prefix("gif")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
+        let quoted = match value.strip_prefix('{') {
+            Some(table) => table
+                .split_once("version")?
+                .1
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start(),
+            None => value,
+        };
+        let version = quoted.strip_prefix('"')?.split('"').next()?;
+        Some(version.trim_start_matches('^').to_owned())
+    })
+}
+
+/// A version's three numbers, a missing one read as 0, as Cargo reads a
+/// requirement of fewer components.
+fn version_numbers(version: &str) -> [u64; 3] {
+    let mut numbers = [0; 3];
+    for (number, part) in numbers.iter_mut().zip(version.split('.')) {
+        *number = part.parse().expect("a version number");
+    }
+    numbers
+}
+
+/// Whether Cargo's caret requirement `requirement` accepts `version`: at
+/// least the requirement, and the same left-most number that is not zero.
+fn caret_accepts(requirement: &str, version: &str) -> bool {
+    let wanted = version_numbers(requirement);
+    let found = version_numbers(version);
+    let fixed = wanted.iter().position(|&number| number != 0).unwrap_or(2);
+    found[..=fixed] == wanted[..=fixed] && found >= wanted
+}
+
+/// The lock test's own helpers: both forms of the requirement, and a
+/// requirement of two components read as Cargo reads it.
+#[test]
+fn the_lock_test_reads_both_forms_of_a_requirement() {
+    assert_eq!(
+        gif_requirement("gif = \"0.14.2\"").as_deref(),
+        Some("0.14.2")
+    );
+    assert_eq!(gif_requirement("gif = \"0.14\"").as_deref(), Some("0.14"));
+    assert_eq!(
+        gif_requirement("gif = { version = \"0.14.2\", default-features = false }").as_deref(),
+        Some("0.14.2")
+    );
+    assert_eq!(gif_requirement("gifski = \"1.0\""), None);
+    assert!(caret_accepts("0.14", "0.14.2"));
+    assert!(caret_accepts("0.14.2", "0.14.9"));
+    assert!(!caret_accepts("0.14.3", "0.14.2"));
+    assert!(!caret_accepts("0.14", "0.15.0"));
+    assert!(!caret_accepts("0.14", "0.13.3"));
 }
 
 /// A first frame of no pixels whose screen is `width` by `height`.
@@ -595,7 +666,7 @@ fn a_refusal_of_a_frame_of_no_pixels_repeats_and_leaves_good_decodes_alone() {
     };
     let check_good = || {
         let read = decode_image_bytes(&good, None, policy).expect("decodes");
-        assert!(read.as_bytes() == expected_good.as_bytes(), "the bytes");
+        assert_same_image(&read, &expected_good, "the good file");
     };
     check_good();
     for _ in 0..3 {
@@ -625,10 +696,44 @@ fn a_refusal_of_a_frame_of_no_pixels_is_the_same_on_every_thread() {
                     } else {
                         let read = decode_image_bytes(&good, None, policy).expect("decodes");
                         let expected = by_the_image_decoder(&good, policy).expect("decodes");
-                        assert!(read.as_bytes() == expected.as_bytes(), "the bytes");
+                        assert_same_image(&read, &expected, "the good file");
                     }
                 }
             });
         }
     });
+}
+
+/// The decode by indices returns its image already under the policy, and the
+/// general arm applies the policy to it again: under every policy that second
+/// application returns the image as it is, on files with and without a
+/// transparent index. The `match` stops compiling when a policy is added, so
+/// the list beside it cannot be left short.
+#[test]
+fn every_policy_leaves_its_own_output_as_it_is() {
+    for policy in POLICIES {
+        match policy {
+            TransparencyPolicy::KeepAlpha
+            | TransparencyPolicy::CompositeOverWhite
+            | TransparencyPolicy::DropAlpha => {}
+        }
+    }
+    let files = hostile();
+    for name in [
+        "a whole frame",
+        "a transparent index",
+        "blank rows above and below",
+    ] {
+        let (_, file) = files
+            .iter()
+            .find(|(found, _)| found == name)
+            .expect("a file of the set");
+        for policy in POLICIES {
+            let once = gif_by_palette_indices(file, policy)
+                .expect("decodes")
+                .expect("read by indices");
+            let twice = apply_transparency(once.clone(), file, policy);
+            assert_same_image(&twice, &once, &format!("{name}, {policy:?}"));
+        }
+    }
 }
