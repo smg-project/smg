@@ -21,7 +21,7 @@ use std::{
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::MutexGuard;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
@@ -177,8 +177,11 @@ struct FleetUpdate {
     events: Vec<WorkerEvent>,
     /// New aliases of the batch's workers, each with its canonical model.
     held_aliases: Vec<(String, String)>,
-    /// Models the batch's removals emptied, still counted as served.
-    held_emptied_models: usize,
+    /// Models of the workers that left after the last published fleet,
+    /// which may still show them.
+    left_models: FxHashSet<String>,
+    /// Those of them the index has lost since, still counted as served.
+    held_emptied_models: FxHashSet<String>,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
 }
@@ -235,12 +238,10 @@ pub struct WorkerRegistry<G> {
     /// Uses `Arc<[T]>` instead of `Arc<RwLock<Vec<T>>>` for lock-free reads.
     model_index: ModelIndex<G>,
 
-    /// The models of `model_index` that hold a worker
-    /// ([`Self::model_count`]). The two writers of an entry's members keep
-    /// it under the entry's shard lock: one more ahead of an entry's first
-    /// worker, one less behind its last, so a read never falls under the
-    /// models the index holds. Nothing that can fail stands between a move
-    /// of the count and the write it belongs to.
+    /// The models that the index holds or the published fleet shows
+    /// ([`Self::model_count`]). Moved only by
+    /// [`Self::count_served_model`], under the entry's shard lock, so a
+    /// read never falls under either.
     served_models: AtomicUsize,
 
     /// The worker map and its published list advance in one writer order.
@@ -1043,7 +1044,8 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `unknown` key, which counts once.
     ///
     /// The count rises before a key gains its first worker and falls after
-    /// it loses its last, so a read is never below the keys the index holds.
+    /// it loses its last and the published fleet no longer shows it, so a
+    /// read is never below the keys the index holds or that fleet shows.
     /// A read loads the counter without locking the index.
     pub fn model_count(&self) -> usize {
         self.served_models.load(Ordering::Relaxed)
@@ -2783,7 +2785,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 // An entry a removal emptied and has not evicted yet takes
                 // its first worker again.
                 if existing.members().is_empty() {
-                    self.served_models.fetch_add(1, Ordering::Relaxed);
+                    self.count_served_model(model_id, true);
                 }
                 previous = Some(std::mem::replace(existing, next));
             })
@@ -2794,7 +2796,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     Some((&worker, origin)),
                 );
                 let first = Arc::new(G::of(Arc::from(vec![worker].into_boxed_slice())));
-                self.served_models.fetch_add(1, Ordering::Relaxed);
+                self.count_served_model(model_id, true);
                 first
             });
         drop(previous);
@@ -2836,7 +2838,9 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         update.changed = false;
-        let emptied = std::mem::take(&mut update.held_emptied_models);
+        update.left_models.clear();
+        let emptied = update.held_emptied_models.len();
+        update.held_emptied_models.clear();
         self.served_models.fetch_sub(emptied, Ordering::Relaxed);
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -2882,7 +2886,6 @@ impl<G: Generation> WorkerRegistry<G> {
     /// slice already, and it keeps its place.
     fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) {
         let mut should_remove_entry = false;
-        let mut emptied_here = false;
         // As in add_worker_to_model_index: the replaced snapshot drops after
         // the shard guard, not under it.
         let mut previous = None;
@@ -2906,7 +2909,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 // The entry lost its last worker here, unless another
                 // removal emptied it already.
-                emptied_here = !emptied.members().is_empty();
+                if !emptied.members().is_empty() {
+                    self.count_served_model(model_id, false);
+                }
                 previous = Some(emptied);
                 should_remove_entry = true;
             } else {
@@ -2917,9 +2922,6 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        if emptied_here {
-            self.served_model_emptied();
-        }
 
         if should_remove_entry {
             self.model_index
@@ -2927,11 +2929,19 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    /// A batch holds this drop until its fleet no longer shows the worker.
-    fn served_model_emptied(&self) {
+    /// Moves the served-model count as `model_id`'s entry takes its first
+    /// worker or loses its last, under the entry's shard lock (which may
+    /// be held while the fleet's publication lock is taken, never the
+    /// reverse). A model whose worker left a fleet not yet published stays
+    /// counted until that fleet is, unless it takes a worker first.
+    fn count_served_model(&self, model_id: &str, served: bool) {
         let mut update = self.global_routing_update.lock();
-        if update.changed && update.batching_here() {
-            update.held_emptied_models += 1;
+        if served {
+            if !update.held_emptied_models.remove(model_id) {
+                self.served_models.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if update.left_models.contains(model_id) {
+            update.held_emptied_models.insert(model_id.to_owned());
         } else {
             self.served_models.fetch_sub(1, Ordering::Relaxed);
         }
@@ -3770,12 +3780,15 @@ mod overload_edge {
             worker_id: &WorkerId,
             entering: Option<Arc<dyn Worker>>,
         ) -> Option<Arc<dyn Worker>> {
-            let update = self.global_routing_update.lock();
+            let mut update = self.global_routing_update.lock();
             let wrote = entering.is_some();
             let left = match entering {
                 Some(worker) => self.workers.insert(worker_id.clone(), worker),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if let Some(worker) = left.as_ref().filter(|_| !wrote && update.batching_here()) {
+                update.left_models.extend(worker_model_ids(worker));
+            }
             if wrote || left.is_some() {
                 self.membership_changed(update, wrote && left.is_some());
             }

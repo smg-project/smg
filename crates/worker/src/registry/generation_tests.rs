@@ -187,21 +187,83 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
                     .iter()
                     .all(|worker| fleet.members().iter().any(|m| Arc::ptr_eq(m, worker)))
         };
-        let models_shown = || {
-            let fleet = registry.global_generation();
-            let models: HashSet<&str> = fleet.members().iter().map(|w| w.model_id()).collect();
-            models.len()
-        };
-        let (inside, ahead_of_fleet) = registry.batch_membership(2, || {
+        let (inside, alias_ahead) = registry.batch_membership(2, || {
             write(&registry, &id);
             let shows = shown();
-            let alias_ahead = !shows && registry.resolve_model_alias("alias").is_some();
             (
                 shows,
-                alias_ahead || registry.model_count() < models_shown(),
+                !shows && registry.resolve_model_alias("alias").is_some(),
             )
         });
-        if inside != at_once || ahead_of_fleet || !shown() {
+        if inside != at_once || alias_ahead || !shown() {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn the_model_count_is_the_models_the_index_holds_or_the_fleet_shows() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
+    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`.
+    let cases: [(&str, Write); 3] = [
+        ("a model's last worker leaving", |registry, ids| {
+            registry.remove(&ids[2]).expect("removed");
+        }),
+        ("a model emptied and served again", |registry, ids| {
+            registry.remove(&ids[2]).expect("removed");
+            let again = ready_worker("http://d:8000", "n");
+            registry.register(again).expect("registered");
+        }),
+        (
+            "another writer emptying a model the batch left",
+            |registry, ids| {
+                let a = registry.get(&ids[0]).expect("a");
+                // The other writer's removal, published before the batch's.
+                thread::scope(|threads| {
+                    threads.spawn(|| {
+                        let update = registry.global_routing_update.lock();
+                        registry.workers.remove(&ids[0]);
+                        registry.membership_changed(update, false);
+                    });
+                });
+                registry.remove(&ids[1]).expect("removed");
+                thread::scope(|threads| {
+                    threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
+                });
+            },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, write) in cases {
+        let registry = WorkerRegistry::<Members>::new();
+        let ids: Vec<WorkerId> = [
+            ("http://a:8000", "m"),
+            ("http://b:8000", "m"),
+            ("http://c:8000", "n"),
+        ]
+        .into_iter()
+        .map(|(url, model)| {
+            registry
+                .register(ready_worker(url, model))
+                .expect("standing")
+        })
+        .collect();
+        let counted_right = || {
+            let mut models: HashSet<String> = registry.get_models().into_iter().collect();
+            let fleet = registry.global_generation();
+            models.extend(fleet.members().iter().map(|w| w.model_id().to_owned()));
+            registry.model_count() == models.len()
+        };
+        let inside = registry.batch_membership(2, || {
+            write(&registry, &ids);
+            counted_right()
+        });
+        if !inside || !counted_right() {
             wrong.push(case);
         }
     }
