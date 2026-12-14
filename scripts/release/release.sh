@@ -580,7 +580,7 @@ cmd_notes() {
   local version=${1:-} since=${2:-}
   [ -n "$version" ] || die "usage: release.sh notes <version> [<since>], or notes --check <file>"
   version_ok "$version" || die "not a version: '$version' (X.Y.Z or X.Y.Z-rc.N)"
-  local release tagname ref subject count picked full original unknown line path seen=' ' scratch slug compare chart rust contributors
+  local release tagname ref subject count picked full original unknown line row found path pick_subject seen=' ' scratch slug compare chart rust contributors
   local lines=() subjects=() refresh=()
   [ "${NOTES_REFRESH:-0}" = 0 ] || refresh=(--refresh)
   release=$(release_of "$version"); tagname="v$version"
@@ -610,15 +610,35 @@ cmd_notes() {
   count=0
   while read -r full subject; do
     case "$picked" in *" $full "*) continue ;; esac
-    mapfile -t lines < <({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
+    # Bash 3.2 can keep process substitution pipes open across function returns, one per commit here.
+    # Capturing the rows and using a here-string avoids exhausting descriptors on a release range.
+    found=$({
+      for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do
+        original=${path##*/}
+        if pick_subject=$(git show "$full:$path" | sed -n '1p') && [[ $pick_subject = *[![:space:]]* ]]; then
+          printf '%s %s\n' "$original" "$pick_subject"
+        else
+          printf '%s\n' "$original"
+        fi
+      done
+      git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'
+    } 2>/dev/null || true)
+    lines=(); [ -z "$found" ] || while IFS= read -r row; do lines+=("$row"); done <<< "$found"
     subjects=(); unknown=0
     for line in ${lines[@]+"${lines[@]}"}; do
       original=${line%% *}
       case "$picked$seen" in *" $original "*) continue ;; esac
       seen="$seen$original "
-      if [ "$line" != "$original" ]; then subjects+=("${line#* }")
-      elif has_ref "$original"; then subjects+=("$(git log -1 --format=%s "$original")")
-      else unknown=1; fi
+      if [ "$line" != "$original" ]; then
+        subjects+=("${line#* }")
+      elif ! has_ref "$original"; then
+        unknown=1
+      elif pick_subject=$(git log -1 --format=%s "$original" --) && [[ $pick_subject = *[![:space:]]* ]]; then
+        subjects+=("$pick_subject")
+      else
+        note "notes: no usable subject for $original, using the subject of $full"
+        unknown=1
+      fi
     done
     if [ ${#lines[@]} = 0 ] || [ "$unknown" = 1 ]; then subjects+=("$subject"); fi
     for subject in ${subjects[@]+"${subjects[@]}"}; do
@@ -1482,23 +1502,20 @@ dispatched() { # <dispatch line> <its workflow's runs>: 0 when a run of this dis
 }
 
 ship_publish() { # the publish plan's dispatches against the tag, each once; then the runs on the tag
-  local ref=$ship_tag plan cache line words file failed=0 id workflow status conclusion title table
-  local lines=()
+  local ref=$ship_tag dispatches cache line words file failed=0 id workflow status conclusion title table
   if ! has_ref "refs/tags/$ship_tag"; then
     [ "$ship_dry" -eq 1 ] || die "the tag $ship_tag does not exist: the dispatches run against it (release.sh ship $ship_version --from tag)"
     ref=$ship_head
     ship_say "publish: the plan is read at $(git rev-parse --short "$ref"), before the bump: its dispatch lines are the tag's, its crate versions the bump's once it exists"
   fi
-  # The plan is read whole, with its exit status, before the first dispatch: a plan that fails after its first lines
-  # (the component list, a registry) dispatches nothing. Its dispatch lines are read from the file, without the comments.
-  plan=$(mktemp)
-  if ! (publish_plan "$ship_version" "$ref") > "$plan"; then
+  # Read and filter the entire plan before dispatching any row so a failed read cannot ship a partial release.
+  if ! dispatches=$(publish_plan "$ship_version" "$ref" \
+    | sed -n 's/^ *\(gh workflow run .*\)$/\1/p' | sed 's/ *#.*$//'); then
     die "the publish plan of v$ship_version could not be read (its message is above): nothing is dispatched"
   fi
-  mapfile -t lines < <(sed -n 's/^ *\(gh workflow run .*\)$/\1/p' "$plan" | sed 's/ *#.*$//')
-  [ ${#lines[@]} -gt 0 ] || die "the publish plan of v$ship_version names no dispatch"
+  [ -n "$dispatches" ] || die "the publish plan of v$ship_version names no dispatch"
   cache=$(mktemp -d)
-  for line in ${lines[@]+"${lines[@]}"}; do
+  while IFS= read -r -u 3 line; do
     read -r -a words <<< "$line" # gh workflow run <file> --ref <tag> [-f <input>=<value>]...
     file=${words[3]}
     if [ ! -f "$cache/$file" ] && ! run_rows "$ship_tag" "$file" > "$cache/$file"; then
@@ -1516,7 +1533,7 @@ ship_publish() { # the publish plan's dispatches against the tag, each once; the
       ship_say "publish: FAILED $line (gh's message is above)"
       failed=$((failed + 1))
     fi
-  done
+  done 3<<< "$dispatches"
   [ "$ship_dry" -eq 0 ] || return 0
   ship_say "publish: $ship_new dispatched, $ship_had there already, $failed failed"
   [ "$ship_new" -eq 0 ] || sleep 5 # a dispatch's run is listed a moment after gh returns

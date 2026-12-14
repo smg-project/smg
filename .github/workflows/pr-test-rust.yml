@@ -1088,6 +1088,9 @@ jobs:
               - 'crates/grand_central_perf/**'
               - 'crates/grand_central/benches/**'
               - 'crates/gateway_e2e/**'
+              # The harness's coverage test holds its known gaps file to Grand
+              # Central's spec schema, which it reads from that crate's folder.
+              - 'crates/grand_central/policyspec.schema.json'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -2400,8 +2403,7 @@ jobs:
   # uploaded on failure, and the failed cells are written to the job summary.
   # Every scheduled run, release push and dispatch runs it, and a pull request
   # that touches a crate, the gateway or the build setup, or carries the label
-  # ci:full. finish does not wait on it yet, so a red cell blocks no merge: its
-  # name stays outside the e2e-* and rust-* jobs that finish must gate. Outside
+  # ci:full. On a pull request a failed cell blocks the merge via finish. Outside
   # a pull request a failed cell leaves the job green, with a warning and the
   # summary, so it does not fail the run that a release reads; a run that
   # could not be made fails the job on every event.
@@ -2765,7 +2767,7 @@ jobs:
           path: benchmark_go_bindings/
 
   finish:
-    needs: [detect-changes, pre-commit, python-lint, grpc-proto-build-check, build-wheel, build-go-ffi, python-unit-tests, cargo-audit, rust-lint, rust-tests, rust-aarch64, e2e-1gpu-chat, e2e-1gpu-chat-amd, e2e-1gpu-chat-python-servicer, e2e-1gpu-chat-mm-worker, e2e-1gpu-chat-zmq, e2e-2gpu-chat-zmq-dp, e2e-1gpu-completions, e2e-1gpu-embeddings, e2e-1gpu-realtime, e2e-1gpu-gateway, e2e-1gpu-responses, e2e-2gpu-pd, e2e-2gpu-pd-mm-worker, e2e-4gpu-chat, e2e-4gpu-gateway, e2e-4gpu-epd, e2e-4gpu-pd, e2e-cpu-mock, e2e-vendor, go-unit-tests, go-bindings-e2e]
+    needs: [detect-changes, pre-commit, python-lint, grpc-proto-build-check, build-wheel, build-go-ffi, python-unit-tests, cargo-audit, rust-lint, rust-tests, rust-aarch64, e2e-1gpu-chat, e2e-1gpu-chat-amd, e2e-1gpu-chat-python-servicer, e2e-1gpu-chat-mm-worker, e2e-1gpu-chat-zmq, e2e-2gpu-chat-zmq-dp, e2e-1gpu-completions, e2e-1gpu-embeddings, e2e-1gpu-realtime, e2e-1gpu-gateway, e2e-1gpu-responses, e2e-2gpu-pd, e2e-2gpu-pd-mm-worker, e2e-4gpu-chat, e2e-4gpu-gateway, e2e-4gpu-epd, e2e-4gpu-pd, e2e-cpu-mock, gateway-cells, e2e-vendor, go-unit-tests, go-bindings-e2e]
     if: always()
     # A hosted runner, never a self-hosted pool: this job runs on a cancelled
     # run too, and a cancelled run is complete only once it has run. Until
@@ -2861,6 +2863,7 @@ jobs:
                 "${{ needs.e2e-4gpu-epd.result }}" =~ $bad || \
                 "${{ needs.e2e-4gpu-pd.result }}" =~ $bad || \
                 "${{ needs.e2e-cpu-mock.result }}" =~ $bad || \
+                "${{ needs.gateway-cells.result }}" =~ $bad || \
                 "${{ needs.e2e-vendor.result }}" =~ $bad || \
                 "${{ needs.go-unit-tests.result }}" =~ $bad || \
                 "${{ needs.go-bindings-e2e.result }}" =~ $bad ]]; then
