@@ -4880,6 +4880,13 @@ fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
         reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
         "{reason}"
     );
+    // Told to bind, SGLang binds no address of IPv6 all the same: its
+    // publisher turns none on.
+    let reason = start("tcp://[::1]:5557", Some(true));
+    assert!(
+        reason.contains("SGLang's publisher turns no IPv6 on for an address it is given"),
+        "{reason}"
+    );
     for endpoint in [LOOPBACK, "ipc:///tmp/kv-events.sock"] {
         let reason = start(endpoint, Some(false));
         assert!(

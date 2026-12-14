@@ -204,6 +204,7 @@ impl TrtllmServicerServer {
             replay_endpoint: &config.model.kv_events_replay_endpoint,
             ranks: u32::try_from(config.model.data_parallel_size).unwrap_or(1),
             one_address: OneAddress::Binds,
+            binds_ipv6: true,
         })?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(

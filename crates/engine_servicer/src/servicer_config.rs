@@ -205,7 +205,8 @@ impl ServicerConfig {
     /// the engine binds ([`OneAddress`]): the servicer would relay nothing
     /// from any other, and no error would say so. Nor is it an `ipc://`
     /// path for several data-parallel ranks, which reaches the first rank
-    /// alone ([`Publisher::ranks`]).
+    /// alone ([`Publisher::ranks`]). Nor an IPv6 address for a publisher
+    /// that binds none ([`Publisher::binds_ipv6`]).
     pub(crate) fn validate_with_publisher(
         &self,
         publisher: &Publisher<'_>,
@@ -235,6 +236,10 @@ pub(crate) struct Publisher<'a> {
     pub(crate) ranks: u32,
     /// What the engine does with a `tcp://` `endpoint` of one address.
     pub(crate) one_address: OneAddress,
+    /// Whether the publisher binds an IPv6 address it is given. vLLM's and
+    /// SGLang's turn no IPv6 on for one (`ZMQ_IPV6`): the bind of
+    /// `tcp://[::1]:5557` fails, and the engine does not start.
+    pub(crate) binds_ipv6: bool,
 }
 
 /// What an engine's publisher does with a `tcp://` `endpoint` that names one
@@ -303,7 +308,7 @@ impl Publisher<'_> {
                 ),
             }
         };
-        for (field, address, one, several) in [
+        let addresses = [
             ("kv_events_endpoint", self.endpoint, bound, bound_for_ranks),
             (
                 "kv_events_replay_endpoint",
@@ -311,7 +316,8 @@ impl Publisher<'_> {
                 ON_THIS_HOST,
                 Some(LOOPBACK),
             ),
-        ] {
+        ];
+        for (field, address, one, several) in addresses {
             if !address.is_empty() && !stays_on_this_host(address) {
                 return Err(refusal(
                     field,
@@ -333,8 +339,32 @@ impl Publisher<'_> {
                  leave \"bind\" out for an ipc:// path, or say \"bind\": true"
             ));
         }
-        // Every engine's rule binds an address with `::` in it, which
-        // `tcp://[::1]:5557` has.
+        // The loopback address of IPv6 stays on this host, and a publisher
+        // that turns no IPv6 on binds nothing there: the engine would end
+        // at that bind.
+        if !self.binds_ipv6 {
+            let engine = match self.one_address {
+                OneAddress::Binds => "the engine",
+                OneAddress::Connects(engine) => engine,
+                OneAddress::BindsWhenTold { .. } => "SGLang",
+            };
+            for (field, address, one, several) in addresses {
+                if names_an_ipv6_host(address) {
+                    return Err(refusal(
+                        field,
+                        one,
+                        several,
+                        &format!(
+                            "{engine}'s publisher turns no IPv6 on for an address it is \
+                             given, and would not bind this one: its loopback address is \
+                             127.0.0.1"
+                        ),
+                    ));
+                }
+            }
+        }
+        // The rule of a publisher that binds IPv6 binds an address with
+        // `::` in it, which `tcp://[::1]:5557` has.
         let bound_by_its_form =
             !self.endpoint.starts_with("tcp://") || self.endpoint.contains("::");
         let connects = match self.one_address {
@@ -387,6 +417,16 @@ impl Publisher<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a `tcp://` address names its host by an IPv6 address, as
+/// `tcp://[::1]:5557` does.
+fn names_an_ipv6_host(address: &str) -> bool {
+    address.strip_prefix("tcp://").is_some_and(|authority| {
+        authority
+            .rsplit_once(':')
+            .is_some_and(|(host, _port)| host.contains(':'))
+    })
 }
 
 /// Whether an engine address is one this host alone reaches: an `ipc://`

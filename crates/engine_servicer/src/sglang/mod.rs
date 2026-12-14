@@ -458,6 +458,7 @@ impl SglangServicerServer {
             one_address: OneAddress::BindsWhenTold {
                 told: publisher_told(&config.model),
             },
+            binds_ipv6: false,
         })?;
         if config.encode_dispatcher.is_some() && config.media_processor.is_some() {
             return Err(invalid(

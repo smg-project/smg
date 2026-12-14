@@ -1905,6 +1905,9 @@ Under TLS:
   connect to every `endpoint`, an `ipc://` path too, and each is refused:
   leave `"bind"` out for an `ipc://` path. A `replay_endpoint` is bound
   whatever it names: an `ipc://` path or a loopback `tcp://` address.
+  The loopback address is `127.0.0.1` for vLLM and SGLang: their publishers
+  turn no IPv6 on for an address they are given, so `tcp://[::1]:5557` is
+  refused for both addresses.
 - With several data-parallel ranks, each rank has a publisher of its own,
   and an `ipc://` path reaches the first rank's alone: it is refused, for
   the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later

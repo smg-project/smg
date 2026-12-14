@@ -266,7 +266,17 @@ fn bound<'a>(endpoint: &'a str, replay_endpoint: &'a str) -> Publisher<'a> {
         replay_endpoint,
         ranks: 1,
         one_address: OneAddress::Binds,
+        binds_ipv6: true,
     }
+}
+
+/// Whether the publisher of the engine `one_address` is of binds an IPv6
+/// address, as the engine's servicer says it: vLLM's and SGLang's do not.
+fn binds_ipv6(one_address: OneAddress) -> bool {
+    !matches!(
+        one_address,
+        OneAddress::Connects("vLLM") | OneAddress::BindsWhenTold { .. }
+    )
 }
 
 /// With several data-parallel ranks each rank has a publisher of its own.
@@ -295,6 +305,7 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
             replay_endpoint,
             ranks,
             one_address,
+            binds_ipv6: binds_ipv6(one_address),
         })
     };
 
@@ -454,12 +465,124 @@ fn a_refusal_under_tls_names_what_works_for_several_ranks() {
             replay_endpoint,
             ranks,
             one_address,
+            binds_ipv6: binds_ipv6(one_address),
         });
         match refused {
             Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
             other => panic!("{endpoint} with {replay_endpoint} for {ranks} ranks: {other:?}"),
         }
     }
+}
+
+/// The loopback address of IPv6 stays on this host, so it passes the rule
+/// that keeps the publisher there. vLLM's and SGLang's publishers turn no
+/// IPv6 on for an address they are given: the bind fails, and the engine
+/// ends there. Under TLS such an address is refused for them, as the
+/// `endpoint` and as the `replay_endpoint`, with what works in its place.
+/// A publisher that binds IPv6 keeps the address, and without TLS nothing
+/// changes.
+#[test]
+fn a_servicer_under_tls_refuses_an_ipv6_address_a_publisher_does_not_bind() {
+    const NO_IPV6: &str = "publisher turns no IPv6 on for an address it is given, and would \
+                           not bind this one: its loopback address is 127.0.0.1";
+    let vllm = OneAddress::Connects("vLLM");
+    let told = OneAddress::BindsWhenTold { told: Some(true) };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |config: &ServicerConfig, endpoint, replay_endpoint, ranks, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks,
+            one_address,
+            binds_ipv6: binds_ipv6(one_address),
+        })
+    };
+
+    for (endpoint, replay_endpoint, ranks, one_address, said) in [
+        (
+            "tcp://[::1]:5557",
+            "",
+            1,
+            vllm,
+            format!(
+                "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
+                 vLLM's {NO_IPV6}"
+            ),
+        ),
+        (
+            "tcp://[::1]:5557",
+            "",
+            1,
+            told,
+            format!(
+                "kv_events_endpoint must be ipc://<path>, or a loopback tcp:// address with \
+                 \"bind\": true, when the servicer serves under TLS: SGLang's {NO_IPV6}"
+            ),
+        ),
+        (
+            "tcp://[::1]:5557",
+            "",
+            1,
+            OneAddress::BindsWhenTold { told: None },
+            format!(
+                "kv_events_endpoint must be ipc://<path>, or a loopback tcp:// address with \
+                 \"bind\": true, when the servicer serves under TLS: SGLang's {NO_IPV6}"
+            ),
+        ),
+        (
+            "tcp://[::1]:5557",
+            "tcp://[::1]:5567",
+            2,
+            told,
+            format!(
+                "kv_events_endpoint must be a loopback tcp:// address with \"bind\": true \
+                 when the servicer serves under TLS with 2 data-parallel ranks: SGLang's \
+                 {NO_IPV6}"
+            ),
+        ),
+        (
+            "ipc:///tmp/kv-events.sock",
+            "tcp://[::1]:5558",
+            1,
+            vllm,
+            format!(
+                "kv_events_replay_endpoint must be ipc://<path> or a loopback tcp:// address \
+                 when the servicer serves under TLS: vLLM's {NO_IPV6}"
+            ),
+        ),
+    ] {
+        match check(&config, endpoint, replay_endpoint, ranks, one_address) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
+            other => panic!("{endpoint} with {replay_endpoint} of {one_address:?}: {other:?}"),
+        }
+    }
+
+    // The address of IPv4 passes for them, and a publisher that binds IPv6
+    // keeps the address of IPv6.
+    check(
+        &config,
+        "tcp://127.0.0.1:5557",
+        "tcp://127.0.0.1:5558",
+        1,
+        told,
+    )
+    .unwrap();
+    check(
+        &config,
+        "tcp://[::1]:5557",
+        "tcp://[::1]:5558",
+        1,
+        OneAddress::Connects("TokenSpeed"),
+    )
+    .unwrap();
+    check(&config, "tcp://[::1]:5557", "", 1, OneAddress::Binds).unwrap();
+
+    config.tls = None;
+    check(&config, "tcp://[::1]:5557", "tcp://[::1]:5558", 1, vllm).unwrap();
 }
 
 /// SGLang 0.5.23 and later connect to their `endpoint` whatever it names
@@ -488,6 +611,7 @@ fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
             replay_endpoint,
             ranks: 1,
             one_address,
+            binds_ipv6: binds_ipv6(one_address),
         })
     };
 
@@ -551,6 +675,7 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
             replay_endpoint,
             ranks: 1,
             one_address,
+            binds_ipv6: binds_ipv6(one_address),
         })
     };
 
@@ -558,9 +683,9 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
         ("", "", vllm),
         ("ipc:///tmp/kv-events.sock", "", vllm),
         ("ipc:///tmp/kv-events.sock", "tcp://127.0.0.1:5558", vllm),
-        // Every engine's rule binds an address with `::` in it.
-        ("tcp://[::1]:5557", "", vllm),
-        ("tcp://[::1]:5557", "", not_told),
+        // The rule of a publisher that binds IPv6 binds an address with
+        // `::` in it.
+        ("tcp://[::1]:5557", "", OneAddress::Connects("TokenSpeed")),
         ("ipc:///tmp/kv-events.sock", "", not_told),
         ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558", told),
         ("tcp://localhost:5557", "", told),

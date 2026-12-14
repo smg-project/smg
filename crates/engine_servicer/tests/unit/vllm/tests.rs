@@ -681,6 +681,25 @@ fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
     );
 }
 
+/// Under TLS the loopback address of IPv6 is refused as the publisher's:
+/// vLLM's publisher turns no IPv6 on for an address it is given, and the
+/// engine would end at the bind (`Publisher::binds_ipv6`).
+#[test]
+fn an_ipv6_publisher_address_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://[::1]:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher that cannot bind");
+    };
+    assert!(
+        reason.contains("vLLM's publisher turns no IPv6 on for an address it is given"),
+        "{reason}"
+    );
+}
+
 /// The gRPC listener is up before the engine is; health says so until the
 /// handshake lands, and flips back to NOT_SERVING on drain.
 #[tokio::test]
