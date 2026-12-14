@@ -3277,9 +3277,7 @@ impl StreamingProcessor {
 }
 
 /// The failure of a choice's decoder: where Symphony reads the choice and its output is not over,
-/// the reader's failed output, counted as such; the error's text either way. A reader whose output
-/// ended already has its outcome: a decoder finished a second time (the Messages stream's end after
-/// a `Complete`) counts nothing more.
+/// the reader's failed output, counted as such. A reader that ended already has its outcome.
 fn decoding_failed(
     reader: Option<&mut Reader>,
     error: impl std::fmt::Display,
@@ -3332,6 +3330,40 @@ struct ChoiceState {
     chunk_ends: ChunkEnds,
     /// Each choice replays the prompt into its own reader.
     reader: Option<Reader>,
+}
+
+impl ChoiceState {
+    fn finish_decoding(
+        &mut self,
+        tail_tokens: &mut u64,
+    ) -> Result<(Option<String>, Option<ChunkEnd>), utils::StreamFailure> {
+        let Some(decoder) = &mut self.stop_decoder else {
+            return Ok((None, None));
+        };
+        let tail = decoder
+            .finish()
+            .map_err(|e| decoding_failed(self.reader.as_mut(), e))?;
+        if decoder.is_stopped() && !self.stopped {
+            self.stopped = true;
+            self.finish_reason = Some("stop".into());
+            self.matched_stop = decoder.matched_stop().map(|s| Value::String(s.to_owned()));
+        }
+        Ok((
+            tail_text(tail),
+            self.chunk_ends.finish(decoder, tail_tokens),
+        ))
+    }
+}
+
+fn tail_text(tail: SequenceDecoderOutput) -> Option<String> {
+    match tail {
+        SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text)
+            if !text.is_empty() =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 /// One chat completion's SSE stream being read off the engine: what the
@@ -3861,85 +3893,37 @@ impl<'a> ChatStream<'a> {
         }
         Ok(())
     }
-    /// A choice's Complete: its decoder finished, its counts and finish
-    /// reason recorded (a local stop match keeps precedence), and, for a
-    /// choice Symphony reads, its output ended here; otherwise the text the
-    /// decoder still held goes to the emission. The Complete of a choice the
-    /// engine streamed past its local stop adds only its speculative counts.
+
+    /// Speculative counts exist only on Complete. Both usage views can take
+    /// them only if that frame covers the output we kept for this choice.
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
     ) -> Result<(), utils::StreamFailure> {
         let index = complete.index();
-        let request_id = &self.dispatch.request_id;
-
-        // The Complete of a choice the engine generated past its local stop
-        // (another choice kept the stream open) is the tail's end: the
-        // choice closed at its stop with that step's counts, so only the
-        // counts the stop could not know are taken from it.
         let choice = utils::choice_mut(&mut self.choices, index)?;
+        choice.completed = true;
         if choice.tailed {
-            choice.completed = true;
-            choice.spec_accepted = complete.spec_accepted_tokens();
-            choice.spec_drafted = complete.spec_draft_tokens();
             return Ok(());
         }
 
-        // Complete byte decoding before routing held text through the
-        // same reasoning/tool parsers as ordinary chunks.
-        let ChoiceState {
-            stop_decoder,
-            reader,
-            stopped,
-            finish_reason,
-            matched_stop,
-            completed,
-            prompt_tokens,
-            chunk_ends,
-            ..
-        } = choice;
-        let mut through = None;
-        let flushed = match stop_decoder {
-            Some(decoder) => {
-                let tail = decoder
-                    .finish()
-                    .map_err(|e| decoding_failed(reader.as_mut(), e))?;
-                utils::warn_detokenize_recoveries(request_id, index, decoder);
-                through = chunk_ends.finish(decoder, &mut self.tail_tokens);
-                if decoder.is_stopped() {
-                    *stopped = true;
-                    *finish_reason = Some("stop".to_string());
-                    *matched_stop = decoder.matched_stop().map(|s| Value::String(s.to_string()));
-                }
-                match tail {
-                    SequenceDecoderOutput::Text(text)
-                    | SequenceDecoderOutput::StoppedWithText(text)
-                        if !text.is_empty() =>
-                    {
-                        Some(text)
-                    }
-                    _ => None,
-                }
+        let (flushed, through) = choice.finish_decoding(&mut self.tail_tokens)?;
+        let local = through.filter(|_| choice.stopped);
+        if local.is_none_or(|end| end.output().0 == complete.completion_tokens()) {
+            choice.prompt_tokens = Some(complete.prompt_tokens());
+            choice.cached_tokens = complete.cached_tokens();
+            choice.reasoning_tokens = complete.reasoning_tokens();
+            choice.spec_accepted = complete.spec_accepted_tokens();
+            choice.spec_drafted = complete.spec_draft_tokens();
+            self.completion_tokens.record_complete(complete);
+            if let Some(usage) = &mut self.continuous_usage {
+                usage.record_complete(complete);
             }
-            None => None,
-        };
-
-        *completed = true;
-        *prompt_tokens = Some(complete.prompt_tokens());
-        choice.cached_tokens = complete.cached_tokens();
-        choice.reasoning_tokens = complete.reasoning_tokens();
-        self.completion_tokens.record_complete(complete);
-        if let Some(usage) = &mut self.continuous_usage {
-            usage.record_complete(complete);
         }
-        if let Some(end) = through {
-            if *stopped {
-                self.record_usage(index, end);
-            } else if let Some(usage) = self
-                .continuous_usage
-                .as_mut()
-                .filter(|_| complete.chunk_semantics().is_delta())
-            {
+        if let Some(end) = local {
+            self.record_usage(index, end);
+        } else if let Some(end) = through.filter(|_| complete.chunk_semantics().is_delta()) {
+            if let Some(usage) = &mut self.continuous_usage {
                 usage.record(index, |counts| counts.completion = end.output().0);
             }
         }
@@ -3952,9 +3936,6 @@ impl<'a> ChatStream<'a> {
         }
 
         let choice = &mut self.choices[index as usize];
-        choice.spec_accepted = complete.spec_accepted_tokens();
-        choice.spec_drafted = complete.spec_draft_tokens();
-
         // A local stop-decoder match already pinned "stop" for this
         // index; don't let the engine's finish reason overwrite it.
         if !choice.stopped {
@@ -4003,7 +3984,10 @@ impl<'a> ChatStream<'a> {
             stop_decoder,
             ..
         } = &mut self.choices[index as usize];
-        let reason = finish_reason.as_deref().unwrap_or("stop");
+        if let Some(decoder) = stop_decoder.as_ref() {
+            utils::warn_detokenize_recoveries(request_id, index, decoder);
+        }
+        let reason = finish_reason.as_deref().unwrap_or("abort");
         let finish = engine_finish(reason, matched_stop.as_ref());
         let reader = match reader {
             Some(reader) => reader,
@@ -4099,101 +4083,20 @@ impl<'a> ChatStream<'a> {
         });
     }
 
-    /// The engine's end, one pass per call: first the choices Symphony reads
-    /// whose Complete never came are ended as aborts, then every remaining
-    /// choice's decoder and parsers get their turn, one (index, EOF) turn
-    /// per pass, until none is left.
+    /// At EOF a held opener may resolve to a local stop. Any other open
+    /// reader flushes as an abort without inventing a Complete.
     async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
-        let request_id = &self.dispatch.request_id;
-
-        // A choice Symphony reads whose Complete never came: the decoder's
-        // last text is the reader's, then the output ends as an abort so
-        // what the reader holds is flushed before the finish.
-        // below sends theirs. Those indices are not the loop's below.
-        let unended: Vec<u32> = (0..self.choices.len() as u32)
-            .filter(|index| {
-                self.choices[*index as usize]
-                    .reader
-                    .as_ref()
-                    .is_some_and(|reader| !reader.ended())
-            })
-            .collect();
-        for index in unended {
-            let ChoiceState {
-                reader,
-                stop_decoder,
-                stopped,
-                finish_reason,
-                matched_stop,
-                has_tool_calls,
-                parsed_reasoning_tokens,
-                logprobs,
-                chunk_ends,
-                ..
-            } = &mut self.choices[index as usize];
-            let Some(reader) = reader else {
+        for index in 0..self.choices.len() as u32 {
+            let choice = &mut self.choices[index as usize];
+            if choice.reader.as_ref().is_none_or(Reader::ended) {
                 continue;
-            };
-            let mut delta = std::mem::take(&mut self.delta);
-            let mut events: Events<'_> = std::mem::take(&mut self.spare);
-            if let Some(decoder) = stop_decoder {
-                let tail = decoder.finish().map_err(|e| reader.failed(e.to_string()))?;
-                utils::warn_detokenize_recoveries(request_id, index, decoder);
-                if decoder.is_stopped() {
-                    *stopped = true;
-                    *finish_reason = Some("stop".to_string());
-                    *matched_stop = decoder.matched_stop().map(|s| Value::String(s.to_string()));
-                }
-                if let SequenceDecoderOutput::Text(text)
-                | SequenceDecoderOutput::StoppedWithText(text) = tail
-                {
-                    reader.tail(text, &mut delta, &mut events)?;
-                }
             }
-            let who = Who {
-                request_id,
-                model: &self.dispatch.model,
-                choice: index,
-            };
-            reader.end(EngineFinish::Abort, who, &mut events)?;
-            // The `Finish` event says what the Complete frame would have:
-            // the calls made, for the finish reason, and the reasoning
-            // tokens, for the usage.
-            if let Some(finished) = finished(events.as_slice()) {
-                *has_tool_calls = finished.tool_calls > 0;
-                *parsed_reasoning_tokens = finished.reasoning_tokens;
-            }
-            let mut remaining = stop_decoder
-                .as_ref()
-                .and_then(|decoder| logprobs.release(decoder));
-            if let Some(end) = stop_decoder
-                .as_ref()
-                .and_then(|decoder| chunk_ends.finish(decoder, &mut self.tail_tokens))
-            {
+            let (flushed, through) = choice.finish_decoding(&mut self.tail_tokens)?;
+            if let Some(end) = through {
                 self.record_usage(index, end);
             }
-            let usage = self.usage_snapshot();
-            let mut pending = events.consume();
-            while StreamingProcessor::write_events(
-                &mut self.sse_buffer,
-                &self.chunk_frame,
-                index,
-                &mut pending,
-                &mut remaining,
-                &self.tokenizer,
-                self.spec.top_logprobs,
-                usage.as_ref(),
-                self.emit_usage_null,
-            ) {
-                StreamingProcessor::flush_when_full(self.tx, &mut self.sse_buffer)
-                    .await
-                    .map_err(|()| "Failed to send chunk".to_string())?;
-            }
-            drop(pending);
-            self.spare = events.recycle();
-            self.delta = delta;
+            self.end_reader(index, flushed).await?;
         }
-
         Ok(())
     }
 
@@ -4867,27 +4770,21 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// The engine's `Complete`: the decoder's tail, the authoritative usage
-    /// and the engine's finish reason (unless the local stop decoder pinned
-    /// "stop"); under Symphony the reader ends the message here.
-    async fn read_complete(
-        &mut self,
-        complete: &ProtoGenerateComplete,
-    ) -> Result<(), utils::StreamFailure> {
+    fn finish_decoding(&mut self) -> Result<Option<String>, utils::StreamFailure> {
         let tail = self
             .stop_decoder
             .finish()
             .map_err(|e| decoding_failed(Some(&mut self.symphony.0), e))?;
         utils::warn_detokenize_recoveries(&self.dispatch.request_id, 0, &self.stop_decoder);
-        let flushed = match tail {
-            SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text)
-                if !text.is_empty() =>
-            {
-                Some(text)
-            }
-            _ => None,
-        };
+        Ok(tail_text(tail))
+    }
 
+    /// The engine's `Complete` supplies usage unless a local stop ended the message.
+    async fn read_complete(
+        &mut self,
+        complete: &ProtoGenerateComplete,
+    ) -> Result<(), utils::StreamFailure> {
+        let flushed = self.finish_decoding()?;
         self.prompt_tokens = complete.prompt_tokens();
         self.saw_complete = true;
         self.completion_tokens.record_complete(complete);
@@ -4927,32 +4824,16 @@ impl<'a> MessagesStream<'a> {
         Ok(())
     }
 
-    /// The engine's end without a `Complete`: the pending byte text goes
-    /// out, then the parser flushes on the next pass without pretending the
-    /// engine sent `Complete`.
+    /// An open message at EOF is cut unless its held text completes a stop.
     async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
-        let tail = self
-            .stop_decoder
-            .finish()
-            .map_err(|e| decoding_failed(Some(&mut self.symphony.0), e))?;
-        utils::warn_detokenize_recoveries(&self.dispatch.request_id, 0, &self.stop_decoder);
+        if self.symphony.0.ended() {
+            return Ok(());
+        }
+        let flushed = self.finish_decoding()?;
         if self.stop_decoder.is_stopped() {
             self.note_local_stop(None);
         }
-        let flushed = match tail {
-            SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text)
-                if !text.is_empty() =>
-            {
-                Some(text)
-            }
-            _ => None,
-        };
         let (reader, machine) = &mut self.symphony;
-        // A stream that ends without Complete is cut: the reader ends on an
-        // abort, which leaves an open call cut, as the message says.
-        if reader.ended() {
-            return Ok(());
-        }
         let finish = if self.finish_reason_str.is_empty() {
             EngineFinish::Abort
         } else {

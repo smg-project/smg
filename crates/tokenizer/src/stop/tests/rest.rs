@@ -273,7 +273,7 @@ fn an_incomplete_suffix_cannot_move_a_stop_past_min_tokens() {
     }
 }
 
-fn window_tokenizer(decoder: serde_json::Value) -> Arc<HuggingFaceTokenizer> {
+fn window_vocabulary(decoder: serde_json::Value) -> tokenizers::Tokenizer {
     let definition = json!({
         "version": "1.0",
         "model": {"type":"WordLevel", "unk_token":"[UNK]", "vocab":{
@@ -286,8 +286,129 @@ fn window_tokenizer(decoder: serde_json::Value) -> Arc<HuggingFaceTokenizer> {
         }],
         "decoder": decoder
     });
-    let native = tokenizers::Tokenizer::from_bytes(definition.to_string()).expect("vocabulary");
-    Arc::new(HuggingFaceTokenizer::from_tokenizer(native))
+    tokenizers::Tokenizer::from_bytes(definition.to_string()).expect("vocabulary")
+}
+
+fn window_tokenizer(decoder: serde_json::Value) -> Arc<HuggingFaceTokenizer> {
+    Arc::new(HuggingFaceTokenizer::from_tokenizer(window_vocabulary(
+        decoder,
+    )))
+}
+
+#[test]
+fn held_bytes_follow_the_decoders_normalized_spelling() {
+    use tokenizers::{AddedToken, NormalizerWrapper};
+
+    use crate::{CacheConfig, CachedTokenizer, TokenizerTrait};
+
+    for (raw, spelling, suffix, stop, floor, text, matched, through) in [
+        ("<0xC3>", "ok�", &[1][..], "ok", 2, "xok�x", false, 3),
+        ("<0xC3>", "ok�", &[1], "ok", 1, "x", true, 2),
+        ("<0xC3>", "ok�", &[], "�", 1, "xok", true, 2),
+        ("@@", "<0xC3>", &[8, 1], "é", 2, "x", true, 3),
+        ("@@", "<0xC3>", &[3, 8, 1], "é", 3, "x", true, 4),
+        ("@@", "<0xC3>", &[8, 1], "é", 3, "xéx", false, 4),
+    ] {
+        let mut native = window_vocabulary(json!({
+            "type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]
+        }));
+        let normalizer: NormalizerWrapper = serde_json::from_value(json!({
+            "type": "Replace", "pattern": {"String": raw}, "content": spelling
+        }))
+        .expect("normalizer");
+        native.with_normalizer(Some(normalizer)).expect("normalize");
+        native
+            .add_tokens([AddedToken::from(raw, false).normalized(true)])
+            .expect("token");
+        let id = native.token_to_id(raw).expect("added token");
+        assert_eq!(native.id_to_token(id).as_deref(), Some(spelling));
+        let tokenizer: Arc<dyn TokenizerTrait> =
+            Arc::new(HuggingFaceTokenizer::from_tokenizer(native));
+        assert_eq!(tokenizer.id_to_token(id).as_deref(), Some(raw));
+        let cached = CachedTokenizer::new(tokenizer.clone(), CacheConfig::default());
+        let ids = [&[1, id][..], suffix].concat();
+        for tokenizer in [tokenizer, Arc::new(cached)] {
+            let config = StopSequenceConfig::default().with_stop_sequence(stop);
+            let mut decoder = scoped_decoder(tokenizer, config, floor);
+            let (_, mut output) = fed(&mut decoder, &ids);
+            decoder.finish_into(&mut output).expect("end");
+            assert_eq!(output, text, "{raw} at {floor}");
+            assert_eq!(decoder.matched_stop(), matched.then_some(stop), "{raw}");
+            assert_eq!(decoder.tokens_resolved(), through, "{raw} at {floor}");
+        }
+    }
+}
+
+#[test]
+fn held_bytes_follow_the_whole_decoder_chain() {
+    for (before, from, held) in [
+        (true, "<0x20>", &[9][..]),
+        (true, "<0xC3>", &[7]),
+        (true, " �", &[10]),
+        (false, " ", &[9]),
+        (false, "�", &[2]),
+        (false, "�", &[4, 5, 6]),
+        (false, "��", &[2, 2]),
+    ] {
+        let replace = json!({"type":"Replace", "pattern":{"String":from}, "content":"ok�"});
+        let mut stages = vec![json!({"type":"ByteFallback"}), json!({"type":"Fuse"})];
+        stages.insert(if before { 0 } else { 2 }, replace);
+        let tokenizer = window_tokenizer(json!({"type":"Sequence", "decoders":stages}));
+        let ids = [&[1][..], held, &[1]].concat();
+        let at = held.len() + 1;
+        for (stop, floor, text, matched, through) in [
+            ("ok", at - 1, "x", true, at),
+            ("ok", at, "xok�x", false, at + 1),
+            ("�", at - 1, "xok", true, at),
+            ("�", at, "xok�x", false, at + 1),
+            ("�x", at, "xok", true, at + 1),
+            ("x", at, "xok�", true, at + 1),
+        ] {
+            let config = StopSequenceConfig::default().with_stop_sequence(stop);
+            let mut decoder = scoped_decoder(tokenizer.clone(), config, floor as u32);
+            let (_, mut output) = fed(&mut decoder, &ids);
+            decoder.finish_into(&mut output).expect("end");
+            let case = (before, from, stop, floor);
+            assert_eq!(output, text, "{case:?}");
+            assert_eq!(decoder.matched_stop(), matched.then_some(stop), "{case:?}");
+            assert_eq!(decoder.tokens_resolved(), through, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rewritten_character_completes_only_at_its_last_byte() {
+    for (from, to, held, stop) in [
+        (" �", "<0xC3>", &[10, 8][..], "é"),
+        (" �", "<0xC3>", &[10, 3, 8], "é"),
+        (" �", "<0xEF>", &[10, 5, 6], "�"),
+        ("<0xC3>", "�", &[7], "�"),
+    ] {
+        let tokenizer = window_tokenizer(json!({
+            "type": "Sequence", "decoders": [
+                {"type":"Replace", "pattern":{"String":from}, "content":to},
+                {"type":"ByteFallback"}, {"type":"Fuse"}
+            ]
+        }));
+        let ids = [&[1][..], held, &[1]].concat();
+        let at = held.len() + 1;
+        for floor in 1..=at {
+            let config = StopSequenceConfig::default().with_stop_sequence(stop);
+            let mut decoder = scoped_decoder(tokenizer.clone(), config, floor as u32);
+            let (_, mut output) = fed(&mut decoder, &ids);
+            decoder.finish_into(&mut output).expect("end");
+            let expected = if floor < at {
+                "x".into()
+            } else {
+                format!("x{stop}x")
+            };
+            assert_eq!(output, expected, "{ids:?} at {floor}");
+            assert_eq!(
+                decoder.tokens_resolved(),
+                if floor < at { at } else { ids.len() }
+            );
+        }
+    }
 }
 
 #[test]
@@ -407,16 +528,25 @@ fn held_windows_keep_the_token_floor_with_linear_decode_work() {
                 assert_eq!(decoder.tokens_resolved(), ids.len());
                 assert_eq!(decoder.matched_stop(), None);
             }
+            let config = StopSequenceConfig::default().with_stop_sequence("x");
+            let mut decoder = scoped_decoder(tokenizer.clone(), config, 1);
+            let before = rendered_ids();
+            let (at, _) = fed(&mut decoder, &ids);
+            let work = rendered_ids() - before;
+            assert_eq!(at, Some(ids.len() - 1));
+            assert_eq!(decoder.tokens_resolved(), ids.len());
+            assert!(work <= 8 * ids.len() as u64, "{run:?} rendered {work} ids");
         }
     }
 }
 
-#[test]
-fn a_valid_split_character_does_not_warn_while_matching_stops() {
+fn warnings_during(run: impl FnOnce()) -> Vec<String> {
+    use std::sync::Mutex;
+
     use tracing::{span, subscriber, Event, Level, Metadata, Subscriber};
 
-    struct NoWarnings;
-    impl Subscriber for NoWarnings {
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+    impl Subscriber for Warnings {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {
             *metadata.level() == Level::WARN
         }
@@ -428,22 +558,81 @@ fn a_valid_split_character_does_not_warn_while_matching_stops() {
         fn enter(&self, _: &span::Id) {}
         fn exit(&self, _: &span::Id) {}
         fn event(&self, event: &Event<'_>) {
-            assert_ne!(*event.metadata().level(), Level::WARN, "{event:?}");
+            if *event.metadata().level() == Level::WARN {
+                self.0.lock().expect("warnings").push(format!("{event:?}"));
+            }
         }
     }
 
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    subscriber::with_default(Warnings(warnings.clone()), run);
+    let mut events = warnings.lock().expect("warnings");
+    std::mem::take(&mut *events)
+}
+
+#[test]
+fn a_marker_must_survive_the_streams_special_token_policy() {
+    let tokenizer = window_tokenizer(json!({"type":"Fuse"}));
+    for (skip, markers, preserved) in [
+        (false, ["x", "[EOS]"], true),
+        (true, ["x", "[EOS]"], false),
+        (true, ["[EOS]", "x"], false),
+        (true, ["x", "�"], true),
+        (false, ["x", "missing"], false),
+    ] {
+        let config = StopSequenceConfig::default().with_stop_sequence("x");
+        let decoder = StopSequenceDecoder::new(tokenizer.clone(), config, skip);
+        assert_eq!(
+            decoder.preserved_string_stops(&markers).is_some(),
+            preserved,
+            "{markers:?} skip={skip}"
+        );
+    }
+}
+
+#[test]
+fn only_a_failed_stop_check_warns_once_without_the_stop_text() {
+    use tokenizers::models::wordlevel::WordLevel;
+
+    use crate::{MockTokenizer, TokenizerTrait};
+
+    let empty = tokenizers::Tokenizer::new(WordLevel::default());
+    let broken: Arc<dyn TokenizerTrait> = Arc::new(HuggingFaceTokenizer::from_tokenizer(empty));
+    let mock: Arc<dyn TokenizerTrait> = Arc::new(MockTokenizer::new());
+    for (tokenizer, stop, skip, preserved, warnings) in [
+        (broken.clone(), "private-stop", true, false, 1),
+        (broken, "private-stop", false, true, 0),
+        (mock.clone(), "<eos>", true, false, 0),
+        (mock, "Hello", true, true, 0),
+    ] {
+        let config = StopSequenceConfig::default()
+            .with_stop_sequence(stop)
+            .with_stop_sequence("world");
+        let decoder = StopSequenceDecoder::new(tokenizer, config, skip);
+        let events = warnings_during(|| {
+            assert_eq!(decoder.preserved_string_stops(&[]).is_some(), preserved);
+        });
+        assert_eq!(events.len(), warnings, "{stop} skip={skip}");
+        assert!(events.iter().all(|event| !event.contains(stop)));
+    }
+}
+
+#[test]
+fn a_valid_split_character_does_not_warn_while_matching_stops() {
     let dir = tempfile::tempdir().expect("vocabulary directory");
     let path = dir.path().join("tiktoken.model");
     std::fs::write(&path, "ww== 0\nqQ== 1\n77+9 2\n").expect("byte vocabulary");
     let tokenizer = Arc::new(crate::TiktokenTokenizer::from_file(&path).expect("tiktoken"));
-    let _guard = subscriber::set_default(NoWarnings);
     for (ids, expected) in [(&[0, 1][..], ""), (&[2, 0, 1], "�")] {
         let config = StopSequenceConfig::default().with_stop_sequence("é");
         let mut decoder = scoped_decoder(tokenizer.clone(), config, 1);
-        assert_eq!(
-            fed(&mut decoder, ids),
-            (Some(ids.len() - 1), expected.into())
-        );
+        let warnings = warnings_during(|| {
+            assert_eq!(
+                fed(&mut decoder, ids),
+                (Some(ids.len() - 1), expected.into())
+            );
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(decoder.tokens_resolved(), ids.len());
     }
 }

@@ -911,7 +911,7 @@ fn byte_fallback_chunks(ids: &[u32]) -> Vec<proto::GenerateResponse> {
         .collect()
 }
 
-fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
+pub(super) fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     for byte in 0u32..=255 {

@@ -267,19 +267,6 @@ fn partial_marker(text: &str, marker: &str) -> usize {
         .unwrap_or(0)
 }
 
-impl Rest {
-    fn note_held(&mut self, seq: &Sequence, id: TokenIdType, decoded: usize) -> Result<()> {
-        let end = decoded + self.held.through(seq, id)?;
-        if end > decoded && self.token_ends.last().is_none_or(|&(byte, _)| byte < end) {
-            self.token_ends.push((end, seq.len()));
-        }
-        if seq.len() <= self.min_tokens {
-            self.bytes_before_min = end;
-        }
-        Ok(())
-    }
-}
-
 impl StopSequenceDecoder {
     /// Create a new stop sequence decoder
     pub fn new(
@@ -363,18 +350,28 @@ impl StopSequenceDecoder {
         }
     }
 
-    /// The nonempty string stops, if this decoder sees each one whole: skipping
-    /// special tokens loses none of its text, or it spells one stop token.
-    /// Otherwise the worker must keep matching them.
-    pub fn preserved_string_stops(&self) -> Option<&[String]> {
+    /// Whether the request contains any nonempty string stops.
+    pub fn has_string_stops(&self) -> bool {
+        self.rules.matcher.is_some()
+    }
+
+    /// The nonempty string stops if every marker ID decodes exactly and filtering
+    /// hides no part of a stop except one already enforced by ID.
+    pub fn preserved_string_stops(&self, markers: &[&str]) -> Option<&[String]> {
         let patterns = self.rules.matcher.as_ref()?.patterns.as_slice();
         let stops_on = |id| {
             self.rules.hidden_stop_ids.contains(id) || self.rules.visible_stop_ids.contains(id)
         };
-        self.sequence
-            .preserves_strings(patterns, stops_on)
-            .ok()?
-            .then_some(patterns)
+        match self.sequence.preserves_strings(patterns, markers, stops_on) {
+            Ok(true) => Some(patterns),
+            Ok(false) => None,
+            Err(_) => {
+                tracing::warn!(
+                    "Could not verify stop strings and markers. String stops remain active during reasoning."
+                );
+                None
+            }
+        }
     }
 
     /// Skip string matches from each opener through its close, inclusive, where
@@ -390,7 +387,7 @@ impl StopSequenceDecoder {
         min_tokens: u32,
         context: Option<Box<dyn StopContext>>,
     ) {
-        if self.rules.matcher.is_some() && !open.is_empty() && !close.is_empty() {
+        if self.has_string_stops() && !open.is_empty() && !close.is_empty() {
             self.rest = Some(Box::new(Rest {
                 open,
                 close,
@@ -425,6 +422,7 @@ impl StopSequenceDecoder {
             .and_then(|rest| {
                 rest.matched_at
                     .or_else(|| rest.token_ends.first().map(|&(_, token)| token))
+                    .or_else(|| rest.held.first())
             })
             .unwrap_or_else(|| self.tokens_read())
     }
@@ -576,7 +574,7 @@ impl StopSequenceDecoder {
                 .sequence
                 .append_token_into(token_id, &mut rest.pending)?
             {
-                rest.note_held(&self.sequence, token_id, self.decoded_bytes)?;
+                rest.held.hold(&self.sequence, token_id);
                 return Ok((SequenceDecoderStep::Held, None));
             }
             let text = &rest.pending[before..];
@@ -658,9 +656,19 @@ impl StopSequenceDecoder {
         finish: bool,
         previous: usize,
     ) -> Result<()> {
-        rest.held.clear();
+        let released = &rest.pending[previous..];
+        let offset = self.decoded_bytes - released.len();
         if self.sequence.len() <= rest.min_tokens {
             rest.bytes_before_min = self.decoded_bytes;
+        } else if rest
+            .held
+            .first()
+            .is_some_and(|first| first <= rest.min_tokens)
+        {
+            rest.bytes_before_min = offset
+                + rest
+                    .held
+                    .through(&self.sequence, rest.min_tokens, released)?;
         }
         let mut sent = if rest.inside { previous } else { 0 };
         let mut text = rest.pending.as_str();
@@ -698,11 +706,20 @@ impl StopSequenceDecoder {
                 let ignored = rest.bytes_before_min.saturating_sub(start);
                 let flush = inside_after || (finish && end == text.len());
                 if let Some(end) = self.release(out, flush, ignored) {
-                    rest.matched_at = rest
-                        .token_ends
-                        .iter()
-                        .find(|&&(byte, _)| byte >= start + end)
-                        .map(|&(_, token)| token);
+                    let last = start + end;
+                    rest.matched_at = if last <= offset {
+                        rest.token_ends
+                            .iter()
+                            .find(|&&(byte, _)| byte >= last)
+                            .map(|&(_, token)| token)
+                    } else {
+                        Some(rest.held.token_at(
+                            &self.sequence,
+                            released,
+                            last - offset,
+                            rest.min_tokens,
+                        )?)
+                    };
                     text = "";
                     break;
                 }
@@ -720,11 +737,18 @@ impl StopSequenceDecoder {
         } else {
             rest.token_ends
                 .retain(|&(byte, _)| byte > self.decoded_bytes - text.len());
-            if rest.pending.len() > previous {
-                rest.token_ends
-                    .push((self.decoded_bytes, self.sequence.len()));
+            let mut byte = released.len().saturating_sub(text.len());
+            while byte < released.len() {
+                let token = rest.held.token_at(&self.sequence, released, byte + 1, 0)?;
+                byte = if token == self.sequence.len() {
+                    released.len()
+                } else {
+                    rest.held.through(&self.sequence, token, released)?
+                };
+                rest.token_ends.push((offset + byte, token));
             }
         }
+        rest.held.clear();
         rest.pending.drain(..consumed);
         Ok(())
     }
@@ -809,8 +833,7 @@ impl StopSequenceDecoder {
         if let Some(rest) = self.rest.as_mut().filter(|rest| !rest.inside) {
             out.push_str(&rest.pending);
             rest.pending.clear();
-            rest.token_ends
-                .retain(|&(byte, _)| byte > self.decoded_bytes);
+            rest.token_ends.clear();
         }
         SequenceDecoderStep::from_output(false, out.len() > before)
     }

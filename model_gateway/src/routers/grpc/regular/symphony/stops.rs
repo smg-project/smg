@@ -29,22 +29,25 @@ impl StopRest {
         constrained: bool,
         decoder: &StopSequenceDecoder,
     ) -> Option<Arc<Self>> {
-        if !streamed || constrained {
-            return None;
-        }
-        let Reading(format, _) = reading?;
-        let stops = decoder.preserved_string_stops()?;
-        let (open, close) = format.thought_opener_and_close()?;
-        if stops
-            .iter()
-            .any(|stop| stop.contains(open) || stop.contains(close))
+        if !streamed
+            || constrained
+            || !decoder.has_string_stops()
             || prompt_thought.is_some_and(|thought| thought.closed || thought.answer_opened)
-            || thinking_off()
         {
             return None;
         }
-        decoder.token_to_id(open)?;
-        decoder.token_to_id(close)?;
+        let Reading(format, _) = reading?;
+        let (open, close) = format.thought_opener_and_close()?;
+        if thinking_off() {
+            return None;
+        }
+        let stops = decoder.preserved_string_stops(&[open, close])?;
+        if stops
+            .iter()
+            .any(|stop| stop.contains(open) || stop.contains(close))
+        {
+            return None;
+        }
         Some(Arc::new(Self {
             format: Arc::clone(format),
             prompt: format.replay(prompt).into(),

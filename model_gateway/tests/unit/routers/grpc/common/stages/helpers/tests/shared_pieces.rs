@@ -77,18 +77,28 @@ async fn context_with_media_refs() -> (RequestContext, JoinHandle<()>) {
 #[tokio::test]
 async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
     let (mut ctx, server) = context_with_media_refs().await;
-    let tokenizer: Arc<dyn Tokenizer> =
-        Arc::new(MockTokenizer::new().with_tokens(&[("<think>", 10), ("</think>", 11)]));
     let reading = Reading(Arc::new(qwen3(CallSyntax::Json)), false);
-    for (stream, skip, values, keep) in [
-        (false, false, &["Hello"][..], true),
-        (true, false, &["Hello"], false),
-        (true, true, &["Hello"], false),
-        (true, true, &["<bos>"], true),
-        (true, true, &["Hello <bos>"], true),
-        (true, false, &["Hello <bos>"], false),
-        (true, true, &["Hello", "<eos>"], false),
+    let markers = [("<think>", 10), ("</think>", 11)];
+    for (stream, skip, values, rewrite, keep) in [
+        (false, false, &["Hello"][..], &[][..], true),
+        (true, false, &["Hello"], &[], false),
+        (true, true, &["Hello"], &[], false),
+        (true, true, &["<bos>"], &[], true),
+        (true, true, &["Hello <bos>"], &[], true),
+        (true, false, &["Hello <bos>"], &[], false),
+        (true, true, &["Hello", "<eos>"], &[], false),
+        (true, false, &["Hello"], &[("<THINK>", 10)], true),
+        (true, false, &["Hello"], &[("</THINK>", 11)], true),
+        (true, true, &["Hello"], &[("<bos>", 11)], true),
     ] {
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            MockTokenizer::new()
+                .with_tokens(&markers)
+                .with_tokens(rewrite),
+        );
+        for (marker, id) in markers {
+            assert_eq!(tokenizer.token_to_id(marker), Some(id));
+        }
         let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
         let stop = StringOrArray::Array(values.clone());
         let decoder = utils::create_stop_decoder(&tokenizer, Some(&stop), None, skip, false, false);
@@ -111,7 +121,7 @@ async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
         let expected = if keep { values.as_slice() } else { &[] };
         assert_eq!(
             params.stop, expected,
-            "stream={stream} skip={skip} {values:?}"
+            "stream={stream} skip={skip} {values:?} {rewrite:?}"
         );
         let reported = &ctx.state.response.router_stop_obligations;
         assert!(reported.is_empty(), "stream={stream} reported {reported:?}");
