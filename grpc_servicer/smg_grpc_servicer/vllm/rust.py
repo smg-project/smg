@@ -1197,6 +1197,8 @@ def launch_engine_cores(
     launch = view.launch
     # vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`
     # (vllm-project/vllm#68674); the value goes under the name this vLLM takes.
+    # Unlike 0.35's `run_headless`, an OTLP traces endpoint does not turn the
+    # stats on: the Rust servicer exports no traces that would read them.
     stats_keyword = (
         "collect_stats"
         if "collect_stats" in inspect.signature(CoreEngineProcManager).parameters
