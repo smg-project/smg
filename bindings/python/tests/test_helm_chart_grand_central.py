@@ -1742,35 +1742,51 @@ def test_a_replica_count_the_schema_refuses_is_written_as_asked(tmp_path):
     assert one(number, "Deployment")["spec"]["replicas"] == 1.5
 
 
-@pytest.fixture
-def chart_with_no_election(tmp_path) -> Path:
-    """A copy of the chart whose controller block holds no election: what an
-    upgrade that reuses the values of a release from before the election
-    hands the templates."""
-    values = yaml.safe_load(VALUES.read_text())
-    del values["grandCentral"]["election"]
-    chart = tmp_path / "smg"
-    shutil.copytree(CHART, chart)
-    (chart / "values.yaml").write_text(yaml.safe_dump(values))
-    return chart
-
-
-@needs_helm
-def test_the_election_over_reused_values_renders_a_fresh_install(chart_with_no_election):
-    """Over values that hold no election the controller renders what a fresh
-    install renders, byte for byte: off with nothing set, and on at one
-    replica and at two, with the Lease under the controller's own name or a
-    given one."""
-    cells = (
-        ON,
+# Each block of the controller with a switch of its own, and settings that
+# turn it on. A release may add one to the block after the controller.
+SWITCHED_BLOCKS = {
+    "election": (
         ELECTED,
         (*ELECTED, "grandCentral.replicas=2"),
         (*ELECTED, "grandCentral.election.leaseName=routing"),
-    )
-    for settings in cells:
+    ),
+    "discovery": (
+        DISCOVERY,
+        (
+            *ON,
+            "grandCentral.discovery.enabled=true",
+            "grandCentral.discovery.prefillSelector=role=prefill",
+            "grandCentral.discovery.decodeSelector=role=decode",
+        ),
+    ),
+}
+
+
+@needs_helm
+@pytest.mark.parametrize("block", SWITCHED_BLOCKS)
+def test_a_switched_block_over_reused_values_from_before_it_renders_a_fresh_install(
+    block, tmp_path
+):
+    """Over values that lack the block, the controller renders a fresh
+    install, byte for byte. Turned on, the block is refused until each of its
+    values with a default is given, and then renders a fresh install too."""
+    values = yaml.safe_load(VALUES.read_text())
+    defaults = values["grandCentral"].pop(block)
+    chart = tmp_path / "smg"
+    shutil.copytree(CHART, chart)
+    (chart / "values.yaml").write_text(yaml.safe_dump(values))
+    held = {key: value for key, value in defaults.items() if not empty(value)}
+    given = tmp_path / "given.yaml"
+    given.write_text(yaml.safe_dump({"grandCentral": {block: held}}))
+    for settings in (ON, *SWITCHED_BLOCKS[block]):
+        files = ()
+        if settings != ON and held:
+            refusal = render_error(*settings, chart=chart)
+            assert all(key in refusal for key in held), refusal
+            files = (given,)
         fresh = helm_template(settings)
         assert fresh.returncode == 0, fresh.stderr
-        reused = helm_template(settings, chart=chart_with_no_election)
+        reused = helm_template(settings, files, chart)
         assert reused.returncode == 0, reused.stderr
         assert reused.stdout == fresh.stdout, settings
 
@@ -1944,6 +1960,15 @@ SAME_AS_THE_DEFAULT = {
     "discovery.encodeSelector",
     "discovery.modelIdFrom",
 }
+# Read with discovery on alone: with it off their nulls render what the
+# defaults render, and with it on a null of a member is refused.
+READ_WITH_DISCOVERY = {
+    "discovery",
+    "discovery.port",
+    "discovery.kvConnectorAnnotation",
+    "discovery.kvEngineIdAnnotation",
+    "discovery.pairingProtocolLabel",
+}
 # These are legal too: each is a switch, and its null turns it off.
 SWITCHED_OFF_BY_A_NULL = {
     "enabled": lambda documents: of_the_controller(documents) == [],
@@ -1977,7 +2002,8 @@ def test_a_null_is_refused_or_renders_what_this_case_names(chart_with_no_block):
     replica count, the worker threads, the grace margin, a probe's timing or
     the Service's type to another default. A key added to the block fails
     here until it is one or the other, and a legal null is for an empty
-    default or a switch: a value that holds a default is refused."""
+    default or a switch: a value that holds a default is refused while the
+    chart reads it."""
     block = yaml.safe_load(VALUES.read_text())["grandCentral"]
     for key in SAME_AS_THE_DEFAULT:
         assert empty(default_of(block, key)), f"{key} holds a default: refuse its null"
@@ -1993,21 +2019,25 @@ def test_a_null_is_refused_or_renders_what_this_case_names(chart_with_no_block):
         "the chart's own values": {},
         "values with no block": {"files": (whole,), "chart": chart_with_no_block},
     }
+
+    def refused(settings: tuple[str, ...], key: str, side: str, over: dict) -> None:
+        parent, _, name = f"grandCentral.{key}".rpartition(".")
+        refusal = f"grandCentral.{key}: Invalid type" if over else f"{parent}: {name} is required"
+        error = render_error(*settings, f"grandCentral.{key}=null", **over)
+        assert refusal in error, f"{side}, {key}: {error}"
+
     for side, over in sides.items():
         assert of_the_controller(render(*switches, **over)) == default, side
         for key in block_keys(block, schema_block()):
             setting = f"grandCentral.{key}=null"
-            if key in SAME_AS_THE_DEFAULT:
+            if key in SAME_AS_THE_DEFAULT or key in READ_WITH_DISCOVERY:
                 assert of_the_controller(render(*switches, setting, **over)) == default, (side, key)
             elif key in SWITCHED_OFF_BY_A_NULL:
                 assert SWITCHED_OFF_BY_A_NULL[key](render(*switches, setting, **over)), (side, key)
             else:
-                parent, _, name = f"grandCentral.{key}".rpartition(".")
-                refusal = (
-                    f"grandCentral.{key}: Invalid type" if over else f"{parent}: {name} is required"
-                )
-                error = render_error(*switches, setting, **over)
-                assert refusal in error, f"{side}, {key}: {error}"
+                refused(switches, key, side, over)
+        for key in READ_WITH_DISCOVERY - {"discovery"}:
+            refused(DISCOVERY, key, side, over)
 
 
 def every_key(values: dict, prefix: str = "") -> list[str]:

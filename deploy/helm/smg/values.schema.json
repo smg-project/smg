@@ -376,7 +376,6 @@
       "then": {
         "required": [
           "replicas",
-          "discovery",
           "ports",
           "service",
           "logging",
@@ -399,13 +398,18 @@
         "properties": {
           "replicas": { "type": "integer" },
           "discovery": {
-            "type": "object",
-            "required": ["port", "kvConnectorAnnotation", "kvEngineIdAnnotation", "pairingProtocolLabel"],
-            "properties": {
-              "port": { "type": "integer" },
-              "kvConnectorAnnotation": { "type": "string" },
-              "kvEngineIdAnnotation": { "type": "string" },
-              "pairingProtocolLabel": { "type": "string" }
+            "if": {
+              "required": ["enabled"],
+              "properties": { "enabled": { "const": true } }
+            },
+            "then": {
+              "required": ["port", "kvConnectorAnnotation", "kvEngineIdAnnotation", "pairingProtocolLabel"],
+              "properties": {
+                "port": { "type": "integer" },
+                "kvConnectorAnnotation": { "type": "string" },
+                "kvEngineIdAnnotation": { "type": "string" },
+                "pairingProtocolLabel": { "type": "string" }
+              }
             }
           },
           "ports": {
