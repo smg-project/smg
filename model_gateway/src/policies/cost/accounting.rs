@@ -1,20 +1,10 @@
-//! Optimistic self-accounting: what the router has already decided but the engines have not yet
-//! reported.
+//! Optimistic accounting covers the gap between dispatch and the engine's first KV event or
+//! load report, when a burst of sibling requests could all choose the same worker.
 //!
-//! Between a dispatch and the engine's first KV event (or load report) the index and the load
-//! snapshot are stale by exactly that request. Under a burst of sibling requests (best-of-N, agent
-//! fan-out, replayed sessions) that window is enough to herd them all onto one worker. This keeps
-//! two short-lived views, in the spirit of a predict-on-route side index and an active-sequence
-//! booking:
-//!
-//! - **booked prefill**: the predicted uncached tokens of each dispatched request, charged to the
-//!   chosen worker until it completes or the booking expires;
-//! - **predicted placement**: the prefix of each dispatched request and the worker that will hold
-//!   its blocks. A prefix is keyed by its chain hash at block depths `1, 2, 4, 8, …` and at its full
-//!   length, so a later request sharing `d` leading blocks finds the placement at the deepest power
-//!   of two not above `d` with `O(log d)` lookups and no per-block index.
-//!
-//! Both expire after `ttl`, which should be a little longer than the engine's event lag.
+//! Book predicted uncached prefill until release or expiry and predict prefix placement.
+//! Choose a `ttl` just above the engine's event lag for both. Key prefixes by chain hash
+//! at block counts 1, 2, 4, … and full length. This probes the deepest shared power of two
+//! with logarithmically many lookups and no per-block index.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -41,13 +31,10 @@ struct State {
     booked: HashMap<Arc<str>, VecDeque<Booking>>,
     /// Prefix chain hash → workers predicted to hold that prefix, newest last.
     predicted: HashMap<u64, Vec<Placement>>,
-    /// Insertion order of prediction keys, for bounded eviction.
     predicted_order: VecDeque<(u64, Instant)>,
 }
 
-/// Bound on remembered prediction keys; the oldest go first once reached.
 const MAX_PREDICTED_KEYS: usize = 1 << 16;
-/// Workers remembered per prefix key (a prefix spilled to several workers).
 const MAX_PLACEMENTS_PER_KEY: usize = 4;
 
 #[derive(Debug)]
@@ -56,8 +43,6 @@ pub struct OptimisticAccounting {
     state: Mutex<State>,
 }
 
-/// Block positions (zero-based) at which a prefix of `blocks` blocks is keyed: block counts
-/// `1, 2, 4, …` below `blocks`, then `blocks` itself.
 fn key_positions(blocks: usize) -> impl Iterator<Item = usize> {
     let mut count = 1usize;
     std::iter::from_fn(move || {
@@ -94,8 +79,7 @@ impl OptimisticAccounting {
             .unwrap_or_else(|| Arc::from(url))
     }
 
-    /// Book a dispatch: `uncached_tokens` of prefill on `url`, and the prompt's prefix
-    /// (`prefix_hashes`, chain hashes by block) predicted to become resident there.
+    /// Book uncached prefill on `url` and predict placement from one chain hash per prompt block.
     pub fn record_dispatch(&self, url: &str, uncached_tokens: u64, prefix_hashes: &[u64]) {
         let now = Instant::now();
         let expires = now + self.ttl;
@@ -137,10 +121,9 @@ impl OptimisticAccounting {
                 }
             }
         }
-        // Beyond the key bound the oldest keys go, live or not, so the walk
-        // shortens the queue; below it, an expired head whose placements a
-        // later dispatch re-armed goes back to the tail under its newest
-        // expiry, which is not yet due, so it is not seen again this walk.
+        // Over the bound, evict oldest keys even if live. Otherwise an expired head with
+        // refreshed placements goes to the tail at its latest expiry, beyond `now`, so
+        // this pass cannot revisit it.
         while let Some(&(hash, expiry)) = predicted_order.front() {
             let over_bound = predicted_order.len() > MAX_PREDICTED_KEYS;
             if !over_bound && expiry > now {
@@ -175,11 +158,9 @@ impl OptimisticAccounting {
         }
     }
 
-    /// Trim the live bookings on `url` to the router's in-flight count there,
-    /// oldest first, and return how many were released. A dispatch books once
-    /// and a completion releases once, so bookings beyond the live count are
-    /// completions that never arrived. Expired bookings are dropped on the way
-    /// and not counted: they were already out of every sum.
+    /// Each dispatch books once and each completion releases once. To cover missed completions,
+    /// release the oldest live bookings beyond the router's in-flight count. Return the number
+    /// released, excluding expired bookings already omitted from sums.
     pub fn reconcile(&self, url: &str, in_flight: usize) -> usize {
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -208,8 +189,7 @@ impl OptimisticAccounting {
         })
     }
 
-    /// Workers predicted to hold a prefix of the prompt described by `prefix_hashes`, each with the
-    /// number of leading blocks predicted resident there (the deepest keyed depth that matched).
+    /// Return each predicted worker's deepest matching keyed prefix length in blocks.
     pub fn predicted_overlaps(&self, prefix_hashes: &[u64]) -> Vec<(Arc<str>, f64)> {
         if prefix_hashes.is_empty() {
             return Vec::new();
