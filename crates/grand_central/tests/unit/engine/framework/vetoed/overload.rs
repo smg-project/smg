@@ -542,7 +542,8 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
     }
 }
 
-/// Rows: the standing `shared` and override-only `spare`, the audited profiles, each shadow's rule.
+/// Rows: each revision's profiles and its `legacy` and pair prefill names, then each shadow's rule.
+/// The host refuses a document that binds an audit's name live, which no operator can write.
 #[cfg(all(
     feature = "in-process",
     feature = "operator",
@@ -551,7 +552,10 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
 #[test]
 fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
     use crate::{
-        document::operator::{spec_store::SpecStore, DocumentManager, Format},
+        document::{
+            operator::{spec_store::SpecStore, DocumentManager, Format},
+            spec::{ProfileNames, SpecError},
+        },
         engine::framework::vetoed::AllVetoed,
         store::MemoryStore,
     };
@@ -566,7 +570,7 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
     // `manual` cannot be named on both sides: the sessions rule covers the prefill alone.
     let manual_refuse = profile(&says(true), "manual");
     let manual_steer = profile(&says(false), "manual");
-    let revision = |profiles: &[(&str, &str)], prefill: &str| {
+    let revision = |profiles: &[(&str, &String)], [legacy, prefill]: [&str; 2]| {
         let profiles: String = profiles
             .iter()
             .map(|(name, profile)| format!("  {name}: {profile}\n"))
@@ -574,14 +578,29 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
         format!(
             "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id] }}\n\
              sessions:\n  sticky: {{ sticky_header: x-session-id, sides: [prefill] }}\n\
-             profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: shared }}\n  \
+             profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: {legacy} }}\n  \
              - {{ match: {{ model: \"*\" }}, plan: pd-pair, sessions: sticky, override: allowed, \
              profile: {{ prefill: {prefill}, decode: dec }} }}\n"
         )
     };
     let dir = tempfile::tempdir().expect("a spec directory");
     let store = Arc::new(MemoryStore::new());
-    let catalog = Arc::new(StageRegistry::builtin().naming_profiles());
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(|document| {
+            let bound = document
+                .bindings
+                .iter()
+                .flat_map(|binding| &binding.profile);
+            match bound
+                .flat_map(ProfileNames::names)
+                .find(|name| name.starts_with("audit/"))
+            {
+                Some(name) => Err(SpecError::Kind(format!("{name} bound live"))),
+                None => Ok(()),
+            }
+        });
+    let catalog = Arc::new(catalog);
     let manager = DocumentManager::new(Arc::clone(&store), Arc::clone(&catalog), Vec::new());
     let files = SpecStore::open(dir.path().to_owned()).expect("a spec store");
     manager
@@ -597,35 +616,63 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
             AllVetoed::Steer
         }
     };
-    for (shared, spare, audited, sheds) in [
-        (&bare, None, [&bare, &steer, &manual_refuse], [true, false]),
-        (&bare, None, [&bare, &random, &refuse], [true, true]),
+    let renaming = |renamed, dec, shared| [("renamed", renamed), ("dec", dec), ("shared", shared)];
+    let (renames, stops) = (["shared", "renamed"], ["shared", "stop"]);
+    for (standing, held, audited, audits, sheds) in [
         (
-            &refuse,
-            None,
-            [&refuse, &random, &manual_steer],
+            &[("shared", &bare), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&bare, &steer, &manual_refuse)[..],
+            renames,
+            [true, false],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&bare, &random, &refuse)[..],
+            renames,
+            [true, true],
+        ),
+        (
+            &[("shared", &refuse), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&refuse, &random, &manual_steer)[..],
+            renames,
             [false, true],
         ),
         (
-            &bare,
-            Some(&refuse),
-            [&bare, &steer, &random],
+            &[("shared", &bare), ("dec", &bare), ("spare", &refuse)][..],
+            ["shared"; 2],
+            &renaming(&bare, &steer, &random)[..],
+            renames,
             [false, false],
         ),
+        (
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            stops,
+            &[
+                ("kept", &bare),
+                ("shared", &random),
+                ("dec", &bare),
+                ("stop", &refuse),
+            ][..],
+            ["kept", "shared"],
+            [false, true],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            stops,
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            ["shared"; 2],
+            [false, true],
+        ),
     ] {
-        let mut standing = vec![("shared", shared.as_str()), ("dec", bare.as_str())];
-        standing.extend(spare.map(|spare| ("spare", spare.as_str())));
-        let standing = revision(&standing, "shared");
         manager
-            .enforce("", standing.into_bytes(), Format::Yaml)
+            .enforce("", revision(standing, held).into_bytes(), Format::Yaml)
             .expect("no guard")
             .ran
             .expect("the standing revision");
-        let [renamed, dec, shared] = audited.map(String::as_str);
-        let audited = revision(
-            &[("renamed", renamed), ("dec", dec), ("shared", shared)],
-            "renamed",
-        );
+        let audited = revision(audited, audits);
         let alone: PolicySpec = serde_yaml::from_str(&audited).expect("a revision");
         let lives = live_rules(&alone.validate_in(&catalog, &[]).expect("a valid revision"));
         manager

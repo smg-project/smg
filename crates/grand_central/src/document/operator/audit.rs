@@ -319,7 +319,8 @@ fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
 /// A copied profile stands under the audit's prefix and its own name in
 /// the audited spec, once, however many bindings it shadows. A binding of
 /// one profile names it as its `shadow`. A pair names its shadows by side,
-/// for the sides that differ.
+/// for the sides that differ: in their profile, or in a standing name the
+/// audit gives another profile.
 ///
 /// # Errors
 ///
@@ -361,7 +362,12 @@ pub(super) fn composed(
             if prior == Some(name) {
                 retained.insert(name);
             }
-            if prior.and_then(|name| composed.profiles.get(name)) != audited.profiles.get(name) {
+            let stood = prior.and_then(|prior| composed.profiles.get(prior));
+            // Shadowed too, so this document promoted names each side as the audit does.
+            let renamed_over = prior
+                .and_then(|prior| audited.profiles.get(prior))
+                .is_some_and(|now| stood != Some(now));
+            if stood != audited.profiles.get(name) || renamed_over {
                 due.insert(side, name);
             }
         }

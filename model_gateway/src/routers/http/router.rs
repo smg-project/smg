@@ -1131,8 +1131,7 @@ impl Router {
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
             if let Some(refusal) = HandedBackRefusal::take(attempt.caller, served) {
-                let judged = |miss| self.miss_refusal(site, route_id, served, attempt.scope, miss);
-                return refusal.unwrap_or_else(judged);
+                return self.answer_judged(site, served, refusal);
             }
             let decider = own.decider(&self.policy_registry);
             // A request an admission holds waits for its turn here,
@@ -1317,6 +1316,20 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let judged = self.judged_miss(function, model_id, drew_from, scope, miss);
+        self.answer_judged(function, model_id, judged)
+    }
+
+    /// [`Self::miss_refusal`], judged now from the pool and answered later
+    /// ([`Self::answer_judged`]).
+    fn judged_miss(
+        &self,
+        function: &'static str,
+        model_id: &str,
+        drew_from: &str,
+        scope: Option<&InferencePoolScope>,
+        miss: placement::SingleMiss,
+    ) -> JudgedRefusal {
         // The verdict is judged from what the placement said of the miss, and from
         // exactly the pool selection drew from, wildcard model included: that is what
         // makes the shed fire for a model-less `/generate` and for a model that is also
@@ -1336,7 +1349,7 @@ impl Router {
                 let refusal = pool_unavailable(format!(
                     "No eligible workers in InferencePool {scope} for model '{model_id}'"
                 ));
-                return self.report_refusal(function, model_id, refusal);
+                return JudgedRefusal::Built(self.report_refusal(function, model_id, refusal));
             }
             Some(filtered)
         } else {
@@ -1351,7 +1364,9 @@ impl Router {
         } else {
             model_id
         };
-        let failure = placement::miss_failure(miss, candidates, named, shedding);
+        let Some(failure) = placement::miss_verdict(miss, candidates, named, shedding) else {
+            return JudgedRefusal::AllOverloaded;
+        };
         let refusal = match failure {
             PlacementFailure::NoCandidates => error::model_not_found(model_id),
             PlacementFailure::AllOverloaded(refusal)
@@ -1368,7 +1383,23 @@ impl Router {
             | PlacementFailure::NoCompatiblePair { .. }
             | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(UNAVAILABLE),
         };
-        self.report_refusal(function, model_id, refusal)
+        JudgedRefusal::Built(self.report_refusal(function, model_id, refusal))
+    }
+
+    /// The answer to a refusal judged under `model_id`.
+    fn answer_judged(
+        &self,
+        function: &'static str,
+        model_id: &str,
+        refusal: JudgedRefusal,
+    ) -> Response {
+        match refusal {
+            JudgedRefusal::Built(refusal) => refusal,
+            JudgedRefusal::AllOverloaded => {
+                let refusal = overload::refuse_all_overloaded(model_id);
+                self.report_refusal(function, model_id, refusal)
+            }
+        }
     }
 
     /// One attempt's inputs for the placement, lent to `place` with the
@@ -3152,9 +3183,13 @@ fn build_transcription_form(
     Ok(form)
 }
 
-/// A streamed request's refusal: its answer, or the placement's miss, judged
-/// by the route that answers it: judging an overload counts its shed.
-type StreamedRefusal = Result<Response, placement::SingleMiss>;
+/// A refusal judged where its request was decided, from the pool its placement
+/// drew from. The overload refusal is built where the request is answered:
+/// building it counts a shed.
+enum JudgedRefusal {
+    Built(Response),
+    AllOverloaded,
+}
 
 /// A refusal the streamed path decided under `model` for a request it hands
 /// back unread: the typed route answers it where the body names that model,
@@ -3162,12 +3197,12 @@ type StreamedRefusal = Result<Response, placement::SingleMiss>;
 #[derive(Clone)]
 struct HandedBackRefusal {
     model: Arc<str>,
-    refusal: Arc<parking_lot::Mutex<Option<StreamedRefusal>>>,
+    refusal: Arc<parking_lot::Mutex<Option<JudgedRefusal>>>,
 }
 
 impl HandedBackRefusal {
     /// Puts `refusal` on `req`'s caller, where the typed route reads it.
-    fn carry(req: &mut Request<Body>, model: &str, refusal: StreamedRefusal) {
+    fn carry(req: &mut Request<Body>, model: &str, refusal: JudgedRefusal) {
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
             let refusal = Arc::new(parking_lot::Mutex::new(Some(refusal)));
             caller.insert_extension(Self {
@@ -3179,7 +3214,7 @@ impl HandedBackRefusal {
 
     /// The carried refusal, once, where it was decided under `model`. A
     /// refusal of another model is dropped.
-    fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<StreamedRefusal> {
+    fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<JudgedRefusal> {
         let handed = caller?.extension::<Self>()?;
         let refusal = handed.refusal.lock().take();
         refusal.filter(|_| *handed.model == *model)
@@ -3814,6 +3849,7 @@ impl Router {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let mut served = model_id;
         let named_by;
+        let site = "Router::route_streaming_request";
         // A miss is `None`, handed back to the buffered path; a refusal is
         // answered here.
         let selected = if own.0.is_none() {
@@ -3873,12 +3909,13 @@ impl Router {
                         break selected.map_err(|_| None);
                     }
                     // Buffering would start a second wait or charge a refused request again.
-                    break selected.map_err(|miss| Some(Err(miss)));
+                    break selected
+                        .map_err(|miss| Some(self.judged_miss(site, served, served, scope, miss)));
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => break Err(Some(Ok(refusal))),
+                    Err(refusal) => break Err(Some(JudgedRefusal::Built(refusal))),
                 };
                 waited = true;
                 // The next ask states the caller again, under the spec in
@@ -3905,13 +3942,8 @@ impl Router {
             Ok(placed) => placed,
             // The refusal names the model used for placement while the body stays unread.
             Err(Some(refusal)) => {
-                let site = "Router::route_streaming_request";
-                let judged = |miss| self.miss_refusal(site, served, served, scope, miss);
-                return Ok(self.refused_unread(
-                    route,
-                    stream_reason,
-                    refusal.unwrap_or_else(judged),
-                ));
+                let refusal = self.answer_judged(site, served, refusal);
+                return Ok(self.refused_unread(route, stream_reason, refusal));
             }
             // Any other miss is answered on the buffered path, which asks
             // the placement again and judges what it says of it.

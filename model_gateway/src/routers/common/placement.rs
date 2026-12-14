@@ -2022,18 +2022,30 @@ pub(crate) fn miss_failure(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
+    miss_verdict(miss, candidates, model_id, shedding).unwrap_or_else(|| {
+        PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
+    })
+}
+
+/// [`miss_failure`], or `None` where that is the overload refusal: building it counts a shed, so
+/// a caller that answers later builds it there.
+pub(crate) fn miss_verdict(
+    miss: SingleMiss,
+    candidates: &[Arc<dyn Worker>],
+    model_id: &str,
+    shedding: bool,
+) -> Option<PlacementFailure> {
     if let Some(failure) = miss.failure_before_load(candidates, model_id) {
-        return failure;
+        return Some(failure);
     }
-    if matches!(miss.reason(), Some(Unnamed::Saturated)) {
-        return PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id));
+    let saturated = matches!(miss.reason(), Some(Unnamed::Saturated));
+    if saturated || (shedding && overload::all_overloaded(candidates)) {
+        return None;
     }
-    match (failure_from(candidates, model_id, shedding), miss) {
-        (PlacementFailure::Unavailable, SingleMiss::Shed(name)) => {
-            PlacementFailure::ShedUnder(name)
-        }
-        (verdict, _) => verdict,
-    }
+    Some(match miss {
+        SingleMiss::Shed(name) => PlacementFailure::ShedUnder(name),
+        SingleMiss::Unnamed(_) => PlacementFailure::Unavailable,
+    })
 }
 
 /// Classify a failed placement from the candidates it drew from. `shed` is

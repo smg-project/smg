@@ -180,7 +180,6 @@ impl PolicySpec {
             promote(&mut promoted.bindings[at], false);
         } else {
             for binding in &mut promoted.bindings {
-                keep_standing_sides(binding, &self.profiles);
                 if binding.shadow.as_ref().is_some_and(is_audit) {
                     promote(binding, true);
                 }
@@ -205,12 +204,9 @@ impl PolicySpec {
             promoted
                 .profiles
                 .retain(|name, _| bound.contains(name.as_str()));
+            // An audit shadows every side whose standing name it redefines; no other reads a copy.
             for (name, profile) in &self.profiles {
                 if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
-                    let standing = self.profiles.get(original);
-                    if let Some(standing) = standing.filter(|_| bound.contains(name.as_str())) {
-                        promoted.profiles.insert(name.clone(), standing.clone());
-                    }
                     promoted
                         .profiles
                         .insert(original.to_owned(), profile.clone());
@@ -325,30 +321,6 @@ fn promote(binding: &mut BindingSpec, restore_names: bool) {
             }
         }
         _ => {}
-    }
-}
-
-/// A side no audit shadow covers keeps its standing profile. Where the audit
-/// states one of that name, the side reads it under the prefix no request names.
-fn keep_standing_sides(binding: &mut BindingSpec, profiles: &BTreeMap<String, ProfileSpec>) {
-    let covered = |side: &str| match &binding.shadow {
-        Some(ShadowSpec::Profile(name)) => name.starts_with(AUDIT_PREFIX),
-        Some(shadow @ ShadowSpec::Sides(sides)) => is_audit(shadow) && sides.contains_key(side),
-        None => false,
-    };
-    let keep = |side: &str, name: &mut String| {
-        if !covered(side) && profiles.contains_key(&format!("{AUDIT_PREFIX}{name}")) {
-            name.insert_str(0, AUDIT_PREFIX);
-        }
-    };
-    match &mut binding.profile {
-        Some(ProfileNames::One(name)) => keep("single", name),
-        Some(ProfileNames::Sides(sides)) => {
-            for (side, name) in sides {
-                keep(side, name);
-            }
-        }
-        None => {}
     }
 }
 

@@ -45,7 +45,7 @@ use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{AdmissionResult, TEXT_BYTES_PER_TOKEN},
+    engine::{AdmissionResult, Refusal, TEXT_BYTES_PER_TOKEN},
 };
 use smg_worker::test_support::no_health_check;
 use tokio::sync::Notify;
@@ -599,11 +599,12 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
     );
 }
 
-/// Rows: the model a chat names under a saturated miss handed back from `m`,
-/// its answer, and the overload sheds counted. The miss is judged only where
-/// it is answered: a chat of another model drops it and counts no shed.
+/// Rows: a miss decided under `m` and handed back, the model the chat names,
+/// whether `m`'s worker leaves before the body is read, the answer and the
+/// overload sheds counted. The answer is judged where the chat was decided;
+/// an overload's shed counts where it is answered, and nowhere for another model.
 #[tokio::test(start_paused = true)]
-async fn a_handed_back_overload_miss_counts_its_shed_only_where_it_is_answered() {
+async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answered() {
     let (url, taken, let_go) = holding_worker().await;
     let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
     router.retry_config.max_retries = 1;
@@ -615,21 +616,51 @@ async fn a_handed_back_overload_miss_counts_its_shed_only_where_it_is_answered()
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
     let_go.notify_one();
-    let saturated = placement::SingleMiss::Unnamed(Some(Box::new(placement::Unnamed::Saturated)));
-    for (names, status, sheds) in [
-        ("other", StatusCode::OK, 0),
-        ("m", StatusCode::SERVICE_UNAVAILABLE, 1),
+    let limited = Refusal::Limit { retry_after: None };
+    for (reason, names, leaves, status, sheds) in [
+        (
+            placement::Unnamed::Saturated,
+            "other",
+            false,
+            StatusCode::OK,
+            0,
+        ),
+        (
+            placement::Unnamed::Saturated,
+            "m",
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            1,
+        ),
+        (
+            placement::Unnamed::Typed(limited, None),
+            "m",
+            true,
+            StatusCode::TOO_MANY_REQUESTS,
+            0,
+        ),
     ] {
         let mut chat = asking("hello", false);
         chat.model = names.to_owned();
         let mut request = streamed(&chat);
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request.extensions_mut().insert(caller);
-        HandedBackRefusal::carry(&mut request, "m", Err(saturated.clone()));
-        let caller = request.extensions().get::<TenantRequestMeta>().cloned();
-        let caller = caller.expect("the chat's caller");
-        let typed = router.route_chat(None, &caller, Arc::new(chat), names);
-        let (answer, rows) = with_rows("smg_worker_overload_shed", typed).await;
+        let answered = async {
+            let miss = placement::SingleMiss::Unnamed(Some(Box::new(reason)));
+            let judged =
+                router.judged_miss("Router::route_streaming_request", "m", "m", None, miss);
+            HandedBackRefusal::carry(&mut request, "m", judged);
+            if leaves {
+                let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
+                assert!(left.is_some(), "m's worker leaves");
+            }
+            let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+            let caller = caller.expect("the chat's caller");
+            router
+                .route_chat(None, &caller, Arc::new(chat), names)
+                .await
+        };
+        let (answer, rows) = with_rows("smg_worker_overload_shed", answered).await;
         assert_eq!(answer.status(), status, "{names}");
         assert_eq!(rows.len(), sheds, "{names}: {rows:?}");
         assert!(rows.iter().all(|row| row.ends_with(" 1")), "{rows:?}");
