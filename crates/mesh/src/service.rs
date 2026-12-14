@@ -894,7 +894,10 @@ pub(crate) enum Write<'a> {
     },
     /// A watch's pod `name`, not ready.
     NotReady(&'a str),
+    /// A watch's pod `name`, terminating: written `Down`, keeping its binding
+    /// so the removal can still invalidate probes sent in between.
     Terminating(&'a str),
+    /// A watch's pod `name`, removed: written `Down`, its binding cleared.
     Deleted(&'a str),
     /// A new UID ends the report, clears the binding and advances every discovered
     /// entry's version to reject earlier replies. Confirmed members keep their entries.
@@ -916,26 +919,36 @@ impl Write<'_> {
         }
     }
 
+    /// The member a pod's socket answered as, whose restarts end with the pod's.
     fn linked_member<'a>(
         &self,
         table: &'a BTreeMap<String, NodeState>,
-        self_name: &str,
         pod: &'a NodeState,
     ) -> Option<&'a NodeState> {
-        if !matches!(
+        let ends_pod = matches!(
             self,
             Self::NotReady(_) | Self::Terminating(_) | Self::Deleted(_) | Self::Replaced(_)
-        ) {
+        );
+        if !ends_pod || !is_discovered(pod) {
             return None;
         }
-        if !pod.metadata.get(DISCOVERED)?.is_empty() {
-            return member_behind(table, pod);
-        }
-        // Before an answer, an older peer's bare entry belongs to this pod only at its socket.
-        let (_, bare) = pod.name.split_once('/')?;
-        table.get(bare).filter(|member| {
-            member.address == pod.address && watches_pod(table.get(self_name), &pod.name)
-        })
+        member_behind(table, pod)
+    }
+}
+
+/// Gossip cannot tell which pod at a socket answered, so a binding is this
+/// node's own finding: a peer's binding stands only where it matches the one
+/// held at that socket.
+fn drop_peer_binding(held: Option<&NodeState>, entry: &mut NodeState) {
+    let held = held
+        .filter(|held| held.address == entry.address)
+        .and_then(|held| held.metadata.get(DISCOVERED));
+    if let Some(binding) = entry
+        .metadata
+        .get_mut(DISCOVERED)
+        .filter(|binding| held != Some(&**binding))
+    {
+        binding.clear();
     }
 }
 
@@ -947,41 +960,35 @@ pub type Written = (Option<NodeState>, NodeState);
 pub(crate) fn write_member(
     table: &mut BTreeMap<String, NodeState>,
     self_name: &str,
-    write: Write<'_>,
+    mut write: Write<'_>,
 ) -> Option<Written> {
-    let name = write.name(self_name);
-    let held = table.get(name);
-    let entry = ruled(table, self_name, &write, held);
+    if let Write::Peer(entry) = &mut write {
+        drop_peer_binding(table.get(&entry.name), entry);
+    }
+    let entry = ruled(table, self_name, &write);
     if let Write::Retire { probe, .. } = &write {
         if entry.is_none() {
             probe.discard_restart(table, self_name);
             return None;
         }
     }
-    let linked = held.and_then(|pod| write.linked_member(table, self_name, pod));
-    let linked_probe = linked.map(|member| format!("{PEER_PROBE}{}", member.name));
-    let pod_named_member = linked
-        .filter(|member| {
-            name.split_once('/')
-                .is_some_and(|(_, bare)| bare == member.name)
-        })
-        .and_then(|member| ruled(table, self_name, &write, Some(member)));
+    let linked_probe = table
+        .get(write.name(self_name))
+        .and_then(|pod| write.linked_member(table, pod))
+        .map(|member| format!("{PEER_PROBE}{}", member.name));
     note_probe_address(table, self_name, &write, entry.as_ref(), linked_probe);
-    let mut record = |entry: NodeState| {
-        let held = table.insert(entry.name.clone(), entry.clone());
-        (held, entry)
-    };
-    let written = entry.map(&mut record);
-    pod_named_member.map(record).or(written)
+    let entry = entry?;
+    let held = table.insert(entry.name.clone(), entry.clone());
+    Some((held, entry))
 }
 
 fn ruled(
     table: &BTreeMap<String, NodeState>,
     self_name: &str,
     write: &Write<'_>,
-    held: Option<&NodeState>,
 ) -> Option<NodeState> {
     let own = table.get(self_name);
+    let held = table.get(write.name(self_name));
     if let Some(leave) = held.filter(|entry| status_of(entry) == NodeStatus::Leaving) {
         match write {
             Write::Answer { .. } => {}
@@ -1193,7 +1200,7 @@ impl MemberTable {
         self.write(Write::NotReady(name))
     }
 
-    /// Keep the binding so removal can invalidate probes sent during termination.
+    /// Writes the pod `name` terminating, where the rule lets it.
     pub fn pod_terminating(&self, name: &str) -> Option<Written> {
         self.write(Write::Terminating(name))
     }

@@ -1,7 +1,8 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
-//! Cluster-wide watches qualify pod names by namespace. The gateway count follows Ready pod UIDs.
-//! Namesakes need distinct mesh names, e.g. `--mesh-server-name <namespace>/<pod>`.
+//! Membership follows pod names, the gateway count follows Ready pod UIDs.
+//! A cluster-wide watch follows one pod per name. A namesake in another namespace
+//! is ignored while the followed pod serves, and takes the name over at a later event of its own.
 //! Only a completed list can tell the mesh which pods disappeared between watches.
 
 use std::{
@@ -116,8 +117,12 @@ fn ready_address(
 
 struct WatchedPod {
     uid: String,
+    /// A pod of the same name in another namespace is a namesake, not a replacement.
+    namespace: Option<String>,
     listed: bool,
     reported_terminating: bool,
+    /// Ready at a mesh address and not terminating: no namesake takes the name over.
+    serving: bool,
 }
 
 #[derive(Default)]
@@ -200,17 +205,32 @@ impl RouterPods {
         let Some(name) = pod.metadata.name.as_deref() else {
             return;
         };
-        let qualified = match (&config.namespace, &pod.metadata.namespace) {
-            (None, Some(namespace)) => Some(format!("{namespace}/{name}")),
-            _ => None,
-        };
-        let name = qualified.as_deref().unwrap_or(name);
         let Some(uid) = pod.metadata.uid.as_ref() else {
             warn!("Router pod {name} has no UID, skipping");
             return;
         };
-        if matches!(event, Event::Delete(_)) {
-            if self.by_name.get(name).is_none_or(|old| old.uid == *uid) {
+        let deleted = matches!(event, Event::Delete(_));
+        let terminating = pod.metadata.deletion_timestamp.is_some();
+        let address = if deleted || terminating {
+            None
+        } else {
+            ready_address(pod, name, config, default_mesh_port)
+        };
+        let namespace = &pod.metadata.namespace;
+        let followed = self.by_name.get(name);
+        if let Some(followed) = followed.filter(|followed| {
+            followed.namespace != *namespace && (followed.serving || address.is_none())
+        }) {
+            warn!(
+                "Router pod {name} in namespace {} is ignored while the mesh follows the pod \
+                 of that name in {}: mesh members are told apart by name only",
+                namespace.as_deref().unwrap_or("none"),
+                followed.namespace.as_deref().unwrap_or("none")
+            );
+            return;
+        }
+        if deleted {
+            if followed.is_none_or(|old| old.uid == *uid) {
                 self.by_name.remove(name);
                 log_pod_change(name, members.pod_deleted(name));
             }
@@ -221,22 +241,25 @@ impl RouterPods {
             .entry(name.to_owned())
             .or_insert_with(|| WatchedPod {
                 uid: uid.clone(),
+                namespace: namespace.clone(),
                 listed: true,
                 reported_terminating: false,
+                serving: false,
             });
         watched.listed = true;
-        let terminating = pod.metadata.deletion_timestamp.is_some();
         if watched.uid != *uid {
             watched.uid.clone_from(uid);
+            watched.namespace.clone_from(namespace);
             members.pod_replaced(name);
         } else if terminating && watched.reported_terminating {
             // A repeated sight of the same terminating UID must leave later probes valid.
             return;
         }
         watched.reported_terminating = terminating;
+        watched.serving = address.is_some();
         let written = if terminating {
             members.pod_terminating(name)
-        } else if let Some(address) = ready_address(pod, name, config, default_mesh_port) {
+        } else if let Some(address) = address {
             members.pod_ready(name, address.to_string())
         } else {
             members.pod_not_ready(name)
