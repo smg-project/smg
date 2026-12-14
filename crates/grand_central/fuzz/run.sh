@@ -124,12 +124,14 @@ document_of() {
   [ -s "$document" ]
 }
 
+stopped=0
 if [ -z "$summary_only" ]; then
   # What this run finds is newer than this file.
   touch "$logs/started"
   # The runs are waited for by pid; a run that ended leaves the list, so a later `wait -n` never
-  # names a job already reaped. A run that failed says so in the summary, by its missing log or
-  # its exit code.
+  # names a job already reaped. A target that failed says so in the summary, by its exit code. A
+  # run that stopped before its target started has none: its own status is kept, and fails the
+  # script after the summary.
   runs=()
   running=0
   for target in "${targets[@]}"; do
@@ -137,14 +139,14 @@ if [ -z "$summary_only" ]; then
     runs+=($!)
     running=$((running + 1))
     if [ "$running" -ge "$jobs" ]; then
-      wait -n -p finished "${runs[@]}" || true
+      wait -n -p finished "${runs[@]}" || stopped=1
       left=()
       for pid in "${runs[@]}"; do [ "$pid" = "${finished:-}" ] || left+=("$pid"); done
       runs=("${left[@]}")
       running=$((running - 1))
     fi
   done
-  [ ${#runs[@]} -eq 0 ] || wait "${runs[@]}" || true
+  for pid in "${runs[@]}"; do wait "$pid" || stopped=1; done
   # A spec_shaped artifact's bytes mean a document only beside the bases they were made with, so
   # its document is kept as YAML, outside artifacts/, where every file counts as a crash. A
   # document fmt does not give leaves the crash, and the exit code, as they are. Only this
@@ -164,7 +166,7 @@ if [ -z "$summary_only" ]; then
   fi
 fi
 
-failed=0
+failed=$stopped
 echo
 echo "run $label: $minutes min per target, sanitizer $sanitizer, max_len $max_len"
 echo
@@ -200,4 +202,5 @@ for target in "${targets[@]}"; do
   fi
   echo "| $target | $minutes | ${executions:-?} | ${per_second:-?} | ${edges:-?} | $units | $crashes | $classes |"
 done
+if [ "$stopped" -ne 0 ]; then echo "run.sh: a run stopped before its target started" >&2; fi
 exit $failed
