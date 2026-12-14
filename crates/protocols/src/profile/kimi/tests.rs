@@ -613,7 +613,7 @@ fn a_ruled_out_empty_container_needs_one_entry() {
 }
 
 /// Every tool's requirements are read before any tool's optional work, and work
-/// a smaller or finished tool leaves unspent passes to the others.
+/// a tool leaves unspent passes to the others, also to one its share cut short.
 #[test]
 fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
@@ -627,11 +627,18 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
                "allOf": vec![json!({}); padding]})
     };
     let contains = json!({"type": "array", "contains": {"$ref": "#"}});
+    let either = json!({"type": ["object", "array"], "required": ["next"], "minItems": 1,
+                        "properties": {"next": {"$ref": "#"}}, "items": {"$ref": "#"},
+                        "allOf": vec![json!({}); 20_000]});
+    let idle_either =
+        |examples| json!({"type": ["object", "array"], "examples": vec![json!({}); examples]});
     for (other, cycle) in [
         (heavy, cycle(0)),
         (idle, cycle(22_000)),
         (optional, cycle(42_500)),
         (finished, contains),
+        (idle_either(19_000), either.clone()),
+        (idle_either(21_000), either),
     ] {
         for (tools, field) in [
             ([&other, &cycle], "tools[1].function.parameters"),

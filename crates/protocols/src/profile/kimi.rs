@@ -305,9 +305,16 @@ fn validate_strict_tool_schemas(
 /// need. In each phase only tools with work left share it: smallest remaining
 /// demand first, each may spend what its values still buy, cut to an equal
 /// share of what the smaller ones left. Equal demands share one cut, so no
-/// verdict depends on the order of tools. A graph lives only while funded work
-/// remains.
+/// verdict depends on the order of tools. A walk its share cut short reads the
+/// phase again, once, adding an equal share of what the others left unspent,
+/// so no share is withheld for a tool that did not need it. A graph lives only
+/// while funded work remains.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
+    fn finish(graph: &mut Option<Box<SchemaGraph>>, verdict: &mut Option<bool>) {
+        if let Some(graph) = graph.take_if(|graph| graph.stopped || !graph.has_work(PHASES)) {
+            *verdict = Some(graph.has_endless_schema());
+        }
+    }
     let demands: Vec<_> = schemas
         .iter()
         .map(|schema| WORK_PER_VALUE * values_in(schema).count())
@@ -327,6 +334,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
             .map(|at| (demands[at] - spent[at], at))
             .collect();
         waiting.sort_unstable();
+        let mut cut = Vec::new();
         let mut count = waiting.len();
         for equal in waiting.chunk_by(|a, b| a.0 == b.0) {
             let share = left / count;
@@ -338,13 +346,32 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                 }
                 let graph =
                     graphs[at].get_or_insert_with(|| Box::new(SchemaGraph::new(schemas[at])));
+                let before = (budget < demand).then(|| graph.clone());
                 let used = graph.read(phases, budget);
                 spent[at] += used;
                 left -= used;
-                if graph.stopped || !graph.has_work(PHASES) {
-                    verdicts[at] = Some(graph.has_endless_schema());
-                    graphs[at] = None;
+                match before {
+                    Some(before) if graph.stopped && !graph.has_endless_schema() => {
+                        cut.push((demand, at, used, before));
+                    }
+                    _ => finish(&mut graphs[at], &mut verdicts[at]),
                 }
+            }
+            count -= equal.len();
+        }
+        let mut count = cut.len();
+        for equal in cut.chunk_by_mut(|a, b| a.0 == b.0) {
+            let extra = left / count;
+            for (demand, at, used, before) in equal.iter_mut() {
+                if extra > 0 {
+                    spent[*at] -= *used;
+                    left += *used;
+                    let graph = graphs[*at].insert(std::mem::take(before));
+                    let used = graph.read(phases, (*demand).min(*used + extra));
+                    spent[*at] += used;
+                    left -= used;
+                }
+                finish(&mut graphs[*at], &mut verdicts[*at]);
             }
             count -= equal.len();
         }
@@ -453,7 +480,7 @@ const BYTES_PER_STEP: usize = 64;
 
 /// Intersect all constraints on one value before expanding its container kind.
 /// Unsupported assertions may hide a cycle but cannot prove one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SchemaGraph<'a> {
     root: &'a Value,
     root_id: Option<Url>,
@@ -494,6 +521,7 @@ const PHASES: usize = Phase::Optional as usize + 1;
 type Branches<'a> = IndexMap<*const Value, &'a Value>;
 type IdKey = (Vec<*const Value>, Kinds, Vec<*const Value>);
 
+#[derive(Clone)]
 struct NodeToRead<'a> {
     index: usize,
     schemas: Vec<&'a Value>,
@@ -502,6 +530,7 @@ struct NodeToRead<'a> {
     nonempty: Kinds,
 }
 
+#[derive(Clone)]
 enum Deferred<'a> {
     Branches(NodeToRead<'a>, Vec<Rc<Branches<'a>>>),
     Properties(usize, ObjectFields<'a>),
@@ -514,7 +543,7 @@ struct WorkLimit;
 
 type WalkResult<T = ()> = Result<T, WorkLimit>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SchemaNode {
     impossible: bool,
     needs: Vec<usize>,
@@ -536,7 +565,7 @@ enum LiteralCheck<'a> {
 
 type Dependencies = IndexMap<usize, Vec<usize>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ObjectFields<'a> {
     required: IndexSet<usize>,
     dependencies: Dependencies,
@@ -559,7 +588,7 @@ fn additional(part: &Keywords) -> Option<&Value> {
 }
 
 /// The last slot covers the interchangeable tail.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Positions<'a> {
     minimum: u64,
     maximum: u64,
@@ -589,13 +618,13 @@ struct SlotMatch<'a> {
     excluded: Vec<&'a Value>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ArrayEntry<'a> {
     prefix: Vec<&'a Value>,
     items_starting_here: Vec<&'a Value>,
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 enum Property {
     Named(usize),
     Other(String),
@@ -2102,7 +2131,7 @@ impl KindBounds {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum LiteralKey<'a> {
     Embedded(*const Value),
     Scalar(Cow<'a, Value>),
