@@ -687,6 +687,17 @@ fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
             "length, bit {flip}"
         );
     }
+    // For every key: the products of two keys one bit apart differ by the
+    // multiplier shifted left by that bit, and texts whose products are that
+    // far apart either way do not share their top bits.
+    let below = u32::BITS - super::END_BITS.trailing_zeros();
+    for key_bit in 0..u32::BITS {
+        let apart = super::END_KEY_MULTIPLIER.wrapping_shl(key_bit);
+        assert!(
+            apart.min(apart.wrapping_neg()) >= 1 << below,
+            "key bit {key_bit}"
+        );
+    }
     // Past 255 the length shares its bit with the one 256 shorter.
     assert_eq!(super::Candidates::end_bit(first, end, len + 256), bit);
     let candidates = super::Candidates::of(["abc"].into_iter());

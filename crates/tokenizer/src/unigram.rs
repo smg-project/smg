@@ -46,13 +46,13 @@ struct Best {
 }
 
 /// Which texts may be pieces. A text is asked of the model only where some
-/// piece has its first byte and its length and, from two bytes on, its first
-/// byte, its last two bytes and its length. The second test is a set of bits
-/// of a fixed size, one by a hash of those four for every piece: a text it
-/// turns away is no piece, and one it lets through may still be none. A
-/// vocabulary with many more pieces than the set has bits sets most of them,
-/// and then most texts are let through and asked of the model: more asks,
-/// the same ids.
+/// piece has its first byte and its length and, for a text of more than one
+/// character, its first byte, its last two bytes and its length. The second
+/// test is a set of bits of a fixed size, one by a hash of those four for
+/// every piece of two bytes or more: a text it turns away is no piece, and
+/// one it lets through may still be none. A vocabulary with many more pieces
+/// than the set has bits sets most of them, and then most texts are let
+/// through and asked of the model: more asks, the same ids.
 struct Candidates {
     /// Bit `len - 1` of `short[b]`: a piece of `len` bytes, up to
     /// [`SHORT_PIECE`], starts with byte `b`. Bit [`SHORT_PIECE`]: a longer
@@ -75,10 +75,10 @@ const SHORT_PIECE: usize = 31;
 const END_BITS: usize = 1 << 15;
 /// The words of the set of bits of [`Candidates`].
 const END_WORDS: usize = END_BITS / 64;
-/// The odd multiplier of [`Candidates::end_bit`], the 32-bit golden ratio
-/// constant. Two keys one bit apart never share a bit: their products differ
-/// by the multiplier shifted left, at least 2^17 either way, since no 15
-/// bits in a row of it are equal.
+/// The odd multiplier of [`Candidates::end_bit`], a prime near 2^32 over the
+/// golden ratio. Two keys one bit apart never share a bit: their products
+/// differ by the multiplier shifted left, at least 2^17 either way, since no
+/// 15 bits in a row of it are equal.
 const END_KEY_MULTIPLIER: u32 = 0x9E37_79B1;
 
 impl Candidates {
@@ -117,8 +117,8 @@ impl Candidates {
     /// gives, so a piece always finds its own bit set.
     fn end_bit(first: u8, end: [u8; 2], len: usize) -> usize {
         let key = u32::from(first) | u32::from(u16::from_le_bytes(end)) << 8 | (len as u32) << 24;
-        // Each of the top bits of a product with an odd constant depends on
-        // every bit of the key.
+        // The product's top bits: together they depend on every bit of the
+        // key, which its low bits do not.
         (key.wrapping_mul(END_KEY_MULTIPLIER) >> (u32::BITS - END_BITS.trailing_zeros())) as usize
     }
 
