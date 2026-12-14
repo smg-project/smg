@@ -4,24 +4,45 @@ use super::*;
 fn worker_churn_waits_for_the_exact_fleet_on_each_gateway() {
     let stayed = "http://127.0.0.1:12345";
     let restarted = "http://127.0.0.1:1234";
-    let one = format!(r#"{{"workers":[{{"url":"{stayed}"}}]}}"#);
-    let both = format!(r#"{{"workers":[{{"url":"{restarted}"}},{{"url":"{stayed}"}}]}}"#);
-    for (body, removed, registered) in [
-        (one.as_str(), true, false),
-        (both.as_str(), false, true),
-        (r#"{"error":"no list"}"#, false, false),
+    let ready = json!({"url": stayed, "status": "ready"});
+    let other = json!({"url": restarted, "status": "ready"});
+    let draining = json!({"url": restarted, "status": "draining"});
+    for (page, removed, registered, drained) in [
+        (json!({"workers": [ready]}), true, false, false),
+        (json!({"workers": [other, ready]}), false, true, false),
+        (json!({"workers": [ready, draining]}), false, true, true),
+        (
+            json!({"workers": [ready, {"url": restarted}]}),
+            false,
+            true,
+            false,
+        ),
+        (
+            json!({"workers": [other, {"url": stayed, "status": "draining"}]}),
+            false,
+            true,
+            false,
+        ),
+        (json!({"workers": [ready, ready]}), false, false, false),
+        (json!({"error": "no list"}), false, false, false),
     ] {
-        assert_eq!(lists_workers(body, &[stayed]), removed, "{body}");
+        let body = page.to_string();
+        assert_eq!(lists_workers(&body, &[stayed], None), removed, "{body}");
         assert_eq!(
-            lists_workers(body, &[stayed, restarted]),
+            lists_workers(&body, &[stayed, restarted], None),
             registered,
+            "{body}"
+        );
+        assert_eq!(
+            lists_workers(&body, &[stayed], Some(restarted)),
+            drained,
             "{body}"
         );
     }
 }
 
 #[test]
-fn worker_churn_dates_membership_by_the_write_the_leader_acknowledged() {
+fn worker_churn_dates_only_departures_by_the_write_the_leader_acknowledged() {
     let entry = |term, seq, call, worker, timestamp| {
         json!({"timestamp": timestamp, "fields": {
             "message": "membership write", "call": call, "term": term, "seq": seq,
@@ -42,19 +63,16 @@ fn worker_churn_dates_membership_by_the_write_the_leader_acknowledged() {
         entry(2, 6, join, 10, "1970-01-02T00:00:03Z"),
     ]
     .join("\n");
-    for (term, seq, call, worker, expected) in [
-        (1, 5, leave, 7, Some(86_399_999_999)),
-        (2, 5, leave, 7, Some(86_400_000_123)),
-        (2, 6, join, 10, Some(86_403_000_000)),
-        (2, 6, join, 7, None),
-        (2, 7, leave, 7, None),
+    for (term, seq, worker, expected) in [
+        (1, 5, 7, Some(86_399_999_999)),
+        (2, 5, 7, Some(86_400_000_123)),
+        (2, 6, 10, None),
+        (2, 5, 10, None),
+        (2, 7, 7, None),
     ] {
-        assert_eq!(
-            membership_micros(&log, term, seq, call, worker),
-            Ok(expected)
-        );
+        assert_eq!(departure_micros(&log, term, seq, worker), Ok(expected));
     }
-    assert!(membership_micros(&entry(2, 5, leave, 7, "bad"), 2, 5, leave, 7).is_err());
+    assert!(departure_micros(&entry(2, 5, leave, 7, "bad"), 2, 5, 7).is_err());
 }
 
 #[test]
@@ -156,11 +174,36 @@ fn worker_churn_only_the_held_request_keeps_its_lease_during_drain() {
 }
 
 #[test]
-fn worker_churn_every_receipt_must_follow_registration_on_the_leader() {
+fn worker_churn_every_mock_receipt_must_follow_the_start_of_registration() {
     let receipt = |id: &str, at| json!({"x_request_id": id, "arrived_unix_ns": at});
-    for (first, expected) in [(99_999, false), (100_000, true), (100_001, true)] {
-        let records = [receipt("1", first), receipt("2", 101_000)];
-        assert_eq!(request_ids(&records, 100).is_ok(), expected, "{first}");
+    for (first, expected) in [
+        (receipt("1", 99_999), false),
+        (receipt("1", 100_000), true),
+        (receipt("1", 100_001), true),
+        (json!({"x_request_id": "1"}), false),
+        (receipt("missing", 100_001), false),
+    ] {
+        let records = [first, receipt("2", 101_000)];
+        assert_eq!(request_ids(&records, 100).is_ok(), expected, "{records:?}");
+    }
+}
+
+#[test]
+fn worker_churn_an_early_receipt_prevents_registration_even_if_already_answered() {
+    use Event::{Answer, Arrive, Change, Overload};
+
+    for (before, expected) in [
+        (vec![], true),
+        (vec![Overload, Change], true),
+        (vec![Arrive(42)], false),
+        (vec![Arrive(42), Answer(42)], false),
+    ] {
+        let history = History {
+            events: before,
+            ..History::default()
+        };
+        let start = history.start_registration(|| 100);
+        assert_eq!(start.ok(), expected.then_some(100), "{:?}", history.events);
     }
 }
 
@@ -187,7 +230,7 @@ fn worker_churn_departure_stops_fresh_controller_picks_and_idle_stops_all_arriva
         ("old request abandoned", &[Arrive(2), Left(2)], None, false),
         ("queued across departure", queued, None, false),
         ("fresh pick before idle", during, None, false),
-        ("local pick before idle", during, Some(3), true),
+        ("local request already in flight", during, Some(3), true),
         ("queued local after idle", late, Some(1), false),
         ("old dispatch after idle", late, None, false),
         (
@@ -219,7 +262,8 @@ fn worker_churn_held_answers_wait_for_acknowledgement_even_when_the_mock_has_fin
     let mut local = life.arrive(2).expect("a possible local pick");
     life.release(2).expect("a local answer");
     assert_eq!(local.try_recv(), Ok(()));
-    life.events.extend([Event::Answer(0), Event::Answer(2)]);
+    life.finish(0, None);
+    life.finish(2, None);
     assert_eq!(held.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(life.running(), 1);
     life.events.push(Event::Left(1));
@@ -228,7 +272,7 @@ fn worker_churn_held_answers_wait_for_acknowledgement_even_when_the_mock_has_fin
         .send(())
         .expect("release after the acknowledgement");
     assert_eq!(held.try_recv(), Ok(()));
-    life.events.push(Event::Answer(1));
+    life.finish(1, None);
     assert_eq!(life.pending(), Ok(0));
     assert_eq!(life.peaks(&HashSet::from([2])), Ok((1, 2)));
     assert!(life.arrive(3).is_none());
@@ -248,7 +292,7 @@ fn worker_churn_one_reply_stays_held_while_the_other_slots_reopen() {
                 assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
             } else {
                 assert_eq!(reply.try_recv(), Ok(()));
-                history.events.push(Event::Answer(id));
+                history.finish(id, None);
             }
         }
         assert_eq!(history.running(), 1);
@@ -302,27 +346,52 @@ fn worker_churn_only_controller_requests_can_fill_the_limit_under_load() {
 }
 
 #[test]
-fn worker_churn_a_worker_is_idle_only_after_its_last_answer() {
-    use Event::{Answer, Arrive};
+fn worker_churn_live_load_needs_no_event_replay() {
+    for cause in [None, Some("send"), Some("body"), Some("cancelled")] {
+        let history = Mutex::new(History::default());
+        let (held, _) = Forward::start(&history, 1);
+        let (mut other, _) = Forward::start(&history, 2);
+        match cause {
+            None => other.answered(),
+            Some("cancelled") => drop(other),
+            Some(error) => {
+                other.failed(error.to_owned());
+                drop(other);
+            }
+        }
+        let replay = std::mem::take(&mut history.lock().events);
+        assert_eq!(history.lock().running(), 1, "{cause:?}");
+        assert_eq!(history.lock().pending().is_err(), cause.is_some());
+        history.lock().events = replay;
+        held.answered();
+        let history = history.lock();
+        assert_eq!(history.running(), 0, "{cause:?}");
+        assert_eq!(history.peaks(&HashSet::new()).is_err(), cause.is_some());
+    }
+}
 
-    for (events, idle) in [
-        (vec![Arrive(1)], false),
-        (vec![Arrive(1), Arrive(2), Answer(1)], false),
-        (vec![Arrive(1), Answer(1)], true),
-        (vec![Arrive(1), Answer(1), Arrive(2)], false),
+#[test]
+fn worker_churn_a_worker_is_idle_only_after_its_last_answer() {
+    let mut life = History::default();
+    for (id, arriving, pending) in [
+        (1, true, 1),
+        (2, true, 2),
+        (1, false, 1),
+        (2, false, 0),
+        (3, true, 1),
+        (3, false, 0),
     ] {
-        let life = History {
-            events,
-            ..History::default()
-        };
-        assert_eq!(life.pending() == Ok(0), idle, "{:?}", life.events);
+        if arriving {
+            assert!(life.arrive(id).is_none());
+        } else {
+            life.finish(id, None);
+        }
+        assert_eq!(life.pending(), Ok(pending), "{:?}", life.events);
     }
 }
 
 #[test]
 fn worker_churn_a_buffered_reply_cannot_make_a_worker_safe_to_stop() {
-    use Event::{Answer, Arrive};
-
     for (last_released, held, delivered, ready) in [
         (false, Some(1), vec![], false),
         (false, Some(1), vec![2], true),
@@ -336,9 +405,11 @@ fn worker_churn_a_buffered_reply_cannot_make_a_worker_safe_to_stop() {
         (true, None, vec![2, 1], true),
     ] {
         let mut life = History::default();
-        life.events.extend([Arrive(1), Arrive(2), Answer(2)]);
+        assert!(life.arrive(1).is_none());
+        assert!(life.arrive(2).is_none());
+        life.finish(2, None);
         if last_released {
-            life.events.push(Answer(1));
+            life.finish(1, None);
         }
         assert_eq!(
             life.settled(held, |id| delivered.contains(&id)),
@@ -425,7 +496,7 @@ fn worker_churn_a_completed_request_proves_a_join_but_cannot_span_a_departure() 
     let _first = life.arrive(1);
     let _second = life.arrive(2);
     life.release(1).expect("the first answer");
-    life.events.push(Event::Answer(1));
+    life.finish(1, None);
     for (id, since_listing, held) in [(0, false, false), (1, true, false), (2, true, true)] {
         assert_eq!(
             life.accepts(id, Receipt::FirstSince(1)),

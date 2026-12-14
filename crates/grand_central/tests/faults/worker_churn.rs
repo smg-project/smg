@@ -3,7 +3,7 @@
 //! worker within its limit. Retries are off so a request cut by the change fails.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     io::{self, Write},
     net::SocketAddr,
@@ -31,8 +31,8 @@ use tokio::{
 
 use crate::{
     bed::{
-        decision_not_kept, gateway_for, Controllers, CountedWorker, Explanations, Gateway, History,
-        LoadClient, Programs, Receipt, Replication, Retries,
+        decision_not_kept, gateway_for, now_micros, Controllers, CountedWorker, Explanations,
+        Gateway, History, LoadClient, Programs, Receipt, Replication, Retries,
     },
     load::{Load, MODEL},
     net::loopback,
@@ -163,17 +163,16 @@ async fn churned_under_load(churn: Churn) {
         } else {
             &fleet
         };
-        let mut registrations = Vec::with_capacity(WORKERS + 1);
+        let mut registrations = Registrations::default();
         for (worker, &url) in workers.iter_mut().chain([&mut changing]).zip(first) {
-            let (id, at) = controllers
+            let (id, started) = controllers
                 .register_counted(worker)
                 .await
                 .expect("a registration");
-            registrations.push(Registration::new(url, id, at));
+            registrations.push(Registration::new(url, id, started));
         }
-        let ids: Vec<_> = registrations.iter().map(|row| row.id).collect();
         controllers
-            .caught_up(&ids)
+            .caught_up(&registrations.ids)
             .await
             .expect("the standby holds the fleet");
         let mut gateways = Vec::with_capacity(GATEWAYS);
@@ -216,29 +215,41 @@ async fn churned_under_load(churn: Churn) {
             let mut old_life = None;
             if matches!(churn, Churn::Removed | Churn::Restarted) {
                 let drain = churn == Churn::Restarted;
-                let row = &registrations[staying.len()];
-                let id = row.id;
-                // With all slots held, no earlier dispatch to this worker is still on its way.
+                let id = registrations.ids[staying.len()];
+                // All controller slots are held. A local dispatch may still be on its way.
                 let active = placements
-                    .until_placed(&changing, row, &registrations, Receipt::Held(LIMIT))
+                    .until_placed(&changing, id, &registrations, Receipt::Held(LIMIT))
                     .await
                     .expect("a full worker");
                 controllers
                     .leave_under_load(&changing, id, drain, active, placements, async |at| {
-                        registrations[staying.len()].eligible.end = at;
+                        let leaving = registrations
+                            .by_id
+                            .get_mut(&id)
+                            .expect("the departing worker");
+                        leaving.eligible.end = at;
+                        for (gateway, excluded) in gateways.iter_mut().zip(&mut leaving.excluded) {
+                            gateway
+                                .until_workers(staying, drain.then_some(leaving.url))
+                                .await?;
+                            *excluded = Some(DepartureAtGateway {
+                                first_request: next.load(Ordering::SeqCst),
+                                observed_at: now_micros(),
+                            });
+                        }
                         until_both(&mut answers, next.load(Ordering::SeqCst), &registrations)
                             .await
                             .map(|_| ())
                     })
                     .await
                     .expect("a busy worker leaves and empties");
-                for gateway in &mut gateways {
-                    gateway
-                        .until_workers(staying)
-                        .await
-                        .expect("the gateway drops the worker");
-                }
                 if drain {
+                    for gateway in &mut gateways {
+                        gateway
+                            .until_workers(staying, None)
+                            .await
+                            .expect("the gateway drops the drained worker");
+                    }
                     let (new, old) = changing
                         .restart(&programs, &log("worker-restarted"), placements)
                         .await
@@ -248,30 +259,20 @@ async fn churned_under_load(churn: Churn) {
                 }
             }
             if churn != Churn::Removed {
-                let (id, at) = controllers
+                let (id, started) = controllers
                     .register_counted(&mut changing)
                     .await
                     .expect("the new registration");
-                assert!(
-                    registrations.iter().all(|row| row.id != id),
-                    "a new registration needs a new id"
-                );
-                let joined = Registration::new(fleet[staying.len()], id, at);
-                registrations.push(joined);
+                registrations.push(Registration::new(fleet[staying.len()], id, started));
                 for gateway in &mut gateways {
                     gateway
-                        .until_workers(&fleet)
+                        .until_workers(&fleet, None)
                         .await
                         .expect("the gateway lists the new worker");
                 }
                 let first = changing.listed(next);
                 placements
-                    .until_placed(
-                        &changing,
-                        registrations.last().expect("new registration"),
-                        &registrations,
-                        Receipt::FirstSince(first),
-                    )
+                    .until_placed(&changing, id, &registrations, Receipt::FirstSince(first))
                     .await
                     .expect("the registered worker takes a new controller request");
             }
@@ -294,7 +295,7 @@ async fn churned_under_load(churn: Churn) {
                 outcomes.unnamed(&fleet).is_empty(),
                 "every answer names a worker"
             );
-            let mut lives = Vec::with_capacity(registrations.len());
+            let mut lives = Vec::with_capacity(registrations.ids.len());
             for worker in workers {
                 lives.push(
                     worker
@@ -314,7 +315,7 @@ async fn churned_under_load(churn: Churn) {
             check_counters(&gateways, &local, outcomes.len()).await;
             let peaks: Vec<_> = lives
                 .iter()
-                .zip(&registrations)
+                .zip(registrations.in_order())
                 .map(|(life, row)| {
                     life.peaks(&local)
                         .map_err(|e| format!("{} ({}): {e}", row.url, row.id))
@@ -347,10 +348,11 @@ async fn churned_under_load(churn: Churn) {
 fn numbered_chats<F>(
     gateways: Vec<SocketAddr>,
     ids: Arc<AtomicUsize>,
-    record: impl Fn(usize, String) -> F + Clone + Send + Sync + 'static,
+    records: watch::Sender<Answers>,
+    explain: impl Fn(usize, String) -> F + Clone + Send + Sync + 'static,
 ) -> Router
 where
-    F: Future<Output = ()> + Send + 'static,
+    F: Future<Output = Result<Placement, String>> + Send + 'static,
 {
     const ROUTED: &str = "x-smg-routed-worker-id";
     const ID: &str = "x-request-id";
@@ -362,32 +364,46 @@ where
         let number = ids.fetch_add(1, Ordering::SeqCst);
         let gateway = gateways[gateway_for(number, gateways.len())];
         let id = number.to_string();
-        let record = record.clone();
+        let records = records.clone();
+        let explain = explain.clone();
         let chat = client
             .post(format!("http://{gateway}/v1/chat/completions"))
             .header(ID, id.as_str())
             .header("content-type", "application/json")
             .body(body);
-        async move {
-            let answer = chat.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let checked = async move {
+            let invalid = |cause| (StatusCode::BAD_GATEWAY, cause);
+            let answer = chat
+                .send()
+                .await
+                .map_err(|error| invalid(format!("send to {gateway}: {error}")))?;
             if answer.status() != StatusCode::OK {
-                return Err(answer.status());
+                let status = answer.status();
+                return Err((status, format!("gateway {gateway} returned {status}")));
             }
-            if answer
+            let echo = answer
                 .headers()
                 .get(ID)
-                .is_none_or(|echo| echo != id.as_str())
-            {
-                return Err(StatusCode::BAD_GATEWAY);
+                .ok_or_else(|| invalid(format!("missing {ID}")))?;
+            if echo != id.as_str() {
+                return Err(invalid(format!("expected {ID} {id}, got {echo:?}")));
             }
             let worker = answer
                 .headers()
                 .get(ROUTED)
                 .cloned()
-                .ok_or(StatusCode::BAD_GATEWAY)?;
-            let body = answer.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let chat: ChatCompletionResponse =
-                serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+                .ok_or_else(|| invalid(format!("missing {ROUTED}")))?;
+            let url = worker
+                .to_str()
+                .map_err(|error| invalid(format!("invalid {ROUTED}: {error}")))?
+                .trim_end_matches('/')
+                .to_owned();
+            let body = answer
+                .bytes()
+                .await
+                .map_err(|error| invalid(format!("reading chat body: {error}")))?;
+            let chat: ChatCompletionResponse = serde_json::from_slice(&body)
+                .map_err(|error| invalid(format!("decoding chat: {error}")))?;
             if chat.object != "chat.completion"
                 || chat.model != MODEL
                 || !matches!(chat.choices.as_slice(), [choice]
@@ -395,14 +411,27 @@ where
                         && choice.message.content.as_deref() == Some("mock")
                         && choice.finish_reason.as_deref() == Some("stop"))
             {
-                return Err(StatusCode::BAD_GATEWAY);
+                return Err(invalid(format!("unexpected chat completion: {chat:?}")));
             }
-            let url = worker
-                .to_str()
-                .map_err(|_| StatusCode::BAD_GATEWAY)?
-                .trim_end_matches('/');
-            record(number, url.to_owned()).await;
-            Ok(([(ROUTED, worker)], body))
+            Ok((url, ([(ROUTED, worker)], body)))
+        };
+        async move {
+            // Read both samples at the answer, before later traffic can evict them.
+            let (pick, reply) = match checked.await {
+                Ok((url, reply)) => (explain(number, url).await, Ok(reply)),
+                Err((status, cause)) => (Err(cause), Err(status)),
+            };
+            records.send_modify(|records| {
+                if let Ok(picks) = records {
+                    match pick {
+                        Ok(pick) => {
+                            picks.insert(number, pick);
+                        }
+                        Err(error) => *records = Err(format!("request {number}: {error}")),
+                    }
+                }
+            });
+            reply
         }
     };
     Router::new().route("/v1/chat/completions", post(forward))
@@ -423,12 +452,15 @@ async fn with_request_ids(
         records: watch::Sender::new(Ok(BTreeMap::new())),
     });
     let observed = Arc::clone(&placements);
-    let app = numbered_chats(gateways, Arc::clone(&next), move |id, url| {
-        let observed = Arc::clone(&observed);
-        async move {
-            observed.record(id, url).await;
-        }
-    });
+    let app = numbered_chats(
+        gateways,
+        Arc::clone(&next),
+        placements.records.clone(),
+        move |id, url| {
+            let observed = Arc::clone(&observed);
+            async move { observed.read(id, url).await }
+        },
+    );
     let (stop, stopped) = oneshot::channel();
     let serve = async move {
         axum::serve(listener, app)
@@ -442,28 +474,66 @@ async fn with_request_ids(
         stop.send(()).expect("the load listener");
         answered
     };
-    let (answered, served) = tokio::join!(exercise, serve);
-    served.expect("the numbered load");
-    assert_eq!(
-        next.load(Ordering::SeqCst),
-        answered,
-        "every numbered request has an answer"
-    );
+    let mut failures = placements.records.subscribe();
+    tokio::select! {
+        biased;
+        Ok(failed) = failures.wait_for(Result::is_err) => {
+            failed.as_ref().expect("a complete numbered chat");
+        }
+        (answered, served) = async { tokio::join!(exercise, serve) } => {
+            served.expect("the numbered load");
+            assert_eq!(
+                next.load(Ordering::SeqCst),
+                answered,
+                "every numbered request has an answer"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DepartureAtGateway {
+    first_request: usize,
+    observed_at: i64,
 }
 
 struct Registration<'a> {
     url: &'a str,
     id: u64,
     eligible: Range<i64>,
+    excluded: [Option<DepartureAtGateway>; GATEWAYS],
 }
 
 impl<'a> Registration<'a> {
-    fn new(url: &'a str, id: u64, published: i64) -> Self {
+    fn new(url: &'a str, id: u64, started: i64) -> Self {
         Self {
             url,
             id,
-            eligible: published..i64::MAX,
+            eligible: started..i64::MAX,
+            excluded: [None; GATEWAYS],
         }
+    }
+}
+
+#[derive(Default)]
+struct Registrations<'a> {
+    ids: Vec<u64>,
+    by_id: HashMap<u64, Registration<'a>>,
+    latest_by_url: HashMap<&'a str, u64>,
+}
+
+impl<'a> Registrations<'a> {
+    fn push(&mut self, row: Registration<'a>) {
+        self.ids.push(row.id);
+        self.latest_by_url.insert(row.url, row.id);
+        assert!(
+            self.by_id.insert(row.id, row).is_none(),
+            "a new registration needs a new id"
+        );
+    }
+
+    fn in_order(&self) -> impl Iterator<Item = &Registration<'a>> {
+        self.ids.iter().map(move |id| &self.by_id[id])
     }
 }
 
@@ -518,28 +588,37 @@ fn local_pick(status: u16, page: &Value, url: &str) -> Result<Option<i64>, Strin
 
 struct Placement {
     url: String,
+    observed_at: i64,
     local_at: Option<i64>,
     controller: Option<ControllerPick>,
 }
 
 impl Placement {
-    // Admission can delay a pick across a membership change. Check every controller
-    // target at decision time, including alternatives the gateway never dispatches.
+    // Registration audits can lag. All targets must fit one fleet between pick and receipt or reply.
     fn by_controller(
         &self,
         id: usize,
-        served: &Registration<'_>,
-        registrations: &[Registration<'_>],
+        served: u64,
+        registrations: &Registrations<'_>,
     ) -> Result<bool, String> {
+        let served = &registrations.by_id[&served];
+        let mut named = false;
         if let Some(pick) = &self.controller {
+            let mut earliest = pick.at_micros;
+            let mut end = i64::MAX;
             for &target in &pick.targets {
-                if !registrations
-                    .iter()
-                    .any(|row| row.id == target && row.eligible.contains(&pick.at_micros))
-                {
+                let Some(row) = registrations.by_id.get(&target) else {
                     return Err(format!(
-                        "controller named ineligible worker {target} for request {id} at {}",
-                        pick.at_micros
+                        "controller named unknown worker {target} for request {id}"
+                    ));
+                };
+                named |= target == served.id;
+                earliest = earliest.max(row.eligible.start);
+                end = end.min(row.eligible.end);
+                if earliest > self.observed_at || earliest >= end {
+                    return Err(format!(
+                        "ineligible controller targets {:?} for request {id} at {}",
+                        pick.targets, pick.at_micros
                     ));
                 }
             }
@@ -550,20 +629,26 @@ impl Placement {
                 self.url, served.url
             ));
         }
-        if let Some(at) = self.local_at {
-            if at < served.eligible.start {
+        if let Some(left) = served.excluded[gateway_for(id, GATEWAYS)] {
+            // A request ID dates submission. Admission can hold an older request past departure.
+            if id >= left.first_request || self.local_at.is_some_and(|at| at > left.observed_at) {
                 return Err(format!(
-                    "request {id} placed locally at {at} before registration of {} at {}",
-                    served.id, served.eligible.start
+                    "request {id} reached {} after its gateway saw the departure",
+                    served.id
+                ));
+            }
+        }
+        if let Some(at) = self.local_at {
+            // A local id fingerprints the URL, which survives a restart.
+            if at < served.eligible.start || at > self.observed_at {
+                return Err(format!(
+                    "request {id} placed locally at {at} outside registration {} ({}..={})",
+                    served.id, served.eligible.start, self.observed_at
                 ));
             }
             return Ok(false);
         }
-        if self
-            .controller
-            .as_ref()
-            .is_some_and(|pick| pick.targets.contains(&served.id))
-        {
+        if named {
             return Ok(true);
         }
         Err(format!(
@@ -597,59 +682,41 @@ impl LoadClient for Placements {
 
 impl Placements {
     async fn read(&self, id: usize, url: String) -> Result<Placement, String> {
+        let observed_at = now_micros();
         let ((status, page), record) = tokio::try_join!(
             self.explanations.local(id),
             self.explanations.controller(id)
         )?;
-        let local_at =
-            local_pick(status, &page, &url).map_err(|error| format!("request {id}: {error}"))?;
+        let local_at = local_pick(status, &page, &url)?;
         Ok(Placement {
             url,
+            observed_at,
             local_at,
-            controller: record
-                .map(ControllerPick::from_record)
-                .transpose()
-                .map_err(|error| format!("request {id}: {error}"))?,
+            controller: record.map(ControllerPick::from_record).transpose()?,
         })
     }
 
     async fn until_placed(
         &self,
         worker: &CountedWorker,
-        registration: &Registration<'_>,
-        registrations: &[Registration<'_>],
+        registration: u64,
+        registrations: &Registrations<'_>,
         receipt: Receipt,
     ) -> Result<usize, String> {
         worker
             .until_placed(receipt, async |id| {
-                self.read(id, worker.url().to_owned()).await?.by_controller(
-                    id,
-                    registration,
-                    registrations,
-                )
+                self.read(id, worker.url().to_owned())
+                    .await
+                    .map_err(|error| format!("request {id}: {error}"))?
+                    .by_controller(id, registration, registrations)
             })
             .await
-    }
-
-    // Read both samples at the answer, before later traffic can evict them.
-    async fn record(&self, id: usize, url: String) {
-        let pick = self.read(id, url).await;
-        self.records.send_modify(|records| {
-            if let Ok(picks) = records {
-                match pick {
-                    Ok(pick) => {
-                        picks.insert(id, pick);
-                    }
-                    Err(error) => *records = Err(error),
-                }
-            }
-        });
     }
 
     fn local_requests(
         &self,
         lives: &[History],
-        registrations: &[Registration<'_>],
+        registrations: &Registrations<'_>,
         answered: usize,
     ) -> HashSet<usize> {
         let records = self.records.borrow();
@@ -660,17 +727,17 @@ impl Placements {
         let mut local = HashSet::new();
         assert_eq!(
             lives.len(),
-            registrations.len(),
+            registrations.ids.len(),
             "one history per registration"
         );
         assert_eq!(picks.len(), answered, "one placement per answer");
-        for (life, worker) in lives.iter().zip(registrations) {
+        for (life, worker) in lives.iter().zip(registrations.in_order()) {
             for id in life.request_ids() {
                 assert!(!seen[id], "two receipts for request {id}");
                 seen[id] = true;
                 let pick = &picks[&id];
                 let remote = pick
-                    .by_controller(id, worker, registrations)
+                    .by_controller(id, worker.id, registrations)
                     .expect("the controller names a live worker");
                 if !remote {
                     local.insert(id);
@@ -689,7 +756,7 @@ impl Placements {
 async fn until_both(
     answers: &mut watch::Receiver<Answers>,
     first: usize,
-    registrations: &[Registration<'_>],
+    registrations: &Registrations<'_>,
 ) -> Result<[u64; GATEWAYS], String> {
     let mut counts = [0; GATEWAYS];
     let ready = async {
@@ -716,16 +783,15 @@ async fn until_both(
 fn controller_counts(
     picks: &BTreeMap<usize, Placement>,
     first: usize,
-    registrations: &[Registration<'_>],
+    registrations: &Registrations<'_>,
 ) -> Result<[u64; GATEWAYS], String> {
     let mut counts = [0; GATEWAYS];
     for (&id, pick) in picks.range(first..) {
         let worker = registrations
-            .iter()
-            .rev()
-            .find(|row| row.url == pick.url)
+            .latest_by_url
+            .get(pick.url.as_str())
             .ok_or_else(|| format!("request {id} reached unknown worker {}", pick.url))?;
-        if pick.by_controller(id, worker, registrations)? {
+        if pick.by_controller(id, *worker, registrations)? {
             counts[gateway_for(id, GATEWAYS)] += 1;
         }
     }
@@ -767,6 +833,14 @@ fn check_peaks(peaks: &[(usize, usize)]) -> Result<(), String> {
     Ok(())
 }
 
+fn registered<const N: usize>(rows: [Registration<'_>; N]) -> Registrations<'_> {
+    let mut log = Registrations::default();
+    for row in rows {
+        log.push(row);
+    }
+    log
+}
+
 fn decision(at_micros: i64, targets: &[u64]) -> DecisionRecord {
     use smg_grand_central::service::proto::{Decision, Pick, Target};
 
@@ -787,6 +861,7 @@ fn decision(at_micros: i64, targets: &[u64]) -> DecisionRecord {
 fn placement(url: &str, local: bool, at_micros: i64, targets: &[u64]) -> Placement {
     Placement {
         url: url.to_owned(),
+        observed_at: at_micros,
         local_at: local.then_some(at_micros),
         controller: (!targets.is_empty()).then(|| {
             ControllerPick::from_record(decision(at_micros, targets)).expect("a controller pick")
@@ -839,10 +914,10 @@ fn a_controller_record_needs_a_decision_time_and_targets() {
 
 #[test]
 fn a_receipt_proves_a_controller_pick_only_on_the_named_registration() {
-    let rows = [
+    let rows = registered([
         Registration::new("worker", 7, 1),
         Registration::new("another", 8, 1),
-    ];
+    ]);
     for (local, targets, expected) in [
         (false, vec![7], Some(true)),
         (false, vec![8, 7], Some(true)),
@@ -852,7 +927,7 @@ fn a_receipt_proves_a_controller_pick_only_on_the_named_registration() {
         (true, vec![7], Some(false)),
     ] {
         let pick = placement("worker", local, 1, &targets);
-        assert_eq!(pick.by_controller(1, &rows[0], &rows).ok(), expected);
+        assert_eq!(pick.by_controller(1, 7, &rows).ok(), expected);
     }
 }
 
@@ -860,12 +935,12 @@ fn a_receipt_proves_a_controller_pick_only_on_the_named_registration() {
 fn every_controller_target_must_be_eligible_at_the_pick_even_before_a_fallback() {
     let mut old = Registration::new("same", 7, 1);
     old.eligible.end = 100;
-    let rows = [
+    let rows = registered([
         old,
-        Registration::new("a", 8, 1),
-        Registration::new("b", 9, 1),
+        Registration::new("a", 8, 2),
+        Registration::new("b", 9, 3),
         Registration::new("same", 10, 101),
-    ];
+    ]);
     for (case, at, local, targets, served, expected) in [
         ("earlier pick", 99, false, vec![7], 7, true),
         ("earlier fallback", 99, true, vec![7], 8, true),
@@ -904,11 +979,11 @@ fn every_controller_target_must_be_eligible_at_the_pick_even_before_a_fallback()
         ("gateway alone", 101, true, vec![], 8, true),
         ("local after a live pick", 101, true, vec![8], 9, true),
     ] {
-        let worker = rows.iter().find(|row| row.id == served).expect("a receipt");
+        let worker = &rows.by_id[&served];
         let pick = placement(worker.url, local, at, &targets);
         for id in [0, 1_000] {
             assert_eq!(
-                pick.by_controller(id, worker, &rows).is_ok(),
+                pick.by_controller(id, served, &rows).is_ok(),
                 expected,
                 "{case}, request {id}"
             );
@@ -917,16 +992,101 @@ fn every_controller_target_must_be_eligible_at_the_pick_even_before_a_fallback()
 }
 
 #[test]
-fn a_local_dispatch_to_the_reused_address_must_follow_publication() {
-    let replacement = Registration::new("same", 10, 101);
-    for (at, expected) in [(99, false), (100, false), (101, true), (102, true)] {
-        let picked = placement("same", true, at, &[]);
-        let result = picked.by_controller(2, &replacement, std::slice::from_ref(&replacement));
+fn a_request_overlapping_registration_can_see_either_fleet() {
+    let mut old = Registration::new("joining", 7, 2);
+    old.eligible.end = 98;
+    let rows = registered([
+        Registration::new("staying", 8, 1),
+        old,
+        Registration::new("joining", 10, 100),
+    ]);
+    for (case, at, reply, local, targets, served, expected) in [
+        ("finished before", 90, 99, false, vec![10], 10, None),
+        ("unused before", 90, 99, false, vec![8, 10], 8, None),
+        ("fallback before", 90, 99, true, vec![10], 8, None),
+        ("local before", 90, 99, true, vec![], 10, None),
+        ("old fleet", 95, 110, false, vec![8], 8, Some(true)),
+        ("queued", 95, 110, false, vec![10], 10, Some(true)),
+        ("old alternate", 95, 110, false, vec![8, 7], 8, Some(true)),
+        ("both lives", 95, 110, false, vec![8, 7, 10], 8, None),
+        ("both before fallback", 95, 110, true, vec![10, 7], 8, None),
+        ("before audit", 105, 109, false, vec![10], 10, Some(true)),
+        ("alternate", 105, 109, false, vec![8, 10], 8, Some(true)),
+        ("fallback", 105, 109, true, vec![10], 8, Some(false)),
+        ("local", 105, 109, true, vec![], 10, Some(false)),
+        ("unknown", 105, 109, false, vec![8, 11], 8, None),
+        ("pick after reply", 110, 109, false, vec![10], 10, None),
+        ("local after reply", 110, 109, true, vec![], 10, None),
+        (
+            "after acknowledgement",
+            120,
+            130,
+            false,
+            vec![10],
+            10,
+            Some(true),
+        ),
+    ] {
+        let worker = &rows.by_id[&served];
+        let mut pick = placement(worker.url, local, at, &targets);
+        pick.observed_at = reply;
         assert_eq!(
-            result == Ok(false),
+            pick.by_controller(42, served, &rows).ok(),
             expected,
-            "local decision at {at}: {result:?}"
+            "{case}, reply at {reply}"
         );
+    }
+}
+
+#[test]
+fn a_late_reply_cannot_turn_an_old_local_pick_into_a_pick_of_the_replacement() {
+    let mut old = Registration::new("same", 7, 1);
+    old.eligible.end = 90;
+    let rows = registered([old, Registration::new("same", 10, 100)]);
+    for (case, at, targets, expected) in [
+        ("previous worker", 89, vec![], None),
+        ("while absent", 99, vec![], None),
+        ("old fallback", 89, vec![7], None),
+        ("registration starts", 100, vec![], Some(false)),
+        ("before audit", 101, vec![10], Some(false)),
+        ("after acknowledgement", 110, vec![], Some(false)),
+    ] {
+        let mut picked = placement("same", true, at, &targets);
+        picked.observed_at = 120;
+        assert_eq!(picked.by_controller(2, 10, &rows).ok(), expected, "{case}");
+        let counts = controller_counts(&BTreeMap::from([(2, picked)]), 2, &rows);
+        assert_eq!(counts.ok(), expected.map(|_| [0, 0]), "{case}");
+    }
+}
+
+#[test]
+fn each_gateway_stops_local_dispatch_once_it_observes_departure() {
+    let mut old = Registration::new("old", 7, 1);
+    old.eligible.end = 90;
+    old.excluded = [
+        Some(DepartureAtGateway {
+            first_request: 4,
+            observed_at: 100,
+        }),
+        Some(DepartureAtGateway {
+            first_request: 7,
+            observed_at: 110,
+        }),
+    ];
+    let rows = registered([old]);
+    for (case, id, at, expected) in [
+        ("in flight", 2, 89, true),
+        ("awaiting the watch", 2, 95, true),
+        ("queued at the first gateway", 2, 105, false),
+        ("second gateway still unaware", 5, 105, true),
+        ("queued at the second gateway", 5, 111, false),
+        ("first new request", 4, 100, false),
+        ("second gateway caught up", 7, 110, false),
+    ] {
+        let mut pick = placement("old", true, at, &[]);
+        pick.observed_at = 120;
+        let result = pick.by_controller(id, 7, &rows);
+        assert_eq!(result == Ok(false), expected, "{case}: {result:?}");
     }
 }
 
@@ -934,14 +1094,19 @@ fn a_local_dispatch_to_the_reused_address_must_follow_publication() {
 fn fresh_controller_picks_on_survivors_are_required_while_draining() {
     let mut old = Registration::new("old", 7, 1);
     old.eligible.end = 100;
-    let live = &[
+    old.excluded = [Some(DepartureAtGateway {
+        first_request: 4,
+        observed_at: 100,
+    }); GATEWAYS];
+    let live = &registered([
         old,
-        Registration::new("a", 8, 1),
-        Registration::new("b", 9, 1),
-    ];
+        Registration::new("a", 8, 2),
+        Registration::new("b", 9, 3),
+    ]);
     for (case, url, local, targets, expected) in [
         ("one local", "b", true, vec![9], Some([1, 0])),
-        ("local only", "old", true, vec![], Some([1, 0])),
+        ("fresh local on draining worker", "old", true, vec![], None),
+        ("fallback to draining worker", "old", true, vec![9], None),
         ("one draining", "old", false, vec![7], None),
         ("stale alternate", "a", false, vec![8, 7], None),
         ("stale then local", "b", true, vec![8, 7], None),
@@ -973,15 +1138,16 @@ fn answers_while_stopping_cannot_prove_controller_use_under_load() {
             .into_iter()
             .map(|id| (id, placement("a", id == 5, 100, &[8])))
             .collect();
-        let counts = controller_counts(&answers, first, &[Registration::new("a", 8, 1)])
-            .expect("live picks");
+        let counts =
+            controller_counts(&answers, first, &registered([Registration::new("a", 8, 1)]))
+                .expect("live picks");
         assert_eq!(counts, expected, "{case}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn both_gateways_need_controller_placements_for_requests_sent_after_the_change() {
-    let live = &[Registration::new("a", 8, 1)];
+    let live = &registered([Registration::new("a", 8, 1)]);
     for (case, local, later, expected) in [
         ("both already answered", vec![], vec![], [2, 2]),
         ("first still local", vec![4, 6], vec![8], [1, 2]),
@@ -1034,51 +1200,56 @@ async fn only_a_complete_chat_from_the_gateway_counts_as_an_answer() -> io::Resu
         "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{chat}\r\n",
         chat.len()
     );
-    for (case, id, reply, valid) in [
-        ("whole", 42, sized(chat), true),
-        ("chunked", 42, format!("{chunk}0\r\n\r\n"), true),
-        ("another request", 43, sized(chat), false),
+    let ok = "200 OK\r\nx-request-id: 42\r\nx-smg-routed-worker-id: worker";
+    let no_id = "200 OK\r\nx-smg-routed-worker-id: worker";
+    let wrong_id = "200 OK\r\nx-request-id: 43\r\nx-smg-routed-worker-id: worker";
+    let no_worker = "200 OK\r\nx-request-id: 42";
+    let non_ascii = "200 OK\r\nx-request-id: 42\r\nx-smg-routed-worker-id: café";
+    let invalid = |cause| Err((StatusCode::BAD_GATEWAY, cause));
+    let missing_id = invalid("missing x-request-id");
+    let mismatched_id = invalid("expected x-request-id 42");
+    let missing_worker = invalid("missing x-smg-routed-worker-id");
+    let bad_worker = invalid("invalid x-smg-routed-worker-id");
+    let unavailable = Err((StatusCode::SERVICE_UNAVAILABLE, "503"));
+    let truncated = invalid("reading chat body");
+    let bad_json = invalid("decoding chat");
+    let bad_choice = invalid("unexpected chat completion");
+    let short = format!("Content-Length: {}\r\n\r\n{chat}", chat.len() + 1);
+    let unfinished = sized(&chat.replace("\"stop\"", "null"));
+    let wrong = sized(&chat.replace("\"mock\"", "\"other\""));
+    for (case, headers, reply, expected) in [
+        ("whole", ok, sized(chat), Ok(())),
+        ("chunked", ok, format!("{chunk}0\r\n\r\n"), Ok(())),
+        ("no request id", no_id, sized(chat), missing_id),
+        ("another request", wrong_id, sized(chat), mismatched_id),
+        ("no worker", no_worker, sized(chat), missing_worker),
+        ("invalid worker header", non_ascii, sized(chat), bad_worker),
+        ("unavailable", "503 Unavailable", sized(""), unavailable),
+        ("connection closed", "", String::new(), invalid("send")),
         (
             "headers alone",
-            42,
+            ok,
             "Content-Length: 7\r\n\r\n".to_owned(),
-            false,
+            truncated,
         ),
-        (
-            "short frame",
-            42,
-            format!("Content-Length: {}\r\n\r\n{chat}", chat.len() + 1),
-            false,
-        ),
-        ("last chunk missing", 42, chunk, false),
-        ("cut JSON", 42, sized(&chat[..chat.len() - 1]), false),
-        ("other JSON", 42, sized("{}"), false),
-        (
-            "unfinished choice",
-            42,
-            sized(&chat.replace("\"stop\"", "null")),
-            false,
-        ),
-        (
-            "wrong answer",
-            42,
-            sized(&chat.replace("\"mock\"", "\"other\"")),
-            false,
-        ),
+        ("short frame", ok, short, truncated),
+        ("last chunk missing", ok, chunk, truncated),
+        ("cut JSON", ok, sized(&chat[..chat.len() - 1]), bad_json),
+        ("other JSON", ok, sized("{}"), bad_json),
+        ("unfinished choice", ok, unfinished, bad_choice),
+        ("wrong answer", ok, wrong, bad_choice),
     ] {
         let listener = TcpListener::bind(loopback()).await?;
-        let delivered = Arc::new(AtomicUsize::new(0));
-        let received = Arc::clone(&delivered);
+        let (records, mut answers) = watch::channel::<Answers>(Ok(BTreeMap::new()));
         let route = numbered_chats(
             vec![listener.local_addr()?],
             Arc::new(AtomicUsize::new(42)),
-            move |id, url| {
-                let received = Arc::clone(&received);
-                async move {
-                    assert_eq!(id, 42);
-                    assert_eq!(url, "worker");
-                    received.fetch_add(1, Ordering::SeqCst);
-                }
+            records.clone(),
+            move |id, url| async move {
+                assert!(expected.is_ok(), "{case}: invalid chat reached Explain");
+                assert_eq!(id, 42);
+                assert_eq!(url, "worker");
+                Ok(placement(&url, false, 1, &[7]))
             },
         );
         let request = Request::post("/v1/chat/completions")
@@ -1095,10 +1266,10 @@ async fn only_a_complete_chat_from_the_gateway_counts_as_an_answer() -> io::Resu
             let mut body = [0; 5];
             sent.read_exact(&mut body).await?;
             assert_eq!(&body, b"hello");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: worker\r\n\
-                 x-request-id: {id}\r\nConnection: close\r\n{reply}"
-            );
+            if headers.is_empty() {
+                return Ok(());
+            }
+            let response = format!("HTTP/1.1 {headers}\r\nConnection: close\r\n{reply}");
             sent.get_mut().write_all(response.as_bytes()).await
         };
         let (answer, sent) =
@@ -1107,13 +1278,26 @@ async fn only_a_complete_chat_from_the_gateway_counts_as_an_answer() -> io::Resu
                 .expect("the gateway closed the connection");
         sent?;
         let answer = answer.expect("the load's answer");
-        assert_eq!(answer.status() == StatusCode::OK, valid, "{case}");
-        assert_eq!(
-            delivered.load(Ordering::SeqCst),
-            usize::from(valid),
-            "{case}"
+        assert!(
+            answers.has_changed().expect("the recorder"),
+            "{case}: no result for request 42"
         );
-        if valid {
+        if let Err((status, cause)) = expected {
+            assert_eq!(answer.status(), status, "{case}");
+            let error = until_both(&mut answers, 42, &Registrations::default())
+                .await
+                .expect_err("a failed chat");
+            assert!(
+                error.contains("request 42") && error.contains(cause),
+                "{case}: {error}"
+            );
+        } else {
+            assert_eq!(answer.status(), StatusCode::OK, "{case}");
+            assert!(answers
+                .borrow()
+                .as_ref()
+                .expect("an answer")
+                .contains_key(&42));
             assert_eq!(answer.headers()["x-smg-routed-worker-id"], "worker");
             let body = to_bytes(answer.into_body(), 1024)
                 .await

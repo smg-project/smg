@@ -282,9 +282,9 @@ impl MockWorker {
             .map_err(|error| format!("{path}: {error}"))
     }
 
-    async fn receipts(&self, registered_micros: Option<i64>) -> Result<Vec<usize>, String> {
-        let registered = registered_micros.ok_or("worker has no registration")?;
-        request_ids(&self.records().await?, registered)
+    async fn receipts(&self, started_micros: Option<i64>) -> Result<Vec<usize>, String> {
+        let started = started_micros.ok_or("worker has no registration")?;
+        request_ids(&self.records().await?, started)
     }
 
     /// When each request reached the worker, by its receipts.
@@ -306,16 +306,16 @@ impl MockWorker {
     }
 }
 
-fn request_ids(records: &[Value], registered_micros: i64) -> Result<Vec<usize>, String> {
+fn request_ids(records: &[Value], started_micros: i64) -> Result<Vec<usize>, String> {
     records
         .iter()
         .map(|receipt| {
             let arrived = receipt["arrived_unix_ns"]
                 .as_i64()
                 .ok_or_else(|| format!("an undated request: {receipt}"))?;
-            if arrived / 1_000 < registered_micros {
+            if arrived / 1_000 < started_micros {
                 return Err(format!(
-                    "request before registration at {registered_micros}: {receipt}"
+                    "request before registration at {started_micros}: {receipt}"
                 ));
             }
             receipt["x_request_id"]
@@ -364,7 +364,6 @@ impl Arrivals {
 enum Event {
     Arrive(usize),
     Answer(usize),
-    Failed(usize, String),
     Overload,
     Change,
     Listed(usize),
@@ -385,10 +384,19 @@ pub trait LoadClient {
 #[derive(Default)]
 pub struct History {
     events: Vec<Event>,
+    running: usize,
+    failure: Option<String>,
     paused: Option<HashMap<usize, oneshot::Sender<()>>>,
 }
 
 impl History {
+    fn start_registration(&self, now: impl FnOnce() -> i64) -> Result<i64, String> {
+        if let Some(id) = self.request_ids().next() {
+            return Err(format!("request {id} arrived before registration started"));
+        }
+        Ok(now())
+    }
+
     pub fn request_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.events.iter().filter_map(|event| match event {
             Event::Arrive(id) => Some(*id),
@@ -397,18 +405,12 @@ impl History {
     }
 
     fn running(&self) -> usize {
-        self.events.iter().fold(0, |count, event| match event {
-            Event::Arrive(_) => count + 1,
-            Event::Answer(_) | Event::Failed(..) => count - 1,
-            _ => count,
-        })
+        self.running
     }
 
     fn pending(&self) -> Result<usize, String> {
-        for event in &self.events {
-            if let Event::Failed(id, cause) = event {
-                return Err(format!("request {id} failed: {cause}"));
-            }
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
         }
         Ok(self.running())
     }
@@ -424,11 +426,25 @@ impl History {
     }
 
     fn arrive(&mut self, id: usize) -> Option<oneshot::Receiver<()>> {
+        self.running += 1;
         self.events.push(Event::Arrive(id));
         let paused = self.paused.as_mut()?;
         let (release, wait) = oneshot::channel();
         paused.insert(id, release);
         Some(wait)
+    }
+
+    fn finish(&mut self, id: usize, failure: Option<String>) {
+        self.running -= 1;
+        if let Some(paused) = &mut self.paused {
+            paused.remove(&id);
+        }
+        if let Some(cause) = failure {
+            self.failure
+                .get_or_insert_with(|| format!("request {id} failed: {cause}"));
+        } else {
+            self.events.push(Event::Answer(id));
+        }
     }
 
     fn pause(&mut self) {
@@ -472,7 +488,9 @@ impl History {
     // The controller limit holds from the first request to the last answer.
     // Only the overload before we pause replies can prove the load filled a worker.
     pub fn peaks(&self, local: &HashSet<usize>) -> Result<(usize, usize), String> {
+        self.pending()?;
         let mut held = HashSet::new();
+        let mut controller_running = 0;
         let mut departed = false;
         let mut needs_pick = None;
         let mut measuring = false;
@@ -481,7 +499,7 @@ impl History {
             match *event {
                 Event::Overload => {
                     measuring = true;
-                    peaks.0 = held.difference(local).count();
+                    peaks.0 = controller_running;
                 }
                 Event::Change => measuring = false,
                 Event::Listed(next) => needs_pick = Some(next),
@@ -507,19 +525,17 @@ impl History {
                         needs_pick = None;
                     }
                     held.insert(id);
-                    let running = held.difference(local).count();
+                    controller_running += usize::from(controller);
                     if measuring {
-                        peaks.0 = peaks.0.max(running);
+                        peaks.0 = peaks.0.max(controller_running);
                     }
-                    peaks.1 = peaks.1.max(running);
+                    peaks.1 = peaks.1.max(controller_running);
                 }
                 Event::Answer(id) => {
                     if !held.remove(&id) {
                         return Err(format!("answer for an absent request {id}"));
                     }
-                }
-                Event::Failed(id, ref cause) => {
-                    return Err(format!("request {id} failed: {cause}"));
+                    controller_running -= usize::from(!local.contains(&id));
                 }
             }
         }
@@ -543,23 +559,30 @@ struct Forward<'a> {
     failure: Option<String>,
 }
 
-impl Forward<'_> {
+impl<'a> Forward<'a> {
+    fn start(history: &'a Mutex<History>, id: usize) -> (Self, Option<oneshot::Receiver<()>>) {
+        let release = history.lock().arrive(id);
+        let forward = Self {
+            history,
+            id,
+            failure: Some("cancelled".to_owned()),
+        };
+        (forward, release)
+    }
+
     fn failed(&mut self, cause: String) -> StatusCode {
         self.failure = Some(cause);
         StatusCode::BAD_GATEWAY
+    }
+
+    fn answered(mut self) {
+        self.failure = None;
     }
 }
 
 impl Drop for Forward<'_> {
     fn drop(&mut self) {
-        let mut history = self.history.lock();
-        if let Some(paused) = &mut history.paused {
-            paused.remove(&self.id);
-        }
-        history.events.push(match self.failure.take() {
-            Some(cause) => Event::Failed(self.id, cause),
-            None => Event::Answer(self.id),
-        });
+        self.history.lock().finish(self.id, self.failure.take());
     }
 }
 
@@ -569,7 +592,7 @@ pub struct CountedWorker {
     worker: MockWorker,
     address: SocketAddr,
     url: String,
-    registered_micros: Option<i64>,
+    registration_started: Option<i64>,
     history: Arc<Mutex<History>>,
     stop: oneshot::Sender<()>,
     serving: JoinSet<std::io::Result<()>>,
@@ -590,12 +613,7 @@ fn counted_routes(addr: SocketAddr, history: &Arc<Mutex<History>>) -> Result<Rou
                 .and_then(|value| value.to_str().ok())
                 .and_then(|id| id.parse::<usize>().ok())
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            let release = requests.lock().arrive(id);
-            let mut forward = Forward {
-                history: &requests,
-                id,
-                failure: Some("cancelled".to_owned()),
-            };
+            let (mut forward, release) = Forward::start(&requests, id);
             let answer = client
                 .post(format!("http://{addr}/v1/chat/completions"))
                 .header("x-request-id", id.to_string())
@@ -613,7 +631,7 @@ fn counted_routes(addr: SocketAddr, history: &Arc<Mutex<History>>) -> Result<Rou
                 wait.await
                     .map_err(|error| forward.failed(format!("held answer: {error}")))?;
             }
-            forward.failure = None;
+            forward.answered();
             Ok::<_, StatusCode>((status, [(CONTENT_TYPE, "application/json")], body))
         }
     };
@@ -665,7 +683,7 @@ impl CountedWorker {
             worker,
             address,
             url: format!("http://{address}"),
-            registered_micros: None,
+            registration_started: None,
             history,
             stop,
             serving,
@@ -727,7 +745,7 @@ impl CountedWorker {
             .map_err(|e| e.to_string())?;
         let history = std::mem::take(&mut *self.history.lock());
         let mut ids: Vec<_> = history.request_ids().collect();
-        let mut receipts = self.worker.receipts(self.registered_micros).await?;
+        let mut receipts = self.worker.receipts(self.registration_started).await?;
         receipts.sort_unstable();
         ids.sort_unstable();
         if receipts != ids {
@@ -761,7 +779,7 @@ impl CountedWorker {
         let what = format!("a matching controller receipt on {}", self.url);
         wait_for(&what, async || {
             self.history.lock().pending()?;
-            let receipts = self.worker.receipts(self.registered_micros).await?;
+            let receipts = self.worker.receipts(self.registration_started).await?;
             for &id in receipts[checked..].iter().rev() {
                 if !self.history.lock().accepts(id, receipt) {
                     continue;
@@ -919,15 +937,18 @@ pub struct Gateway {
     process: Process,
 }
 
-fn lists_workers(body: &str, workers: &[&str]) -> bool {
+fn lists_workers(body: &str, workers: &[&str], draining: Option<&str>) -> bool {
     let Ok(page) = serde_json::from_str::<Value>(body) else {
         return false;
     };
     page["workers"].as_array().is_some_and(|rows| {
-        rows.len() == workers.len()
-            && workers
-                .iter()
-                .all(|url| rows.iter().any(|row| row["url"] == *url))
+        let mut expected: HashSet<_> = workers.iter().copied().chain(draining).collect();
+        rows.len() == expected.len()
+            && rows.iter().all(|row| {
+                row["url"].as_str().is_some_and(|url| {
+                    expected.remove(url) && (Some(url) != draining || row["status"] == "draining")
+                })
+            })
     })
 }
 
@@ -971,7 +992,7 @@ impl Gateway {
                 metrics: SocketAddr::from((Ipv4Addr::LOCALHOST, metrics_port)),
                 process,
             };
-            gateway.until_workers(workers).await?;
+            gateway.until_workers(workers, None).await?;
             Ok(gateway)
         })
         .await
@@ -981,10 +1002,14 @@ impl Gateway {
         self.address
     }
 
-    pub async fn until_workers(&mut self, workers: &[&str]) -> Result<(), String> {
+    pub async fn until_workers(
+        &mut self,
+        workers: &[&str],
+        draining: Option<&str>,
+    ) -> Result<(), String> {
         self.process
             .until(self.address, "/workers", |status, body| {
-                status == 200 && lists_workers(body, workers)
+                status == 200 && lists_workers(body, workers, draining)
             })
             .await
     }
@@ -1079,14 +1104,17 @@ impl Departure {
     }
 }
 
-// Use the leader's membership writes and Explain dates. A request id dates only its submission.
-fn membership_micros(
-    log: &str,
-    term: u64,
-    seq: u64,
-    call: &str,
-    worker: u64,
-) -> Result<Option<i64>, String> {
+// The controller and gateways date Explain records on this host's wall clock.
+pub fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a time since the epoch")
+        .as_micros()
+        .try_into()
+        .expect("a timestamp in microseconds")
+}
+
+fn departure_micros(log: &str, term: u64, seq: u64, worker: u64) -> Result<Option<i64>, String> {
     let worker = format!("{worker:016x}");
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -1094,16 +1122,16 @@ fn membership_micros(
         };
         let fields = &entry["fields"];
         if fields["message"] == "membership write"
-            && fields["call"] == call
+            && fields["call"] == "DeregisterWorker"
             && fields["worker"] == worker
             && fields["term"] == term
             && fields["seq"] == seq
         {
             let time = entry["timestamp"]
                 .as_str()
-                .ok_or_else(|| format!("undated {call}: {line}"))?
+                .ok_or_else(|| format!("undated departure: {line}"))?
                 .parse::<Timestamp>()
-                .map_err(|error| format!("{call} time: {error}"))?;
+                .map_err(|error| format!("departure time: {error}"))?;
             return Ok(Some(
                 time.seconds * 1_000_000 + i64::from(time.nanos) / 1_000,
             ));
@@ -1316,16 +1344,12 @@ impl Controllers {
         let mut door = self.door().await?;
         let mut ids = Vec::with_capacity(urls.len());
         for url in urls {
-            let (id, _, _) = Self::register_on(&mut door, url).await?;
-            ids.push(id);
+            ids.push(Self::register_on(&mut door, url).await?);
         }
         Ok(ids)
     }
 
-    async fn register_on(
-        door: &mut GrandCentralClient<Channel>,
-        url: &str,
-    ) -> Result<(u64, u64, u64), String> {
+    async fn register_on(door: &mut GrandCentralClient<Channel>, url: &str) -> Result<u64, String> {
         let mut ask = proto::RegisterWorkerRequest::default();
         ask.spec = Some({
             let mut spec = proto::WorkerSpec::default();
@@ -1348,27 +1372,17 @@ impl Controllers {
             .map_err(|status| format!("the door took no registration of {url}: {status}"))?
             .into_inner();
         match answer.event {
-            Some(WorkerEvent::Registered(row)) if row.url == url => {
-                Ok((row.id, answer.term, answer.seq))
-            }
+            Some(WorkerEvent::Registered(row)) if row.url == url => Ok(row.id),
             other => Err(format!("a registration of {url} answered {other:?}")),
         }
     }
 
-    async fn published(&self, call: &str, id: u64, term: u64, seq: u64) -> Result<i64, String> {
-        let leader = &self.replicas[self.leads];
-        wait_for(&format!("{call} of {id} at ({term}, {seq})"), async || {
-            membership_micros(&leader.log(), term, seq, call, id)
-        })
-        .await
-    }
-
     pub async fn register_counted(&self, worker: &mut CountedWorker) -> Result<(u64, i64), String> {
         let mut door = self.door().await?;
-        let (id, term, seq) = Self::register_on(&mut door, worker.url()).await?;
-        let at = self.published("RegisterWorker", id, term, seq).await?;
-        worker.registered_micros = Some(at);
-        Ok((id, at))
+        let started = worker.history.lock().start_registration(now_micros)?;
+        let id = Self::register_on(&mut door, worker.url()).await?;
+        worker.registration_started = Some(started);
+        Ok((id, started))
     }
 
     pub async fn leave_under_load(
@@ -1403,7 +1417,12 @@ impl Controllers {
             history.events.push(Event::Left(active));
             history.release_except(active)?
         };
-        let at = self.published("DeregisterWorker", id, term, seq).await?;
+        let leader = &self.replicas[self.leads];
+        let what = format!("DeregisterWorker of {id} at ({term}, {seq})");
+        let at = wait_for(&what, async || {
+            departure_micros(&leader.log(), term, seq, id)
+        })
+        .await?;
         let gateway = client.gateway(active);
         let until_settled = async |held: Option<usize>| {
             let what = format!(
