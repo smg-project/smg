@@ -72,14 +72,16 @@ impl InProcess {
     /// engine's own document instead. The caller holds the engine alone,
     /// and so the engine holds its document alone.
     pub(crate) fn with_no_number(self) -> Self {
-        let mut document = self.document.into_inner();
+        let mut document = Arc::into_inner(self.document)
+            .expect("an engine no thread shares holds its document alone")
+            .into_inner();
         let held = Arc::get_mut(&mut document);
         let held = held.expect("an engine no thread shares holds its document alone");
         for named in &mut held.named {
             named.number = None;
         }
         Self {
-            document: ArcSwap::new(document),
+            document: Arc::new(ArcSwap::new(document)),
             ..self
         }
     }

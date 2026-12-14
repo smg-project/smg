@@ -943,7 +943,7 @@ impl Program {
         let request = self.request(asked, lists.as_deref(), stated);
         let placement = self.engine.place(&request)?;
         let key = placement.routing_key;
-        let guard = WorkerLoadGuard::with_key(Arc::clone(&placement.worker), key);
+        let guard = placement.guard_ahead(key);
         let decode = placement.decode.as_ref();
         let decode = decode.map(|decode| WorkerLoadGuard::with_key(Arc::clone(decode), key));
         Ok(InFlight {
