@@ -328,6 +328,9 @@ impl Cell {
         for worker in &self.workers {
             worker.check(&mut workers)?;
         }
+        if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
+            return Err(not_supported_yet(word));
+        }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
             Ok(())

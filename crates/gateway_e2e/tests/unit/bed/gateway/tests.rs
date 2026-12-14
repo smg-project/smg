@@ -1,7 +1,12 @@
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::*;
-use crate::bed::{tests::bed_of, topology::WorkerPlace};
+use crate::bed::{
+    tests::{bed_of, writing},
+    topology::WorkerPlace,
+};
 
 /// The gateway's worker list, in the shape the gateway answers it.
 fn worker_list() -> Value {
@@ -148,4 +153,27 @@ expect: [{ answers: { of: read, status: 200 } }]
     let words: Vec<_> = command.as_std().get_args().collect();
     let urls = words.iter().position(|word| *word == "--worker-urls");
     assert_eq!(words[urls.unwrap() + 1..], ["http://127.0.0.1:7001"]);
+}
+
+/// It loads a gRPC worker's tokenizer after it lists the worker healthy.
+#[tokio::test]
+async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
+    let urls = ["grpc://127.0.0.1:7001".to_string()];
+    let list = json!({ "workers": [{ "url": urls[0], "is_healthy": true }] }).to_string();
+    let gateway = writing(move |number| match number {
+        0 => format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+            list.len()
+        ),
+        _ => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string(),
+    });
+    let mut bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let waited = bed
+        .until_serves(&client, &gateway, &urls, true, deadline)
+        .await;
+    let refused = format!("{:#}", waited.unwrap_err());
+    assert!(refused.contains("/readiness not ready"), "{refused}");
 }

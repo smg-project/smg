@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use super::{expectations::COUNT_WORDS, first_written, not_supported_yet, REQUEST_NUMBER};
+use super::{expectations::COUNT_WORDS, first_written, not_supported_yet, Step, REQUEST_NUMBER};
 use crate::written::{key_written, Written};
 
 /// One mock worker: a process of its own that speaks HTTP or gRPC to the
@@ -79,6 +79,35 @@ impl Worker {
     pub(crate) fn speaks_grpc(&self) -> bool {
         self.wire == Some(Some(Wire::Grpc))
     }
+}
+
+/// What a cell with a gRPC worker asks that the bed cannot run yet: the
+/// gateway serves one wire, the harness sends HTTP alone, and a gRPC gateway
+/// splits a batch into a worker request each, which an open send's wait counts.
+pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Option<&'static str> {
+    if !workers.iter().any(Worker::speaks_grpc) {
+        return None;
+    }
+    let sends = || {
+        script.iter().filter_map(|step| match step {
+            Step::Send(send) => Some(send),
+            _ => None,
+        })
+    };
+    first_written([
+        (
+            !workers.iter().all(Worker::speaks_grpc),
+            "workers of two wires",
+        ),
+        (
+            sends().any(|send| send.to.is_some()),
+            "a send `to` a gRPC worker",
+        ),
+        (
+            sends().any(|send| send.open && send.body.is_some()),
+            "an open send of a `body` to a gateway of gRPC workers",
+        ),
+    ])
 }
 
 /// Small letters, digits and dashes, and at least one of them.

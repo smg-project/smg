@@ -76,6 +76,8 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
             "7001",
             "--grpc-count",
             "1",
+            "--tokenizer",
+            TOKENIZER,
             "--admin-port",
             "7002"
         ]

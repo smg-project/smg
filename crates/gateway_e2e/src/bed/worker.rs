@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, topology::WorkerPlace, Bed, HOST};
+use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
 use crate::{cell, http};
 
 /// One mock worker of a bed that is up.
@@ -129,6 +129,8 @@ fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Comm
             &port,
             "--grpc-count",
             "1",
+            "--tokenizer",
+            TOKENIZER,
         ]);
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);

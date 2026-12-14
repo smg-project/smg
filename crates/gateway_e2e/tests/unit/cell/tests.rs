@@ -1186,12 +1186,29 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         )
     };
     let received = |entry: &str| edited("- received: { idle: 20 }", entry);
+    let both_grpc = |from: &str, to: &str| {
+        worker("wire: grpc")
+            .replacen("  - name: busy\n", "  - name: busy\n    wire: grpc\n", 1)
+            .replacen(from, to, 1)
+    };
     let cases = [
         (top("controller: { replicas: [ctl] }"), "`controller`"),
         (top("gateways: [g1, g2]"), "`gateways`"),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
+        ),
+        (worker("wire: grpc"), "workers of two wires"),
+        (
+            both_grpc("to: busy", "to: busy"),
+            "a send `to` a gRPC worker",
+        ),
+        (
+            both_grpc(
+                "to: busy, count: 6, prompt_tokens: 16000",
+                "count: 6, body: {}",
+            ),
+            "an open send of a `body` to a gateway of gRPC workers",
         ),
         (
             worker("role: prefill"),
