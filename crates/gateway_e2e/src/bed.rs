@@ -11,6 +11,7 @@
 mod gateway;
 mod ports;
 mod run_folder;
+mod tokenizer;
 mod topology;
 mod worker;
 
