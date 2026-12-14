@@ -389,7 +389,7 @@ fn normalized_block<T: Copy + Into<f32>>(
 /// right, then channel, then row, each block with its place among the
 /// [`PATCH_BLOCKS`] of its patch. It is the body of the strip closure of
 /// [`NemotronOmniProcessor::patches`] on bytes; the resize keeps its own
-/// closure, so that its walk compiles as before.
+/// closure, so that its walk compiles apart from this one.
 #[inline(always)]
 fn strip_blocks(strip: &[u8], cols: usize, emit: &mut impl FnMut(usize, &[f32; NORM_BLOCK])) {
     let out_w = cols * PATCH_SIZE;
@@ -448,7 +448,7 @@ impl WireRuns<'_> {
         if place == PATCH_BLOCKS - 1 {
             // The wire holds a run for each patch of the plan's grids, and
             // the walk takes each image to its grid as `keeps_grid` plans,
-            // to its grid, so it hands over no more patches than the runs.
+            // so it hands over no more patches than the runs.
             let run = self.runs.next();
             debug_assert!(
                 run.is_some(),
@@ -898,6 +898,11 @@ impl NemotronOmniProcessor {
             width,
             cols * PATCH_SIZE,
             "a kept image is its grid's width: its strips would be cut across patches"
+        );
+        debug_assert_eq!(
+            height % PATCH_SIZE,
+            0,
+            "a kept image is its grid's height: its last rows would be left out of every patch"
         );
         torch_bicubic_source(raw, width, height)?;
         for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
