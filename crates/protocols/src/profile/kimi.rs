@@ -444,11 +444,19 @@ struct SchemaGraph<'a> {
     targets: HashMap<*const str, Option<&'a Value>>,
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     required: VecDeque<NodeToRead<'a>>,
-    choices: VecDeque<Deferred<'a>>,
-    expansions: VecDeque<Deferred<'a>>,
-    optional: VecDeque<Deferred<'a>>,
+    deferred: [VecDeque<Deferred<'a>>; Phase::Optional as usize + 1],
     left: usize,
     stopped: bool,
+}
+
+/// Each task waits for every queued node, so what a requirement, a name or a
+/// clause proves alone is recorded before work that combines them.
+#[derive(Clone, Copy)]
+enum Phase {
+    Counts,
+    Choices,
+    Expansions,
+    Optional,
 }
 
 type Branches<'a> = IndexMap<*const Value, &'a Value>;
@@ -465,6 +473,7 @@ struct NodeToRead<'a> {
 enum Deferred<'a> {
     Branches(NodeToRead<'a>, Vec<Rc<Branches<'a>>>),
     Properties(usize, ObjectFields<'a>),
+    Counts(usize, Positions<'a>),
     Array(usize, Positions<'a>),
 }
 
@@ -478,6 +487,9 @@ struct SchemaNode {
     impossible: bool,
     needs: Vec<usize>,
     alternatives: Vec<Requirement>,
+    /// A name or position these count alone, by one clause or by weight may
+    /// carry more constraints, so they prove cycles but declare nothing.
+    counts: Vec<Requirement>,
     optional: Vec<usize>,
 }
 
@@ -500,6 +512,7 @@ struct ObjectFields<'a> {
     rules: Vec<&'a Keywords>,
     minimum: u64,
     maximum: u64,
+    counted: bool,
 }
 
 fn patterns(part: &Keywords) -> Option<&Keywords> {
@@ -647,25 +660,28 @@ impl<'a> SchemaGraph<'a> {
         }
     }
 
-    /// A wide choice can spend the entire budget. Finish mandatory descendants
-    /// first, and expand names and positions only after every choice.
     fn read_nodes(&mut self) -> WalkResult {
         self.id(&[self.root], ANY, &[])?;
         loop {
             while let Some(next) = self.required.pop_front() {
                 self.read_node(next)?;
             }
-            let choice = self
-                .choices
-                .pop_front()
-                .or_else(|| self.expansions.pop_front());
-            match choice.or_else(|| self.optional.pop_front()) {
-                None => return Ok(()),
-                Some(Deferred::Branches(node, lists)) => self.alternatives(node, lists),
-                Some(Deferred::Properties(id, fields)) => self.property_choices(id, fields),
-                Some(Deferred::Array(id, slots)) => self.array_choices(id, slots),
+            let Some(task) = self.deferred.iter_mut().find_map(VecDeque::pop_front) else {
+                return Ok(());
+            };
+            match task {
+                Deferred::Branches(node, lists) => self.alternatives(node, lists),
+                Deferred::Properties(id, fields) => self.property_choices(id, fields),
+                Deferred::Counts(id, slots) => self.clause_counts(id, &slots).map(|()| {
+                    self.defer(Phase::Choices, Deferred::Array(id, slots));
+                }),
+                Deferred::Array(id, slots) => self.array_choices(id, slots),
             }?;
         }
+    }
+
+    fn defer(&mut self, phase: Phase, task: Deferred<'a>) {
+        self.deferred[phase as usize].push_back(task);
     }
 
     fn spend(&mut self, steps: usize) -> WalkResult {
@@ -749,7 +765,7 @@ impl<'a> SchemaGraph<'a> {
         let (index, named) = (next.index, next.named);
         self.spend(1 + next.schemas.len())?;
         if named == OBJECT_OR_ARRAY {
-            self.choices.push_back(Deferred::Branches(next, Vec::new()));
+            self.defer(Phase::Choices, Deferred::Branches(next, Vec::new()));
             return Ok(());
         }
         // A position that must miss a contains clause cannot require that same schema.
@@ -788,7 +804,7 @@ impl<'a> SchemaGraph<'a> {
             _ => {}
         }
         if !lists.is_empty() {
-            self.choices.push_back(Deferred::Branches(next, lists));
+            self.defer(Phase::Choices, Deferred::Branches(next, lists));
         }
         Ok(())
     }
@@ -860,10 +876,9 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         if !slots.matches.is_empty() {
-            self.clause_counts(owner, &slots)?;
-            self.choices.push_back(Deferred::Array(owner, slots));
+            self.defer(Phase::Counts, Deferred::Counts(owner, slots));
         } else if required < entries.len() {
-            self.optional.push_back(Deferred::Array(owner, slots));
+            self.defer(Phase::Optional, Deferred::Array(owner, slots));
         }
         Ok(())
     }
@@ -892,7 +907,7 @@ impl<'a> SchemaGraph<'a> {
         if expands && (bounded || room < total) && !positions.counted {
             positions.counted = true;
             self.tail_counts(owner, &positions)?;
-            self.expansions.push_back(Deferred::Array(owner, positions));
+            self.defer(Phase::Expansions, Deferred::Array(owner, positions));
             return Ok(());
         }
         let mut states = IndexMap::new();
@@ -1079,9 +1094,7 @@ impl<'a> SchemaGraph<'a> {
                 let child = self.id(&tail, kinds.possible, &positions.excluded)?;
                 tail.truncate(start);
                 let weight = room.min(max.saturating_sub(must_hit));
-                self.nodes[owner]
-                    .alternatives
-                    .push((hits, vec![(child, weight)]));
+                self.nodes[owner].counts.push((hits, vec![(child, weight)]));
             }
             let misses = positions
                 .minimum
@@ -1091,9 +1104,7 @@ impl<'a> SchemaGraph<'a> {
                 excluded.push(schema);
                 let child = self.id(&tail, ANY, &excluded)?;
                 excluded.pop();
-                self.nodes[owner]
-                    .alternatives
-                    .push((misses, vec![(child, room)]));
+                self.nodes[owner].counts.push((misses, vec![(child, room)]));
             }
         }
         Ok(())
@@ -1130,7 +1141,7 @@ impl<'a> SchemaGraph<'a> {
         for (minimum, choices) in minima.zip(counted) {
             let needed = minimum.saturating_sub(before);
             if needed > 0 {
-                self.nodes[owner].alternatives.push((needed, choices));
+                self.nodes[owner].counts.push((needed, choices));
             }
         }
         Ok(())
@@ -1292,13 +1303,30 @@ impl<'a> SchemaGraph<'a> {
         if extra > 0 || !fields.is_empty() {
             object.minimum = extra;
             object.maximum -= required.len() as u64;
-            let names = Deferred::Properties(owner, object);
-            if extra > 0 {
-                self.expansions.push_back(names);
-            } else {
-                self.optional.push_back(names);
-            }
+            // A count over the declared names alone misses names that patterns add.
+            object.counted = has_patterns;
+            let phase = match extra {
+                0 => Phase::Optional,
+                _ if has_patterns => Phase::Expansions,
+                _ => Phase::Counts,
+            };
+            self.defer(phase, Deferred::Properties(owner, object));
         }
+        Ok(())
+    }
+
+    /// Rules, dependencies and groups only narrow this count of each name alone.
+    fn name_count(&mut self, owner: usize, object: &ObjectFields<'a>) -> WalkResult {
+        let mut choices = Vec::with_capacity(object.fields.len() + 1);
+        for schemas in object.fields.values() {
+            choices.push((self.id(schemas, ANY, &[])?, 1));
+        }
+        let rules = object.rules.iter();
+        let defaults: Vec<_> = rules.filter_map(|rule| additional(rule)).collect();
+        if !defaults.iter().any(|s| matches!(s, Value::Bool(false))) {
+            choices.push((self.id(&defaults, ANY, &[])?, object.minimum));
+        }
+        self.nodes[owner].counts.push((object.minimum, choices));
         Ok(())
     }
 
@@ -1350,6 +1378,12 @@ impl<'a> SchemaGraph<'a> {
 
     fn property_choices(&mut self, owner: usize, mut object: ObjectFields<'a>) -> WalkResult {
         let minimum = object.minimum;
+        if minimum > 0 && !object.counted {
+            object.counted = true;
+            self.name_count(owner, &object)?;
+            self.defer(Phase::Expansions, Deferred::Properties(owner, object));
+            return Ok(());
+        }
         if minimum > 0 {
             self.candidate_names(&mut object)?;
         }
@@ -1870,14 +1904,15 @@ impl<'a> SchemaGraph<'a> {
         let mut gates = vec![Gate::default(); self.nodes.len()];
         let mut owners = vec![Vec::new(); gates.len()];
         for (index, node) in self.nodes.iter().enumerate() {
-            let count = (node.needs.len() + node.alternatives.len()) as u64;
+            let requirements = node.alternatives.iter().chain(&node.counts);
+            let count = (node.needs.len() + node.alternatives.len() + node.counts.len()) as u64;
             let needed = count + u64::from(node.impossible);
             let available = u128::from(count);
             gates[index] = Gate { needed, available };
             for &need in &node.needs {
                 owners[need].push((index, 1));
             }
-            for (minimum, choices) in &node.alternatives {
+            for (minimum, choices) in requirements {
                 let needed = *minimum;
                 let mut available = 0;
                 for &(branch, weight) in choices {

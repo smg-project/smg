@@ -508,12 +508,68 @@ fn padding_buys_a_tool_no_more_than_the_requests_work() {
     assert!(!graph.has_endless_schema());
 }
 
-/// A choice that outgrows the work is expanded only after the requirements it could hide.
+/// Work that spends the budget runs only after the requirements it could hide.
 #[test]
 fn a_cycle_outlasts_a_choice_that_spends_the_work() {
     let digits: Map<String, Value> = (0..10).map(|d| (d.to_string(), json!({}))).collect();
     let nullable = json!({"anyOf": [{"$ref": "#"}, {"type": "null"}]});
+    let one_of_each_kind = json!([{}, [], "s", false, null, 1, 1.5, true]);
+    let every_kind_set: Vec<_> = (1..256_usize)
+        .map(|set| {
+            let members = (0..8).filter(|bit| set & (1 << bit) != 0);
+            json!({"enum": members.map(|bit| &one_of_each_kind[bit]).collect::<Vec<_>>()})
+        })
+        .collect();
+    let constants: Vec<_> = (0..300)
+        .map(|i| json!({"contains": {"const": i}}))
+        .collect();
+    let pairs: Map<String, Value> = (0..400)
+        .map(|i| (format!("p{i}"), json!({"$ref": "#"})))
+        .collect();
+    let partners: Map<String, Value> = (0..400)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
+    let strings: Map<String, Value> = (0..2_000)
+        .map(|i| (format!("s{i}"), json!({"type": "string"})))
+        .collect();
+    let mut served = Vec::new();
     for (shape, schema) in [
+        (
+            "a required array child behind the counts of many match clauses",
+            json!({"type": "array", "minItems": 1,
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#"}},
+                   "allOf": vec![json!({"items": {}, "contains": {}}); 32]}),
+        ),
+        (
+            "a required sibling behind match clauses counted over every kind of prefix",
+            json!({"type": "object", "required": ["arr", "chain"], "properties": {
+                       "arr": {"type": "array", "prefixItems": every_kind_set,
+                               "allOf": constants},
+                       "chain": {"type": "object", "required": ["next"],
+                                 "properties": {"next": {"$ref": "#/properties/chain"}}}}}),
+        ),
+        (
+            "a size minimum only a recursive name meets, beside twelve choices",
+            json!({"type": "object", "minProperties": 1,
+                   "properties": {"next": {"$ref": "#"}}, "additionalProperties": false,
+                   "allOf": vec![json!({"anyOf": [{}, {}]}); 12]}),
+        ),
+        (
+            "a size minimum that recursive names meet, in pairs that require each other",
+            json!({"type": "object", "minProperties": 1, "maxProperties": 399,
+                   "properties": pairs, "dependentRequired": partners,
+                   "additionalProperties": false}),
+        ),
+        (
+            "a cycle only choices prove, beside a size minimum over many names and rules",
+            json!({"type": "object", "required": ["big", "loop"], "properties": {
+                       "big": {"type": "object", "minProperties": 1, "properties": strings,
+                               "allOf": vec![json!({"additionalProperties": {}}); 100]},
+                       "loop": {"type": "object",
+                                "anyOf": [{"required": ["l"]}, {"required": ["r"]}],
+                                "properties": {"l": {"$ref": "#/properties/loop"},
+                                               "r": {"$ref": "#/properties/loop"}}}}}),
+        ),
         (
             "branches that each require a recursive name beside names ten patterns multiply",
             json!({"type": "object", "oneOf": [true, {"const": {}}],
@@ -534,9 +590,12 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
         ),
     ] {
         let graph = read(&schema);
-        assert!(graph.stopped, "{shape}");
-        assert!(graph.has_endless_schema(), "{shape}");
+        assert!(graph.stopped, "the work suffices for {shape}");
+        if !graph.has_endless_schema() {
+            served.push(shape);
+        }
     }
+    assert!(served.is_empty(), "served: {served:?}");
 }
 
 /// Comparing the two names would read a megabyte at every branch.
@@ -659,6 +718,20 @@ fn each_match_clause_bounds_the_tail_before_clauses_combine() {
                    "items": recursive_or("null"),
                    "contains": {"type": "array"}, "minContains": 0, "maxContains": 9,
                    "allOf": [capped("null", 12)]}),
+            false,
+        ),
+        (
+            "a position that misses one clause, which another clause leaves empty",
+            json!({"type": "array", "minItems": 2, "maxItems": 2,
+                   "items": {"$ref": "#/$defs/NullOrList"},
+                   "contains": {"type": "null"}, "maxContains": 1,
+                   "allOf": [{"items": {"items": {"$ref": "#/$defs/FlagOrList"}},
+                              "contains": {"type": "array", "maxItems": 0}}],
+                   "$defs": {
+                       "NullOrList": {"type": ["null", "array"],
+                                      "items": {"$ref": "#/$defs/NullOrList"}},
+                       "FlagOrList": {"type": ["boolean", "array"], "minItems": 1,
+                                      "items": {"$ref": "#/$defs/FlagOrList"}}}}),
             false,
         ),
     ];
