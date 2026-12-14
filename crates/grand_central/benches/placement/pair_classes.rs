@@ -1,34 +1,18 @@
-//! The cost of the pair classes at 128 prefills and 384 decodes of one
-//! model:
+//! Compare pair class derivation for one model on one wire, with each worker listed once.
+//! The size report counts four bytes per table entry and per list end, versus four bytes
+//! per pair for a separate list per prefill.
 //!
-//! - `policy_pairs/derive/<fleet>/<mode>`: one derivation over the two
-//!   pools.
-//!
-//! The fleets, each of one wire. A worker stands once in its pool, so the
-//! decode pool is 384 rows in each:
-//!
-//! - `bare`: one runtime, nobody reports a descriptor, as a store holds its
-//!   workers until a handshake fills one: one class a side leniently, none
-//!   strictly;
-//! - `uniform`: one runtime and one transport: one class a side;
-//! - `mixed`: two runtimes and two transports, a quarter of the decodes
-//!   naming no transport: leniently four prefill classes and six decode
-//!   classes;
-//! - `apart`: every prefill a transport of its own and three decodes of it:
-//!   128 classes a side, each list one class;
-//! - `overlap`: every prefill a transport of its own, one decode of it and
-//!   256 decodes that name none: leniently 128 lists of two, the silent
-//!   decodes one class that every list names;
-//! - `widest`: every prefill names one fact of the seven of the KV handoff
-//!   the rule compares leniently, with a value of its own, and each decode
-//!   names none, one or two of them: leniently every worker a class of its
-//!   own, and a decode class pairs with all but a few prefill classes. A
-//!   fleet built for a wide table: the rule derives one near the type's
-//!   bound of one entry a pair of classes.
-//!
-//! Before the timed cells the bench prints, per fleet and mode, what the
-//! derivation holds: each side's classes, the table's bytes (four an entry
-//! and four a list's end) and the bytes of one list a prefill (four a pair).
+//! - `bare` models workers before a handshake supplies descriptors. One runtime gives
+//!   one class per side in lenient mode and none in strict mode.
+//! - `uniform` gives one class per side on one runtime and transport.
+//! - `mixed` gives four prefill and six decode classes in lenient mode. Two runtimes
+//!   share two transports, and a quarter of decodes omit the transport.
+//! - `apart` gives each prefill a distinct transport shared with three decodes.
+//!   Lenient and strict pairing yield 128 classes per side and one entry per list.
+//! - `overlap` gives 128 two-entry lists in lenient mode. Each names its own decode
+//!   class and the shared class of 256 decodes without a transport.
+//! - In lenient mode `widest` gives each worker its own class and approaches the
+//!   table bound of one entry per class pair. See `widest_decodes`.
 
 use std::{hint::black_box, sync::Arc};
 
@@ -53,31 +37,26 @@ const MODES: [(&str, Pairing); 3] = [
     ("strict", Pairing::Strict),
 ];
 
-/// What a worker reports: its runtime (empty when unknown) and its
-/// descriptor.
+/// An empty runtime means unknown.
 type Offer = (String, Option<PairingDescriptor>);
 
-/// A descriptor that names `transport` and nothing else.
 fn on(transport: String) -> PairingDescriptor {
     let mut descriptor = PairingDescriptor::default();
     descriptor.transport = Some(transport);
     descriptor
 }
 
-/// One fact a worker of the `widest` fleet names: the fact's number, of the
-/// seven of the KV handoff the rule compares leniently (a protocol, a
-/// runtime, a transport and the four layout facts), and its value's.
+/// A `widest` atom indexes one of seven KV handoff facts compared in lenient mode
+/// and a value of that fact.
 type Atom = (usize, usize);
 
-/// The fact two prefills of the `widest` fleet name; the six others are
-/// named by 21 prefills each.
+/// Only two prefills name this fact.
 const NARROW: usize = 6;
 /// How many prefills name each of the six other facts.
 const WIDE: usize = 21;
 /// A value no prefill names.
 const FRESH: usize = WIDE;
 
-/// A worker of the `widest` fleet that names `atoms` and nothing else.
 fn naming(atoms: &[Atom]) -> Offer {
     let mut runtime = String::new();
     let mut descriptor = PairingDescriptor::default();
@@ -93,8 +72,7 @@ fn naming(atoms: &[Atom]) -> Offer {
     (runtime, Some(descriptor))
 }
 
-/// The one fact prefill `index` of the `widest` fleet names, with a value
-/// of its own: two prefills the narrow fact, 21 each of the others.
+/// Each prefill names one fact with a distinct value for that fact.
 fn widest_prefill(index: usize) -> Atom {
     match index.checked_sub(2) {
         None => (NARROW, index),
@@ -102,13 +80,9 @@ fn widest_prefill(index: usize) -> Atom {
     }
 }
 
-/// The decodes of the `widest` fleet: each names none, one or two of the
-/// prefills' facts, and pairs with every prefill but those that name one of
-/// its facts with another value. No two pair with the same prefills, so
-/// every decode is a class of its own, and each misses few prefills: one
-/// that names nothing, the narrow fact's two values and a fresh one, each
-/// wide value and a fresh one a wide fact, then a wide value beside a
-/// narrow one until the pool is full.
+/// In lenient mode a decode excludes just the prefills that disagree on a shared fact.
+/// Naming zero, one or two facts this way gives each decode a distinct set of partners
+/// covering nearly all prefills, hence a class of its own.
 fn widest_decodes() -> Vec<Offer> {
     let wide = || (0..NARROW).flat_map(|fact| (0..WIDE).map(move |value| (fact, value)));
     let narrow = [0, 1, FRESH].map(|value| (NARROW, value));
@@ -123,15 +97,11 @@ fn widest_decodes() -> Vec<Offer> {
     named.iter().map(|atoms| naming(atoms)).collect()
 }
 
-/// What worker `index` of `fleet` reports.
 fn offer(fleet: &str, role: Role, index: usize) -> Offer {
     let own = |index: usize| on(format!("tx-{index}"));
     match (fleet, role) {
         ("mixed", _) => {
             let runtime = ["rt-a", "rt-b"][index % 2].to_string();
-            // Of every four workers of a runtime: two of one transport, one
-            // of the other, and one of the other that, as a decode, names
-            // none.
             let transport = match (index / 2) % 4 {
                 0 | 2 => Some("tx-a"),
                 1 => Some("tx-b"),
@@ -156,7 +126,6 @@ fn offer(fleet: &str, role: Role, index: usize) -> Offer {
     }
 }
 
-/// The registrations of `fleet`: its prefills, then its decodes.
 fn fleet(fleet: &str) -> Vec<WorkerFacts> {
     let worker = |role: Role, index: usize, (runtime, pairing): Offer| {
         let side = if role == Role::Prefill { "p" } else { "d" };
@@ -189,8 +158,7 @@ fn fleet(fleet: &str) -> Vec<WorkerFacts> {
         .collect()
 }
 
-/// One role's workers as the pairing rule reads them, in id order, as the
-/// holder of the worker objects hands them to a derivation of the model.
+/// Match the worker holder's ID order for each pool.
 fn members(fleet: &[WorkerFacts], role: Role) -> Vec<Member<'_>> {
     let mut members: Vec<Member<'_>> = fleet
         .iter()
