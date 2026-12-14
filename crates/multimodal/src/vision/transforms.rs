@@ -5101,8 +5101,7 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// loop's order of roundings (`torch_aa_passes`), so an output is the
 /// reference's bit for bit; the width pass runs first, and reads the table
 /// instead of a normalized copy of the image (where the width does not change
-/// the window reads the table instead, [`torch_aa_width_is_kept`]: the
-/// processor's table is CLIP's, whose entries hold its condition). The rows
+/// the window reads the table instead, [`torch_aa_width_is_kept`]). The rows
 /// go through a strip of one row, copied into their three planes as each is
 /// done, so no buffer of the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
@@ -5216,13 +5215,8 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
 /// loses its half ([`torch_aa_center`]) and the taps shift. On those values
 /// and widths the width pass parted from the reference; leaving it out does
 /// not.
-///
-/// So leaving the pass out gives the same bits only for a `sample` whose
-/// every value is finite and not `-0.0`, and the caller of
-/// [`torch_aa_resize`] owes that: a byte as a float holds it, and so does the
-/// one table (step3_vl's, CLIP's mean and std), whose entries a test checks.
-/// A debug build asserts it of all 768 values of `sample` wherever the width
-/// pass is left out ([`torch_aa_passes_of`]).
+/// Today's callers give only finite values that are not `-0.0` (bytes, and
+/// step3_vl's CLIP table), on which the two agree bit for bit.
 fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
     x.bounds.len() == in_w
 }
@@ -5305,17 +5299,6 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
 ) -> Vec<f32> {
     #[cfg(test)]
     torch_aa_test::ran(WIDTH_KEPT);
-    debug_assert!(
-        !WIDTH_KEPT
-            || (0..3).all(|channel| {
-                (0..=u8::MAX).all(|byte| {
-                    let value = sample(channel, byte);
-                    value.is_finite() && value.to_bits() != (-0.0_f32).to_bits()
-                })
-            }),
-        "the width pass is left out only for samples it hands on unchanged: \
-         a -0.0 or a value that is not finite would come out other than torch's"
-    );
     let &mut TorchAaRows {
         axis: ref y,
         strip,
@@ -6747,10 +6730,15 @@ mod torch_aa_test {
         slot: Range<usize>,
     }
 
+    /// A NaN whose payload no test's `sample` gives, marking a value the fill
+    /// has not written.
+    const UNWRITTEN: u32 = 0x7fc0_dead;
+
     /// The window before a band's fill, with the slot of rows the fill must
-    /// write set to NaN; the slot is recorded on this thread ([`slots`]).
+    /// write set to [`UNWRITTEN`]; the slot is recorded on this thread
+    /// ([`slots`]).
     pub(super) fn poison(rows: &mut [f32], slot: Range<usize>) -> Window {
-        rows[slot.clone()].fill(f32::NAN);
+        rows[slot.clone()].fill(f32::from_bits(UNWRITTEN));
         SLOTS.with_borrow_mut(|slots| slots.push((slot.clone(), rows.len())));
         Window {
             before: rows.to_vec(),
@@ -6764,10 +6752,13 @@ mod torch_aa_test {
         SLOTS.take()
     }
 
-    /// The fill wrote every value of its slot (no NaN is left; no test's
-    /// `sample` gives one) and no other value of the window.
+    /// The fill wrote every value of its slot (no [`UNWRITTEN`] is left) and
+    /// no other value of the window.
     pub(super) fn check_fill(rows: &[f32], Window { before, slot }: Window) {
-        if let Some(i) = rows[slot.clone()].iter().position(|v| v.is_nan()) {
+        if let Some(i) = rows[slot.clone()]
+            .iter()
+            .position(|v| v.to_bits() == UNWRITTEN)
+        {
             panic!(
                 "the fill left value {} of its rows unwritten",
                 slot.start + i
@@ -10284,20 +10275,20 @@ mod tests {
         }
     }
 
-    /// The width pass hands on a value unchanged where every value is finite
-    /// and none `-0.0`, and only there: `-0.0` beside a positive value comes
-    /// out `+0.0`, and the neighbor of an infinite value NaN (a zero weight
-    /// times infinity), where the kept body would hand both on. So the kept
-    /// body refuses such a `sample` in a debug build, and a build without
-    /// debug assertions shows what it would hand on (`torch_aa_width_is_kept`).
+    /// At a kept width the kept body hands every value on as it is, as the
+    /// reference does (torch runs no width pass at an unchanged width): `-0.0`,
+    /// an infinity and a NaN and their neighbors. The width pass moves them:
+    /// `-0.0` beside a positive value comes out `+0.0`, and the neighbor of an
+    /// infinity or a NaN comes out NaN (a zero weight times it).
     #[test]
-    fn the_torch_width_pass_moves_a_negative_zero_and_the_neighbor_of_an_infinity() {
+    fn a_kept_width_hands_on_a_negative_zero_an_infinity_and_a_nan() {
         // One row: the height pass has one tap, of weight 1. Pixel 0's red is
         // the odd value, every other value 1.
         let data = [0, 9, 9, 7, 9, 9, 7, 9, 9];
-        for (value, at, width_pass, kept) in [
-            (-0.0_f32, 0, 0.0_f32, -0.0_f32),
-            (f32::INFINITY, 3, f32::NAN, 1.0),
+        for (value, at, width_pass) in [
+            (-0.0_f32, 0, 0.0_f32),
+            (f32::INFINITY, 3, f32::NAN),
+            (f32::NAN, 3, f32::NAN),
         ] {
             let sample = move |channel: usize, byte: u8| {
                 if channel == 0 && byte == 0 {
@@ -10316,18 +10307,16 @@ mod tests {
                 "{value}: the width pass gives {}",
                 out[at]
             );
-            let kept_body = std::panic::catch_unwind(|| {
-                torch_aa_body_taken(shape, |_, x, mut rows| {
-                    torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
-                })
-                .0
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
             });
-            if cfg!(debug_assertions) {
-                assert!(kept_body.is_err(), "{value}: the kept body took it");
-            } else {
-                let out = kept_body.unwrap();
-                assert_eq!(out[at].to_bits(), kept.to_bits(), "{value}");
-            }
+            let want: Vec<u32> = data
+                .iter()
+                .enumerate()
+                .map(|(i, &byte)| sample(i % 3, byte).to_bits())
+                .collect();
+            let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "{value}: the kept body");
         }
     }
 

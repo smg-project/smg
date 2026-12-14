@@ -582,28 +582,6 @@ mod tests {
     use super::*;
     use crate::test_support::lcg_rgb_image;
 
-    /// The one table that reaches the torch-style passes holds what a kept
-    /// width needs of a value (`transforms::torch_aa_width_is_kept`): every
-    /// entry finite and none `-0.0`, for the processor as every constructor
-    /// makes it (the table is CLIP's whatever the configs say).
-    #[test]
-    fn the_table_holds_what_a_kept_width_needs() {
-        let config = serde_json::json!({"vision_config": {"enable_patch": false}});
-        let made = [
-            Step3VLProcessor::new(),
-            Step3VLProcessor::with_crops(false),
-            Step3VLProcessor::from_configs(&config, &PreProcessorConfig::default()),
-        ];
-        for processor in made {
-            for entry in processor.table.as_flattened() {
-                assert!(
-                    entry.is_finite() && entry.to_bits() != (-0.0_f32).to_bits(),
-                    "{entry}"
-                );
-            }
-        }
-    }
-
     fn plan(width: u32, height: u32) -> CropPlan {
         Step3VLProcessor::new().plan(width, height)
     }
