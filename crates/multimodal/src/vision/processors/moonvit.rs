@@ -323,10 +323,12 @@ fn write_wire_patches<const N: usize>(
 /// How a narrow wire's patches are written, chosen once a request from the
 /// converter's patch formula and the config's patch side.
 enum PatchRoad {
-    /// Each patch split into its three planes, each plane converted in one
-    /// run by the formula ([`write_patch_planes`]): at the patch sides whose
-    /// rows GLM's band writer sends to the short-row split
-    /// ([`splits_short_rows`]), where that split takes a row in place.
+    /// The patch rows an image fills split into planes, each plane converted
+    /// in one run by the formula, and the rows below gathered
+    /// ([`write_patch_planes`]): at the patch sides whose rows GLM's band
+    /// writer sends to the short-row split ([`splits_short_rows`]), where
+    /// that split takes a row in place. An image shorter than a patch fills
+    /// no patch row and is gathered whole.
     Planes(WireWriter),
     /// The formula reads each patch row's channels from the interleaved
     /// pixels ([`WireWriter::write_patches`]): at every other patch side.
@@ -354,28 +356,40 @@ const PLANES_PATCH_MAX: usize = rgb_runs::WHOLE_RUN - 1;
 const PLANE_STEP: usize = 16;
 
 /// The patches of `layout` over `rgb`, the image's interleaved RGB bytes,
-/// as `dst`, two bytes a cell in the order [`PatchGrid`] names: each patch
-/// split into its three planes on the stack, then each plane converted by
-/// `formula` in one run. A patch the image fills splits its rows in one
-/// [`RgbSplitter::split_rows_short`]; a patch the image's edge cuts starts
-/// from zero planes and splits the rows on the image, so a cell beyond the
-/// image converts a zero byte, the padding's word.
+/// as `dst`, two bytes a cell in the order [`PatchGrid`] names. The patch
+/// rows the image fills from top to bottom go by planes: each patch's rows
+/// are split into three planes on the stack and each plane is converted by
+/// `formula` in one run. A patch whose columns all lie on the image splits
+/// its rows in one [`RgbSplitter::split_rows_short`]; a patch the image's
+/// right edge cuts splits each row on the image and holds zero bytes past
+/// it, which convert to the word of a zero byte; a patch right of the image
+/// is that word, its channel's `pad`, alone. The patch rows below them (the
+/// one the image's bottom edge cuts, and those below the image) are written
+/// by [`WireWriter::write_patches`], gathered from the pixels: a patch of a
+/// few rows on the image costs fewer instructions that way than split and
+/// converted whole.
 ///
-/// A plane's run is its cells up to a whole number of sixteen-cell steps,
-/// so no run ends in a part of a step: the words past the plane land on the
-/// cells that follow it in `dst` (the next channel's block, or the next
-/// patch's), which are written after them, in this patch or the next. A run
-/// with fewer cells than that after it in `dst` (the last patch's last
-/// channels) is the plane's cells alone. The words past a plane come from
-/// the bytes after it in the scratch, the next plane or bytes held zero:
-/// none of them stays in `dst`. GLM's band writer splits its sub-patches
-/// the same way, over merged blocks whose planes it copies to each temporal
-/// slot; a MoonViT image has one slot and patches row by row of the grid,
-/// so the two walks stay apart. `#[inline(never)]`: its loop and its planes'
-/// scratch stay out of [`preprocess_wire`], which every request on the
-/// gathered and table roads runs.
+/// A run is its plane's cells up to a whole number of sixteen-cell steps, so
+/// no run ends in a part of a step: the words past it land on the cells that
+/// follow it in `dst` (the next channel's plane, or the next patch's), which
+/// are written after them, in this patch or the next, or by the gathered
+/// rows below, which are written last. A run with fewer cells than that after it in `dst` (the last
+/// patch's last channels) is its plane's cells alone. The words past a run
+/// come from the bytes after it in the scratch: none of them stays in
+/// `dst`. GLM's band writer splits its sub-patches the same way, over merged
+/// blocks whose planes it copies to each temporal slot; a MoonViT image has
+/// one slot and patches row by row of the grid, so the two walks stay apart.
+/// `#[inline(never)]`: its loop and its planes' scratch stay out of
+/// [`preprocess_wire`], which every request on the gathered and table roads
+/// runs.
 #[inline(never)]
-fn write_patch_planes(dst: &mut [u8], rgb: &[u8], layout: &PatchGrid, formula: &WireWriter) {
+fn write_patch_planes(
+    dst: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    formula: &WireWriter,
+    pad: [[u8; 2]; 3],
+) {
     let PatchGrid {
         image: (image_w, image_h),
         grid: (grid_w, grid_h),
@@ -387,32 +401,40 @@ fn write_patch_planes(dst: &mut [u8], rgb: &[u8], layout: &PatchGrid, formula: &
     );
     debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 2);
     let plane = patch * patch;
-    let run = plane.next_multiple_of(PLANE_STEP);
+    // The patch rows the image fills.
+    let full = (image_h / patch).min(grid_h);
     // Three planes, and the bytes a run of the last reads past it.
     let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
     let splitter = RgbSplitter::detect();
-    let corners = (0..grid_h).flat_map(|row| (0..grid_w).map(move |column| (row, column)));
+    let run = plane.next_multiple_of(PLANE_STEP);
+    let corners = (0..full).flat_map(|row| (0..grid_w).map(move |column| (row, column)));
     for (index, (row, column)) in corners.enumerate() {
-        let (top, left) = (row * patch, column * patch);
+        let left = column * patch;
         let inside = image_w.saturating_sub(left).min(patch);
-        let rows = if inside > 0 {
-            image_h.saturating_sub(top).min(patch)
-        } else {
-            0
-        };
+        if inside == 0 {
+            for (channel, pad) in pad.into_iter().enumerate() {
+                let at = (3 * index + channel) * plane;
+                dst[2 * at..2 * (at + plane)]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .fill(pad);
+            }
+            continue;
+        }
         let (red, rest) = scratch[..3 * plane].split_at_mut(plane);
         let (green, blue) = rest.split_at_mut(plane);
-        if inside == patch && rows == patch {
+        let first = row * patch * image_w + left;
+        if inside == patch {
             // The patch's rows lie an image row apart.
-            let first = top * image_w + left;
             let end = first + (patch - 1) * image_w + patch;
-            splitter.split_rows_short(&rgb[first * 3..end * 3], image_w, red, green, blue, patch);
+            let pixels = &rgb[first * 3..end * 3];
+            splitter.split_rows_short(pixels, image_w, red, green, blue, patch);
         } else {
             for plane in [&mut *red, &mut *green, &mut *blue] {
                 plane.fill(0);
             }
-            for patch_y in 0..rows {
-                let start = ((top + patch_y) * image_w + left) * 3;
+            for patch_y in 0..patch {
+                let start = (first + patch_y * image_w) * 3;
                 let at = patch_y * patch;
                 splitter.split(
                     &rgb[start..start + inside * 3],
@@ -423,15 +445,26 @@ fn write_patch_planes(dst: &mut [u8], rgb: &[u8], layout: &PatchGrid, formula: &
             }
         }
         for channel in 0..3 {
-            let first = (3 * index + channel) * plane;
-            let cells = if 2 * (first + run) <= dst.len() {
+            let at = (3 * index + channel) * plane;
+            let cells = if 2 * (at + run) <= dst.len() {
                 run
             } else {
                 plane
             };
             let source = &scratch[channel * plane..channel * plane + cells];
-            formula.write_run(&mut dst[2 * first..2 * (first + cells)], source, channel);
+            formula.write_run(&mut dst[2 * at..2 * (at + cells)], source, channel);
         }
+    }
+    // The patch rows below, after the planes' runs that reach into them.
+    if full < grid_h {
+        let below = PatchGrid {
+            image: (image_w, image_h - full * patch),
+            grid: (grid_w, grid_h - full),
+            patch,
+        };
+        let cells = &mut dst[2 * full * grid_w * 3 * plane..];
+        let gathered = formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below);
+        debug_assert!(gathered, "the planes road holds the patch formula");
     }
 }
 
@@ -547,11 +580,16 @@ pub(crate) fn preprocess_wire(
                 patch,
             };
             let by_formula = match &road {
-                PatchRoad::Planes(formula) => {
-                    write_patch_planes(cells, rgb, &layout, formula);
+                // An image shorter than a patch fills no patch row: its
+                // patches are gathered, as at every other side.
+                PatchRoad::Planes(formula) if size.1 >= patch => {
+                    let pad = [0, 1, 2].map(|channel| levels[channel][0]);
+                    write_patch_planes(cells, rgb, &layout, formula, pad);
                     true
                 }
-                PatchRoad::Gathered(formula) => formula.write_patches(cells, rgb, &layout),
+                PatchRoad::Planes(formula) | PatchRoad::Gathered(formula) => {
+                    formula.write_patches(cells, rgb, &layout)
+                }
                 PatchRoad::Tables => false,
             };
             if !by_formula {
@@ -1381,10 +1419,11 @@ mod tests {
     /// patch must not keep) and patches wholly beyond it are all among them.
     /// Under the family's norm, and under one whose three channels differ,
     /// so a word written by another channel's formula shows. The reference
-    /// is the tables' walk; where the writer holds the gathering formula,
-    /// that road's bytes too.
+    /// is the tables' walk and the gathering formula's bytes. It runs where
+    /// the converter holds the patch formula (x86-64 with AVX2), as the
+    /// planes road does; elsewhere it checks that no case ran.
     #[test]
-    fn the_planes_road_writes_the_tables_words_at_every_size() {
+    fn the_planes_road_writes_the_tables_words_at_each_cut_of_the_last_patch() {
         let clip = MoonVitParams {
             mean: [0.48145466, 0.4578275, 0.40821073],
             std: [0.26862954, 0.26130258, 0.27577711],
@@ -1403,8 +1442,12 @@ mod tests {
                 distinct,
                 "the channels' words differ"
             );
-            let writer = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
-            let gathered = WireWriter::for_patches(&norm, EncoderDtype::BFloat16);
+            let pad = [0, 1, 2].map(|channel| levels[channel][0]);
+            // The planes road holds the patch formula, which writes its rows
+            // below the planes: off x86-64 with AVX2 there is neither.
+            let Some(writer) = WireWriter::for_patches(&norm, EncoderDtype::BFloat16) else {
+                continue;
+            };
             for patch in 8..16 {
                 for image_w in 1..=2 * patch + 2 {
                     for image_h in [1, patch - 1, patch, patch + 1, 2 * patch - 1, 2 * patch + 1] {
@@ -1427,22 +1470,27 @@ mod tests {
                             let size = (image_w, image_h);
                             write_wire_patches(&rgb, size, grid, patch, &levels, &mut by_tables);
                             let mut by_planes = vec![0xAAu8; 2 * cells];
-                            write_patch_planes(&mut by_planes, &rgb, &layout, &writer);
+                            write_patch_planes(&mut by_planes, &rgb, &layout, &writer, pad);
                             assert!(by_planes == by_tables.as_flattened(), "{label}");
-                            if let Some(gathered) = &gathered {
-                                let mut by_gathering = vec![0x33u8; 2 * cells];
-                                assert!(gathered.write_patches(&mut by_gathering, &rgb, &layout));
-                                assert!(by_planes == by_gathering, "{label}: gathered");
-                            }
+                            let mut by_gathering = vec![0x33u8; 2 * cells];
+                            assert!(writer.write_patches(&mut by_gathering, &rgb, &layout));
+                            assert!(by_planes == by_gathering, "{label}: gathered");
                             cases += 1;
                         }
                     }
                 }
             }
         }
+        let formula =
+            WireWriter::for_patches(&wire_norm(&params_with_patch(14)), EncoderDtype::BFloat16)
+                .is_some();
         assert_eq!(
             cases,
-            2 * (8..16).map(|patch| (2 * patch + 2) * 6 * 2).sum::<usize>()
+            if formula {
+                2 * (8..16).map(|patch| (2 * patch + 2) * 6 * 2).sum::<usize>()
+            } else {
+                0
+            }
         );
     }
 
@@ -1452,12 +1500,14 @@ mod tests {
     /// its `float16` and `float32` wires never do: counted through
     /// `preprocess_wire`, the entry a request takes, on the calling thread's
     /// own counter over work that runs on that thread (`on_caller`), so no
-    /// other test's splits reach it. The image (five patches and three pixels
-    /// by three patches and one row) has fifteen whole patches and, from a
-    /// side of four up, patches its edges cut; every wire is the float
-    /// tensor's write. The planes
-    /// road needs the converter's patch formula (x86-64 with AVX2); where
-    /// the writer holds none, no side takes it and the count is zero.
+    /// other test's splits reach it. The images are five patches and three
+    /// pixels wide and three patches and one row, one patch, or one row
+    /// short of a patch high: fifteen, five and no whole patches (an image
+    /// shorter than a patch is gathered whole), and from a side of four up
+    /// patches its edges cut, which are not split short; every wire is the
+    /// float tensor's write. The planes road needs the converter's patch
+    /// formula (x86-64 with AVX2); where the writer holds none, no side
+    /// takes it and the count is zero.
     #[test]
     fn a_request_splits_its_patches_into_planes_where_its_patch_side_and_dtype_choose() {
         use crate::vision::{execution, rgb_runs::split_counts};
@@ -1470,9 +1520,14 @@ mod tests {
                 "patch {patch}: no formula, the tables"
             );
         }
-        for patch in 1..=20 {
+        let sizes = (1..=20usize).flat_map(|patch| {
+            [3 * patch + 1, patch, patch - 1]
+                .into_iter()
+                .filter(|&height| height > 0)
+                .map(move |height| (patch, 5 * patch + 3, height))
+        });
+        for (patch, width, height) in sizes {
             let params = params_with_patch(patch);
-            let (width, height) = (5 * patch + 3, 3 * patch + 1);
             let image = DynamicImage::ImageRgb8(
                 RgbImage::from_raw(
                     width as u32,
@@ -1485,12 +1540,11 @@ mod tests {
             assert_eq!(
                 (cfg.new_width, cfg.new_height),
                 (width, height),
-                "patch {patch}"
+                "patch {patch} height {height}"
             );
             let whole = (width / patch) * (height / patch);
-            assert!(whole >= 15, "patch {patch}");
             if patch > 3 {
-                assert_eq!(whole, 15, "patch {patch}");
+                assert_eq!(whole, 5 * (height / patch), "patch {patch} height {height}");
             }
             let floats = preprocess(params, &[&image], None).unwrap();
             for dtype in [
@@ -1498,7 +1552,7 @@ mod tests {
                 EncoderDtype::Float16,
                 EncoderDtype::Float32,
             ] {
-                let label = format!("patch {patch} {dtype}");
+                let label = format!("patch {patch} height {height} {dtype}");
                 let planes = formula && dtype == EncoderDtype::BFloat16 && (8..16).contains(&patch);
                 let before = split_counts();
                 let wire = execution::on_caller(|| preprocess_wire(params, &[&image], None, dtype))
