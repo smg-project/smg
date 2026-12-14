@@ -4342,8 +4342,8 @@ struct ResampleKernels {
 impl ResampleKernels {
     fn new<const C: usize>(key: &KernelKey) -> Self {
         debug_assert_eq!(key.channels, C, "a width pass reads the key's channels");
-        // The sides reach the kernels from 32-bit values, as on every other
-        // road to `FixedKernel::new`, which the compiler reads as a range.
+        // The sides are the key's 32-bit values, as on every other road to
+        // `FixedKernel::new`.
         let ((in_w, in_h), (out_w, out_h)) = key.sides();
         let (filter, quantization) = (key.filter, key.quantization);
         let whole = key.window == (0, 0, key.target.0, key.target.1);
@@ -4464,14 +4464,19 @@ impl KernelKey {
 
 /// The kernels of resamples the process met more than once, kept: at most
 /// [`KEPT_SETS`] sets, the most recently used first, and `most_bytes` of
-/// heap together. A set is kept the second time its key is met within the
-/// last [`KEPT_SETS`] keys built and not kept, so sizes met once build as
-/// they always did, allocate nothing more and push no kept set out. A kept
-/// set is the set a call would build from the same key, so the bytes are
-/// the same. The lock is only tried, never waited for, and held for compares
-/// and moves of slots alone: a call that finds it held builds its own set.
-/// What is kept stays until a newer set takes its place; nothing frees it
-/// otherwise.
+/// heap together. A single resize ([`Self::resample_into`]) keeps a set the
+/// second time its key is met within the last [`KEPT_SETS`] keys built and
+/// not kept, so a size met once builds its own set, allocates nothing more
+/// and pushes no kept set out. A clip ([`Self::shared`]) keeps its set the
+/// first time: it runs the set over every frame in the one call, so its
+/// size is already met more than once, the same reason a single resize
+/// waits for its second meeting; a clip of a size met once can so push out
+/// the least recently used set. A kept set is the set a call would build
+/// from the same key, so the bytes are the same. The lock is only tried
+/// (`try_lock`), never waited for: a request never waits on another's
+/// kernel build or resample. It is held for compares and moves of slots
+/// alone, and a call that finds it held builds its own set. What is kept
+/// stays until a newer set takes its place; nothing frees it otherwise.
 struct KeptKernels {
     state: Mutex<KeptState>,
     most_bytes: usize,
@@ -4526,17 +4531,27 @@ impl KeptKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
+        self.with_kernels::<C, _>(key, |kernels| {
+            kernels.resample_into::<C>(data, source, target, buffers, out);
+        });
+    }
+
+    /// `run` over the kernels of `key`: a kept set's, or a set built now,
+    /// kept when its key was met among the last built. The lock is released
+    /// before `run` starts, so no call waits on another's resample.
+    fn with_kernels<const C: usize, R>(
+        &self,
+        key: &KernelKey,
+        run: impl FnOnce(&ResampleKernels) -> R,
+    ) -> R {
         match self.find(key) {
-            Found::Kept(kernels) => kernels.resample_into::<C>(data, source, target, buffers, out),
+            Found::Kept(kernels) => run(&kernels),
             Found::Again => {
                 let kernels = Arc::new(ResampleKernels::new::<C>(key));
                 self.keep(*key, &kernels);
-                kernels.resample_into::<C>(data, source, target, buffers, out);
+                run(&kernels)
             }
-            Found::Not => {
-                ResampleKernels::new::<C>(key)
-                    .resample_into::<C>(data, source, target, buffers, out);
-            }
+            Found::Not => run(&ResampleKernels::new::<C>(key)),
         }
     }
 
@@ -4551,7 +4566,9 @@ impl KeptKernels {
         kernels
     }
 
-    /// The slots, unless another call holds them. Nothing that can panic
+    /// The slots, unless another call holds them: `try_lock` and never
+    /// `lock`, so a request that meets the lock held builds its own kernels
+    /// in place of waiting for another request's. Nothing that can panic
     /// runs while they are held (compares, moves of slots, an `Arc` clone):
     /// should a holder panic all the same, every slot is still whole, so a
     /// poisoned lock is read as it stands.
@@ -8642,13 +8659,15 @@ mod tests {
         let _serial = POOL_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Both axes up and down, the height alone, the width alone, and a
-        // window longer than a row of outputs.
-        const CASES: [(usize, usize, usize, usize); 6] = [
+        // Both axes up and down, the height alone and the width alone each
+        // down and up, and a window longer than a row of outputs.
+        const CASES: [(usize, usize, usize, usize); 8] = [
             (37, 23, 64, 32),
             (33, 17, 7, 5),
             (31, 23, 31, 17),
+            (31, 17, 31, 23),
             (31, 23, 19, 23),
+            (19, 23, 31, 23),
             (64, 5, 9, 5),
             (300, 4, 97, 4),
         ];
@@ -8828,7 +8847,9 @@ mod tests {
     /// to the front, keys met once pushing no kept set out; no more sets
     /// than the slots and no more heap bytes together than the bound, the
     /// least recently used giving way; a set past the bytes bound by itself
-    /// never kept and pushing nothing out. The process's bounds the same way.
+    /// never kept and pushing nothing out. The process's store is made with
+    /// the bytes bound [`KEPT_BYTES`]; its state is not read, as other tests
+    /// resize through it at the same time.
     #[test]
     fn the_kept_kernels_hold_the_sets_met_again_within_their_bounds() {
         let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
@@ -8887,7 +8908,6 @@ mod tests {
         assert_eq!(kept_keys(&kept), [key(102), key(101)]);
 
         assert_eq!(KEPT_KERNELS.most_bytes, KEPT_BYTES);
-        kept_keys(&KEPT_KERNELS);
     }
 
     /// The largest sets: a release class's largest resample fits the bound
@@ -8958,24 +8978,139 @@ mod tests {
     }
 
     /// A call that finds the lock held builds its own set, keeps nothing and
-    /// waits for nothing.
+    /// waits for nothing: while this thread holds a store's lock, another
+    /// thread's three calls of one key (a first, a second and a third
+    /// meeting) each find it held and write a fresh set's bytes, and they
+    /// end while the lock is still held. A call that waited for the lock
+    /// would not end until it is released; the bound only fails such a call
+    /// and never one that tries.
     #[test]
     fn a_held_lock_builds_a_set_for_the_call_alone() {
         let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
         let key = KernelKey::of::<3>(((41, 29), (23, 17)), kernel);
-        let kept = KeptKernels::new(KEPT_BYTES);
+        let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
         let data = gradient_rgb(41, 29, 5);
         let expected = fresh_resample::<3>(&data, &key);
-        {
-            let _held = kept.state.lock().unwrap();
-            for _ in 0..3 {
-                assert!(matches!(kept.find(&key), Found::Not));
-                let mut out = vec![0_u8; 23 * 17 * 3];
-                kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
-                assert_same_bytes(&out, &expected, "held");
-            }
-        }
+        use std::{sync::mpsc, time::Duration};
+
+        let held = kept.state.lock().unwrap();
+        let (done, ended) = mpsc::channel();
+        let caller = {
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || {
+                let mut found = Vec::new();
+                for _ in 0..3 {
+                    found.push(matches!(kept.find(&key), Found::Not));
+                    let mut out = vec![0_u8; 23 * 17 * 3];
+                    kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
+                    assert_same_bytes(&out, &expected, "held");
+                }
+                done.send(found).unwrap();
+            })
+        };
+        let found = ended.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        caller.join().unwrap();
+        let found = found.expect("a call waited for the held lock");
+        assert_eq!(found, [true; 3], "a call found the held lock free");
         assert_eq!(kept_keys(&kept), []);
+    }
+
+    /// No lock is held while a set's resample runs: over a kept set, a set
+    /// met again (kept by this call) and a set met once, another thread's
+    /// `try_lock` succeeds from inside the call's turn over the set, and
+    /// that thread's own call of the kept key finds the kept set; each call
+    /// writes a fresh set's bytes.
+    #[test]
+    fn no_lock_is_held_while_a_set_resamples() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key_of_width = |width| KernelKey::of::<3>(((width, 29), (23, 17)), kernel);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let image = gradient_rgb(43, 29, 9);
+        let kept_key = key_of_width(41);
+        for _ in 0..2 {
+            kept.with_kernels::<3, _>(&kept_key, |_| ());
+        }
+        let kept_kernels = kept_set(&kept, &kept_key).expect("kept");
+        assert!(matches!(kept.find(&key_of_width(43)), Found::Not));
+        for (width, what) in [(41, "kept"), (43, "met again"), (42, "met once")] {
+            let key = key_of_width(width);
+            let data = crop_bytes::<3>(&image, 43, (0, 0, width as usize, 29));
+            let expected = fresh_resample::<3>(&data, &key);
+            let (out, other) = kept.with_kernels::<3, _>(&key, |kernels| {
+                let other = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let free = kept.state.try_lock().is_ok();
+                            let found = match kept.find(&kept_key) {
+                                Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
+                                Found::Again | Found::Not => false,
+                            };
+                            (free, found)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                let (source, target) = key.sides();
+                let mut out = vec![0_u8; target.0 * target.1 * 3];
+                kernels.resample_into::<3>(&data, source, target, Buffers::Fresh, &mut out);
+                (out, other)
+            });
+            assert_eq!(
+                other,
+                (true, true),
+                "{what}: the lock is free, the kept set found"
+            );
+            assert_same_bytes(&out, &expected, what);
+        }
+    }
+
+    /// A set's bytes are the capacity its buffers hold, not their length:
+    /// room reserved past a buffer's length in either kernel's bounds and
+    /// taps, and in the width taps where the host runs the AVX2 arm, counts
+    /// element for element.
+    #[test]
+    fn a_set_s_bytes_are_its_buffers_capacity() {
+        fn grow<T>(set: &mut ResampleKernels, values: fn(&mut ResampleKernels) -> &mut Vec<T>) {
+            let before = set.heap_bytes();
+            let room = values(set).capacity();
+            values(set).reserve_exact(room + 64);
+            let added = (values(set).capacity() - room) * size_of::<T>();
+            assert!(added > 0);
+            assert_eq!(
+                set.heap_bytes(),
+                before + added,
+                "{}",
+                std::any::type_name::<T>()
+            );
+        }
+        fn width(set: &mut ResampleKernels) -> &mut FixedKernel {
+            &mut set.width.as_mut().expect("the width changes").0
+        }
+        fn height(set: &mut ResampleKernels) -> &mut FixedKernel {
+            set.height.as_mut().expect("the height changes")
+        }
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let mut set = ResampleKernels::new::<3>(&KernelKey::of::<3>(((41, 29), (23, 17)), kernel));
+        grow(&mut set, |set| &mut width(set).bounds);
+        grow(&mut set, |set| &mut width(set).taps.values);
+        grow(&mut set, |set| &mut width(set).taps.starts);
+        grow(&mut set, |set| &mut height(set).bounds);
+        grow(&mut set, |set| &mut height(set).taps.values);
+        grow(&mut set, |set| &mut height(set).taps.starts);
+        #[cfg(target_arch = "x86_64")]
+        if matches!(set.width, Some((_, WidthPass::Avx2(_)))) {
+            fn split(set: &mut ResampleKernels) -> &mut SplitTaps {
+                let Some((_, WidthPass::Avx2(split))) = &mut set.width else {
+                    panic!("the AVX2 arm was checked");
+                };
+                split
+            }
+            grow(&mut set, |set| &mut split(set).hi);
+            grow(&mut set, |set| &mut split(set).lo);
+            grow(&mut set, |set| &mut split(set).wide);
+            grow(&mut set, |set| &mut split(set).fours);
+        }
     }
 
     /// The banded passes write the per-sample reference's bytes whatever the

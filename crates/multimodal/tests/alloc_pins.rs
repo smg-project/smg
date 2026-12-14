@@ -1328,17 +1328,13 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     );
 }
 
-/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
-/// either buffer, gives that storage to its crops: against a call that finds none it
-/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
 /// The Pillow-exact resize keeps the kernels of a size from the second time it meets it.
-/// The first call of a size makes the calls every call made before sets were kept (its
-/// output, and the kernels it builds for itself alone); the second builds the same kernels
-/// and keeps them, one call more, the block they are shared through; from the third on a
-/// call builds no kernel. Each window follows a warm call of the transposed size, so the
+/// The first call of a size builds its kernels for itself alone; the second builds the
+/// same kernels and keeps them, one call more, the block they are shared through; from the
+/// third on a call builds no kernel, fewer calls than the first. Each window follows a warm call of the transposed size, so the
 /// output's room and the pool are warm and the kernels are new to the process.
 #[test]
-fn a_size_met_once_allocates_as_before_and_met_again_runs_on_kept_kernels() {
+fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() {
     let _window = window();
     let image = |width, height| {
         DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
@@ -1367,6 +1363,9 @@ fn a_size_met_once_allocates_as_before_and_met_again_runs_on_kept_kernels() {
     assert_eq!(fourth, third, "calls {calls:?}");
 }
 
+/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
+/// either buffer, gives that storage to its crops: against a call that finds none it
+/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
 #[test]
 fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
     let _window = window();
