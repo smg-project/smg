@@ -5451,8 +5451,8 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         }
 
         #[cfg(test)]
-        if let Some(before) = window {
-            torch_aa_test::check_fill(&rows, &before, at..at + len);
+        if let Some(window) = window {
+            torch_aa_test::check_fill(&rows, window);
         }
         // The output rows whose last tap this band holds are written now; a
         // row without taps waits for no source row.
@@ -6686,11 +6686,15 @@ pub(crate) fn resize_bicubic_torch_f32(
 /// around each band's fill of a kept width.
 #[cfg(test)]
 mod torch_aa_test {
-    use std::cell::Cell;
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+    };
 
     thread_local! {
         static RAN: Cell<Option<bool>> = const { Cell::new(None) };
         static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// The passes ran, leaving the width pass out or not.
@@ -6717,16 +6721,33 @@ mod torch_aa_test {
         out
     }
 
-    /// The window before a band's fill, with the rows the fill must write
-    /// set to NaN.
-    pub(super) fn poison(rows: &mut [f32], slot: std::ops::Range<usize>) -> Vec<f32> {
-        rows[slot].fill(f32::NAN);
-        rows.to_vec()
+    /// The window before a band's fill and the slot of its rows, which the
+    /// check after the fill reads.
+    pub(super) struct Window {
+        before: Vec<f32>,
+        slot: Range<usize>,
     }
 
-    /// The fill wrote every value of its rows (no NaN is left; no test's
+    /// The window before a band's fill, with the slot of rows the fill must
+    /// write set to NaN; the slot is recorded on this thread ([`slots`]).
+    pub(super) fn poison(rows: &mut [f32], slot: Range<usize>) -> Window {
+        rows[slot.clone()].fill(f32::NAN);
+        SLOTS.with_borrow_mut(|slots| slots.push((slot.clone(), rows.len())));
+        Window {
+            before: rows.to_vec(),
+            slot,
+        }
+    }
+
+    /// The slots [`poison`] marked on this thread since the last call, each
+    /// with the window's length, in order.
+    pub(super) fn slots() -> Vec<(Range<usize>, usize)> {
+        SLOTS.take()
+    }
+
+    /// The fill wrote every value of its slot (no NaN is left; no test's
     /// `sample` gives one) and no other value of the window.
-    pub(super) fn check_fill(rows: &[f32], before: &[f32], slot: std::ops::Range<usize>) {
+    pub(super) fn check_fill(rows: &[f32], Window { before, slot }: Window) {
         if let Some(i) = rows[slot.clone()].iter().position(|v| v.is_nan()) {
             panic!(
                 "the fill left value {} of its rows unwritten",
@@ -10147,9 +10168,9 @@ mod tests {
         let window = |fill: Range<usize>| {
             let mut rows = vec![1.0_f32; 4 * len];
             let slot = len..2 * len;
-            let before = torch_aa_test::poison(&mut rows, slot.clone());
+            let window = torch_aa_test::poison(&mut rows, slot);
             rows[fill].fill(2.0);
-            std::panic::catch_unwind(|| torch_aa_test::check_fill(&rows, &before, slot)).is_ok()
+            std::panic::catch_unwind(|| torch_aa_test::check_fill(&rows, window)).is_ok()
         };
         assert!(window(len..2 * len));
         assert!(!window(len..2 * len + 3), "one pixel long");
@@ -10157,11 +10178,52 @@ mod tests {
         assert!(!window(len..2 * len - width * 3), "one row short");
     }
 
+    /// The slot the fill check covers is each band's rows of the source, no
+    /// more and no less: the slots of a kept resize, band after band, are as
+    /// long as the band's rows, together as long as the source, and each
+    /// starts on a row of the window and ends inside it. A slot one pixel
+    /// short would leave the check blind to a fill one pixel short.
+    #[test]
+    fn the_fill_check_covers_each_band_s_rows() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+            (5, 16, 5, 7),
+        ] {
+            let (width, height) = (shape.0, shape.1);
+            let _ = torch_aa_test::slots();
+            torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, width, x, &mut rows, bytes)
+            });
+            let slots = torch_aa_test::slots();
+            let row = width * 3;
+            let bands: Vec<usize> = (0..height)
+                .step_by(8)
+                .map(|first| (height - first).min(8))
+                .collect();
+            assert_eq!(slots.len(), bands.len(), "{shape:?}");
+            for ((slot, window), rows) in slots.iter().zip(&bands) {
+                assert_eq!(slot.len(), rows * row, "{shape:?}: {slot:?}");
+                assert_eq!(slot.start % row, 0, "{shape:?}: {slot:?}");
+                assert!(slot.end <= *window, "{shape:?}: {slot:?} of {window}");
+            }
+            assert_eq!(
+                slots.iter().map(|(slot, _)| slot.len()).sum::<usize>(),
+                height * row,
+                "{shape:?}"
+            );
+        }
+    }
+
     /// The width pass hands on a value unchanged where every value is finite
     /// and none `-0.0`, and only there: `-0.0` beside a positive value comes
     /// out `+0.0`, and the neighbor of an infinite value NaN (a zero weight
-    /// times infinity), where the kept body hands both on. That is why a kept
-    /// width is held to the callers' samples (`torch_aa_width_is_kept`).
+    /// times infinity), where the kept body would hand both on. So the kept
+    /// body refuses such a `sample` in a debug build, and a build without
+    /// debug assertions shows what it would hand on (`torch_aa_width_is_kept`).
     #[test]
     fn the_torch_width_pass_moves_a_negative_zero_and_the_neighbor_of_an_infinity() {
         // One row: the height pass has one tap, of weight 1. Pixel 0's red is
