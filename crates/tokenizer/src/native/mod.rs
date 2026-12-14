@@ -2648,16 +2648,23 @@ impl NativeEncoder {
     ) {
         let (alphabet, merges, chars) =
             (&self.alphabet, self.merges.as_ref(), self.chars.as_deref());
-        // A listing is the whole vocabulary.
+        // A listing is the whole vocabulary. The seed's logged time starts
+        // before the walk, which is part of this seed.
         let whole = merges.zip(walk).map(|(table, walk)| {
-            table.tokens_merged_whole(
+            // The proof holds only over the table's own merges, on the
+            // byte-level path without `ignore_merges` (`walks_merges`).
+            debug_assert!(chars.is_none() && !table.ignore_merges);
+            debug_assert_eq!(walk.len(), table.merges());
+            let started = Instant::now();
+            let whole = table.tokens_merged_whole(
                 walk,
                 listing.map_or_else(|| model.get_vocab_size(), |listing| listing.len() as usize),
-            )
+            );
+            (whole, started)
         });
         (self.seed, self.seed_covers_short_entries, self.long_entries) = match (merges, &whole) {
-            (Some(table), Some(whole)) => {
-                Self::vocabulary_seed_proven(model, listing, alphabet, table, whole)
+            (Some(table), Some((whole, started))) => {
+                Self::vocabulary_seed_proven(model, listing, alphabet, table, whole, *started)
             }
             _ => Self::vocabulary_seed(model, listing, alphabet, merges, chars),
         };
@@ -2959,12 +2966,16 @@ impl NativeEncoder {
     /// Two plain functions rather than one body shared by both seeds: one
     /// shared body measures slower on load, on the loads that walk and on
     /// those that do not. A fix to one belongs in the other.
+    ///
+    /// `started`: when the walk began, so that the logged time covers the
+    /// walk and the seed.
     fn vocabulary_seed_proven(
         model: &ModelWrapper,
         listing: Option<&Listing>,
         alphabet: &[char; 256],
         merges: &MergeTable,
         whole: &WholeTokens,
+        started: Instant,
     ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
         let ModelWrapper::BPE(bpe) = model else {
             return (ShortPieceTable::for_entries(0), false, None);
@@ -2972,7 +2983,6 @@ impl NativeEncoder {
         if bpe.dropout.is_some_and(|dropout| dropout > 0.0) {
             return (ShortPieceTable::for_entries(0), false, None);
         }
-        let started = Instant::now();
         // The byte each alphabet character stands for, by character.
         let mut byte_of = vec![None; alphabet.iter().map(|&c| c as usize).max().unwrap_or(0) + 1];
         for (byte, &c) in alphabet.iter().enumerate() {
