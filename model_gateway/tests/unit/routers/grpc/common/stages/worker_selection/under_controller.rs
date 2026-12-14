@@ -1643,6 +1643,7 @@ fn request_again<'a>(
         routing,
         headers: None,
         tokens: &[1, 2, 3],
+        prefill_prompt_tokens: 0,
         wire,
         tried: &[],
         ledger,

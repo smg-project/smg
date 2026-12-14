@@ -2,15 +2,19 @@
 //! makes, open to their owner alone.
 
 use std::{
+    ffi::{CStr, CString},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    os::{
+        fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 /// The most of a cell file or a spec read: the gateway's own bound.
 const DOCUMENT_BYTES: u64 = 128 * 1024;
@@ -145,3 +149,306 @@ pub(crate) fn own_folders() -> DirBuilder {
     builder.mode(0o700);
     builder
 }
+
+/// The harness opens the folder in private staging before publishing it.
+/// Every move requires a vacant name, and cleanup may empty and remove only
+/// the staged folder whose device and inode match this handle.
+///
+/// Without `--out`, a passing run removes links inside its folder without
+/// following them. If another folder has taken the path, the CLI preserves
+/// it and reports the error on stderr without changing the exit code.
+#[derive(Debug)]
+pub struct RunFolder {
+    folder: File,
+    parent: File,
+    staging: File,
+    name: CString,
+}
+
+fn check_folder(held: &File, current: &fs::Metadata, kind: &str) -> Result<()> {
+    let original = held.metadata()?;
+    ensure!(
+        (current.dev(), current.ino()) == (original.dev(), original.ino()),
+        "the {kind} folder was replaced"
+    );
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the staging folder must belong to the effective user"
+)]
+fn effective_user() -> libc::uid_t {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+// Removing this directory by its public name would risk removing a replacement.
+fn staging_name() -> String {
+    format!(".gateway-e2e-{}", effective_user())
+}
+
+fn check_staging(folder: &File, path: &Path) -> Result<()> {
+    let metadata = path.symlink_metadata()?;
+    check_folder(folder, &metadata, "staging")?;
+    ensure!(
+        metadata.uid() == effective_user() && metadata.mode() & 0o077 == 0,
+        "{} is not private to the user running the cells",
+        path.display()
+    );
+    Ok(())
+}
+
+fn open_staging(under: &Path, parent: &File) -> Result<File> {
+    let name = staging_name();
+    let path = under.join(&name);
+    let name = CString::new(name)?;
+    let entry = Entry(parent.as_raw_fd(), &name);
+    match entry.create() {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).with_context(|| format!("creating {}", path.display())),
+    }
+    let staging = entry
+        .open()
+        .with_context(|| format!("opening {}", path.display()))?;
+    check_staging(&staging, &path)?;
+    Ok(staging)
+}
+
+/// Skip occupied names, including empty folders left by earlier runs.
+pub(crate) fn new_folder(
+    under: &Path,
+    names: impl IntoIterator<Item = String>,
+) -> Result<(PathBuf, RunFolder)> {
+    let parent = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(under)
+        .with_context(|| format!("opening {}", under.display()))?;
+    let staging = open_staging(under, &parent)?;
+    for name in names {
+        let path = under.join(&name);
+        let name = CString::new(name)?;
+        let slot = Entry(staging.as_raw_fd(), &name);
+        let folder = match slot.publish(Entry(parent.as_raw_fd(), &name)) {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()))
+            }
+        };
+        let made = RunFolder {
+            folder,
+            parent,
+            staging,
+            name,
+        };
+        made.check_path(&path)
+            .with_context(|| format!("publishing {}", path.display()))?;
+        return Ok((path, made));
+    }
+    bail!("no new run folder could be made under {}", under.display())
+}
+
+impl RunFolder {
+    fn check_path(&self, path: &Path) -> Result<()> {
+        check_folder(&self.folder, &path.symlink_metadata()?, "run")
+    }
+
+    pub(crate) fn remove(self, path: &Path) -> Result<()> {
+        self.check_path(path)?;
+        let private = path.with_file_name(staging_name());
+        check_staging(&self.staging, &private)?;
+        let public = Entry(self.parent.as_raw_fd(), &self.name);
+        let slot = Entry(self.staging.as_raw_fd(), &self.name);
+        let checked_folder = || -> Result<File> {
+            let staged = slot.open()?;
+            check_folder(&self.folder, &staged.metadata()?, "run")?;
+            Ok(staged)
+        };
+        let restore = |error: anyhow::Error| {
+            #[cfg(test)]
+            tests::run(&tests::BEFORE_RESTORE, path);
+            match slot.move_to(public) {
+                Ok(()) => error,
+                Err(why) => {
+                    let staged = private.join(self.name.to_string_lossy().as_ref());
+                    error.context(format!("restoring from {}: {why}", staged.display()))
+                }
+            }
+        };
+
+        #[cfg(test)]
+        tests::run(&tests::BEFORE_STAGING, path);
+        public.move_to(slot)?;
+        let staged = checked_folder().map_err(restore)?;
+        #[cfg(test)]
+        tests::run(&tests::BEFORE_WALK, path);
+        let emptied = empty_folder(staged);
+        // Only the entry we moved from the public name belongs back there.
+        if let Err(changed) = checked_folder() {
+            emptied?;
+            return Err(changed);
+        }
+        emptied
+            .and_then(|()| slot.unlink(libc::AT_REMOVEDIR))
+            .map_err(|error| restore(error.into()))
+    }
+}
+
+fn status(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a>(RawFd, &'a CStr);
+
+#[expect(
+    unsafe_code,
+    reason = "stable Rust lacks directory-relative operations on Unix"
+)]
+impl Entry<'_> {
+    fn create(self) -> io::Result<()> {
+        // SAFETY: the name is NUL-terminated and the parent descriptor is live.
+        status(unsafe { libc::mkdirat(self.0, self.1.as_ptr(), 0o700) })
+    }
+
+    fn publish(self, public: Self) -> io::Result<File> {
+        self.create()?;
+        let opened = self.open().and_then(|folder| {
+            self.move_to(public)?;
+            Ok(folder)
+        });
+        if opened.is_err() {
+            self.unlink(libc::AT_REMOVEDIR)?;
+        }
+        opened
+    }
+
+    fn move_to(self, to: Self) -> io::Result<()> {
+        let (from, old) = (self.0, self.1.as_ptr());
+        let (dest, new) = (to.0, to.1.as_ptr());
+        // SAFETY: both names are NUL-terminated and both parents stay open.
+        cfg_select! {
+            target_vendor = "apple" => {
+                status(unsafe { libc::renameatx_np(from, old, dest, new, libc::RENAME_EXCL) })
+            }
+            any(
+                all(target_os = "linux", not(target_env = "uclibc")),
+                target_os = "freebsd",
+                target_os = "redox"
+            ) => status(unsafe { libc::renameat2(from, old, dest, new, libc::RENAME_NOREPLACE) }),
+            target_os = "android" => status(unsafe {
+                libc::renameat2(from, old, dest, new, libc::RENAME_NOREPLACE.cast_unsigned())
+            }),
+            _ => Err::<(), _>(io::Error::new(
+                ErrorKind::Unsupported,
+                "no exclusive rename, use --out",
+            )),
+        }?;
+        #[cfg(test)]
+        tests::after_rename();
+        Ok(())
+    }
+
+    fn open(self) -> io::Result<File> {
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        // SAFETY: the name is live and openat returns a new owned descriptor on success.
+        let fd = unsafe { libc::openat(self.0, self.1.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn unlink(self, flags: i32) -> io::Result<()> {
+        // SAFETY: the name is a single NUL-terminated component in the open folder.
+        status(unsafe { libc::unlinkat(self.0, self.1.as_ptr(), flags) })
+    }
+}
+
+struct Entries(*mut libc::DIR);
+
+#[expect(
+    unsafe_code,
+    reason = "closedir releases the stream and its descriptor"
+)]
+impl Drop for Entries {
+    fn drop(&mut self) {
+        // SAFETY: fdopendir transferred ownership of the descriptor to this stream.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "stable Rust cannot read a directory by descriptor"
+)]
+impl Entries {
+    fn open(folder: File) -> io::Result<Self> {
+        // SAFETY: folder owns the descriptor and gives it up only on success.
+        let stream = unsafe { libc::fdopendir(folder.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = folder.into_raw_fd();
+        Ok(Self(stream))
+    }
+
+    fn read(&mut self) -> io::Result<Option<&CStr>> {
+        // SAFETY: errno belongs to this thread. Only a null with zero errno means EOF.
+        let (entry, code) = unsafe {
+            let errno = cfg_select! {
+                any(target_vendor = "apple", target_os = "freebsd") => libc::__error(),
+                any(target_os = "linux", target_os = "redox") => libc::__errno_location(),
+                target_os = "android" => libc::__errno(),
+                _ => Err::<*mut i32, _>(ErrorKind::Unsupported)?,
+            };
+            *errno = 0;
+            let entry = libc::readdir(self.0);
+            #[cfg(test)]
+            let entry = tests::read_result(entry, &mut *errno);
+            (entry, *errno)
+        };
+        if entry.is_null() {
+            return match code {
+                0 => Ok(None),
+                code => Err(io::Error::from_raw_os_error(code)),
+            };
+        }
+        // SAFETY: the exclusive borrow keeps the name valid until the next read.
+        Ok(Some(unsafe {
+            CStr::from_ptr((&raw const (*entry).d_name).cast())
+        }))
+    }
+}
+
+fn empty_folder(folder: File) -> io::Result<()> {
+    let fd = folder.as_raw_fd();
+    let mut entries = Entries::open(folder)?;
+    while let Some(name) = entries.read()? {
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let child = Entry(fd, name);
+        let flags = match child.open() {
+            Ok(folder) => {
+                empty_folder(folder)?;
+                libc::AT_REMOVEDIR
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => 0,
+            Err(error) => return Err(error),
+        };
+        child.unlink(flags)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/files/tests.rs"]
+mod tests;
