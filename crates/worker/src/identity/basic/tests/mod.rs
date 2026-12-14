@@ -1880,7 +1880,7 @@ async fn a_failed_http_health_check_is_logged_without_the_clients_url() {
 
     assert!(!logs_contain("s3cret"));
     assert!(logs_contain(&format!(
-        "HTTP health check failed for {}:",
+        "HTTP health check failed for {}/health:",
         refused.http_url()
     )));
 }

@@ -17,6 +17,7 @@ use tokio::{
     time,
 };
 
+use super::metadata::http_route_url;
 pub use super::metadata::WorkerMetadata;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
@@ -794,14 +795,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.base_url()
     }
 
-    /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
-    /// one allocation sized to the base and the route.
+    /// Join a route before the query of [`Self::http_base_url`] in one allocation.
     fn endpoint_url(&self, route: &str) -> String {
         let base = self.http_base_url();
-        let mut url = String::with_capacity(base.len() + route.len());
-        url.push_str(base);
-        url.push_str(route);
-        url
+        http_route_url(base, route)
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
@@ -985,7 +982,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "flush_cache")?;
                 admin_http_post(
                     &client,
-                    format!("{}/flush_cache", self.http_base_url()),
+                    self.endpoint_url("/flush_cache"),
                     self.api_key(),
                     None,
                     "flush_cache",
@@ -1019,7 +1016,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "start_profile")?;
                 admin_http_post(
                     &client,
-                    format!("{}/start_profile", self.http_base_url()),
+                    self.endpoint_url("/start_profile"),
                     self.api_key(),
                     Some(body),
                     "start_profile",
@@ -1047,7 +1044,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 let client = admin_http_client(self, "stop_profile")?;
                 admin_http_post(
                     &client,
-                    format!("{}/stop_profile", self.http_base_url()),
+                    self.endpoint_url("/stop_profile"),
                     self.api_key(),
                     None,
                     "stop_profile",
@@ -1701,7 +1698,7 @@ impl BasicWorker {
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let health_url = format!("{}{}", self.http_base_url(), self.metadata.health_endpoint);
+        let health_url = self.endpoint_url(&self.metadata.health_endpoint);
 
         // A host that built no client for the worker cannot ask it: the
         // probe fails with why, as the check does for a worker with no

@@ -17,7 +17,10 @@ use super::{
         check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
         require_host, WorkflowHost,
     },
-    reach::{http_reachable_where_answered, http_reachable_with, try_grpc_reachable_guarded},
+    reach::{
+        http_reachable_where_answered, http_reachable_with, probe_grpc, require_healthy,
+        try_grpc_reachable_guarded,
+    },
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
@@ -278,41 +281,43 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             if url.contains(['?', '#']) {
                 return Err(failed(format!("{shown}: {KEYED_ADDRESS_NEEDS_TRANSPORT}")));
             }
-            let grpc_guard = check_plaintext_inference_pool(host.as_ref(), config);
-            let grpc = match &grpc_guard {
-                Ok(guard) => {
-                    try_grpc_reachable_guarded(connector.as_ref(), &url, timeout, guard.as_ref())
-                        .await
-                }
-                Err(err) => Err(err.clone()),
-            };
-            if let Err(grpc_err) = grpc {
-                let probe = probe_http(host.as_ref(), &context.data, timeout, KeyTo::HttpAnswerer)
+            let grpc = match check_plaintext_inference_pool(host.as_ref(), config) {
+                Ok(guard) => probe_grpc(connector.as_ref(), &url, timeout, guard.as_ref(), Ok)
                     .await
-                    .map_err(|http_err| {
-                        failed(format!(
-                            "Both HTTP and gRPC health checks failed for {shown}: HTTP: {http_err}, gRPC: {grpc_err}"
-                        ))
-                    })?;
-                debug!("{shown} detected as HTTP");
-                record_http(context, probe);
-                ConnectionMode::Http
-            } else if host.withholds_its_key_from_grpc()
-                && matches!(
-                    context.data.asker,
-                    WorkerJobAsker::Startup | WorkerJobAsker::Discovery
-                )
-            {
-                debug!("{shown} detected as gRPC; registered without the host's key");
-                context.data.config.api_key = None;
-                if let Ok(guard) = grpc_guard {
+                    .map(|answer| (answer, guard)),
+                Err(err) => Err(err),
+            };
+            match grpc {
+                Ok((answer, guard))
+                    if host.withholds_its_key_from_grpc()
+                        && matches!(
+                            context.data.asker,
+                            WorkerJobAsker::Startup | WorkerJobAsker::Discovery
+                        ) =>
+                {
+                    require_healthy(&answer).map_err(|err| failed(format!("{shown}: {err}")))?;
+                    debug!("{shown} detected as gRPC; registered without the host's key");
+                    context.data.config.api_key = None;
                     context.data.pool_tls_policy_guard = guard;
+                    ConnectionMode::Grpc
                 }
-                ConnectionMode::Grpc
-            } else {
-                return Err(failed(format!(
-                    "{shown} answers gRPC: {KEYED_GRPC_NEEDS_TLS}"
-                )));
+                Ok(_) => {
+                    return Err(failed(format!(
+                        "{shown} answers gRPC: {KEYED_GRPC_NEEDS_TLS}"
+                    )));
+                }
+                Err(grpc_err) => {
+                    let probe = probe_http(host.as_ref(), &context.data, timeout, KeyTo::HttpAnswerer)
+                        .await
+                        .map_err(|http_err| {
+                            failed(format!(
+                                "Both HTTP and gRPC health checks failed for {shown}: HTTP: {http_err}, gRPC: {grpc_err}"
+                            ))
+                        })?;
+                    debug!("{shown} detected as HTTP");
+                    record_http(context, probe);
+                    ConnectionMode::Http
+                }
             }
         } else {
             let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);

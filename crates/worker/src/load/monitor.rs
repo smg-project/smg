@@ -119,6 +119,7 @@ use crate::{
     identity::{
         basic::{try_http_client, ConnectionMode, Worker},
         endpoint::Endpoint,
+        metadata::http_route_url,
     },
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
@@ -388,9 +389,7 @@ impl NativeLoadsPath {
         }
     }
 
-    /// Where to probe this route on `worker`: its HTTP dial base (the SNI
-    /// origin when a pinned TLS client dials an IP-hosted backend, else the
-    /// rank-free base URL without the router's `@rank` suffix).
+    /// The load route on the worker's rank-free HTTP base or pinned SNI origin.
     fn probe_url(self, worker: &Arc<dyn Worker>) -> String {
         let base = worker.http_base_url();
         match self {
@@ -402,9 +401,9 @@ impl NativeLoadsPath {
                 [card] => {
                     let model: String =
                         url::form_urlencoded::byte_serialize(card.id.as_bytes()).collect();
-                    format!("{base}/loads?model={model}")
+                    http_route_url(base, &format!("/loads?model={model}"))
                 }
-                _ => format!("{base}/loads"),
+                _ => http_route_url(base, "/loads"),
             },
         }
     }
@@ -413,7 +412,8 @@ impl NativeLoadsPath {
     /// `core` degrade gracefully: an engine that does not report them omits
     /// the fields, which deserialize to `None`.
     fn engine_url(base: &str) -> String {
-        format!("{base}{ENGINE_LOADS_ROUTE}?include=core,disagg,queues,memory")
+        let route = format!("{ENGINE_LOADS_ROUTE}?include=core,disagg,queues,memory");
+        http_route_url(base, &route)
     }
 }
 
@@ -2533,7 +2533,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_vllm(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.http_base_url());
+        let url = worker.endpoint_url("/metrics");
         let body = Self::authed_text(worker, &url).await?;
         scrape::vllm(&body)
             .map(Self::single_rank)
@@ -2546,7 +2546,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_sglang(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.http_base_url());
+        let url = worker.endpoint_url("/metrics");
         let body = Self::authed_text(worker, &url).await?;
         scrape::sglang(&body)
             .map(Self::single_rank)
@@ -7623,18 +7623,18 @@ mod native_loads_tests {
 
         let sni_pinned: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("https://10.0.0.5:8443")
-                .http_request_base_url("https://vllm.ml.svc:8443")
+                .http_request_base_url("https://vllm.ml.svc:8443/prefix/?token=v#local")
                 .model(ModelCard::new("llama"))
                 .build(),
         );
         assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
         assert_eq!(
             NativeLoadsPath::Engine.probe_url(&sni_pinned),
-            "https://vllm.ml.svc:8443/v1/loads?include=core,disagg,queues,memory"
+            "https://vllm.ml.svc:8443/prefix/v1/loads?token=v&include=core,disagg,queues,memory"
         );
         assert_eq!(
             NativeLoadsPath::Gateway.probe_url(&sni_pinned),
-            "https://vllm.ml.svc:8443/loads?model=llama"
+            "https://vllm.ml.svc:8443/prefix/loads?token=v&model=llama"
         );
     }
 }

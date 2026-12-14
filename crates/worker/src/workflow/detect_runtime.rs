@@ -32,6 +32,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
+        metadata::http_route_url,
     },
 };
 
@@ -101,7 +102,7 @@ async fn probe_models_endpoint(
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
-    let models_url = format!("{}/v1/models", http_base_url(url));
+    let models_url = http_route_url(&http_base_url(url), "/v1/models");
     // The address as the probe's failures name it: a userinfo in it masked
     // (they end in the step's failure message and its lines).
     let shown = Endpoint::redacted_str(&models_url);
@@ -153,7 +154,7 @@ async fn probe_path(
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<(), String> {
-    let probe_url = format!("{}{path}", http_base_url(url));
+    let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
         .get(&probe_url)

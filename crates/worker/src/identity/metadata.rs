@@ -174,10 +174,7 @@ impl WorkerMetadata {
         self.spec.bootstrap_port
     }
 
-    /// The base URL without any DP rank suffix and, for an `http://` or
-    /// `https://` base, without a trailing slash: every route joins to it with
-    /// one slash, however the URL was registered. A socket address stays as
-    /// given. The worker's `url()` keeps the registered form, the registry's key.
+    /// The rank-free base used for requests. The worker's `url()` keeps the registry key.
     pub fn base_url(&self) -> &str {
         join_base(
             self.spec
@@ -322,16 +319,41 @@ impl WorkerMetadata {
     }
 }
 
-/// The form of a URL a route is joined to: an `http://` or `https://` base
-/// without its trailing slash, so both joins in use, `{base}/{route}` and
-/// `{base}{route}`, read one slash whether the URL was registered as
-/// `http://h:8000` or `http://h:8000/`. Any other address (`ipc://`, `tcp://`,
-/// `grpc://`) is not a base routes join to and stays as given: the ZMQ
-/// adapter hashes the exact path for its handshake port and socket files.
+/// Trim trailing slashes only from an HTTP path. A slash in a query can be
+/// part of a token, and the ZMQ adapter hashes the exact socket path.
 pub fn join_base(url: &str) -> &str {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if url.ends_with('/')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.contains(['?', '#'])
+    {
         url.trim_end_matches('/')
     } else {
         url
     }
+}
+
+/// Join a worker route to the path. Keep the worker's query before any
+/// route parameters and leave the fragment off the wire.
+pub fn http_route_url(base: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    let route = route.split_once('#').map_or(route, |(path, _)| path);
+    let mut url = String::with_capacity(base.len() + 1 + route.len());
+    let (prefix, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+    url.push_str(prefix.trim_end_matches('/'));
+    url.push('/');
+    if !suffix.starts_with('?') {
+        url.push_str(route);
+        return url;
+    }
+    let query = suffix.split_once('#').map_or(suffix, |(query, _)| query);
+    let (path, params) = route.split_once('?').unwrap_or((route, ""));
+    url.push_str(path);
+    url.push_str(query);
+    if !params.is_empty() {
+        if query != "?" {
+            url.push('&');
+        }
+        url.push_str(params);
+    }
+    url
 }
