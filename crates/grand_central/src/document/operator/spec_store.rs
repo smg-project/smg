@@ -597,9 +597,18 @@ impl SpecStore {
         &self.dir
     }
 
-    /// The generations on file, ascending.
-    pub(crate) fn kept(&self) -> &[Persisted] {
-        &self.kept
+    pub(super) fn newest_first(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Persisted> + ExactSizeIterator + '_ {
+        self.kept.iter().rev().copied()
+    }
+
+    pub(super) fn find_generation(&self, wanted: u64) -> Option<Persisted> {
+        self.newest_first().find(|file| file.generation == wanted)
+    }
+
+    pub(super) fn retains(&self, file: Persisted) -> bool {
+        self.kept.contains(&file)
     }
 
     /// The directory itself, as the read call holds it: a generation on
