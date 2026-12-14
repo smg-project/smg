@@ -217,6 +217,21 @@ impl Outcomes {
     }
 }
 
+/// The requests `admission` holds on the controller's metrics `page`, and an error for
+/// none: the driver skips sends it misses, so only a held request shows overload.
+pub fn held_over_room(page: &str, admission: &str) -> Result<u32, String> {
+    let gauge = format!("smg_policy_admission_held{{admission=\"{admission}\"}} ");
+    let held = page
+        .lines()
+        .find_map(|line| line.strip_prefix(gauge.as_str()))
+        .ok_or_else(|| format!("the leader reported no held gauge for {admission}"))?;
+    match held.parse::<u32>() {
+        Ok(0) => Err(format!("the leader held no request for {admission}")),
+        Ok(count) => Ok(count),
+        Err(_) => Err(format!("invalid held count for {admission}: {held:?}")),
+    }
+}
+
 /// A connection can predate the leader's death even when the request does not.
 async fn write_request(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -515,6 +530,33 @@ async fn the_driver_skips_sends_missed_during_a_stall() {
             "replayed a send after {periods} periods"
         );
         load.stop().await;
+    }
+}
+
+#[test]
+fn only_a_request_the_admission_holds_shows_a_load_beyond_the_room() {
+    use std::fmt::Write as _;
+
+    for (gauge, expected) in [
+        (Some("1"), Some(1)),
+        (Some("42"), Some(42)),
+        (Some("0"), None),
+        (Some("-1"), None),
+        (Some("unknown"), None),
+        (None, None),
+    ] {
+        let mut page = String::from(
+            "smg_policy_admission_held{admission=\"other\"} 4\n\
+             smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 80\n",
+        );
+        if let Some(gauge) = gauge {
+            writeln!(
+                page,
+                "smg_policy_admission_held{{admission=\"gate\"}} {gauge}"
+            )
+            .expect("write the gauge");
+        }
+        assert_eq!(held_over_room(&page, "gate").ok(), expected, "{page}");
     }
 }
 

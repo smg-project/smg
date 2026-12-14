@@ -180,9 +180,13 @@ async fn churned_under_load(churn: Churn) {
         let mut gateways = Vec::with_capacity(GATEWAYS);
         for n in 0..GATEWAYS {
             let at = controllers.standby_address();
-            let gateway = Gateway::start(at, first, &log(&format!("gateway-{n}")))
+            let mut gateway = Gateway::start(at, first, &log(&format!("gateway-{n}")))
                 .await
                 .expect("a gateway");
+            gateway
+                .until_workers(first, None)
+                .await
+                .expect("the gateway lists exactly the first fleet");
             gateways.push(gateway);
         }
         let explanations = controllers
@@ -204,6 +208,10 @@ async fn churned_under_load(churn: Churn) {
             let controller_before = until_both(&mut answers, over_from, &registrations)
                 .await
                 .expect("both gateways use the controller before the change");
+            let held_before = controllers
+                .holding("gate")
+                .await
+                .expect("the leader holds requests the fleet has no room for");
             for worker in workers.iter().chain([&changing]) {
                 worker.begin_change();
             }
@@ -322,7 +330,8 @@ async fn churned_under_load(churn: Churn) {
             writeln!(
                 io::stdout().lock(),
                 "WORKER_CHURN churn={churn:?} requests={} failed={} local={} \
-                 controller_before={controller_before:?} controller_after={controller_after:?} \
+                 held_before={held_before} controller_before={controller_before:?} \
+                 controller_after={controller_after:?} \
                  controller_peaks_unpaused_and_overall={peaks:?}",
                 outcomes.len(),
                 failed.len(),

@@ -20,7 +20,7 @@ use crate::{
     bed::{
         local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication, PACE,
     },
-    load::{Load, WriteTimes, REQUEST_WAIT},
+    load::{held_over_room, Load, WriteTimes, REQUEST_WAIT},
     net::http_get,
     replicas::ROOM,
 };
@@ -565,14 +565,8 @@ fn check_overload(
         .into_iter()
         .zip(current)
         .all(|(old, new)| old > 0 && new > old);
-    let held = page
-        .lines()
-        .find_map(|line| line.strip_prefix("smg_policy_admission_held{admission=\"gate\"} "))
-        .ok_or("the leader reported no held gauge for gate")?;
-    let held = held
-        .parse::<u32>()
-        .map_err(|_| format!("invalid held count for gate: {held:?}"))?;
-    if !advanced || held == 0 {
+    let held = held_over_room(page, "gate")?;
+    if !advanced {
         return Err(format!(
             "controller selections {before:?} to {current:?}, leader held {held} requests"
         ));

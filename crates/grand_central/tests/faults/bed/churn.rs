@@ -35,6 +35,7 @@ use tonic::transport::Channel;
 
 use super::{first_snapshot, on_free_ports, stating, Controllers, Gateway, Process, PACE};
 use crate::{
+    load::held_over_room,
     net::{http_get, loopback},
     replicas::{Replica, ROOM},
 };
@@ -834,6 +835,15 @@ impl Controllers {
         let id = Self::register_on(&mut door, worker.url()).await?;
         worker.registration_started = Some(started);
         Ok((id, started))
+    }
+
+    /// The requests the leader's `admission` holds now, which must be some.
+    pub async fn holding(&self, admission: &str) -> Result<u32, String> {
+        let (status, page) = http_get(self.leader().admin, "/metrics").await?;
+        if status != 200 {
+            return Err(format!("the leader's metrics page answered {status}"));
+        }
+        held_over_room(&page, admission)
     }
 
     pub async fn leave_under_load(
