@@ -414,17 +414,17 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
-/// A host's overload writer that counts the readings it is given.
+/// A host's overload writer that keeps the verdict of each reading it is given.
 #[derive(Default)]
-struct CountedWriter(AtomicU64);
+struct CountedWriter(Mutex<Vec<bool>>);
 
 impl OverloadWriter for CountedWriter {
     fn version(&self) -> Option<(u64, u64)> {
         Some((1, 1))
     }
 
-    fn write(&self, _: &Arc<dyn Worker>, _: bool, _: (u64, u64)) -> bool {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    fn write(&self, _: &Arc<dyn Worker>, overloaded: bool, _: (u64, u64)) -> bool {
+        self.0.lock().push(overloaded);
         false
     }
 }
@@ -508,7 +508,7 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
                 "writer={writer}, flushed={flushed}, pushed rank={rank}, polled {:?}",
                 rows(answer)
             );
-            let written = readings.0.load(Ordering::Relaxed);
+            let written = readings.0.lock().len();
             let members = std::slice::from_ref(&worker);
             finish_poll(
                 &monitor,
@@ -516,8 +516,9 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
             )
             .await;
             if writer {
-                let polled = readings.0.load(Ordering::Relaxed) - written;
-                assert_eq!(polled, u64::from(*reading), "{case}");
+                let verdicts = readings.0.lock()[written..].to_vec();
+                let expected = if *reading { vec![*vetoed] } else { vec![] };
+                assert_eq!(verdicts, expected, "{case}");
             } else {
                 assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
             }
