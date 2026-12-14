@@ -809,7 +809,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
                 take(side, own, lengths_of(head, cell, settings), repeat)?;
             }
             for cell in gone.iter().filter(|_| name == "base") {
-                notes.insert(format!("pr has no cell {}: it is gone", cell.name));
+                notes.insert(format!("only the base runs cell {}", cell.name));
                 take(side, cell, lengths_of(base, cell, settings), repeat)?;
             }
         }

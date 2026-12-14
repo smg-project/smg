@@ -113,6 +113,7 @@ Tickets, `--put-out 2` and `3`, and tenant or refusing limits need a single requ
 Every timed request must match the cell's first binding for limits there, implicit `--labels`, `--shadow twin` or `--canary`.
 Moving a limit elsewhere leaves those other requirements in force.
 `--refusal-block` requires a rate limit that refuses the request on its own binding, `enforced-issue` or `enforced-full`.
+Rate limits can refuse requests before worker selection, so those runs may finish warm-up without converting the whole list of reports.
 
 Memory growth (`rss_anon_kb_per_10k_decisions`) measures a session in `sessions-first` and `sessions-million`, and a tenant counter in `tenants-new`.
 `tenants-new` keeps its 20,000 and 60,000 decisions under any `--counts` override.
@@ -135,7 +136,7 @@ Several cells name a control, the cell they are read beside.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
 
 Both sides use the head's control for a shared cell, even if the base led to that cell.
-If the head drops a cell or its control, the base still measures the original comparison.
+The base keeps its original comparison when the head skips the cell or drops its control.
 The missing figure on the head fails a gate that requires it.
 
 Every cell today is a line of the `in_process` bench: the engine in process, over a host's worker objects.
@@ -156,6 +157,7 @@ Their results reflect both the benchmark change and the code change.
 A whole run keeps dropped pull-request cells on the base alone.
 Cells moved to nightly also stay on the base alone unless a cell running on the head needs them as controls.
 Every other selected cell present in both tables runs on both sides.
+If the required controls keep changing between the same plans, the run stops before timing.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.

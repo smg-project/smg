@@ -3452,10 +3452,10 @@ fn measure(
         }
         _ => false,
     };
-    assert!(
-        !spec.needs().loads || one_pick || converted.as_ref().is_none_or(|read| read() > 0),
-        "the list converted its reports during warm-up"
-    );
+    let check_list = spec.needs().loads && !one_pick && !admitted::refuses_before_pick(run);
+    if let Some(read) = converted.as_ref().filter(|_| check_list) {
+        assert!(read() > 0, "the list converted its reports during warm-up");
+    }
     // A cell of sessions that come back states each of its sessions once
     // more, untimed. The seeds above reach about two of its keys in three,
     // and a timed request of a key that none reached would be its

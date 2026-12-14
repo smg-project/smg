@@ -225,9 +225,9 @@ impl Table {
         }
     }
 
-    /// Every cell run on the head, even one found through the base, brings its head
-    /// control across set boundaries. Keep dropped comparisons on the base so gates
-    /// can report their missing values on the head.
+    /// A whole run keeps skipped comparisons on the base so gates can flag missing results.
+    /// A cell moved to nightly runs on the head only if a final head cell needs it
+    /// as a control, even when the base led to that consumer.
     pub fn plan<'a>(&'a self, base: &'a Self, names: &[String]) -> Result<Plan<'a>> {
         let mut roots = self.selected(names)?;
         let mut demoted = BTreeSet::new();
@@ -243,34 +243,39 @@ impl Table {
         // Start each pass at the roots because a newly shared cell can replace its base control.
         let (read, head_controls, base_controls) = loop {
             let mut read = roots.clone();
-            let mut pending: Vec<_> = roots.iter().copied().collect();
+            let mut pending: Vec<_> = roots
+                .iter()
+                .map(|&name| (name, !base_only.contains(name)))
+                .collect();
             let mut head_controls = BTreeMap::new();
             let mut base_controls = BTreeMap::new();
             let mut next = demoted.clone();
-            while let Some(name) = pending.pop() {
-                let head = self.cell(name).filter(|_| !base_only.contains(name));
+            while let Some((name, use_head)) = pending.pop() {
+                let head = self.cell(name).filter(|_| use_head);
                 let own = head.and_then(|cell| cell.control.as_deref());
                 if let Some(control) = own {
                     head_controls.insert(name, control);
-                    next.remove(control);
+                    // Follow the whole head chain now. Replacing a base control
+                    // can remove the only reason the chain was needed.
+                    if next.remove(control) && base_only.contains(control) {
+                        pending.push((control, true));
+                    }
                 }
                 if let Some(control) = own.or_else(|| base.cell(name)?.control.as_deref()) {
                     base_controls.insert(name, control);
                     if read.insert(control) {
-                        pending.push(control);
+                        pending.push((control, true));
                     }
                 }
             }
             if next == base_only {
                 break (read, head_controls, base_controls);
             }
-            // A changed control can lead back to the very cell it replaces. In
-            // that cycle keep the required head comparisons and drop the old ones.
-            if !tried.insert(base_only.clone()) {
-                demoted.retain(|name| base_only.contains(name) && next.contains(name));
-                next.clone_from(&demoted);
-                tried.clear();
+            if tried.contains(&next) {
+                let changed: Vec<_> = base_only.symmetric_difference(&next).collect();
+                bail!("conflicting controls for cells moved to nightly: {changed:?}");
             }
+            tried.insert(base_only);
             base_only = next;
         };
         let selected = |cell: &&Cell| read.contains(cell.name.as_str());

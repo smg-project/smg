@@ -585,9 +585,8 @@ pub(super) fn met(run: &Run) {
         "--admission, --limit, --labels, --shadow twin and --canary on the cell's first binding \
          require it to take every timed turn"
     );
-    // A tenant limit passes requests that state no tenant, even in refusal mode.
-    let refused = refuses(run) && own_rate_limit(run).is_some_and(|limit| limit != Limit::NoTenant);
-    let reads_block = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
+    let reads_block =
+        refuses_before_pick(run) || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
     assert!(
         run.block == Block::No || reads_block,
         "--refusal-block requires --limit-mode refused on the request's binding (excluding \
@@ -739,6 +738,11 @@ pub(super) fn own_rate_limit(run: &Run) -> Option<Limit> {
 /// Refusal mode sets the budget even when another binding holds the limit.
 pub(super) fn refuses(run: &Run) -> bool {
     run.limit.is_some() && run.limit_mode == Mode::Refused
+}
+
+/// A budget can run out before the list converts. Tenant limits pass requests with no tenant.
+pub(super) fn refuses_before_pick(run: &Run) -> bool {
+    refuses(run) && own_rate_limit(run).is_some_and(|limit| limit != Limit::NoTenant)
 }
 
 /// The scheduler's queues of a run, from the lowest, each by its priority and

@@ -312,6 +312,16 @@ class InProcess(unittest.TestCase):
                 run = self.bench(*line.split())
                 self.assertEqual(run.returncode, 0, run.stderr)
 
+    def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
+        for limit, workers in [("admission", 8), ("both", 512), ("tenant", 4096)]:
+            with self.subTest(limit=limit, workers=workers):
+                args = f"--cell power_of_two --entry place --workers {workers}"
+                run = self.bench(*args.split(), "--limit", limit, "--limit-mode", "refused")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("decisions=2", run.stdout.split())
+                self.assertIn("conversions=0", run.stdout.split())
+                self.assertIn("limit_mode=refused", run.stdout.split())
+
     def test_only_turns_that_read_a_refusal_block_can_request_one(self):
         refused = "--limit admission --limit-mode refused"
         elsewhere = f"{refused} --limit-elsewhere 1"

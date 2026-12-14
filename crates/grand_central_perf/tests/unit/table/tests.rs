@@ -244,6 +244,16 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
     let plain = || cell("plain", LINE, "");
     let beside = |name: &str, control: &str| cell(name, LINE, &format!("control = \"{control}\""));
     let nightly = |name: &str, more: &str| cell(name, LINE, &format!("{more}\nset = \"nightly\""));
+    let competing = || {
+        vec![
+            plain(),
+            cell("a", LINE, ""),
+            beside("b", "x"),
+            beside("c", "y"),
+            nightly("x", ""),
+            nightly("y", ""),
+        ]
+    };
     // What the head changed, the base's cells, the head's, the cells a run names, the
     // cells both sides read, and the cells the base alone reads.
     let cases = [
@@ -351,6 +361,18 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             vec!["slow"],
         ),
         (
+            "a new head control cannot replace a base-only comparison",
+            vec![plain(), beside("slow", "plain")],
+            vec![
+                plain(),
+                nightly("slow", "control = \"new\""),
+                nightly("new", ""),
+            ],
+            vec![],
+            vec!["plain"],
+            vec!["slow"],
+        ),
+        (
             "a control cycle across the two tables runs each cell once",
             vec![beside("turn", "plain"), nightly("plain", "")],
             vec![
@@ -362,16 +384,34 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             vec![],
         ),
         (
-            "a moved cell's old control points back to it on the head",
-            vec![plain(), beside("moved", "old"), nightly("old", "")],
+            "only the surviving comparison through y needs a moved cell",
+            competing(),
             vec![
                 plain(),
-                nightly("moved", "control = \"plain\""),
-                nightly("old", "control = \"moved\""),
+                nightly("a", "control = \"b\""),
+                nightly("b", "control = \"plain\""),
+                nightly("c", "control = \"a\""),
+                nightly("x", "control = \"c\""),
+                nightly("y", "control = \"b\""),
             ],
             vec![],
-            vec!["plain", "moved"],
+            vec!["plain", "b", "y"],
+            vec!["a", "c"],
+        ),
+        (
+            "a chain through x rules out the competing chain through y",
+            competing(),
+            vec![
+                plain(),
+                nightly("a", "control = \"c\""),
+                nightly("b", "control = \"c\""),
+                nightly("c", "control = \"plain\""),
+                nightly("x", "control = \"a\""),
+                nightly("y", "control = \"b\""),
+            ],
             vec![],
+            vec!["plain", "a", "c", "x"],
+            vec!["b"],
         ),
         (
             "deleted the control of a named cell, whose own control the head keeps",
@@ -446,8 +486,47 @@ fn the_base_alone_reads_only_the_cells_the_head_leaves_out() {
             let on_base = control.or_else(|| base.cell(name)?.control.as_deref());
             assert_eq!(plan.control(name, false), on_head, "{what}: head {name}");
             assert_eq!(plan.control(name, true), on_base, "{what}: base {name}");
+            if let Some(id) = on_head {
+                assert!(both.contains(&id), "{what}: head needs {id}");
+            }
+            if let Some(id) = on_base {
+                assert!(
+                    both.contains(&id) || alone.contains(&id),
+                    "{what}: base needs {id}"
+                );
+            }
+            let moved = cell.set == CellSet::Nightly
+                && base
+                    .cell(name)
+                    .is_some_and(|old| old.set == CellSet::PullRequest);
+            if asked.is_empty() && moved {
+                let needs = |other: &&Cell| other.control.as_deref() == Some(name);
+                assert!(
+                    plan.cells.iter().any(needs),
+                    "{what}: no head cell needs {name}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn a_moved_cell_cannot_be_required_only_by_the_control_it_would_replace() {
+    let plain = cell("plain", LINE, "");
+    let quiet = cell("quiet", LINE, "");
+    let moved = cell("slow", LINE, "control = \"old\"");
+    let old = cell("old", LINE, "set = \"nightly\"");
+    let base = Table::parse(&table(&format!("{plain}{quiet}{moved}{old}"))).unwrap();
+    let quiet = cell("quiet", LINE, "set = \"nightly\"");
+    let moved = cell("slow", LINE, "set = \"nightly\"\ncontrol = \"plain\"");
+    let old = cell("old", LINE, "set = \"nightly\"\ncontrol = \"slow\"");
+    let head = Table::parse(&table(&format!("{plain}{quiet}{moved}{old}"))).unwrap();
+    let error = head.plan(&base, &[]).unwrap_err().to_string();
+    assert!(
+        error.contains("slow") && error.contains("control"),
+        "{error}"
+    );
+    assert!(!error.contains("quiet"), "{error}");
 }
 
 #[test]
