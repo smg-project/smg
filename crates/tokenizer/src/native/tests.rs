@@ -4026,9 +4026,11 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
         if walks > 0 {
             let reference = tokenizers::Tokenizer::from_file(&path).expect("the library loads it");
             let (mut whole, mut split) = (0, 0);
-            let letters = entries
-                .iter()
-                .filter(|(entry, _)| entry.bytes().all(|byte| byte.is_ascii_lowercase()));
+            // Two letters or more: a single letter is its byte's token,
+            // seeded with its own id whatever the merges form.
+            let letters = entries.iter().filter(|(entry, _)| {
+                entry.len() > 1 && entry.bytes().all(|byte| byte.is_ascii_lowercase())
+            });
             for (entry, id) in letters {
                 let Some(key) = ShortPieceKey::of(entry.as_bytes()) else {
                     continue;
