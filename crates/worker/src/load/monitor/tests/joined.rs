@@ -413,6 +413,46 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     }
 }
 
+/// A pre-poll push the poll omits leaves the poll's verdict, carried or already flushed.
+#[tokio::test(start_paused = true)]
+async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
+    let now = time::Instant::now().into_std();
+    let before = now - Duration::from_millis(1);
+    let mut full = answer_of(1, 0);
+    full.loads[0].token_usage = 1.0;
+    // The pushed rank and record, the polled answer, the veto after the poll.
+    let cases = [
+        (1, PushedRecord::requests(0, 8), answer_of(0, 0), false),
+        (0, pushed(0), full, true),
+    ];
+    for flushed in [false, true] {
+        for (rank, record, answer, vetoed) in &cases {
+            let (registry, monitor) = build_monitor();
+            let worker = overload_worker("http://w:1");
+            registry.register(Arc::clone(&worker)).expect("registered");
+            for idle in 0..2 {
+                monitor.apply_pushed_load(
+                    &worker,
+                    idle,
+                    &pushed(0),
+                    before - Duration::from_millis(1),
+                );
+            }
+            monitor.flush_pushed();
+            monitor.apply_pushed_load(&worker, *rank, record, before);
+            if flushed {
+                monitor.flush_pushed();
+            }
+            let mut answer = answer.clone();
+            answer.dp_rank_count = 2;
+            let members = std::slice::from_ref(&worker);
+            finish_poll(&monitor, open_poll(&monitor, members, now, Some(answer))).await;
+            let case = format!("flushed={flushed}, pushed rank={rank}");
+            assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn replaying_a_push_preserves_the_engines_wedged_veto() {
     let now = time::Instant::now().into_std();

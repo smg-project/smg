@@ -1893,10 +1893,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
             }
             if let Some(classic) = &self.classic {
-                if let Some(version) = version {
+                if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
                     classic.judge_poll(worker, load, file.as_deref(), pushed, version);
-                } else if !retired.contains_key(&Arc::as_ptr(worker).addr()) {
-                    classic.judge_local_poll(worker, load);
                 }
             }
         }

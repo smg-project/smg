@@ -75,23 +75,24 @@ impl<G: Generation> ClassicLoadSink<G> {
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A report made entirely of pushes has already voted in `record_at`.
+    // A poll reads the rows a push's verdict reads, under either sink. A
+    // report made entirely of pushes has already voted in `record_at`.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
         report: &WorkerLoadResponse,
         file: Option<&PushedFile>,
         pushed: usize,
-        version: (u64, u64),
+        version: Option<(u64, u64)>,
     ) {
         if pushed == report.loads.len() {
             return;
         }
         let reading = match file {
-            Some(file) if pushed > 0 => file.for_verdict(report, Some(version)),
+            Some(file) if pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
-        self.apply_overload_verdict(worker, Some(&reading), "poll", Some(version));
+        self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 
     /// A missing report clears the default sink's veto. A host that writes
@@ -358,12 +359,6 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
 }
 
 impl<G: Generation> ClassicLoadSink<G> {
-    pub(super) fn judge_local_poll(&self, worker: &Arc<dyn Worker>, report: &WorkerLoadResponse) {
-        if self.load_consumer.overload_writer().is_none() {
-            self.apply_overload_verdict(worker, Some(report), "poll", None);
-        }
-    }
-
     fn update_rank_cache(&self, tick: &GroupTick<'_>) {
         // The DP cache deliberately keeps last-known-good entries so routing
         // decisions still have a hint to fall back to when the upstream is
