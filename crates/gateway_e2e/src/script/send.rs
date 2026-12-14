@@ -182,7 +182,7 @@ fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
 fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
     let target = match &send.to {
         Some(worker) => bed.worker(worker)?.url.as_str(),
-        None => bed.gateway.as_str(),
+        None => bed.gateway(None)?,
     };
     let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
     // A send that names its own content type sends that one alone: the
