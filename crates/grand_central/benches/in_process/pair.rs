@@ -414,20 +414,24 @@ impl PairAdmission for Gates {
     }
 }
 
+#[path = "refused_places.rs"]
+mod refused_places;
+use refused_places::RefusedSet;
+
 /// [`Gates`] with a draw hint for each list.
 #[derive(Debug)]
 struct KeptGates {
     gates: Gates,
-    refused: [RefusedPlaces; 2],
+    refused: [RefusedSet; 2],
 }
 
 impl KeptGates {
     fn new(gates: Gates) -> Self {
-        let full = RefusedPlaces::new(gates.decodes.len());
+        let full = RefusedSet::new(gates.decodes.len());
         for place in gates.rooms..gates.decodes.len() {
             full.refuse(place);
         }
-        let refused = [RefusedPlaces::new(gates.prefills.len()), full];
+        let refused = [RefusedSet::new(gates.prefills.len()), full];
         Self { gates, refused }
     }
 }
@@ -441,7 +445,7 @@ impl PairAdmission for KeptGates {
         self.gates.has_room(decode)
     }
 
-    fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+    fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
         let [prefills, decodes] = &self.refused;
         (Some(prefills), Some(decodes))
     }
@@ -916,7 +920,7 @@ fn measure_pair(
     upkeep: Runtime,
     publish: impl Fn() + Sync,
     converted: impl Fn() -> u64,
-    flip: Option<&RefusedPlaces>,
+    flip: Option<&RefusedSet>,
     decide: impl Fn(u64) -> Option<u32> + Sync,
 ) {
     if let Some(prefills) = flip {

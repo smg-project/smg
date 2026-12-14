@@ -87,7 +87,7 @@ impl PoolRecords {
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         lists: [(&Self, DrawnWorkers<'_>); 2],
-        refused_places: impl FnOnce() -> (Option<&'a RefusedPlaces>, Option<&'a RefusedPlaces>),
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
         rows: [&mut Vec<Candidate>; 2],
         output: (&mut Scratch, &mut Decision),
     ) -> Result<(), PairFallback> {
@@ -111,7 +111,7 @@ impl PoolRecords {
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         [prefills, decodes]: [(&Self, DrawnWorkers<'_>); 2],
-        refused_places: impl FnOnce() -> (Option<&'a RefusedPlaces>, Option<&'a RefusedPlaces>),
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
         rows: [&mut Vec<Candidate>; 2],
         (scratch, room): (&mut Scratch, &mut Decision),
     ) -> Result<(), PairFallback> {

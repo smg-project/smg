@@ -1104,7 +1104,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         prefills: DrawnSide<'_>,
         decodes: DrawnSide<'_>,
-        refused_places: impl FnOnce() -> (Option<&'a RefusedPlaces>, Option<&'a RefusedPlaces>),
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
         room: &mut Decision,

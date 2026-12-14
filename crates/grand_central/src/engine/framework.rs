@@ -968,8 +968,8 @@ pub trait Picker: Lifecycle + Debug {
         false
     }
 
-    /// [`Picker::draw_first`] by rank among `open` places. Return the number of
-    /// retries, including ranks lost to a concurrent update, or `None` to run the pass.
+    /// [`Picker::draw_first`] by rank among `open` places, or by position if the view cannot narrow them.
+    /// Return the number of retries, including lost ranks, or `None` to run the pass.
     #[cfg(feature = "in-process")]
     fn draw_first_open(
         &self,
@@ -977,7 +977,7 @@ pub trait Picker: Lifecycle + Debug {
         _keep: &mut dyn FnMut(&Candidate) -> bool,
         _kept: &mut Vec<u32>,
         _draw: &mut Draw,
-        _refused: &RefusedPlaces,
+        _refused: &dyn RefusedPlaces,
         _open: usize,
     ) -> Option<u32> {
         None
@@ -6807,8 +6807,7 @@ fn pick_drawn_admitted(
 }
 
 /// Draw, test and order one side in `room` to avoid copying targets. Read it only on success.
-/// From [`DRAW_FROM`] rows a pick of two retries a refused row or a lost rank.
-/// Exact draws tie as in the pass. A retry advances the stream even if availability changes later.
+/// A lost rank can retry at any size. A refused row can retry from [`DRAW_FROM`] rows.
 ///
 /// Specialize by side so a pick of two pays no test for the other kinds.
 /// Under `PASS` the draw has the whole pass's trace and would lose alternates
@@ -6827,7 +6826,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     (fixed, rows, write): DrawnSide<'_>,
-    refused_places: Option<(&RefusedPlaces, usize)>,
+    refused_places: Option<(&dyn RefusedPlaces, usize)>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
@@ -6931,7 +6930,8 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
     };
-    pick.trace.survivors = if retried || refused_places.is_some() {
+    let narrowed = refused_places.is_some_and(|(_, open)| (1..fixed.len()).contains(&open));
+    pick.trace.survivors = if retried || narrowed {
         Survivors::NOT_COUNTED
     } else {
         Survivors::counted(fixed.len() as u32)

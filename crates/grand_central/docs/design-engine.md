@@ -858,18 +858,21 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
 
-   Only an eligible power-of-two pair asks for the host's sets of refused places (`PairAdmission::refused_places`).
-   Each set must match its list in size and order.
+   Only an eligible power-of-two pair borrows refusal views from the worker snapshot (`PairAdmission::refused_places`).
+   Each view must match its list in size and order.
    Prefills use theirs only with `has-capacity`, decodes only with `has-room`.
    Each side draws among the places left open and still checks each drawn place at the gate.
 
-   If the sets match the gates and no other filter rejects a row, the draws match the whole pass for that seed.
-   A hint with one open place draws that place alone.
-   A hint with no usable ranks leaves that side to the ordinary draw and its live gate checks.
+   An exact view matches the whole pass when every other filter keeps every open place and the draw needs no retries.
+   A hint with one open place draws that place alone if its filters keep it.
+   An all-open or all-refused view uses live draws by position.
    With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
 
    Prefills draw from the request seed and decodes from a stream seeded by its first value.
-   A rank lost to a concurrent update uses the same retry budget as a refused draw.
+   A lost rank shrinks the next draw's range.
+   With a view, a place that fails a filter spends the refusal budget once across hinted and live draws.
+   Live draws use the remaining budget when the hint runs out or eight draws find missing ranks or already refused places.
+   A live draw that repeats a refused place draws a fresh rank among the untried places.
    After a retry, ties use the side's stream past the draws.
 
    If the draws give up, the whole pass reuses the gate answers and checks the remaining places.

@@ -108,7 +108,6 @@ pub use in_process::{
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
-pub use refused_places::RefusedPlaces;
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict,
@@ -122,139 +121,30 @@ pub use view::{
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
 
-mod refused_places {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+/// A read-only view of refusal data in one ordered worker list.
+/// The count and rank lookup take bounded time regardless of list size.
+pub trait RefusedPlaces: std::fmt::Debug {
+    /// The size of the list behind this view.
+    fn list_size(&self) -> usize;
 
-    const BLOCK_BITS: u32 = 9;
-    const BLOCK: usize = 1 << BLOCK_BITS;
+    /// How many places the view marks refused. A concurrent update can make this a hint.
+    fn refused_count(&self) -> usize;
 
-    /// Refused positions in one host list. Updates outside that list return false.
-    /// Relaxed reads can miss an open place or draw a refused one, so draws still check the gate.
-    #[derive(Debug)]
-    pub struct RefusedPlaces {
-        words: Box<[AtomicU64]>,
-        places: u32,
-        count: AtomicU32,
-    }
+    /// Look up an open rank in list order, skipping `except`.
+    /// If that rank is gone, return the number of open ranks observed, at most `rank`.
+    fn open_at(&self, except: Option<usize>, rank: usize) -> Result<usize, usize>;
+}
 
-    impl RefusedPlaces {
-        /// Starts open. Panics if the list is too long for its `u32` count.
-        #[must_use]
-        pub fn new(places: usize) -> Self {
-            assert!(u32::try_from(places).is_ok(), "place count exceeds u32");
-            let words = places.div_ceil(64) + places.saturating_sub(1) / BLOCK;
-            Self {
-                words: (0..words).map(|_| AtomicU64::new(0)).collect(),
-                places: places as u32,
-                count: AtomicU32::new(0),
-            }
+#[cfg(feature = "in-process")]
+impl dyn RefusedPlaces + '_ {
+    pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
+        if places != self.list_size() {
+            return None;
         }
-
-        /// Returns whether `place` changed from open to refused.
-        pub fn refuse(&self, place: usize) -> bool {
-            self.set(place, true)
-        }
-
-        /// Returns whether `place` changed from refused to open.
-        pub fn open(&self, place: usize) -> bool {
-            self.set(place, false)
-        }
-
-        fn set(&self, place: usize, refused: bool) -> bool {
-            if place >= self.places as usize {
-                return false;
-            }
-            let (word, bit) = (&self.words[place / 64], 1 << (place % 64));
-            let previous = if refused {
-                word.fetch_or(bit, Ordering::Relaxed)
-            } else {
-                word.fetch_and(!bit, Ordering::Relaxed)
-            };
-            if (previous & bit != 0) == refused {
-                return false;
-            }
-            let delta = if refused { 1 } else { u64::MAX };
-            if self.places as usize > BLOCK {
-                let counts = &self.words[(self.places as usize).div_ceil(64)..];
-                let mut block = place / BLOCK;
-                // Fenwick counts for complete 512-place blocks follow the bit words.
-                while let Some(count) = counts.get(block) {
-                    count.fetch_add(delta, Ordering::Relaxed);
-                    block |= block + 1;
-                }
-            }
-            self.count.fetch_add(delta as u32, Ordering::Relaxed);
-            true
-        }
-
-        /// A sampling hint. Concurrent updates can make it disagree with the bits.
-        #[cfg(any(test, feature = "in-process"))]
-        #[must_use]
-        pub(crate) fn count(&self) -> u32 {
-            self.count.load(Ordering::Relaxed)
-        }
-
-        /// A hint can narrow a draw only when it leaves a usable range of ranks.
-        #[cfg(feature = "in-process")]
-        pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
-            let refused = self.count() as usize;
-            (places == self.places as usize && (1..places).contains(&refused))
-                .then(|| (self, places - refused))
-        }
-
-        /// The open place of rank `rank` in list order, leaving out `except`.
-        pub(crate) fn open_at(&self, except: Option<usize>, mut rank: usize) -> Option<usize> {
-            let places = self.places as usize;
-            let (bits, counts) = self.words.split_at(places.div_ceil(64));
-            let mut first = 0;
-            if !counts.is_empty() {
-                let skip = except.filter(|&p| {
-                    p < places && bits[p / 64].load(Ordering::Relaxed) & (1 << (p % 64)) == 0
-                });
-                // Resolve the high 23 bits of a u32 position, then inspect at most eight words.
-                for bit in (BLOCK_BITS..u32::BITS).rev() {
-                    let width = 1 << bit;
-                    let middle = first + width;
-                    if let Some(count) = counts.get(middle / BLOCK - 1) {
-                        let omitted = skip.is_some_and(|p| (first..middle).contains(&p));
-                        let refused = count.load(Ordering::Relaxed) as usize;
-                        let open = (width - usize::from(omitted)).saturating_sub(refused);
-                        if rank >= open {
-                            rank -= open;
-                            first = middle;
-                        }
-                    }
-                }
-            }
-            for (offset, word) in bits[first / 64..].iter().take(BLOCK / 64).enumerate() {
-                let start = first + offset * 64;
-                let mut open = !word.load(Ordering::Relaxed);
-                if places - start < 64 {
-                    open &= (1 << (places - start)) - 1;
-                }
-                if let Some(except) = except.filter(|&at| at / 64 == start / 64) {
-                    open &= !(1 << (except % 64));
-                }
-                let here = open.count_ones() as usize;
-                if rank < here {
-                    return Some(start + nth_set_bit(open, rank as u32));
-                }
-                rank -= here;
-            }
-            None
-        }
-    }
-
-    fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
-        let mut at = 0;
-        for width in [32, 16, 8, 4, 2, 1] {
-            let low = (word & ((1 << width) - 1)).count_ones();
-            if rank >= low {
-                rank -= low;
-                word >>= width;
-                at += width;
-            }
-        }
-        at
+        Some((self, places.saturating_sub(self.refused_count())))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/refused_places.rs"]
+pub(crate) mod refused_places;

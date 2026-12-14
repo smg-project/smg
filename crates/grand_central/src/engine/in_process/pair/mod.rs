@@ -225,10 +225,10 @@ pub trait PairAdmission: fmt::Debug {
         (false, false)
     }
 
-    /// Prefill and decode draw hints, each sized and indexed by its list.
+    /// Borrowed prefill and decode hints from the worker snapshot, in list order.
     /// A draw uses a hint only for a gate it tests, then checks the live gate.
     /// `open_sides` requires an authoritative answer independently of these hints.
-    fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+    fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
         (None, None)
     }
 }

@@ -861,7 +861,7 @@ fn prompt(host: &Host, first: u32) -> PromptHashes {
 mod refused_places {
     use super::*;
     use crate::{
-        engine::{decision::Survivors, records::RECORDS_WRITTEN},
+        engine::{decision::Survivors, records::RECORDS_WRITTEN, refused_places::RefusedSet},
         Draw,
     };
 
@@ -871,7 +871,7 @@ mod refused_places {
     #[derive(Debug)]
     struct Kept {
         full: [Vec<bool>; 2],
-        held: [RefusedPlaces; 2],
+        held: [RefusedSet; 2],
     }
 
     type Pattern<'a> = &'a dyn Fn(usize) -> bool;
@@ -879,7 +879,7 @@ mod refused_places {
     impl Kept {
         fn new(sizes: [usize; 2], full: [Pattern<'_>; 2], held: [Pattern<'_>; 2]) -> Self {
             let set = |places: usize, held: Pattern<'_>| {
-                let set = RefusedPlaces::new(places);
+                let set = RefusedSet::new(places);
                 (0..places).filter(|&at| held(at)).for_each(|at| {
                     set.refuse(at);
                 });
@@ -909,7 +909,7 @@ mod refused_places {
             self.admits(1, decode)
         }
 
-        fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
             let [prefills, decodes] = &self.held;
             (Some(prefills), Some(decodes))
         }
@@ -1016,7 +1016,7 @@ mod refused_places {
         for side in 0..2 {
             for (size, refused) in [(7, 1), (9, 1), (70, 1), (9, 9)] {
                 let mut kept = Kept::exact([8, 8], [&|_| false, &|_| false]);
-                kept.held[side] = RefusedPlaces::new(size);
+                kept.held[side] = RefusedSet::new(size);
                 for at in size - refused..size {
                     kept.held[side].refuse(at);
                 }
@@ -1056,7 +1056,7 @@ mod refused_places {
     #[derive(Debug)]
     struct DrainsOnRead<'a> {
         worker: &'a dyn Worker,
-        refused: Option<&'a RefusedPlaces>,
+        refused: Option<&'a dyn RefusedPlaces>,
         reads: Cell<u32>,
     }
 
@@ -1069,7 +1069,7 @@ mod refused_places {
             true
         }
 
-        fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
             self.reads.set(self.reads.get() + 1);
             self.worker.set_status(WorkerStatus::Draining);
             (None, self.refused)
@@ -1121,7 +1121,7 @@ mod refused_places {
 
     #[test]
     fn the_whole_pass_sees_a_worker_drained_during_a_set_read() {
-        let all = RefusedPlaces::new(8);
+        let all = RefusedSet::new(8);
         for at in 0..8 {
             all.refuse(at);
         }
@@ -1145,7 +1145,7 @@ mod refused_places {
     #[derive(Debug)]
     struct Closing<'a> {
         side: Side,
-        places: RefusedPlaces,
+        places: RefusedSet,
         open: [usize; 2],
         update_set: bool,
         drain: Option<&'a dyn Worker>,
@@ -1167,10 +1167,11 @@ mod refused_places {
             decode < self.open[1]
         }
 
-        fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+            let set: &dyn RefusedPlaces = &self.places;
             (
-                (self.side == Side::Prefill).then_some(&self.places),
-                (self.side == Side::Decode).then_some(&self.places),
+                (self.side == Side::Prefill).then_some(set),
+                (self.side == Side::Decode).then_some(set),
             )
         }
     }
@@ -1184,7 +1185,7 @@ mod refused_places {
             let host = host_of(pair_spec(filters), 16, 16);
             let admission = Closing {
                 side,
-                places: RefusedPlaces::new(16),
+                places: RefusedSet::new(16),
                 open: filters.map(|enabled| if enabled { 16 } else { 0 }),
                 update_set: false,
                 drain: Some(host.prefills[15].as_ref()),
@@ -1198,15 +1199,15 @@ mod refused_places {
     }
 
     #[test]
-    fn a_missing_rank_and_a_gate_refusal_use_the_same_stream_for_ties() {
+    fn a_lost_rank_resizes_the_draw_and_a_live_refusal_keeps_its_bound() {
         // The first prefill check closes place 2 before the second prefill or the first decode.
-        for (side, size, seed, retries, fallback, lead) in [
-            (Side::Prefill, 16, 40, 1, false, 1),
-            (Side::Prefill, 16, 11, 2, false, 0),
-            (Side::Prefill, 8, 11, 1, true, 0),
-            (Side::Prefill, 16, 1436, 8, true, 0),
-            (Side::Decode, 16, 3, 1, false, 1),
-            (Side::Decode, 8, 14, 1, true, 1),
+        for (side, size, seed, refusals, fallback, leads) in [
+            (Side::Prefill, 16, 40, 1, false, [1, 1]),
+            (Side::Prefill, 16, 11, 1, false, [0, 0]),
+            (Side::Prefill, 8, 11, 1, true, [0, 0]),
+            (Side::Prefill, 16, 1436, 1, false, [1, 1]),
+            (Side::Decode, 16, 3, 1, false, [1, 1]),
+            (Side::Decode, 8, 14, 1, true, [1, 1]),
         ] {
             // A closed prefill gate that no filter reads must not suspend the next draw.
             let prefill = side == Side::Prefill;
@@ -1216,7 +1217,7 @@ mod refused_places {
                     *host.stamped.lock() = Some(Instant::now());
                     let admission = Closing {
                         side,
-                        places: RefusedPlaces::new(size),
+                        places: RefusedSet::new(size),
                         open: if prefill { [2, size] } else { [0, 2] },
                         update_set,
                         drain: None,
@@ -1229,21 +1230,54 @@ mod refused_places {
                     let case = format!(
                         "{name}, {side:?}, size {size}, seed {seed}, update set {update_set}"
                     );
-                    let (prefill, decode) = host.picked(&drawn);
-                    let (chosen, before) = if side == Side::Prefill {
-                        (prefill, 1)
+                    let written = if update_set {
+                        4
+                    } else if fallback {
+                        (if prefill { 1 } else { 2 }) + 2 * size + refusals
                     } else {
-                        (decode, 2)
+                        4 + refusals
                     };
-                    assert_eq!(chosen, lead, "{case}");
-                    assert_eq!(drawn.trace().seed, seed, "{case}");
-                    let kept = if fallback { before + 2 * size } else { 4 };
-                    let written = kept + if update_set { 0 } else { retries };
                     assert_eq!(RECORDS_WRITTEN.with(Cell::get) as usize, written, "{case}");
+                    let (prefill, decode) = host.picked(&drawn);
+                    let chosen = if side == Side::Prefill {
+                        prefill
+                    } else {
+                        decode
+                    };
+                    assert_eq!(chosen, leads[usize::from(update_set)], "{case}");
+                    assert_eq!(drawn.trace().seed, seed, "{case}");
                     RECORDS_WRITTEN.with(|written| written.set(0));
                     assert!(host.decide(&OPEN, seed, None).pick().is_some());
                     let next = if fallback && !update_set { 2 * size } else { 4 };
                     assert_eq!(RECORDS_WRITTEN.with(Cell::get) as usize, next, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hint_that_loses_its_only_rank_uses_the_ordinary_draw() {
+        for size in [8, 16, 1025] {
+            for (name, spec) in both_pickers([true; 2]) {
+                let host = host_of(spec, size, size);
+                let admission = Closing {
+                    side: Side::Decode,
+                    places: RefusedSet::new(size),
+                    open: [size, size - 1],
+                    update_set: true,
+                    drain: None,
+                };
+                for at in 0..size - 1 {
+                    admission.places.refuse(at);
+                }
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = host.decide(&admission, 1, None);
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4, "{name}, size {size}");
+                let pick = decision.pick().expect("a pair by live gates");
+                assert_eq!(pick.targets.as_slice().len(), 2);
+                for target in pick.targets.as_slice() {
+                    let decode = target.pair.expect("a decode").decode_position as usize;
+                    assert!(decode < size - 1, "{name}, size {size}, decode {decode}");
                 }
             }
         }
@@ -1259,7 +1293,7 @@ mod refused_places {
             let host = host_of(spec, 16, 16);
             let admission = Closing {
                 side: Side::Prefill,
-                places: RefusedPlaces::new(16),
+                places: RefusedSet::new(16),
                 open: [OPEN_PREFILLS, 16],
                 update_set: true,
                 drain: None,
@@ -1295,17 +1329,15 @@ mod refused_places {
     }
 
     #[test]
-    fn a_lost_decode_rank_preserves_only_a_prefill_refusal_the_profile_tests() {
+    fn a_pair_that_recovers_a_decode_rank_keeps_the_next_draw_enabled() {
         // Seed 14 first asks prefill 14, then draws the decode rank that call closes.
-        for (capacity, open, tried, next) in
-            [(false, 14, 2, 4), (true, 16, 2, 4), (true, 14, 3, 24)]
-        {
+        for (capacity, open, written) in [(false, 14, 4), (true, 16, 4), (true, 14, 5)] {
             for (name, spec) in both_pickers([capacity, true]) {
                 let host = host_of(spec, 16, 8);
                 *host.stamped.lock() = Some(Instant::now());
                 let admission = Closing {
                     side: Side::Decode,
-                    places: RefusedPlaces::new(8),
+                    places: RefusedSet::new(8),
                     open: [open, 2],
                     update_set: true,
                     drain: None,
@@ -1315,12 +1347,12 @@ mod refused_places {
                 }
                 let case = format!("{name}, has-capacity {capacity}, {open} open");
                 RECORDS_WRITTEN.with(|written| written.set(0));
-                let fallback = host.decide(&admission, 14, None);
-                assert_eq!(host.picked(&fallback).1, 1, "{case}");
-                assert_eq!(RECORDS_WRITTEN.with(Cell::get), tried + 24, "{case}");
+                let drawn = host.decide(&admission, 14, None);
+                assert_eq!(host.picked(&drawn).1, 1, "{case}");
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), written, "{case}");
                 RECORDS_WRITTEN.with(|written| written.set(0));
                 assert!(host.decide(&OPEN, 14, None).pick().is_some());
-                assert_eq!(RECORDS_WRITTEN.with(Cell::get), next, "{case}");
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4, "{case}");
             }
         }
     }
@@ -1349,7 +1381,7 @@ mod refused_places {
                 true
             }
 
-            fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+            fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
                 // Finish the later request while the earlier one is inside the host.
                 *self.host.stamped.lock() = Some(self.later);
                 let full = Gates(|_| false, |_| true);
@@ -1376,13 +1408,13 @@ mod refused_places {
 
     #[test]
     fn draining_after_a_retry_changes_the_stream_without_pausing_the_next_draw() {
-        // Seed 11 retries twice. The original stream picks prefill 1, the fallback picks 0.
+        // Seed 11 retries. The original stream picks prefill 1, the fallback picks 0.
         for update_set in [false, true] {
             let host = drawing(16, 16, false);
             *host.stamped.lock() = Some(Instant::now());
             let admission = Closing {
                 side: Side::Prefill,
-                places: RefusedPlaces::new(16),
+                places: RefusedSet::new(16),
                 open: [2, 16],
                 update_set,
                 drain: Some(host.prefills[15].as_ref()),
@@ -1396,7 +1428,7 @@ mod refused_places {
             assert_eq!(decision.trace().seed, 11);
             assert_eq!(
                 RECORDS_WRITTEN.with(Cell::get),
-                if update_set { 36 } else { 38 }
+                if update_set { 36 } else { 37 }
             );
             host.prefills[15].set_status(WorkerStatus::Ready);
             RECORDS_WRITTEN.with(|written| written.set(0));
@@ -1497,6 +1529,55 @@ mod refused_places {
                 (share - 0.5).abs() < 0.012,
                 "{places} places, share {share:.4}"
             );
+        }
+    }
+
+    #[test]
+    fn exhausted_hints_and_live_draws_share_one_refusal_budget() {
+        for (name, spec) in both_pickers([true; 2]) {
+            for (size, side, seed, hinted, refused, written, next) in [
+                (64, 0, 0, 1, (|at| at == 0) as fn(usize) -> bool, 5, 4),
+                (64, 1, 0, 1, |at| at == 0, 5, 4),
+                (64, 0, 0, 2, |at| at == 0, 5, 4),
+                (64, 1, 0, 2, |at| at == 0, 5, 4),
+                (16, 0, 242, 2, |at| at != 5 && at != 13, 6, 4),
+                (16, 0, 1436, 2, |at| at == 1, 5, 4),
+                (16, 0, 1406, 7, |at| at < 7, 11, 4),
+                (16, 0, 1406, 7, |at| at < 7 || at == 12, 41, 32),
+                (16, 0, 21494, 0, |at| matches!(at, 7 | 13), 6, 4),
+                (16, 0, 21494, 16, |at| matches!(at, 7 | 13), 6, 4),
+                (16, 1, 1819, 0, |at| matches!(at, 2 | 4 | 6), 5, 4),
+                (16, 1, 1819, 16, |at| matches!(at, 2 | 4 | 6), 5, 4),
+            ] {
+                let host = host_of(spec.clone(), size, size);
+                *host.stamped.lock() = Some(Instant::now());
+                let open = |_: usize| false;
+                let outside_hint = |at: usize| at >= hinted;
+                let mut full: [Pattern<'_>; 2] = [&open; 2];
+                let mut held: [Pattern<'_>; 2] = [&open; 2];
+                full[side] = &refused;
+                held[side] = &outside_hint;
+                let admission = Kept::new([size; 2], full, held);
+                let case = format!("{name}, side {side}, {hinted} of {size} hinted, seed {seed}");
+
+                RECORDS_WRITTEN.with(|count| count.set(0));
+                let drawn = host.decide(&admission, seed, None);
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), written, "{case}");
+                let pick = drawn.pick().expect("a pair by live gates");
+                assert_eq!(pick.targets.as_slice().len(), 2, "{case}");
+                for target in pick.targets.as_slice() {
+                    let at = if side == 0 {
+                        target.position
+                    } else {
+                        target.pair.expect("a decode").decode_position
+                    };
+                    assert!(!refused(at as usize), "{case}");
+                }
+
+                RECORDS_WRITTEN.with(|count| count.set(0));
+                assert!(host.decide(&OPEN, seed, None).pick().is_some(), "{case}");
+                assert_eq!(RECORDS_WRITTEN.with(Cell::get), next, "{case}");
+            }
         }
     }
 
