@@ -159,9 +159,6 @@ pub struct HuggingFaceTokenizer {
     /// or `Fuse` then `Strip(" ", 1, 0)` (see [`byte_fallback_text_kept`]):
     /// only there does a stream's end read a run otherwise than the table.
     byte_run_behind_kept: bool,
-    /// Whether the decoder ends in `Strip(" ", 1, 0)` (see
-    /// [`strips_leading_space`]).
-    strips_leading_space: bool,
     /// Whether a stage of the decoder fails on an empty token (see
     /// [`fails_on_empty_token`]): only there does a window of dropped ids
     /// skip the decode.
@@ -327,6 +324,13 @@ fn byte_fallback_values<M: Model>(
         let bound = limit.max(probed);
         let mut probe_ids: Vec<TokenIdType> = entries.iter().map(|&(id, _)| id).collect();
         probe_ids.sort_unstable();
+        // Whether `id` is a probe id: the range test first, which every
+        // added token outside the byte tokens' ids stops at.
+        let probed_id = |id: TokenIdType| {
+            probe_ids.first().is_some_and(|&first| first <= id)
+                && probe_ids.last().is_some_and(|&last| id <= last)
+                && probe_ids.binary_search(&id).is_ok()
+        };
         let added = tokenizer.get_added_vocabulary();
         for &id in added.get_added_tokens_decoder().keys() {
             let byte = added
@@ -336,7 +340,7 @@ fn byte_fallback_values<M: Model>(
                 // Only an entry the table holds: a byte, or the clearing of
                 // a probe entry the spelling overrides. An added token that
                 // is no byte and no probe id needs none.
-                if byte.is_some() || probe_ids.binary_search(&id).is_ok() {
+                if byte.is_some() || probed_id(id) {
                     entries.push((id, byte));
                 }
             } else if let Some(byte) = byte {
@@ -567,19 +571,6 @@ fn fails_on_empty_token(decoder: &DecoderWrapper) -> bool {
 fn is_leading_space_strip(decoder: &DecoderWrapper) -> bool {
     let strip = serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
     serde_json::to_value(decoder).is_ok_and(|value| value == strip)
-}
-
-/// Whether the decoder ends in `Strip(" ", 1, 0)` behind `Fuse`: the
-/// leading space of a decode's first token goes, so which token a window
-/// starts with changes its text.
-fn strips_leading_space(decoder: &DecoderWrapper) -> bool {
-    let DecoderWrapper::Sequence(sequence) = decoder else {
-        return false;
-    };
-    sequence
-        .get_decoders()
-        .last()
-        .is_some_and(is_leading_space_strip)
 }
 
 /// Whether the file marks a byte token special: an id of `values` (see
@@ -1842,7 +1833,6 @@ impl HuggingFaceTokenizer {
         let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let byte_text_kept =
             has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
-        let strips_leading_space = tokenizer.get_decoder().is_some_and(strips_leading_space);
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
@@ -1973,7 +1963,6 @@ impl HuggingFaceTokenizer {
             byte_runs_modeled,
             byte_text_kept,
             byte_run_behind_kept,
-            strips_leading_space,
             fails_on_empty_token,
             byte_token_marked_special,
             structural_controls,
@@ -2580,7 +2569,6 @@ impl HuggingFaceTokenizer {
         let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let byte_text_kept =
             has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
-        let strips_leading_space = tokenizer.get_decoder().is_some_and(strips_leading_space);
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
@@ -2625,7 +2613,6 @@ impl HuggingFaceTokenizer {
             byte_runs_modeled,
             byte_text_kept,
             byte_run_behind_kept,
-            strips_leading_space,
             fails_on_empty_token,
             byte_token_marked_special,
             structural_controls: false,
@@ -3572,8 +3559,9 @@ impl HuggingFaceTokenizer {
         skip_special_tokens: bool,
     ) -> Result<()> {
         // Where the window ends in no byte piece, every branch below makes
-        // the whole window the prefix: take it at once. A trailing `Strip` empties the text of such
-        // windows mid-stream, so this is the step's common case.
+        // the whole window the prefix: take it at once. A trailing `Strip`
+        // empties the text of such windows mid-stream, so this is the step's
+        // common case.
         if ids
             .last()
             .is_some_and(|&last| !self.byte_piece_at_end(last, skip_special_tokens))
@@ -3625,11 +3613,10 @@ impl HuggingFaceTokenizer {
     /// cut short stays context past the prefix, so the text generated bytes
     /// complete is generated text. The completed part of the trailing run
     /// (before that character, if any) leaves the window, so that later
-    /// bytes cannot rewrite it (a literal U+FFFD in bytes among them),
-    /// except where the chain strips the leading space of the window's first
-    /// token, nothing ahead of the run renders text and the run's text is
-    /// not empty: there the run stays, so a generated token is not the
-    /// window's first. A trailing run that is already invalid starts the
+    /// bytes cannot rewrite it (a literal U+FFFD in bytes among them), on
+    /// every modeled chain: under a trailing `Strip(" ", 1, 0)` a generated
+    /// token may then be the window's first and lose its leading space, as
+    /// it does without this change. A trailing run that is already invalid starts the
     /// window at its first invalid byte, as the window
     /// [`Self::lost_pending_run`] leaves for a lost run.
     fn modeled_seed_window(
@@ -3659,9 +3646,7 @@ impl HuggingFaceTokenizer {
             .iter()
             .any(|&index| self.byte_fallback_value(ids[index]).is_none());
         if end_only {
-            let leaves = complete == bytes.len()
-                && std::str::from_utf8(&bytes).is_ok()
-                && self.run_may_leave(ids, start, skip_special_tokens)?;
+            let leaves = complete == bytes.len() && std::str::from_utf8(&bytes).is_ok();
             if leaves {
                 ids.truncate(start);
             }
@@ -3673,11 +3658,10 @@ impl HuggingFaceTokenizer {
         let mut end = at.get(complete).map_or(ids.len(), |&index| index);
         if complete > 0 {
             match std::str::from_utf8(&bytes[..complete]) {
-                Ok(_) if self.run_may_leave(&ids[..end], start, skip_special_tokens)? => {
+                Ok(_) => {
                     ids.drain(start..end);
                     end = start;
                 }
-                Ok(_) => {}
                 Err(error) if complete == bytes.len() && error.error_len().is_some() => {
                     ids.drain(..at[error.valid_up_to()]);
                     *prefix = self.window_decode(ids, skip_special_tokens)?;
@@ -3690,21 +3674,6 @@ impl HuggingFaceTokenizer {
         *prefix_index = end;
         *prefix = self.window_decode(&ids[..end], skip_special_tokens)?;
         Ok(())
-    }
-
-    /// Whether a seed's completed trailing run, from `start` to the end of
-    /// `ids`, may leave the window (see [`Self::modeled_seed_window`]).
-    fn run_may_leave(
-        &self,
-        ids: &[TokenIdType],
-        start: usize,
-        skip_special_tokens: bool,
-    ) -> Result<bool> {
-        Ok(!self.strips_leading_space
-            || !self
-                .window_decode(&ids[..start], skip_special_tokens)?
-                .is_empty()
-            || self.window_decode(ids, skip_special_tokens)?.is_empty())
     }
 
     /// The byte `ByteFallback` reads in each of `ids`, through the decoder's

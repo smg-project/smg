@@ -4141,11 +4141,14 @@ fn a_lost_run_behind_a_stage_that_rewrites_it_streams_as_the_decode() {
 }
 
 /// A seeded sequence on the piece-table chain, kept and skipped: a seed of
-/// a byte run alone (`\u{65e5}` in bytes) then `\u{2581}a` generates ` a`,
-/// the space the trailing `Strip` keeps for a token that is not the first:
-/// the decode of all the ids, less the seed's.
+/// a byte run alone (`\u{65e5}` in bytes) then `\u{2581}a` generates `a`.
+/// The seed's completed run leaves the window, so that later bytes cannot
+/// rewrite it; the generated token is then the window's first, and the
+/// trailing `Strip` takes its leading space (the decode of all the ids,
+/// less the seed's, is ` a`). Keeping the run instead let a later invalid
+/// byte join it (see `a_seed_run_of_spaces_is_not_rewritten_by_later_bytes`).
 #[test]
-fn a_seed_of_a_run_alone_keeps_the_space_of_what_follows() {
+fn a_seed_of_a_run_alone_leaves_the_window() {
     let mut native = byte_fallback_full_native(vec![], &[("\u{2581}a", 259)], &[]);
     let mut chain = vec![serde_json::json!(
         {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
@@ -4160,7 +4163,7 @@ fn a_seed_of_a_run_alone_keeps_the_space_of_what_follows() {
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
     let b = |value: u8| u32::from(value) + 2;
-    let seeded: [(&[u32], &[u32], &str); 1] = [(&[b(0xE6), b(0x97), b(0xA5)], &[259], " a")];
+    let seeded: [(&[u32], &[u32], &str); 1] = [(&[b(0xE6), b(0x97), b(0xA5)], &[259], "a")];
     for skip in [false, true] {
         for (seed, generated, expected) in seeded {
             let mut sequence =
@@ -4428,8 +4431,7 @@ fn a_seed_s_completed_run_is_not_rewritten_by_a_later_byte() {
 
 /// Seeded sequences whose seed's decode ends in U+FFFD (a trailing byte run
 /// the decode renders as replacement characters) keep that run as decode
-/// context and its text as the prefix, and what follows streams from the
-/// whole decode. On `[Replace(▁ -> " "), ByteFallback]` a seed of `😀` and
+/// context, and what follows streams from the whole decode. On `[Replace(▁ -> " "), ByteFallback]` a seed of `😀` and
 /// `<0xEF> <0xBF>`, then `<0xBD>`, generates `😀\u{FFFD}`; on the piece
 /// chain a seed of `€` and `<0xE2> <0x82>`, then `<0xAC>`, generates `€€`;
 /// kept and skipped.
@@ -4747,13 +4749,34 @@ fn a_seeded_stream_does_not_read_a_far_byte_at_its_end() {
     });
     let native =
         tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+    let plain: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    // Through the cache too, which forwards the seeded end to the tokenizer.
+    let cached: Arc<dyn crate::TokenizerTrait> = Arc::new(crate::cache::CachedTokenizer::new(
+        plain.clone(),
+        crate::cache::CacheConfig::default(),
+    ));
     let ids = [4, 65671, 11, 200000, 16, 25, 4, 65671];
-    for skip in [false, true] {
+    for (skip, tokenizer) in [false, true]
+        .into_iter()
+        .flat_map(|skip| [(skip, &plain), (skip, &cached)])
+    {
         assert_eq!(
-            seeded_text(&tokenizer, &ids[..2], &ids[2..], skip),
+            seeded_text(tokenizer, &ids[..2], &ids[2..], skip),
             "\u{FFFD}\u{FFFD}<0Xac>q\u{FFFD}\u{FFFD}",
+            "skip={skip}"
+        );
+    }
+    // With `q` ahead of the seed's run, ids stand before the run at the end:
+    // the seeded end still reads no far byte, and sends the whole decode
+    // less the seed's.
+    let ids = [25, 4, 65671, 11, 200000, 16, 25, 4, 65671];
+    for skip in [false, true] {
+        let whole = native_text(&plain, &ids, skip);
+        let seed = native_text(&plain, &ids[..3], skip);
+        assert_eq!(
+            seeded_text(&plain, &ids[..3], &ids[3..], skip),
+            whole[seed.len()..],
             "skip={skip}"
         );
     }
@@ -4789,4 +4812,299 @@ fn stages_behind_that_read_the_run_keep_every_end_on_the_table() {
     {
         assert_eq!(all, whole, "{path}");
     }
+}
+
+/// `[ByteFallback, Fuse, Strip(" ", 1, 0)]` and the llama chain (the marker
+/// `Replace` ahead): a sequence seeded with two `<0x20>`, then given
+/// `<0xE2> <0xF0>`, sends one `\u{FFFD}` (`<0xE2>` rendered invalid, the
+/// cut-short `<0xF0>` left out), kept and skipped. The seed's run of spaces
+/// leaves the window, so the invalid bytes after it do not rewrite it into
+/// replacement characters.
+#[test]
+fn a_seed_run_of_spaces_is_not_rewritten_by_later_bytes() {
+    let fuse_strip = [
+        serde_json::json!({"type": "ByteFallback"}),
+        serde_json::json!({"type": "Fuse"}),
+        serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}),
+    ];
+    let marker =
+        serde_json::json!({"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "});
+    let b = |value: u8| u32::from(value) + 2;
+    for chain in [
+        fuse_strip.to_vec(),
+        [vec![marker], fuse_strip.to_vec()].concat(),
+    ] {
+        let mut native = byte_fallback_full_native(vec![], &[], &[]);
+        with_chain(&mut native, chain);
+        let tokenizer: Arc<dyn crate::TokenizerTrait> =
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+        for skip in [false, true] {
+            let seed = [b(0x20), b(0x20)];
+            assert_eq!(
+                seeded_text(&tokenizer, &seed, &[b(0xE2), b(0xF0)], skip),
+                "\u{FFFD}",
+                "skip={skip}"
+            );
+        }
+    }
+}
+
+/// The decode of `ids` by `tokenizer`.
+fn native_text(tokenizer: &Arc<dyn crate::TokenizerTrait>, ids: &[u32], skip: bool) -> String {
+    tokenizer.decode(ids, skip).unwrap()
+}
+
+/// The marker `Replace`, `ByteFallback`, `ByteLevel` and `Fuse`, with
+/// `<0Xf0>` added normalized on a far id (spelled `<0xf0>` under a `Replace`
+/// normalizer: a byte only the end reads): a sequence seeded with an id with
+/// no token and that token, then given `<0x9F> <0X98> <0x80>` and the far
+/// token again, special tokens skipped, ends by the table as its seed was
+/// read, and reads no far byte at the end, though ids stand before it.
+#[test]
+fn a_seeded_end_reads_no_far_byte_behind_a_stage_that_reads_the_run() {
+    let definition = r###"
+        {
+         "version": "1.0",
+         "added_tokens": [
+          {
+           "id": 200000,
+           "content": "<0Xf0>",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 16,
+           "content": "<0xFf>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 21,
+           "content": "<0xa5>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 23,
+           "content": "<s>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 28,
+           "content": "<0XE2>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          }
+         ],
+         "normalizer": {
+          "type": "Replace",
+          "pattern": {
+           "String": "X"
+          },
+          "content": "x"
+         },
+         "model": {
+          "type": "WordLevel",
+          "unk_token": "[UNK]",
+          "vocab": {
+           "[UNK]": 0,
+           "|": 1,
+           "N": 2,
+           "<0x9F>": 3,
+           "<0xAC>": 65671,
+           "日": 5,
+           "<0x80>": 6,
+           "▁": 7,
+           "<0xc3>": 65662,
+           "<0xBf>": 9,
+           "<0xbd>": 10,
+           "##b": 11,
+           "<0xa9>": 12,
+           "<0xBD>": 13,
+           "<0Xf0>": 200000,
+           "x": 15,
+           "<0xFf>": 16,
+           "<0xE2>": 18,
+           "<0x82>": 19,
+           "<pad>": 20,
+           "<0xa5>": 21,
+           "<0X80>": 22,
+           "<s>": 23,
+           "<0X20>": 25,
+           "<0X98>": 26,
+           "<0xEf>": 27,
+           "<0XE2>": 28
+          }
+         },
+         "decoder": {
+          "type": "Sequence",
+          "decoders": [
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "▁"
+            },
+            "content": " "
+           },
+           {
+            "type": "ByteFallback"
+           },
+           {
+            "type": "ByteLevel",
+            "add_prefix_space": true,
+            "trim_offsets": true,
+            "use_regex": true
+           },
+           {
+            "type": "Fuse"
+           }
+          ]
+         }
+        }
+    "###;
+    let native = tokenizers::Tokenizer::from_bytes(definition.as_bytes()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let ids: [u32; 6] = [24, 200000, 3, 26, 6, 200000];
+    assert_eq!(
+        seeded_text(&tokenizer, &ids[..2], &ids[2..], true),
+        "�<0X98>��"
+    );
+}
+
+/// The marker `Replace`, `ByteFallback` and `Replace(U+FFFD -> ?)`: one stage
+/// behind `ByteFallback` that rewrites its replacement characters, so the
+/// end reads every run by the table (the probe's entries on far ids
+/// included) as the steps do. A sequence seeded with six ids, then given
+/// six more, special tokens skipped, sends what the table reads.
+#[test]
+fn the_end_reads_by_the_table_behind_one_stage_that_rewrites_fffd() {
+    let definition = r###"
+        {
+         "version": "1.0",
+         "added_tokens": [
+          {
+           "id": 5,
+           "content": "<0xA5>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 22,
+           "content": "<0xEf>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 23,
+           "content": "<0x97>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 26,
+           "content": "ok",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          }
+         ],
+         "normalizer": {
+          "type": "Replace",
+          "pattern": {
+           "String": "q"
+          },
+          "content": "Q"
+         },
+         "model": {
+          "type": "WordLevel",
+          "unk_token": "[UNK]",
+          "vocab": {
+           "[UNK]": 0,
+           "<0x82>": 1,
+           "<0x80>": 65663,
+           "<0xC3>": 65654,
+           "<0xBd>": 4,
+           "<0xA5>": 5,
+           "<0xBF>": 6,
+           "<pad>": 7,
+           "<0x41>": 8,
+           "<0XF0>": 9,
+           "x": 10,
+           "q": 11,
+           "<0XAc>": 65657,
+           "日": 13,
+           "|": 14,
+           "Ġb": 15,
+           "<0xa9>": 16,
+           "<0xe2>": 65655,
+           "##b": 18,
+           "▁": 19,
+           "é": 20,
+           "<0xEf>": 22,
+           "<0x97>": 23,
+           "<0X41>": 24,
+           " ": 25,
+           "ok": 26
+          }
+         },
+         "decoder": {
+          "type": "Sequence",
+          "decoders": [
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "▁"
+            },
+            "content": " "
+           },
+           {
+            "type": "ByteFallback"
+           },
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "�"
+            },
+            "content": "?"
+           }
+          ]
+         }
+        }
+    "###;
+    let native = tokenizers::Tokenizer::from_bytes(definition.as_bytes()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let ids: [u32; 12] = [30, 65655, 65663, 9, 65663, 65654, 16, 65655, 1, 21, 7, 23];
+    assert_eq!(
+        seeded_text(&tokenizer, &ids[..6], &ids[6..], true),
+        "???<pad>"
+    );
 }

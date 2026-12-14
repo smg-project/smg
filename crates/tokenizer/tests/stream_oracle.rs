@@ -531,8 +531,9 @@ fn remainder(decoded: &str, emitted: &str, run_start: usize) -> String {
 }
 
 /// The general form's text past the first `seed` ids (the seed's decode is
-/// context, less a character it ends cut short where `seed_cut` says so): each step decodes the ids from the stream's start
-/// with the `tokenizers` decoder, holds while that ends in U+FFFD, and
+/// context, less a character it ends cut short where `seed_cut` says so):
+/// each step decodes the ids from the stream's start with the `tokenizers`
+/// decoder, holds while that ends in U+FFFD, and
 /// emits what grew past the text it last emitted from, or, where the decode
 /// no longer starts with that, the remainder; the end cuts a character cut
 /// short where `cut` says so. Where a seed ends in a character cut short
@@ -961,8 +962,8 @@ fn stated_limit(
         return true;
     }
     // A lost run streams a replacement character for a trailing byte the
-    // end would cut (the end's cut does not apply to a lost run): the text is the streamed reading with the
-    // cut bytes kept.
+    // end would cut (the end's cut does not apply to a lost run): the text
+    // is the streamed reading with the cut bytes kept.
     if lost_run_streams_cut_bytes(native, ids, seed, skip, &fault.steps.concat()) {
         return true;
     }
@@ -972,7 +973,8 @@ fn stated_limit(
     if class.starts_with("Replace ahead") {
         return true;
     }
-    // A seed whose decode ends in U+FFFD keeps its run as decode context and its text as the prefix.
+    // A seed whose decode ends in U+FFFD keeps its run as decode context;
+    // that run's text is sent again with the generated text.
     if seed > 0
         && native
             .decode(&ids[..seed], skip)
@@ -1004,7 +1006,8 @@ fn stated_limit(
             return true;
         }
     }
-    // A seed on a chain that is not modeled keeps its run as decode context and its text as the prefix.
+    // A seed on a chain that is not modeled is read by the table, as before
+    // this change.
     if seed > 0 && !class.starts_with("bare") && class != "ahead modeled, behind modeled" {
         return true;
     }
