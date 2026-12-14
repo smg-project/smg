@@ -22,6 +22,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The entry's key in the file.
+    pub(crate) fn word(&self) -> &'static str {
+        match &self.expectation {
+            Expectation::Answers(_) => "answers",
+            Expectation::Received(_) => "received",
+            Expectation::Peak(_) => "peak",
+            Expectation::Metric(_) => "metric",
+        }
+    }
+
     /// The first word the entry writes, in its kind or beside it, that the
     /// harness does not run. The kind `peak` is refused by its readers.
     pub(crate) fn unsupported(&self) -> Option<&'static str> {
