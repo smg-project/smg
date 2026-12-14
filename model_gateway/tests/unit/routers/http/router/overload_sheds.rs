@@ -90,6 +90,17 @@ fn shedding_policy(policy: PolicyConfig) -> PolicySpec {
         .expect("a policy with overload shedding")
 }
 
+/// [`shedding_policy`] bound to `tier=gold`, a label no worker of [`overloaded_fleet`] carries,
+/// so its shed is not an overload shed.
+fn gold_only() -> PolicySpec {
+    let mut labelled = shedding_policy(PolicyConfig::RoundRobin);
+    labelled.view.labels = vec!["tier=gold".to_owned()];
+    labelled.bindings[0]
+        .labels
+        .clone_from(&labelled.view.labels);
+    labelled
+}
+
 fn pool_member(url: &str, pool: &str) -> BasicWorkerBuilder {
     BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -427,19 +438,15 @@ fn layered(router: &Arc<Router>) -> axum::Router {
         .route_layer(state.layer())
 }
 
-/// Neither a disabled shed flag nor a label mismatch permits a worker overload shed.
+/// The spec's overload shed needs no shed flag of the gateway, and the flag makes no overload
+/// shed of a label mismatch.
 #[tokio::test]
 async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() {
-    let document = shedding_policy(PolicyConfig::RoundRobin);
-    let mut labelled = document.clone();
-    labelled.view.labels = vec!["tier=gold".to_owned()];
-    labelled.bindings[0]
-        .labels
-        .clone_from(&labelled.view.labels);
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
-    for (shedding, spec) in [(false, &document), (true, &labelled)] {
-        let (router, taken) = overloaded_fleet(shedding, spec).await;
-        assert_selection_shed(&Arc::new(router), unavailable).await;
+    let document = shedding_policy(PolicyConfig::RoundRobin);
+    for (shedding, spec, expected) in [(false, document, SHED), (true, gold_only(), unavailable)] {
+        let (router, taken) = overloaded_fleet(shedding, &spec).await;
+        assert_selection_shed(&Arc::new(router), expected).await;
         assert_eq!(at_workers(&taken), 0);
     }
 }
@@ -754,8 +761,7 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
 /// An unserved model gets its 404 without another placement or a report for the carried shed.
 #[tokio::test]
 async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
-    let document = shedding_policy(PolicyConfig::RoundRobin);
-    let (router, taken) = overloaded_fleet(false, &document).await;
+    let (router, taken) = overloaded_fleet(false, &gold_only()).await;
     let router = Arc::new(router);
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());

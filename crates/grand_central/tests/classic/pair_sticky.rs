@@ -529,7 +529,7 @@ fn replay(row: &Row) -> Vec<String> {
         Err(refusal) => return vec![format!("refused here: {refusal}")],
     };
     match replayed(row, &spec) {
-        Ok(here) => differences(&row.outcome, &here),
+        Ok(here) => differences(&row.outcome, &here, None),
         Err(refused) => vec![format!("refused here: {refused}")],
     }
 }

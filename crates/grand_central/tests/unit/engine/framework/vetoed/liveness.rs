@@ -97,7 +97,7 @@ fn a_doubted_pool_never_steers_to_a_worker_another_veto_refuses() {
 /// over the tied rows alone.
 #[test]
 fn a_tie_among_the_doubted_is_drawn_by_the_seed() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [doubted(0, 2), doubted(1, 2), doubted(2, 5)];
     let mut firsts = [0u32; 3];
     for seed in 1..=600 {
@@ -280,7 +280,7 @@ fn the_liveness_tier_follows_the_pass_the_overload_lift_ended() {
 /// another doubted one stands.
 #[test]
 fn a_doubted_worker_tried_is_taken_again_when_it_holds_the_fewest() {
-    let engine = engine_of("round_robin", true);
+    let engine = by_load(true);
     let pool = [doubted(0, 3), doubted(1, 1), doubted(2, 2)];
     let tried = [WorkerId(101)];
     let retry = RequestFacts {
