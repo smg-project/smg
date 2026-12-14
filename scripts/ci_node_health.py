@@ -163,7 +163,8 @@ CHECKS: dict[str, Check] = {
             "monitor_blind",
             "CRIT",
             "Monitor cannot reach Prometheus",
-            "Prometheus did not answer, so every node check was skipped this run.",
+            "Prometheus did not answer or listed no H100 nodes, so every node check was "
+            "skipped this run.",
             "`kubectl -n monitoring get pods | grep prometheus`. The monitor recovers on its own.",
         ),
         Check(
@@ -321,8 +322,14 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
 
 
 def h100_nodes(prom: Prom) -> set[str]:
-    """Nodes that expose 8 GPUs, which is the H100 shape in this cluster."""
-    return {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)}
+    """Nodes that expose 8 GPUs, which is the H100 shape in this cluster.
+
+    No node is an error: every sample would be dropped, so each check would look clear.
+    """
+    nodes = {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)}
+    if not nodes:
+        raise PromError("no H100 nodes found; is kube-state-metrics up?")
+    return nodes
 
 
 def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
@@ -1040,12 +1047,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         nodes = h100_nodes(prom)
         findings.extend(prom_findings(prom, nodes))
-        evaluated.update(prom_checks)
-        rows = fleet_rows(prom, nodes)
     except PromError as exc:
         prom_ok = False
         print(f"::error::{exc}")
         findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+    else:
+        evaluated |= prom_checks
+        try:
+            rows = fleet_rows(prom, nodes)
+        except PromError as exc:
+            prom_ok = False
+            print(f"::error::fleet table skipped, node checks ran: {exc}")
 
     try:
         gh_findings, stats = github_findings(gh, now)

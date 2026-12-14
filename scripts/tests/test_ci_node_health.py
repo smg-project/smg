@@ -39,6 +39,10 @@ def _sample(metric: dict, value: float) -> dict:
     return {"metric": metric, "value": [NOW.timestamp(), str(value)]}
 
 
+def _discovered(nodes) -> list[dict]:
+    return [_sample({"node": node}, 8) for node in nodes]
+
+
 class FakeProm:
     def __init__(self, table: dict[str, list[dict]]):
         self.table = table
@@ -47,6 +51,10 @@ class FakeProm:
     def query(self, promql: str) -> list[dict]:
         self.queries.append(promql)
         return self.table.get(promql, [])
+
+
+def _healthy_prom(mod) -> FakeProm:
+    return FakeProm({mod.H100_NODES_QUERY: _discovered(sorted(H100))})
 
 
 def _promql(mod, key: str) -> str:
@@ -77,6 +85,11 @@ def test_h100_nodes_uses_gpu_capacity(mod):
         }
     )
     assert mod.h100_nodes(prom) == H100
+
+
+def test_h100_nodes_raises_when_none_report_eight_gpus(mod):
+    with pytest.raises(mod.PromError, match="no H100 nodes"):
+        mod.h100_nodes(FakeProm({}))
 
 
 def test_prom_findings_filters_to_h100_nodes(mod):
@@ -493,16 +506,16 @@ def test_plan_ops_ignores_issues_with_unknown_keys(mod):
 
 
 def test_plan_ops_leaves_unevaluated_checks_open(mod):
-    # Prometheus was down: disk_full was not evaluated, so its issue must not
-    # be closed as "resolved" even though it has been absent for two runs.
-    disk = mod.parse_issue(
-        _issue(mod, 2, "disk_full", NOW - timedelta(hours=4), NOW - timedelta(minutes=95))
-    )
-    stale = mod.parse_issue(
-        _issue(mod, 3, "stale_queued_runs", NOW - timedelta(hours=4), NOW - timedelta(minutes=95))
-    )
+    # Prometheus was down: no Prometheus check was evaluated, so none of their
+    # issues may be closed as "resolved" even though each has been absent for two runs.
+    first, last = NOW - timedelta(hours=4), NOW - timedelta(minutes=95)
+    prom_issues = [
+        mod.parse_issue(_issue(mod, number, pc.check.key, first, last, nodes=["10.0.98.28"]))
+        for number, pc in enumerate(mod.PROM_CHECKS, start=10)
+    ]
+    stale = mod.parse_issue(_issue(mod, 3, "stale_queued_runs", first, last))
     evaluated = set(mod.CHECKS) - {pc.check.key for pc in mod.PROM_CHECKS}
-    ops = mod.plan_ops([disk, stale], {}, NOW, "https://run/7", evaluated=evaluated)
+    ops = mod.plan_ops([*prom_issues, stale], {}, NOW, "https://run/7", evaluated=evaluated)
     assert [(o.kind, o.number) for o in ops] == [("close", 3)]
 
 
@@ -723,14 +736,17 @@ def test_render_summary_mentions_findings_and_queue(mod):
 
 
 @pytest.mark.parametrize(
-    "failed_query,expected",
+    "failed_query,blind_detail,expected",
     [
-        ("discovery", []),
-        ("check", []),
-        ("summary", [("update", "node_cordoned"), ("close", "disk_full")]),
+        ("discovery", "down", []),
+        ("empty discovery", "no H100 nodes", []),
+        ("check", "down", []),
+        ("summary", None, [("update", "node_cordoned"), ("close", "disk_full")]),
     ],
 )
-def test_main_keeps_completed_prometheus_coverage(mod, monkeypatch, failed_query, expected):
+def test_main_keeps_completed_prometheus_coverage(
+    mod, monkeypatch, capsys, failed_query, blind_detail, expected
+):
     failing, recovered = sorted(H100)
     queries = {
         "discovery": mod.H100_NODES_QUERY,
@@ -740,7 +756,7 @@ def test_main_keeps_completed_prometheus_coverage(mod, monkeypatch, failed_query
 
     class FailingProm(FakeProm):
         def query(self, promql):
-            if promql == queries[failed_query]:
+            if promql == queries.get(failed_query):
                 raise mod.PromError("down")
             return super().query(promql)
 
@@ -749,9 +765,10 @@ def test_main_keeps_completed_prometheus_coverage(mod, monkeypatch, failed_query
         def now(cls, tz=None):
             return NOW
 
+    discovered = [] if failed_query == "empty discovery" else _discovered(sorted(H100))
     prom = FailingProm(
         {
-            mod.H100_NODES_QUERY: [_sample({"node": node}, 8) for node in sorted(H100)],
+            mod.H100_NODES_QUERY: discovered,
             _promql(mod, "node_cordoned"): [_sample({"node": failing}, 1)],
         }
     )
@@ -777,9 +794,13 @@ def test_main_keeps_completed_prometheus_coverage(mod, monkeypatch, failed_query
     monkeypatch.setattr(mod, "_write_summary", lambda text: None)
 
     assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
-    assert [(op.kind, op.key) for op in ops if op.key == "monitor_blind"] == [
-        ("create", "monitor_blind")
-    ]
+    blind = [op for op in ops if op.key == "monitor_blind"]
+    if blind_detail is None:
+        assert blind == []
+        assert "::error::fleet table skipped, node checks ran: down" in capsys.readouterr().out
+    else:
+        assert [op.kind for op in blind] == ["create"]
+        assert f"| prometheus | {blind_detail}" in blind[0].body
     node_ops = [op for op in ops if op.key != "monitor_blind"]
     assert [(op.kind, op.key) for op in node_ops] == expected
     if node_ops:
@@ -913,7 +934,7 @@ def test_job_summary_identifies_pools_without_a_failure_check(mod, monkeypatch, 
     monkeypatch.setattr(
         mod, "runner_failure_findings", lambda snapshot, _: runner_failure_findings(snapshot, NOW)
     )
-    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: _healthy_prom(mod))
     monkeypatch.setattr(
         mod,
         "GitHub",
@@ -1016,7 +1037,7 @@ def test_main_includes_failed_runner_snapshot_in_issue_operations(
         ],
     }
     monkeypatch.setenv("RUNNER_FAILURES_JSON", _runner_snapshot(pools, datetime.now(UTC)))
-    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: _healthy_prom(mod))
     monkeypatch.setattr(
         mod,
         "GitHub",
