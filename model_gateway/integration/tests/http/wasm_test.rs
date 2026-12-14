@@ -75,7 +75,7 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
     // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
     use std::sync::OnceLock;
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
     let app_context = Arc::new(
