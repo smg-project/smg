@@ -19,7 +19,7 @@ use crate::{
     },
     service::replication::{Event, Log},
     store::{
-        membership::{self, FactPastBound},
+        membership::{self, FactPastBound, Incarnations},
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
         WorkerRow, WorkerStatus,
     },
@@ -105,6 +105,7 @@ pub(crate) use self::{
 pub(crate) struct StoreDoor {
     store: Arc<MemoryStore>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl StoreDoor {
@@ -112,6 +113,7 @@ impl StoreDoor {
         Self {
             store,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -120,7 +122,7 @@ impl Turn for StoreDoor {
     over_the_table!(store);
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -147,7 +149,7 @@ impl MembershipWriter for StoreDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -179,6 +181,7 @@ pub(crate) struct HolderDoor {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl HolderDoor {
@@ -187,6 +190,7 @@ impl HolderDoor {
             store,
             objects,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -225,7 +229,7 @@ impl Turn for HolderDoor {
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -252,7 +256,7 @@ impl MembershipWriter for HolderDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -326,7 +330,7 @@ impl Rows for StoreDoor {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        lay(self, maker, expect, rows)
+        lay(self, maker, expect, rows, |_| Ok(()))
     }
 
     fn read(&self, id: WorkerId) -> Option<WorkerRow> {
@@ -501,7 +505,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| invalid.clone()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(no.clone())
     );
@@ -513,7 +518,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| stated()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(MembershipWriteRefused::Past(FactPastBound {
             fact: "row",
