@@ -23,13 +23,40 @@ use crate::{
         error::WorkerError,
     },
     test_support::{no_health_check, CountingConnector, NoEngine},
-    worker::{ConnectionMode, RuntimeType},
+    worker::{ConnectionMode, EngineDial, RuntimeType},
 };
 
 fn grpc_worker() -> BasicWorkerBuilder {
     BasicWorkerBuilder::new("grpc://engine:50051")
         .connection_mode(ConnectionMode::Grpc)
         .health_config(no_health_check())
+}
+
+#[test]
+fn a_worker_prepares_its_grpc_key_once_per_registration() {
+    let mut worker: Arc<dyn Worker> = Arc::new(grpc_worker().build());
+    for (key, carried, unsent) in [
+        ("first", Some("first"), false),
+        ("replacement", Some("replacement"), false),
+        ("", None, false),
+        ("invalid ", None, true),
+    ] {
+        let builder: BasicWorkerBuilder = BasicWorkerBuilder::carrying(&worker);
+        worker = Arc::new(builder.api_key(key).build());
+        let first = EngineDial::for_worker(worker.as_ref());
+        let second = EngineDial::for_worker(worker.as_ref());
+        assert_eq!(first.api_key(), carried);
+        assert_eq!(first.key_unsent(), unsent);
+        assert_eq!(second.key_unsent(), unsent);
+        assert_eq!(
+            first.api_key().map(str::as_ptr),
+            second.api_key().map(str::as_ptr)
+        );
+    }
+    let builder: BasicWorkerBuilder = BasicWorkerBuilder::new("http://engine:50051");
+    let http = builder.api_key("local").build();
+    let dial = EngineDial::for_worker(&http);
+    assert!(dial.check_grpc(http.url()).is_err());
 }
 
 /// A gRPC worker connects through the connector it was built with, once: a
@@ -58,7 +85,11 @@ async fn a_grpc_worker_connects_once_through_its_connector() {
 /// connection sends on every call; a worker with no key brings none.
 #[tokio::test]
 async fn a_grpc_worker_connects_with_its_api_key() {
-    for key in [Some("made-up-key"), None] {
+    for (key, expected) in [
+        (Some("made-up-key"), Some("made-up-key")),
+        (Some(""), None),
+        (None, None),
+    ] {
         let connector = Arc::new(CountingConnector::default());
         let mut builder =
             grpc_worker().engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>);
@@ -68,7 +99,9 @@ async fn a_grpc_worker_connects_with_its_api_key() {
         let worker = builder.build();
         let connected = worker.engine_connection().await.expect("the connection");
         assert!(connected.is_some(), "a gRPC worker makes a connection");
-        assert_eq!(connector.keys(), [key.map(str::to_owned)]);
+        assert_eq!(connector.keys(), [expected.map(str::to_owned)]);
+        assert_eq!(worker.api_key().map(String::as_str), expected);
+        assert_eq!(worker.metadata().spec.api_key.as_deref(), expected);
     }
 }
 

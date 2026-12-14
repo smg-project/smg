@@ -31,8 +31,8 @@ use crate::{
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
-        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, WorkerModels, WorkerSpec,
-        WorkerStatus,
+        ConstrainedDecoding, EngineDial, HealthCheckConfig, OverloadUpdate, WorkerModels,
+        WorkerSpec, WorkerStatus,
     },
 };
 
@@ -211,8 +211,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Detection can add a scheme to a bare address. Only the original can authorize the key.
     pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
-        self.discovery_key_check =
-            check_worker_key(original, Some(self.spec.key_transport()), true);
+        self.discovery_key_check = match self.spec.key_transport() {
+            ConnectionMode::Grpc => EngineDial::for_key(Some(key)).check_grpc(original),
+            mode => check_worker_key(original, Some(mode), true),
+        };
         self.spec.api_key = self.discovery_key_check.is_ok().then(|| key.to_owned());
         self
     }
@@ -493,6 +495,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
+        if self.spec.connection_mode == ConnectionMode::Grpc
+            && self.spec.api_key.as_deref() == Some("")
+        {
+            self.spec.api_key = None;
+        }
+
         // bootstrap_host is a PD/TCP-disaggregation concept (a host:port peer),
         // so derive it only for transports that carry a host. An ipc:// ZMQ
         // worker has no host; leave bootstrap_host empty rather than forcing the
@@ -581,6 +589,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
+            grpc_dial: Default::default(),
             key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
@@ -669,22 +678,31 @@ mod tests {
         use crate::test_support::NoEngine;
 
         let grpc = "grpc://worker:50051";
-        for (original, allowed) in [(grpc, true), ("worker:50051", false)] {
+        for (original, key, allowed) in [
+            (grpc, "key", true),
+            ("worker:50051", "key", false),
+            (grpc, "bad ", false),
+            ("worker:50051", "", true),
+        ] {
             let builder = || BasicWorkerBuilder::new(grpc).engine_connection(NoEngine);
             for worker in [
                 builder()
-                    .discovery_api_key(original, "key")
+                    .discovery_api_key(original, key)
                     .connection_mode(ConnectionMode::Grpc),
                 builder()
                     .connection_mode(ConnectionMode::Grpc)
-                    .discovery_api_key(original, "key"),
+                    .discovery_api_key(original, key),
             ] {
                 let worker: Arc<dyn Worker> = Arc::new(worker.build());
                 let rebuilt = BasicWorkerBuilder::carrying(&worker)
                     .engine_connection(NoEngine)
                     .build();
                 for held in [worker.as_ref(), &rebuilt] {
-                    assert_eq!(held.api_key().is_some(), allowed, "{original}");
+                    assert_eq!(
+                        held.api_key().is_some(),
+                        allowed && !key.is_empty(),
+                        "{original}"
+                    );
                     assert_eq!(
                         held.engine_connection_if_initialized().is_some(),
                         allowed,

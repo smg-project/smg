@@ -10,7 +10,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
-    reach::{connect_grpc_for_probe, http_base_url},
+    reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     registration::DISCOVER_DP_STEP,
     runtimes::reports_dp,
 };
@@ -146,8 +146,8 @@ async fn vllm_fallback_width<H: WorkflowHost>(
         }
     };
     let deadline = Duration::from_secs(host.registration_settings().health_check_timeout_secs);
-    let result = tokio::time::timeout(deadline, read)
-        .await
+    let result = grpc_probe(dial, tokio::time::timeout(deadline, read))
+        .await?
         .map_err(|expired| expired.to_string())
         .and_then(|answer| answer);
     match result {

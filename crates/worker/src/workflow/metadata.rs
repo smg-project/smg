@@ -11,7 +11,7 @@ use tracing::warn;
 use super::{
     host::POOL_TLS_SUPERSEDED,
     model_list::ModelsResponse,
-    reach::{check_grpc_policy, connect_grpc_for_probe, http_base_url},
+    reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     runtimes::{http_runtime, MetadataRead},
 };
 use crate::{
@@ -466,16 +466,13 @@ pub(super) async fn fetch_grpc_metadata_guarded(
         .await
         .map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
 
-    let mut labels = connection
-        .model_labels()
-        .await
-        .map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
+    let model = grpc_probe(dial, connection.model_labels()).await?;
+    let mut labels = model.map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
 
-    check_grpc_policy(dial)?;
-    match connection.server_labels().await {
+    let server = grpc_probe(dial, connection.server_labels()).await?;
+    match server {
         Ok(server) => labels.extend(server),
-        // An engine that does not implement the call offers nothing to read;
-        // any other failure fails a strict read.
+        // An engine that does not implement the call offers nothing to read.
         Err(e) if strict && e.code() != tonic::Code::Unimplemented => {
             return Err(format!("Failed to fetch gRPC server info: {e}"));
         }

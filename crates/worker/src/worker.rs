@@ -1208,7 +1208,7 @@ pub trait GrpcSendPolicy: Send + Sync {
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct EngineDial {
-    api_key: Option<String>,
+    api_key: Option<Arc<str>>,
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
@@ -1228,14 +1228,23 @@ impl EngineDial {
         self.policy.as_ref()
     }
 
+    // HTTP/2 allows an internal tab but no trailing whitespace.
+    pub(crate) fn header_rejects(key: &str) -> bool {
+        key.ends_with([' ', '\t']) || key.bytes().any(|b| b != b'\t' && (b < 0x20 || b == 0x7f))
+    }
+
     /// Empty means no key. A nonempty key that HTTP/2 cannot carry sets `key_unsent`.
     #[must_use]
-    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
-        let key = key.into();
-        let carried = header_carries(&key);
-        self.key_unsent = !key.is_empty() && !carried;
-        self.api_key = carried.then_some(key);
+    pub fn with_api_key(mut self, key: impl AsRef<str>) -> Self {
+        let key = key.as_ref();
+        self.key_unsent = Self::header_rejects(key);
+        let carried = !key.is_empty() && !self.key_unsent;
+        self.api_key = carried.then(|| Arc::from(key));
         self
+    }
+
+    pub fn shared_api_key(&self) -> Option<&Arc<str>> {
+        self.api_key.as_ref()
     }
 
     pub fn api_key(&self) -> Option<&str> {
@@ -1245,15 +1254,6 @@ impl EngineDial {
     pub fn key_unsent(&self) -> bool {
         self.key_unsent
     }
-}
-
-/// HTTP/2 allows a tab inside the field value but no trailing whitespace.
-fn header_carries(key: &str) -> bool {
-    !key.is_empty()
-        && !key.ends_with([' ', '\t'])
-        && key
-            .bytes()
-            .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
 impl std::fmt::Debug for EngineDial {

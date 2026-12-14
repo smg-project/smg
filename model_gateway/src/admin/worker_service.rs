@@ -1142,6 +1142,9 @@ impl WorkerService {
             refuse_discovery_owned(worker.as_ref())?;
         }
         validate_update(&update)?;
+        update
+            .check_grpc_key(&url)
+            .map_err(|why| bad_request(why.to_owned()))?;
         self.check_key_for(&url, update.api_key.is_some())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;

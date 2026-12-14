@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -1052,24 +1052,24 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 }
 
+// Check the actual type first. A wrapper can forward as_any but supply its own client and key.
+fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
+    (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten()
+}
+
 /// A worker's HTTP client for an ask that can answer a failure: the client,
 /// or why the host built none for the worker. It is the slot's own ask
 /// (`LazyHttpClient::try_client`, whose doc says who takes which) for a
 /// worker behind its trait, where [`Worker::http_client`] panics.
 ///
-/// The slot is a [`BasicWorker`]'s. The object itself is asked for its
-/// type, as the trait's doc says, and its [`Worker::as_any`] only for the
-/// cast behind that test, so an ask pays at most two type tests: a wrapper
-/// may answer `as_any` with the worker it wraps and hand a client of its
-/// own.
+/// A [`BasicWorker`]'s slot costs at most two type tests to find.
 /// Any other implementation is asked by the trait, as before. One that
 /// forwards its accessor to a [`BasicWorker`] whose slot built no client
 /// still panics there.
 pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Client>, &str> {
-    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
-        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
-        .flatten();
-    match own {
+    match basic_worker(worker) {
         Some(basic) => basic.http_client.try_client(),
         None => Ok(worker.http_client()),
     }
@@ -1078,28 +1078,25 @@ pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Cl
 /// Whether `worker`'s attached `InferencePool` TLS policy guard (if any) still
 /// matches the active policy in [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry).
 pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
-    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
-        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
-        .flatten();
-    match own {
-        Some(basic) => basic.http_client.is_policy_current(),
-        None => true,
-    }
+    basic_worker(worker).is_none_or(|basic| basic.http_client.is_policy_current())
 }
 
 /// Return a clone of `worker`'s attached live `InferencePool` TLS policy guard,
 /// if any.
 pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyGuard> {
-    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
-        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
-        .flatten();
-    own.and_then(|basic| basic.http_client.policy_guard().cloned())
+    basic_worker(worker).and_then(|basic| basic.http_client.policy_guard().cloned())
 }
 
 impl EngineDial {
     pub fn for_worker(worker: &dyn Worker) -> Self {
-        Self::for_key(worker.api_key().map(String::as_str))
-            .with_policy_guard(tls_policy_guard(worker))
+        let prepare = || {
+            Self::for_key(worker.api_key().map(String::as_str))
+                .with_policy_guard(tls_policy_guard(worker))
+        };
+        match basic_worker(worker) {
+            Some(basic) => basic.grpc_dial.get_or_init(prepare).clone(),
+            None => prepare(),
+        }
     }
 }
 
@@ -1162,6 +1159,7 @@ pub(crate) enum ZmqRankDiscovery {
 
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) grpc_dial: OnceLock<EngineDial>,
     pub(crate) key_check: Result<(), &'static str>,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
@@ -1242,6 +1240,7 @@ pub struct BasicWorker {
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
+            grpc_dial: self.grpc_dial.clone(),
             key_check: self.key_check,
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
@@ -2297,10 +2296,9 @@ impl Worker for BasicWorker {
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));
                             }
-                            let runtime_str = self.metadata.spec.runtime_type.to_string();
+                            let runtime = self.metadata.spec.runtime_type;
                             tracing::info!(
-                                "Lazily initializing gRPC client ({}) for worker: {}",
-                                runtime_str,
+                                "Lazily initializing gRPC client ({runtime}) for worker: {}",
                                 self.metadata.redacted_url
                             );
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
@@ -2308,11 +2306,7 @@ impl Worker for BasicWorker {
                                 Some(connector) => {
                                     let dial = EngineDial::for_worker(self);
                                     let connected = connector
-                                        .connect_grpc_with(
-                                            self.metadata.base_url(),
-                                            self.metadata.spec.runtime_type,
-                                            &dial,
-                                        )
+                                        .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await;
                                     if connected.is_ok() && dial.key_unsent() {
                                         tracing::warn!(
@@ -2330,8 +2324,7 @@ impl Worker for BasicWorker {
                             match connected {
                                 Ok(client) => {
                                     tracing::info!(
-                                        "Successfully connected gRPC client ({}) for worker: {}",
-                                        runtime_str,
+                                        "Successfully connected gRPC client ({runtime}) for worker: {}",
                                         self.metadata.redacted_url
                                     );
                                     Ok(client)

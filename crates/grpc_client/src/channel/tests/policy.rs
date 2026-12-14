@@ -31,7 +31,9 @@ async fn a_call_waiting_for_a_connection_rechecks_plaintext_before_sending() {
         registry.replace(HashMap::new());
         drop(held);
         let error = send.await.expect_err("sent after revocation");
-        assert!(error.to_string().contains(STALE_POOL_TLS_POLICY), "{error}");
+        let status = tonic::Status::from_error(error);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), STALE_POOL_TLS_POLICY);
         assert_eq!(peer.requests.load(Ordering::SeqCst), 0);
     }
     peer.stop().await;

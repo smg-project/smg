@@ -164,6 +164,15 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             Some(mode @ (ConnectionMode::Http | ConnectionMode::Grpc)) => mode,
             Some(ConnectionMode::Zmq) | None => return Ok(StepResult::Skip),
         };
+        let key = data.config.api_key.as_deref();
+        if mode.requires_local_grpc_key(key) {
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new(CONFIRM_ENGINE_READ_STEP),
+                message: "a following gateway has no copy of the gRPC worker key. \
+                          Register this worker on a standalone gateway"
+                    .to_owned(),
+            });
+        }
         // The read behind a return is confirmed whole. Any other one is
         // confirmed where it came back with nothing: a call of it failed,
         // or the engine offers none.
@@ -190,7 +199,6 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             url.as_str()
         };
         let connector = host.engine_connector();
-        let key = data.config.api_key.as_deref();
         let read = discover_engine_labels_guarded(
             &client,
             connector.as_ref(),

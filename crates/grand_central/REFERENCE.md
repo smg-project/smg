@@ -368,8 +368,9 @@ Each refusal that prints "is not in this build" has an item here.
   A controller does not hash a foreign host's text yet.
   It answers such a request `Busy`, as before.
 
-- Cache events from an engine that asks for a key, for a worker that a `RegisterWorker` call registered.
-  Such a worker's object connects with no key, so an engine that asks for one gives the stock controller no stream.
+- A new gRPC worker that needs an API key.
+  Discovery refuses to share it because following gateways receive no key.
+  A worker registered through `RegisterWorker` gets no key, so an engine requiring one sends no cache events.
   Every replica of the stock controller opens a cache-event stream to each gRPC worker whose row asks for events and names a model.
   A row that a `RegisterWorker` call registered keeps its stream while the active document reads no index.
   A row the controller's discovery made states its word again behind each document applied later, and once more one check interval behind that.

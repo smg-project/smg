@@ -15,9 +15,14 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
         worker::ConnectionMode,
     };
 
-    use crate::routers::grpc::{
-        backend_client::{get_backend_client, BackendClient, BasicWorkerBuilder},
-        test_engine::mock_engine_asking,
+    use crate::routers::{
+        common::retry::is_retryable_response,
+        grpc::{
+            backend_client::{get_backend_client, BackendClient, BasicWorkerBuilder},
+            common::stages::request_execution::start_failure_response,
+            test_engine::mock_engine_asking,
+            utils::tonic_ext::TonicStatusExt,
+        },
     };
 
     for key in [Some("worker-key"), None] {
@@ -50,8 +55,35 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
         let error = abort()
             .await
             .expect_err("the retained client sent an abort");
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(error.message(), STALE_POOL_TLS_POLICY);
+        let Err(refusal) = client
+            .generate_framed(tokenspeed_proto::GenerateRequest::default())
+            .await
+        else {
+            panic!("the retained client sent a generation");
+        };
+        assert_eq!(refusal.message(), STALE_POOL_TLS_POLICY);
+        let unavailable = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        let rejected = tonic::Status::failed_precondition(STALE_POOL_TLS_POLICY);
+        for (status, http, retry, sample) in [
+            (&refusal, 503, true, None),
+            (&error, 503, true, None),
+            (&unavailable, 503, true, Some(503)),
+            (&rejected, 400, false, Some(400)),
+        ] {
+            let response = start_failure_response(
+                status,
+                "execute_single",
+                "Failed to start generation",
+                "start_generation_failed",
+            );
+            assert_eq!(response.status().as_u16(), http, "{status}");
+            assert_eq!(is_retryable_response(&response), retry, "{status}");
+            assert_eq!(status.is_no_answer(), sample.is_none(), "{status}");
+            assert_eq!(status.breaker_status(), sample, "{status}");
+            assert_eq!(status.end_status(), sample.map(|code| (code, true)));
+        }
+        assert_eq!(error.code(), tonic::Code::Unavailable);
         engine.abort();
     }
 }

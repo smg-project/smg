@@ -94,6 +94,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 | An [encode request](policy-spec.md#encode-with-a-pair) with an item, where the request names its worker by a number | Yes | The gateway decides it itself | No | Yes |
 | A pair's decode picked after its prefill, `decode: after-prefill` | Yes, over HTTP and over gRPC | Yes, over HTTP and over gRPC | Yes | Yes, by `constraints.decode_later` |
 | A gRPC worker over TLS | No: the channel is clear text | No: the channel is clear text | No: the channel is clear text | The program connects to its own workers |
+| A gRPC worker requiring an API key | Yes, with a worker key and an explicit `grpc://` address | No | Discovery can probe it but cannot share its key with gateways | The program connects to its own workers |
 | A worker reached over ZMQ | Yes | No | No | The program connects to its own workers |
 
 ## Not built in any program

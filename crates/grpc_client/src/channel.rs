@@ -154,7 +154,11 @@ impl Service<Request<tonic::body::Body>> for Channel {
             let mut connection = shared.ready().await?;
             // A queued call or a retained client's Abort can outlive plaintext permission.
             if let Some(policy) = policy {
-                policy.check().map_err(tonic::Status::failed_precondition)?;
+                policy.check().map_err(|reason| {
+                    let mut status = tonic::Status::unavailable(reason);
+                    status.set_source(Arc::new(PolicyRefusal(reason)));
+                    status
+                })?;
             }
             let (response, stream) = connection
                 .requests
@@ -254,16 +258,28 @@ pub fn keep_alive_timeout_status() -> tonic::Status {
     status
 }
 
-/// The message of `status` less the peer's address, when the status is the
-/// channel's own for a dial that failed: the peer refused, the connect ran
-/// into its timeout, the host did not resolve. The status itself names the
-/// peer, so the log line of a failed call says which worker it was; an
-/// answer to a client takes this form. `None` for every other status, the
-/// worker's own included.
+#[derive(Debug)]
+struct PolicyRefusal(&'static str);
+
+impl fmt::Display for PolicyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PolicyRefusal {}
+
+/// Only the local dial's policy can supply this source. An engine can send the same words.
+pub fn policy_refusal(status: &tonic::Status) -> Option<&'static str> {
+    sources(status).find_map(|error| error.downcast_ref::<PolicyRefusal>().map(|cause| cause.0))
+}
+
+/// The client gets a local dial or policy failure without the peer address kept for logs.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
         .find_map(DialFailure::of)
         .map(DialFailure::without_peer)
+        .or_else(|| policy_refusal(status))
 }
 
 /// The errors behind `status`, the nearest first.

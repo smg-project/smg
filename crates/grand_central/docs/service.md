@@ -335,17 +335,17 @@ The stock image holds neither command, so the provider cannot start there: run i
 - The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
   Use an explicit `https://` URL to protect the key in transit.
 
-- For gRPC, only explicit `grpc://` URLs carry keys, in clear text on every call.
+- For gRPC, only explicit `grpc://` URLs carry keys, in clear text.
   Registration rejects keys invalid in gRPC headers.
-  Bare addresses get keyless gRPC probes.
-  The gateway uses the worker's registration key.
-  Workers registered through `RegisterWorker` receive no key.
+  Following gateways lack the discovery key, so the controller refuses keyed gRPC registrations.
+  Register these workers on a standalone gateway.
+  Workers added by `RegisterWorker` receive no key.
 
 - The key stays in the process.
   No row, log, watch, snapshot or replication frame holds it.
 
 - Start every replica with the same key for discovered workers.
-  A new leader uses its own key for existing discovered HTTP workers and workers with explicit `grpc://` URLs.
+  A new leader uses its own key for existing discovered HTTP workers and gRPC workers originally discovered at explicit `grpc://` URLs.
 
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls.
   Such a replica cannot register new workers that require the key.

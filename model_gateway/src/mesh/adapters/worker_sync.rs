@@ -518,9 +518,28 @@ impl WorkerSyncAdapter {
     /// `BackendTLSPolicy` credentials that mesh state does not replicate (each
     /// node discovers its own pool endpoints locally).
     fn is_publishable(&self, worker_id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
-        self.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Local)
-            && *worker.connection_mode() != ConnectionMode::Zmq
-            && !is_inference_pool_spec(&worker.metadata().spec)
+        let origin = self.worker_registry.origin_of(worker_id);
+        if origin == Some(WorkerOrigin::Mesh) {
+            return false;
+        }
+        let mode = *worker.connection_mode();
+        let spec = &worker.metadata().spec;
+        if mode.requires_local_grpc_key(worker.api_key().map(String::as_str)) {
+            // Private workers have no publication to retire on removal or lag recovery.
+            self.retire(worker.url(), spec.labels.get(DISCOVERY_ID_LABEL).cloned());
+            let key = format!("{PREFIX}{}", worker_id.as_str());
+            let previous = self
+                .workers
+                .get(&key)
+                .and_then(|bytes| decode_worker_state(&bytes).ok());
+            if previous.is_some_and(|state| state.owner == self.node_name) {
+                self.on_worker_removed(worker_id.as_str());
+            }
+            return false;
+        }
+        origin == Some(WorkerOrigin::Local)
+            && mode != ConnectionMode::Zmq
+            && !is_inference_pool_spec(spec)
     }
 
     /// Re-read the cluster state: a peer shown `Down` or `Leaving` keeps the

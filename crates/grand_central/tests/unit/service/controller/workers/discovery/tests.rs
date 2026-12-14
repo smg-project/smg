@@ -441,83 +441,159 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     Ok(())
 }
 
-/// A controller started with a worker key registers a found gRPC worker
-/// whose engine asks for the key on every call, health included: the
-/// registration's reads carry it, the row stands with the engine's model,
-/// and the row's object reaches the engine with it.
 #[tokio::test]
-async fn a_leading_controller_calls_a_found_grpc_worker_with_its_worker_key(
+async fn a_controller_only_offers_grpc_workers_a_following_gateway_can_call(
 ) -> Result<(), Box<dyn Error>> {
-    let (url, _stop, _engine) = engine_asking("served", Some(KEY)).await;
-    let url = url.replacen("http://", "grpc://", 1);
-    let file = ManifestFile(tempfile::tempdir()?);
-    file.publish(&[url.as_str()])?;
-    let mut config = valid();
-    config.discovery = Some(DiscoverySettings::new(
-        file.settings(),
-        None,
-        Some(Credential::for_test(KEY)),
-    )?);
-    let controller = Controller::bind(config).await?;
-    let objects = controller.workers.holder();
-
-    let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
-    let passes = async {
-        let found = until(SERVED, || objects.read_row_under(&url)).await;
-        let _ = stop.send(());
-        found
+    use smg_service_discovery::DiscoveryHost;
+    use smg_worker::{
+        jobs::{
+            queue::{JobOutcomeError, JobQueue, JobQueueConfig},
+            WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
+        },
+        worker::WorkerSpec,
+        workflow::DETECT_CONNECTION_MODE_STEP,
     };
-    let (served, found) = tokio::join!(serve, passes);
-    served?;
-    let row = found.expect("the leader registered the keyed gRPC engine's worker");
-    assert_eq!(row.facts.models, ["served"]);
-    let object = objects.registry().get_by_url(&row.facts.key);
-    let object = object.expect("the found row's object");
-    assert!(
-        object.check_health_async().await.is_ok(),
-        "the object's probe was refused"
-    );
-    assert!(!format!("{row:?}").contains(KEY), "the row holds the key");
-    Ok(())
-}
 
-/// The same gRPC engine before a controller started with no worker key, or
-/// with another: the engine refuses the registration's calls, and no row
-/// stands once the controller has stopped.
-#[tokio::test]
-async fn a_controller_without_the_worker_key_registers_no_grpc_worker_that_asks_for_it(
-) -> Result<(), Box<dyn Error>> {
-    for credential in [None, Some(Credential::for_test("another-key"))] {
+    use crate::service::controller::State;
+
+    for (credential, refused) in [
+        (None, true),
+        (Some("another-key"), true),
+        (Some(KEY), false),
+    ] {
         let (url, _stop, _engine) = engine_asking("served", Some(KEY)).await;
         let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
         let engine = mock_worker::overrides::for_port(port.ok_or("the engine's port")?);
         let url = url.replacen("http://", "grpc://", 1);
         let file = ManifestFile(tempfile::tempdir()?);
-        file.publish(&[url.as_str()])?;
+        file.publish(&[])?;
+        let settings =
+            DiscoverySettings::new(file.settings(), None, credential.map(Credential::for_test))?;
         let mut config = valid();
-        config.discovery = Some(DiscoverySettings::new(file.settings(), None, credential)?);
-        let controller = Controller::bind(config).await?;
-        let objects = controller.workers.holder();
-
-        let (stop, stopped) = oneshot::channel();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
-        let passes = async {
-            let refused = until(SERVED, || (engine.key_refusals() > 0).then_some(())).await;
-            let _ = stop.send(());
-            refused
+        config.discovery = Some(settings.starting_by(StartTiming {
+            timeout_secs: 3,
+            check_interval_secs: 1,
+            delay_secs: 0,
+        }));
+        let mut controller = Controller::bind(config).await?;
+        controller.identity_as_told("gateway")?;
+        #[cfg(feature = "follower")]
+        let address = {
+            use crate::service::controller::Scope;
+            controller
+                .addresses()
+                .of(Scope::Gateway)
+                .ok_or("no gateway listener")?
         };
-        let (served, refused) = tokio::join!(serve, passes);
-        served?;
-        assert!(refused.is_some(), "the engine refused no call");
-        let row = objects.read_row_under(&url);
-        assert!(row.is_none(), "a row stands for the worker: {row:?}");
+        let discovery = controller.discovery.as_ref().expect("configured discovery");
+        let mut spec = WorkerSpec::new(url.as_str());
+        discovery.host.stamp(&mut spec);
+        let host = discovery._jobs.as_ref().expect("registration host");
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(host));
+        let register = |spec, asker| WorkerJob::Add {
+            spec: Box::new(spec),
+            mode: WorkerRegistrationMode::Upsert,
+            asker,
+            expected_pool_tls_digest: None,
+        };
+        let job = register(spec, WorkerJobAsker::Discovery);
+        let objects = controller.workers();
+        let mut readiness = controller.readiness();
+        controller
+            .serve(async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let outcome = queue.submit_and_wait(job, SERVED).await;
+                assert_eq!(readiness.state(), State::Leader);
+                let Err(JobOutcomeError::Failed(why)) = outcome else {
+                    panic!("expected a failed registration, got {outcome:?}");
+                };
+                assert_eq!(engine.key_refusals() > 0, refused, "{why}");
+                let reason = if refused {
+                    DETECT_CONNECTION_MODE_STEP
+                } else {
+                    "following gateway"
+                };
+                assert!(why.contains(reason), "{why}");
+                assert!(!why.contains(KEY) && !why.contains("another-key"));
+                assert!(objects.read_row_under(&url).is_none());
+                assert!(objects.registry().get_by_url(&url).is_none());
+                #[cfg(feature = "follower")]
+                if !refused {
+                    let (public, _stop, _engine) = grpc_engine("served").await;
+                    let control = register(WorkerSpec::new(public.as_str()), WorkerJobAsker::Api);
+                    queue
+                        .submit_and_wait(control, SERVED)
+                        .await
+                        .expect("a public worker");
+                    time::timeout(SERVED, generate_through_follower(address, &public))
+                        .await
+                        .expect("the follower received the list and generated");
+                    assert_eq!(engine.key_refusals(), 0);
+                }
+            })
+            .await?;
     }
     Ok(())
+}
+
+#[cfg(feature = "follower")]
+async fn generate_through_follower(address: std::net::SocketAddr, public: &str) {
+    use smg_grpc_client::{
+        engine_port::GrpcConnector,
+        vllm_proto::{self, generate_request::Input, generate_response::Response},
+        VllmEngineClient,
+    };
+    use smg_worker::registry::WorkerRegistry;
+    use tokio::sync::Notify;
+    use tokio_stream::StreamExt;
+
+    use crate::service::worker_follower::{LinkKeeper, WorkerFollowerSettings};
+
+    let objects = Arc::new(
+        Objects::<Members>::new(Arc::new(WorkerRegistry::new()))
+            .with_connector(Arc::new(GrpcConnector)),
+    );
+    let settings = WorkerFollowerSettings::of(address.to_string(), None, "gateway-a".to_owned());
+    let received = Arc::new(Notify::new());
+    let signal = Arc::clone(&received);
+    let keeper = LinkKeeper::start(
+        settings,
+        Arc::new(MemoryStore::new()),
+        Arc::clone(&objects),
+        move || signal.notify_one(),
+    );
+    received.notified().await;
+    let workers = objects.registry().get_by_model("served");
+    let [worker] = workers.as_ref() else {
+        panic!("expected just the public worker, got {}", workers.len());
+    };
+    assert_eq!(worker.url(), public);
+    let engine = worker
+        .engine_connection()
+        .await
+        .expect("dial")
+        .expect("gRPC")
+        .downcast_arc::<VllmEngineClient>()
+        .expect("vLLM");
+    let request = vllm_proto::GenerateRequest {
+        request_id: "followed".to_owned(),
+        input: Some(Input::Tokenized(vllm_proto::TokenizedInput {
+            input_ids: vec![1; 8],
+            ..Default::default()
+        })),
+        sampling_params: Some(vllm_proto::SamplingParams {
+            max_tokens: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut stream = engine.generate(request).await.expect("generation");
+    let frame = stream.next().await.expect("a frame").expect("generation");
+    assert!(
+        matches!(frame.response, Some(Response::Complete(done)) if !done.output_ids.is_empty())
+    );
+    assert!(stream.next().await.is_none());
+    keeper.stop().await;
 }
 
 /// The queue's jobs write under the term the replica leads, read at each

@@ -47,12 +47,12 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         // have changed transport since, so a key is checked again here.
         if context.data.config.api_key.is_some() {
             for worker in &workers_to_update {
-                check_worker_key(worker.url(), Some(*worker.connection_mode()), true).map_err(
-                    |why| WorkflowError::StepFailed {
+                check_worker_key(worker.url(), Some(*worker.connection_mode()), true)
+                    .and_then(|()| context.data.config.check_grpc_key(worker.url()))
+                    .map_err(|why| WorkflowError::StepFailed {
                         step_id: StepId::new("find_worker_to_update"),
                         message: format!("{}: {why}", worker.redacted_url()),
-                    },
-                )?;
+                    })?;
             }
         }
 

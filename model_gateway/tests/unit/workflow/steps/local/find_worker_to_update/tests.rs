@@ -61,6 +61,63 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
         .expect("an HTTP worker takes the key");
 }
 
+#[tokio::test]
+async fn a_queued_key_must_fit_a_grpc_header_before_any_rank_is_rebuilt() {
+    use smg_worker::worker::{RuntimeType, WorkerStatus, WorkerType};
+
+    use crate::workflow::steps::{create_worker_update_workflow_data, UpdateWorkerPropertiesStep};
+
+    let url = "grpc://encoder:50051";
+    let registry = Arc::new(WorkerRegistry::new());
+    let ids = [0, 1].map(|rank| {
+        let encoder = BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .worker_type(WorkerType::Encode)
+            .dp_config(rank, 2)
+            .status(WorkerStatus::Ready)
+            .api_key("working")
+            .build();
+        registry.register(Arc::new(encoder)).expect("rank")
+    });
+    let app = app_context_for_tests(
+        RouterConfig::builder().build_unchecked(),
+        Arc::clone(&registry),
+    );
+    for (key, valid, expected) in [
+        ("replacement ", false, Some("working")),
+        ("replacement\n", false, Some("working")),
+        ("rotated", true, Some("rotated")),
+        ("", true, None),
+    ] {
+        let update = serde_json::from_value(serde_json::json!({"api_key": key})).expect("PATCH");
+        let data = create_worker_update_workflow_data(
+            url.to_owned(),
+            update,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let result = async {
+            FindWorkerToUpdateStep.execute(&mut ctx).await?;
+            UpdateWorkerPropertiesStep.execute(&mut ctx).await
+        }
+        .await;
+        for id in &ids {
+            let worker = registry.get(id).expect("registered");
+            assert_eq!(worker.api_key().map(String::as_str), expected);
+            assert_eq!(worker.status(), WorkerStatus::Ready);
+        }
+        if valid {
+            result.expect("the key can be sent or cleared");
+        } else {
+            let error = result.expect_err("a malformed key must stop the update");
+            assert!(error.to_string().contains("gRPC header"), "{error}");
+            assert!(!error.to_string().contains("replacement"));
+        }
+    }
+}
+
 /// A handle found before a same-URL replacement shares its revision with the replacement, so
 /// a refresh's write guard for it names no worker: the rebuild of the found handle cannot
 /// overwrite the replacement. The replacement's own handle still guards a write.

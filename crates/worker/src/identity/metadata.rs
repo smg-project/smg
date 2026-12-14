@@ -15,7 +15,7 @@ use crate::{
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -133,6 +133,13 @@ pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
 
 pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
 
+impl ConnectionMode {
+    /// A gRPC worker with a local key cannot be advertised to hosts that receive no credentials.
+    pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
+        self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
+    }
+}
+
 impl EngineDial {
     /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
     pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
@@ -140,6 +147,23 @@ impl EngineDial {
             return Err(UNSENT_KEY);
         }
         check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+    }
+}
+
+impl WorkerUpdateRequest {
+    /// A bare group can select gRPC ranks even when its plain registration uses HTTP.
+    pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
+        if matches!(
+            ConnectionMode::from_url(url),
+            None | Some(ConnectionMode::Grpc)
+        ) && self
+            .api_key
+            .as_deref()
+            .is_some_and(EngineDial::header_rejects)
+        {
+            return Err(UNSENT_KEY);
+        }
+        Ok(())
     }
 }
 

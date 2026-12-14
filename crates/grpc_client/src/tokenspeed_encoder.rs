@@ -44,7 +44,7 @@ fn channel_cache() -> &'static Mutex<HashMap<String, KeyedPool>> {
 }
 
 struct KeyedPool {
-    api_key: Option<String>,
+    api_key: Option<Arc<str>>,
     channels: Vec<Arc<Shared>>,
 }
 
@@ -99,7 +99,7 @@ impl TokenSpeedEncoderClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
-            if pool.api_key.as_deref() == dial.api_key() {
+            if pool.api_key.as_ref() == dial.shared_api_key() {
                 return Ok(Self::from_channel(pick(&pool.channels)));
             }
         }
@@ -112,7 +112,7 @@ impl TokenSpeedEncoderClient {
             channel.peer()
         );
         let client = Self::from_channel(channel);
-        let api_key = dial.api_key().map(str::to_owned);
+        let api_key = dial.shared_api_key().cloned();
         cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
         Ok(client)
     }
@@ -154,5 +154,45 @@ impl TokenSpeedEncoderClient {
 
         let response = client.encode(request).await?;
         Ok(response.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_pool_shares_the_workers_key_until_it_changes() {
+        let endpoint = "grpc://encoder-key-test:50051";
+        let mut previous = None;
+        for (key, reuse) in [
+            (Some("first"), false),
+            (Some("first"), true),
+            (Some("second"), false),
+            (None, false),
+            (Some(""), true),
+        ] {
+            let dial = EngineDial::for_key(key);
+            TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
+                .await
+                .expect("an unconnected pool");
+            let pool = {
+                let cache = channel_cache().lock().expect("encoder pools");
+                let pool = cache.get(endpoint).expect("a cached pool");
+                if !reuse {
+                    assert_eq!(
+                        pool.api_key.as_deref().map(str::as_ptr),
+                        dial.api_key().map(str::as_ptr)
+                    );
+                }
+                Arc::clone(&pool.channels[0])
+            };
+            assert_eq!(
+                previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, &pool)),
+                reuse
+            );
+            previous = Some(pool);
+        }
+        TokenSpeedEncoderClient::forget_cached(endpoint);
     }
 }

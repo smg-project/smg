@@ -404,7 +404,8 @@ impl TonicStatusExt for tonic::Status {
     }
 
     fn breaker_status(&self) -> Option<u16> {
-        if is_constraint_failure(self)
+        if smg_grpc_client::channel::policy_refusal(self).is_some()
+            || is_constraint_failure(self)
             || is_constraint_refusal(self)
             || self.media_fault().is_some()
             || is_receive_bound_refusal(self)

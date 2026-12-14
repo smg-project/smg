@@ -360,6 +360,9 @@ async fn outbound_publishes_local_registration() {
     );
 }
 
+#[path = "grpc_keys.rs"]
+mod grpc_keys;
+
 #[tokio::test]
 async fn outbound_never_publishes_local_zmq_worker() {
     // ZMQ workers are host-local capacity: their `ipc://` endpoint is

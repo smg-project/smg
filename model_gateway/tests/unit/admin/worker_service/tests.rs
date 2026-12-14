@@ -1383,6 +1383,65 @@ async fn a_keyed_grpc_worker_requires_a_grpc_url_on_post_put_and_patch() {
     }
 }
 
+#[tokio::test]
+async fn a_grpc_key_patch_is_checked_before_queueing() {
+    use openai_protocol::worker::ConnectionMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "grpc://encoder:50051";
+    let rank = BasicWorkerBuilder::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .api_key("working")
+        .build();
+    let rank_id = registry.register(Arc::new(rank)).expect("rank");
+    let group_id = registry.reserve_id_for_url(url);
+    let bare_group_id = registry.reserve_id_for_url("encoder:50051");
+    let http_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://encoder:50051").build(),
+        ))
+        .expect("HTTP worker");
+    assert_eq!(
+        registry.get_id_by_url("encoder:50051"),
+        Some(http_id.clone())
+    );
+    let zmq = BasicWorkerBuilder::new("tcp://scheduler:50052")
+        .connection_mode(ConnectionMode::Zmq)
+        .build();
+    let zmq_id = registry.register(Arc::new(zmq)).expect("ZMQ worker");
+    let service = make_service(registry);
+    for (id, needs_grpc_header) in [
+        (rank_id, true),
+        (group_id, true),
+        (bare_group_id, true),
+        (http_id, false),
+        (zmq_id, false),
+    ] {
+        for (key, valid) in [
+            ("replacement ", false),
+            ("replacement\t", false),
+            ("replacement\n", false),
+            ("replacement\u{7f}", false),
+            ("replacement", true),
+            ("", true),
+        ] {
+            let patch = serde_json::from_value(json!({"api_key": key})).expect("PATCH");
+            let error = service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("no job queue");
+            if valid || !needs_grpc_header {
+                assert!(matches!(error, WorkerServiceError::QueueNotInitialized));
+            } else {
+                assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+                assert!(error.to_string().contains("gRPC header"), "{error}");
+                assert!(!error.to_string().contains("replacement"));
+            }
+        }
+    }
+}
+
 /// A discovered worker's spec and labels are changed at its discovery
 /// source: a PUT of it is a 409 naming its provider, whatever the body —
 /// the worker's own spec sent back included — and so is a PATCH that
