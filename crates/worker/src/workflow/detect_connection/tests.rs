@@ -490,7 +490,7 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
         ));
         async { StatusCode::OK }
     };
-    let base = serve(axum::Router::new().route("/prefix/health", axum::routing::get(answer))).await;
+    let base = serve(axum::Router::new().fallback(answer)).await;
     let addr = base.trim_start_matches("http://");
     let keyed_context = |url: String| {
         let mut spec = WorkerSpec::new(url);

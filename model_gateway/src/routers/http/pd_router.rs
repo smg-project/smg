@@ -605,10 +605,10 @@ impl PDRouter {
         let mut request_builder = worker.http_client().get(&url);
 
         // A public route outside the auth middleware: the allow-listed caller
-        // headers go as they are and nothing is added (a configured worker key
-        // here would authenticate an anonymous caller as the worker). The rest
-        // stays behind, the caller's `accept-encoding` among them: the worker
-        // reads the client factory's `identity`.
+        // headers go as they are and no worker key is added (it would authenticate
+        // an anonymous caller as the worker); the address's userinfo and query go
+        // too. The rest stays behind, the caller's `accept-encoding` among them:
+        // the worker reads the client factory's `identity`.
         if let Some(headers) = headers {
             for (name, value) in headers {
                 if header_utils::should_forward_request_header(&name) {
