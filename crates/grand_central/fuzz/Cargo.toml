@@ -1,0 +1,44 @@
+[package]
+name = "smg-grand-central-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Coverage-guided fuzz targets for Grand Central policy specs"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+name = "grand_central_fuzz"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_yaml = "0.9"
+smg-grand-central = { path = "..", default-features = false, features = ["operator"] }
+
+# Its own workspace: the targets build on nightly with coverage instrumentation, which the
+# repository's workspace does not require of its members.
+[workspace]
+members = ["."]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[[bin]]
+name = "spec_bytes"
+path = "fuzz_targets/spec_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spec_shaped"
+path = "fuzz_targets/spec_shaped.rs"
+test = false
+doc = false
+bench = false

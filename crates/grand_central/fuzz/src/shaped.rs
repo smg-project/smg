@@ -1,0 +1,200 @@
+//! Spec-shaped documents: a committed policy spec with a few edits the fuzz bytes choose.
+//!
+//! The bases are the specs under `tests/specs` and the expected spec of each `tests/corpus` item.
+//! The bytes pick one and up to [`MAX_EDITS`] edits, each of which walks down as far as the bytes
+//! say and there sets a scalar, removes the node, or grafts or inserts what a base holds at the
+//! same **slot**. A value's slots are its key and each of its parent's slots with `/*` appended,
+//! so every profile is in `profiles/*` and every binding in `bindings/*`. The same bytes give the
+//! same document, empty bytes the first base unedited, and the size is bounded by the bases.
+
+use std::{collections::BTreeMap, fs, path::Path, sync::LazyLock};
+
+use libfuzzer_sys::arbitrary::{Result, Unstructured};
+use serde_yaml::{Mapping, Value};
+
+/// The most edits one input makes to its base.
+pub const MAX_EDITS: usize = 8;
+
+/// The longest string an edit makes up rather than takes from the bases.
+const MAX_STRING: usize = 16;
+
+/// The bases, every node of theirs by slot, and every string and key they write.
+#[derive(Default)]
+struct Bases {
+    specs: Vec<Value>,
+    nodes: BTreeMap<String, Vec<Value>>,
+    strings: Vec<String>,
+}
+
+static BASES: LazyLock<Bases> = LazyLock::new(|| {
+    let mut bases = Bases::default();
+    for (dir, extension) in [("specs", "yaml"), ("corpus", "md")] {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests")).join(dir);
+        let mut paths: Vec<_> = fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|found| found == extension))
+            .collect();
+        // Sorted, so a byte picks the same base on every machine.
+        paths.sort();
+        for path in paths {
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let document = (extension == "yaml").then_some(&*text);
+            let spec: Value = serde_yaml::from_str(
+                document
+                    .or_else(|| expected_spec(&text))
+                    .unwrap_or_else(|| panic!("{}: no expected spec", path.display())),
+            )
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            bases.file(&spec, &[String::new()]);
+            bases.specs.push(spec);
+        }
+    }
+    bases.strings.sort();
+    bases.strings.dedup();
+    bases
+});
+
+/// The fenced YAML under a corpus item's `## Expected spec` heading, found as the corpus test
+/// finds it.
+fn expected_spec(item: &str) -> Option<&str> {
+    let section = &item[item.find("## Expected spec")?..];
+    let body = &section[section.find("```yaml")? + "```yaml".len()..];
+    Some(&body[..body.find("```")?])
+}
+
+/// The slots of a child of a node in `slots`: its key, where it has one, and each of `slots`
+/// with `/*`.
+fn under(slots: &[String], key: Option<&Value>) -> Vec<String> {
+    let key = key.and_then(Value::as_str).map(String::from);
+    key.into_iter()
+        .chain(slots.iter().map(|slot| format!("{slot}/*")))
+        .collect()
+}
+
+impl Bases {
+    fn file(&mut self, node: &Value, slots: &[String]) {
+        for slot in slots {
+            let filed = self.nodes.entry(slot.clone()).or_default();
+            filed.push(node.clone());
+        }
+        match node {
+            Value::String(text) => self.strings.push(text.clone()),
+            Value::Sequence(items) => items
+                .iter()
+                .for_each(|item| self.file(item, &under(slots, None))),
+            Value::Mapping(map) => map.iter().for_each(|(key, value)| {
+                self.strings.extend(key.as_str().map(String::from));
+                self.file(value, &under(slots, Some(key)));
+            }),
+            _ => {}
+        }
+    }
+
+    /// One of `slots`, then one of the nodes filed under it.
+    fn pick(&self, slots: &[String], u: &mut Unstructured) -> Result<&Value> {
+        let slot = self.nodes.get(u.choose(slots)?);
+        u.choose(slot.map_or(&[][..], Vec::as_slice))
+    }
+}
+
+/// A base, edited as `data` says and written back as YAML.
+pub fn document(data: &[u8]) -> String {
+    let bases = &*BASES;
+    let mut u = Unstructured::new(data);
+    let mut spec = u.choose(&bases.specs).cloned().unwrap_or(Value::Null);
+    let edits = u.int_in_range(0..=MAX_EDITS).unwrap_or(0);
+    // Out of bytes, every choice is its first, so further edits would all be the same one.
+    for _ in 0..edits {
+        if u.is_empty() || edit(&mut spec, &[String::new()], &mut u, bases).is_err() {
+            break;
+        }
+    }
+    serde_yaml::to_string(&spec).unwrap_or_default()
+}
+
+/// Walks down from `node` while the bytes say so and changes the node it stops at. Returns
+/// whether the caller is to remove that node.
+fn edit(node: &mut Value, slots: &[String], u: &mut Unstructured, bases: &Bases) -> Result<bool> {
+    let children =
+        node.as_mapping().map_or(0, Mapping::len) + node.as_sequence().map_or(0, Vec::len);
+    if children > 0 && u.ratio(2, 3)? {
+        let index = u.choose_index(children)?;
+        let found = match node {
+            Value::Mapping(map) => map
+                .iter_mut()
+                .nth(index)
+                .map(|(key, child)| (Some(key.clone()), child)),
+            Value::Sequence(items) => items.get_mut(index).map(|child| (None, child)),
+            _ => None,
+        };
+        if let Some((key, child)) = found {
+            if edit(child, &under(slots, key.as_ref()), u, bases)? {
+                match (node, key) {
+                    (Value::Mapping(map), Some(key)) => drop(map.shift_remove(&key)),
+                    (Value::Sequence(items), _) => drop(items.remove(index)),
+                    _ => {}
+                }
+            }
+        }
+        return Ok(false);
+    }
+    // The root stays a spec: it is grafted or grows, never set to a scalar or removed.
+    let root = slots.first().is_some_and(String::is_empty);
+    let op = u.int_in_range(if root { 2..=3 } else { 0..=3u8 })?;
+    match (op, &mut *node) {
+        (0, _) => *node = scalar(node, u, bases)?,
+        (1, _) => return Ok(true),
+        (2, _) => *node = bases.pick(slots, u)?.clone(),
+        (_, Value::Mapping(map)) => {
+            // An entry that a mapping of the same slot has.
+            if let Value::Mapping(other) = bases.pick(slots, u)? {
+                if let Some((key, value)) = other.iter().nth(u.choose_index(other.len())?) {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (_, Value::Sequence(items)) => {
+            let item = bases.pick(&under(slots, None), u)?.clone();
+            items.insert(u.choose_index(items.len() + 1)?, item);
+        }
+        _ => *node = scalar(node, u, bases)?,
+    }
+    Ok(false)
+}
+
+/// A scalar, mostly of the kind `old` is so that the document still reads; one in four of any
+/// kind, so that the reader meets a wrong type.
+fn scalar(old: &Value, u: &mut Unstructured, bases: &Bases) -> Result<Value> {
+    let kinds = match old {
+        _ if u.ratio(1, 4)? => 0..=6,
+        Value::Number(number) if number.is_f64() => 2..=2,
+        Value::Number(_) => 0..=1,
+        Value::Bool(_) => 3..=3,
+        Value::String(_) => 5..=6,
+        _ => 0..=6,
+    };
+    Ok(match u.int_in_range(kinds)? {
+        0 => {
+            // Zero or a power of two at a width's bound, one either side, of either sign.
+            let edge = *u.choose(&[0, 64, 1 << 16, 1 << 32, 1 << 63, 1 << 64])?
+                + i128::from(u.int_in_range(-1..=1i8)?);
+            let edge = if u.arbitrary()? { -edge } else { edge };
+            let wide = u64::try_from(edge).map(Value::from);
+            i64::try_from(edge)
+                .map(Value::from)
+                .or(wide)
+                .unwrap_or(Value::from(edge as f64))
+        }
+        1 => Value::from(u.arbitrary::<i64>()?),
+        2 => Value::from(u.arbitrary::<f64>()?),
+        3 => Value::Bool(u.arbitrary()?),
+        4 => Value::Null,
+        5 => Value::String(u.choose(&bases.strings)?.clone()),
+        _ => {
+            let len = u.int_in_range(0..=MAX_STRING)?;
+            Value::String(String::from_utf8_lossy(u.bytes(len)?).into_owned())
+        }
+    })
+}
