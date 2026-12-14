@@ -722,7 +722,7 @@ impl Gateway {
         let at_most_one = match scope {
             // Of the index's keys only the wildcard is no model.
             None => {
-                registry.model_count() <= 2 && {
+                registry.indexed_model_count() <= 2 && {
                     let models = registry.get_models();
                     indexed_none = models.is_empty();
                     models.iter().all(|model| take(model))

@@ -202,23 +202,33 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// The fleet's count is the published fleet's models, the index's its keys.
 #[test]
-fn the_model_count_is_the_models_the_index_holds_or_the_fleet_shows() {
+fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
 
     use crate::test_support::Members;
 
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
-    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`.
-    let cases: [(&str, Write); 3] = [
-        ("a model's last worker leaving", |registry, ids| {
-            registry.remove(&ids[2]).expect("removed");
-        }),
-        ("a model emptied and served again", |registry, ids| {
-            registry.remove(&ids[2]).expect("removed");
-            let again = ready_worker("http://d:8000", "n");
-            registry.register(again).expect("registered");
-        }),
+    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
+    // case states (fleet, index) inside the batch and after it.
+    let cases: [(&str, Write, [(usize, usize); 2]); 5] = [
+        (
+            "a model's last worker leaving",
+            |registry, ids| {
+                registry.remove(&ids[2]).expect("removed");
+            },
+            [(2, 1), (1, 1)],
+        ),
+        (
+            "a model emptied and served again",
+            |registry, ids| {
+                registry.remove(&ids[2]).expect("removed");
+                let again = ready_worker("http://d:8000", "n");
+                registry.register(again).expect("registered");
+            },
+            [(2, 2), (2, 2)],
+        ),
         (
             "another writer emptying a model the batch left",
             |registry, ids| {
@@ -236,10 +246,28 @@ fn the_model_count_is_the_models_the_index_holds_or_the_fleet_shows() {
                     threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
                 });
             },
+            [(2, 1), (1, 1)],
+        ),
+        (
+            "a new model's first worker entering",
+            |registry, _| {
+                let new = ready_worker("http://d:8000", "o");
+                registry.register(new).expect("registered");
+            },
+            [(2, 3), (3, 3)],
+        ),
+        (
+            "a worker whose refreshed cards left out its model leaving",
+            |registry, ids| {
+                let c = registry.get(&ids[2]).expect("c");
+                registry.refresh_models(&c, vec![ModelCard::new("m")]);
+                registry.remove(&ids[2]).expect("removed");
+            },
+            [(2, 1), (1, 1)],
         ),
     ];
     let mut wrong = Vec::new();
-    for (case, write) in cases {
+    for (case, write, expected) in cases {
         let registry = WorkerRegistry::<Members>::new();
         let ids: Vec<WorkerId> = [
             ("http://a:8000", "m"),
@@ -253,18 +281,14 @@ fn the_model_count_is_the_models_the_index_holds_or_the_fleet_shows() {
                 .expect("standing")
         })
         .collect();
-        let counted_right = || {
-            let mut models: HashSet<String> = registry.get_models().into_iter().collect();
-            let fleet = registry.global_generation();
-            models.extend(fleet.members().iter().map(|w| w.model_id().to_owned()));
-            registry.model_count() == models.len()
-        };
+        let counts = || (registry.model_count(), registry.indexed_model_count());
         let inside = registry.batch_membership(2, || {
             write(&registry, &ids);
-            counted_right()
+            counts()
         });
-        if !inside || !counted_right() {
-            wrong.push(case);
+        let found = [inside, counts()];
+        if found != expected {
+            wrong.push((case, found));
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
