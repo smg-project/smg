@@ -45,11 +45,10 @@
 //! its thresholds under a binding that sheds such a list: each request is
 //! then shed as saturated. `--refused outage` takes its every decode out of
 //! service under such a binding: each request is then shed with no
-//! endpoint. `--no-room N` leaves the last `N` decodes of a pair's cell
-//! with no room at their host's gate: each pair then goes to a decode that
-//! has one. `--live-gates 1` has a pair's host read each place's worker at
-//! every answer of its gate. `--classes 2` pairs each prefill of a pair's
-//! cell with the decodes of its own parity: two partner classes a side.
+//! endpoint. `--no-room N` closes the last N decodes (`half` or `all-but-one` also work).
+//! `--live-gates 1` checks worker limits. `--refused-set 1` also tracks refusals.
+//! With one caller, `--flips 1` times two prefill bit changes per decision.
+//! `--classes 2` pairs prefills and decodes of the same parity, two classes per side.
 //! `--shadow twin` names a copy of the cell's profile as its binding's
 //! shadow, so each decision is followed by its shadow profile's. On a
 //! pair's cell and on an encode request's it names a copy of each side's
@@ -213,8 +212,8 @@
 //! `--seconds S` has the callers ask their turns by the clock: each of the
 //! run's two stretches ends `S` seconds behind the callers' common start,
 //! and the line says the middle and the 99th percentile of one decision's
-//! time beside the decisions a second. `--tenants N` has the requests of
-//! such a run under a limit by tenant take turns among `N` tenants, and
+//! time beside the decisions a second. `--tenants N` spreads plain
+//! `place` requests that charge a tenant limit among `N` tenants.
 //! `--admission enforced-mix` has the callers take the tickets of one load
 //! limit (the bench's `threads` file). `--admission enforced-queue` has
 //! every request of the callers take one: its load limit holds `--room N`
@@ -223,6 +222,9 @@
 //! under a load limit that counts tokens, and `--tenants K` has them state
 //! `K` tenants: its tickets then differ, as an order by size, by fit or by
 //! tenant needs them to (the bench's `admitted` file).
+//!
+//! The cell `composed` and `--rebuild`: the files
+//! `in_process/profile/composed.rs` and `in_process/runs/rebuilt.rs`.
 //!
 //! `--priority-tenants N` caps `"*"` and `N` named tenants at priority 100,
 //! for `N` from 0 to 65,536. Each request of a single request's cell at
@@ -274,40 +276,44 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
-#[path = "in_process/admitted.rs"]
+#[path = "in_process/admission/admitted.rs"]
 mod admitted;
-#[path = "in_process/by_answer.rs"]
+#[path = "in_process/entry/by_answer.rs"]
 mod by_answer;
-#[path = "in_process/conversations.rs"]
+#[path = "in_process/profile/composed.rs"]
+mod composed;
+#[path = "in_process/cache/conversations.rs"]
 mod conversations;
 #[path = "../tests/common/counting_alloc.rs"]
 mod counting_alloc;
-#[path = "in_process/encode.rs"]
+#[path = "in_process/lists/encode.rs"]
 mod encode;
-#[path = "in_process/handed.rs"]
+#[path = "in_process/entry/handed.rs"]
 mod handed;
-#[path = "in_process/host.rs"]
+#[path = "in_process/profile/host.rs"]
 mod host;
-#[path = "in_process/indexed.rs"]
+#[path = "in_process/cache/indexed.rs"]
 mod indexed;
-#[path = "in_process/labelled.rs"]
+#[path = "in_process/profile/labelled.rs"]
 mod labelled;
-#[path = "in_process/pair.rs"]
+#[path = "in_process/lists/pair.rs"]
 mod pair;
-#[path = "in_process/place.rs"]
+#[path = "in_process/entry/place.rs"]
 mod place;
+#[path = "in_process/runs/rebuilt.rs"]
+mod rebuilt;
 use place::priority;
-#[path = "in_process/ruled.rs"]
+#[path = "in_process/entry/ruled.rs"]
 mod ruled;
-#[path = "in_process/signals.rs"]
+#[path = "in_process/profile/signals.rs"]
 mod signals;
 #[path = "../tests/common/spans.rs"]
 mod spans;
-#[path = "in_process/threads.rs"]
+#[path = "in_process/runs/threads.rs"]
 mod threads;
-#[path = "in_process/waited.rs"]
+#[path = "in_process/admission/waited.rs"]
 mod waited;
-#[path = "in_process/worded.rs"]
+#[path = "in_process/entry/worded.rs"]
 mod worded;
 
 #[cfg(any(target_env = "msvc", target_env = "musl"))]
@@ -316,7 +322,6 @@ use std::{
     cell::OnceCell,
     collections::HashMap,
     env,
-    future::pending,
     hint::black_box,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -330,8 +335,8 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ShadowSpec,
-        TenantSpec,
+        AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
+        ShadowSpec, TenantSpec,
     },
     engine::{
         Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
@@ -342,6 +347,7 @@ use smg_grand_central::{
         consistent_hashing::{Head, LentRing},
         power_of_two::PowerOfTwoMetric,
     },
+    stages::StageRegistry,
     store::GatewayId,
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
 };
@@ -355,10 +361,6 @@ use smg_worker::{
 // it, with its calls counted: what a decision costs depends on it.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 use tikv_jemallocator::Jemalloc as Allocator;
-use tokio::{
-    runtime::{Builder, Runtime},
-    time::sleep,
-};
 
 #[global_allocator]
 static GLOBAL: Counting<Allocator> = Counting(Allocator);
@@ -402,6 +404,8 @@ struct Cell {
     /// One caller's turns, where the cell's callers make their own in the
     /// place of the run's `decide`.
     caller: Option<Turns>,
+    /// The stage catalog the host builds once per run.
+    catalog: fn() -> StageRegistry,
     /// The cell's document.
     document: fn() -> PolicySpec,
     /// What the cell asks of a run ahead of its callers: it stops there a
@@ -409,38 +413,58 @@ struct Cell {
     fits: fn(&Run),
     /// The cell's name, as `--cell` states it.
     name: &'static str,
-    /// What the cell writes into its reports ahead of their publication.
-    reports: fn(&mut HashMap<String, WorkerLoadResponse>),
     /// The request of one turn of the cell's callers by the turn's seed. It
     /// is plain for every seed or for none: the bench asks it once a cell.
     request: fn(u64) -> Request<'static>,
     /// What the cell stores behind its engine for a run's callers, ahead of
     /// the list's first request.
     stores: fn(&Run, &InProcess),
-    /// The cell's document validated, over the catalog of the cell's host.
-    validated: fn(&PolicySpec) -> AppliedSpec,
     /// The words the cell adds at the end of its result line.
     words: fn() -> String,
 }
 
 impl Cell {
-    /// A cell of plain requests that makes nothing behind its engine, whose
-    /// callers ask the run's `decide`, which takes every run, which writes
-    /// nothing into its reports, which stores nothing for a run's callers,
-    /// whose host adds no stage to the stock catalog and whose line gains
-    /// no word. An entry names itself and its document.
+    /// Plain requests through the run's `decide`, with stock stages and
+    /// no extra setup, restrictions or output. Each cell names its document.
     const PLAIN: Self = Self {
         behind: |_| (),
         caller: None,
+        catalog: labelled::catalog,
         document: || preset("round_robin"),
         fits: |_| (),
         name: "",
-        reports: |_| (),
         request: plain,
         stores: |_, _| (),
-        validated: labelled::applied,
         words: String::new,
     };
+
+    fn single_request(&self) -> bool {
+        !self.name.starts_with("pair_") && !self.name.starts_with("encode_")
+    }
+
+    fn uses_standard_loop(&self) -> bool {
+        self.single_request() && self.caller.is_none()
+    }
+
+    /// Whether the first binding, where a run's limits are written, takes
+    /// every timed turn: each is of the model and no longer than a
+    /// conversation's last prompt, the longest a turn states.
+    fn first_binding_takes_every_turn(&self) -> bool {
+        let asked = &(self.document)().bindings[0].matcher;
+        let longest = conversations::FULL;
+        let holds_every_prompt = |bounds: Option<&Bounds<u32>>| {
+            bounds.is_none_or(|bounds| {
+                bounds.min.is_none_or(|min| min == 0)
+                    && bounds.max.is_none_or(|max| max as usize >= longest)
+            })
+        };
+        matches!(asked.model.as_str(), "*" | MODEL)
+            && asked.tenant.is_none()
+            && asked.priority.is_none()
+            && asked.header.is_none()
+            && holds_every_prompt(asked.prompt_tokens.as_ref())
+            && holds_every_prompt(asked.uncached_tokens.as_ref())
+    }
 
     /// The cell `name` names.
     fn named(name: &str) -> Self {
@@ -491,7 +515,7 @@ const CELLS: &[Cell] = &[
         behind: conversations::lends,
         caller: Some(conversations::caller),
         fits: conversations::fits,
-        validated: by_profile,
+        catalog: by_profile,
         words: conversations::words,
         ..Cell::PLAIN
     },
@@ -564,7 +588,7 @@ const CELLS: &[Cell] = &[
         caller: Some(conversations::caller),
         fits: fits_the_one_call,
         stores: conversations::held,
-        validated: by_profile,
+        catalog: by_profile,
         words: conversations::words,
         ..Cell::PLAIN
     },
@@ -697,6 +721,14 @@ const CELLS: &[Cell] = &[
         document: || sessions_over("cache_aware", RulePlaced::Told),
         behind: sessions,
         request: session,
+        ..Cell::PLAIN
+    },
+    // A profile a user writes, the run's `--profile`.
+    Cell {
+        name: "composed",
+        document: composed::document,
+        catalog: composed::catalog,
+        words: composed::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -836,14 +868,14 @@ const CELLS: &[Cell] = &[
         name: "host_filter",
         document: || host::filter(preset("consistent_hashing"), host::SILENT_FILTER),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_filter_hinted",
         document: || host::filter(preset("consistent_hashing"), host::FILTER),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     // A host's scorer that places a keyed request by itself in the place
@@ -853,46 +885,46 @@ const CELLS: &[Cell] = &[
         name: "host_owner",
         document: || host::owner(preset("consistent_hashing")),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_picker",
         document: || host::picker(preset("consistent_hashing"), host::SILENT_PICKER),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_picker_hinted",
         document: || host::picker(preset("consistent_hashing"), host::PICKER),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_scorer",
         document: || host::scorer(preset("power_of_two"), host::SILENT_SCORER),
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_scorer_hinted",
         document: || host::scorer(preset("power_of_two"), host::SCORER),
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_scorer_keyed",
         document: || host::scorer(preset("consistent_hashing"), host::SCORER),
         request: keyed,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "host_scorer_whole",
         document: || host::scorer(preset("least_load"), host::SCORER),
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
@@ -1066,14 +1098,14 @@ const CELLS: &[Cell] = &[
         name: "pair_host_scorer",
         document: || host::scorer(pair::of("power_of_two"), host::SILENT_SCORER),
         request: pair::request,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
         name: "pair_host_scorer_hinted",
         document: || host::scorer(pair::of("power_of_two"), host::SCORER),
         request: pair::request,
-        validated: host::validated,
+        catalog: host::catalog,
         ..Cell::PLAIN
     },
     Cell {
@@ -1237,7 +1269,7 @@ const CELLS: &[Cell] = &[
         document: || by_the_estimate(pair_by_size("round_robin")),
         fits: |run| assert!(run.entry == "place", "the one call takes the estimate"),
         request: pair::request,
-        validated: by_profile,
+        catalog: by_profile,
         ..Cell::PLAIN
     },
     // The round-robin pair behind a binding that asks a prompt's size: each
@@ -1390,7 +1422,7 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two_by_tenant",
         document: || by_tenant("power_of_two"),
-        validated: stating_tenants,
+        catalog: stating_tenants,
         ..Cell::PLAIN
     },
     // The `power_of_two` cell by the session keys a worker holds a request
@@ -1416,7 +1448,7 @@ const CELLS: &[Cell] = &[
         caller: Some(conversations::caller),
         fits: fits_the_one_call,
         stores: conversations::held,
-        validated: by_profile,
+        catalog: by_profile,
         words: conversations::words,
         ..Cell::PLAIN
     },
@@ -1427,7 +1459,7 @@ const CELLS: &[Cell] = &[
         caller: Some(conversations::caller),
         fits: fits_the_one_call,
         stores: conversations::held,
-        validated: by_profile,
+        catalog: by_profile,
         words: conversations::words,
         ..Cell::PLAIN
     },
@@ -1537,7 +1569,6 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "resident_work",
         document: resident_work,
-        reports: resident,
         ..Cell::PLAIN
     },
     Cell {
@@ -1573,7 +1604,7 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "round_robin_by_tenant",
         document: || by_tenant("round_robin"),
-        validated: stating_tenants,
+        catalog: stating_tenants,
         ..Cell::PLAIN
     },
     Cell {
@@ -1724,11 +1755,9 @@ fn by_rows() -> PolicySpec {
     document
 }
 
-/// [`by_rows`] as a host of the placing calls applies it: the sum of its
-/// catalog says that it reads holders by the profile.
-fn by_profile(document: &PolicySpec) -> AppliedSpec {
-    let catalog = smg_grand_central::stages::StageRegistry::builtin().asking_by_placing_calls();
-    priority::applied(document, catalog)
+/// The placing calls read holders by profile for [`by_rows`].
+fn by_profile() -> StageRegistry {
+    StageRegistry::builtin().asking_by_placing_calls()
 }
 
 /// The document of a cell named by a preset and `_by_size`, of the four
@@ -1764,14 +1793,9 @@ fn by_tenant(name: &str) -> PolicySpec {
     document
 }
 
-/// [`by_tenant`]'s document as a host that states each request's tenant
-/// applies it: a binding matches by a tenant over such a catalog alone.
-/// The catalog says the words of every other cell's too
-/// ([`labelled::applied`]).
-fn stating_tenants(document: &PolicySpec) -> AppliedSpec {
-    let catalog = smg_grand_central::stages::StageRegistry::builtin().holding_labels();
-    let catalog = catalog.following_first_decisions().stating_tenants();
-    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
+/// A binding in [`by_tenant`] can match a tenant only if the host states one.
+fn stating_tenants() -> StageRegistry {
+    labelled::catalog().stating_tenants()
 }
 
 /// `document`, of a cell that matches by a prompt's size ([`by_size`],
@@ -2517,9 +2541,7 @@ struct Run {
     /// Whether each request of the keyed placing call states a key of its
     /// own, its seed's digits: each is then its session's first request.
     new_keys: bool,
-    /// How many decodes at the end of a pair's cell have no room at their
-    /// host's gate: the bench's `pair` file reads it.
-    no_room: usize,
+    no_room: pair::NoRoom,
     /// How many other models the document states, each bound to a copy of
     /// the cell's profile under a name of its own.
     other_models: usize,
@@ -2536,6 +2558,8 @@ struct Run {
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
     refused: pair::Refused,
+    refused_set: bool,
+    flips: bool,
     /// The requests that the load limit of a run of `enforced-queue`
     /// holds; `0`, the default, leaves it one: the bench's `admitted` file
     /// reads it.
@@ -2609,7 +2633,7 @@ fn run() -> Run {
         lists: 1,
         live_gates: false,
         new_keys: false,
-        no_room: 0,
+        no_room: pair::NoRoom::Last(0),
         other_models: 0,
         other_profile: None,
         overloaded: false,
@@ -2617,6 +2641,8 @@ fn run() -> Run {
         priority_tenants: None,
         publish_ms: 0,
         refused: pair::Refused::No,
+        refused_set: false,
+        flips: false,
         room: 0,
         seconds: 0,
         shadow: Shadowed::No,
@@ -2687,7 +2713,7 @@ fn run() -> Run {
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
-            "--no-room" => run.no_room = number() as usize,
+            "--no-room" => run.no_room = pair::NoRoom::named(&value),
             "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
@@ -2700,6 +2726,7 @@ fn run() -> Run {
                 run.priority_tenants = Some(tenants as usize);
             }
             "--publish-ms" => run.publish_ms = number(),
+            "--rebuild" => rebuilt::named(&value),
             "--put-out" => {
                 let stated = number();
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
@@ -2713,6 +2740,8 @@ fn run() -> Run {
             }
             "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
+            "--refused-set" => run.refused_set = number() != 0,
+            "--flips" => run.flips = number() != 0,
             "--reserve" => {
                 let reserve = number();
                 assert!(
@@ -2745,6 +2774,10 @@ fn run() -> Run {
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
             "--window" => run.window = number() != 0,
             "--workers" => run.workers = number() as usize,
+            "--profile" => composed::switch("--profile", &value),
+            "--keep-all" => composed::switch("--keep-all", &value),
+            "--constant" => composed::switch("--constant", &value),
+            "--plain-stages" => composed::switch("--plain-stages", &value),
             other => panic!("no switch {other}"),
         }
     }
@@ -2781,7 +2814,10 @@ fn run() -> Run {
 
 /// One report a worker: queued token-work, running requests, KV pressure
 /// and a live rate, as the gateway's decision bench gives its fleet.
-fn reports(workers: &[Arc<dyn Worker>]) -> HashMap<String, WorkerLoadResponse> {
+fn reports(
+    document: &PolicySpec,
+    workers: &[Arc<dyn Worker>],
+) -> HashMap<String, WorkerLoadResponse> {
     let report = |(at, worker): (usize, &Arc<dyn Worker>)| {
         let draw = |salt: u64| mix(at as u64 * 16 + salt);
         let rate = if draw(3) % 4 == 0 {
@@ -2794,13 +2830,19 @@ fn reports(workers: &[Arc<dyn Worker>]) -> HashMap<String, WorkerLoadResponse> {
         report.loads[0].num_running_reqs = (draw(4) % 12) as i32;
         (worker.url().to_owned(), report)
     };
-    workers.iter().enumerate().map(report).collect()
+    let mut loads = workers.iter().enumerate().map(report).collect();
+    let mut scores = document
+        .profiles
+        .values()
+        .flat_map(|profile| &profile.score);
+    if scores.any(|score| score.name() == "resident-work") {
+        resident(&mut loads);
+    }
+    loads
 }
 
-/// The `resident_work` cell's reports count resident tokens: each states
-/// those of its running requests, a few thousand a request and different
-/// from worker to worker, so the cell's scorer costs a row by its report.
-/// The reports of every other cell count none.
+/// Vary the context per worker so the scorer reads reported work instead
+/// of falling back to pending requests.
 fn resident(loads: &mut HashMap<String, WorkerLoadResponse>) {
     for report in loads.values_mut() {
         let rank = &mut report.loads[0];
@@ -2927,7 +2969,12 @@ struct Host {
 impl Host {
     /// How many times the list's reports were converted so far.
     fn conversions(&self) -> u64 {
-        self.engine.conversions(self.list.lent())
+        self.conversions_with(&[])
+    }
+
+    fn conversions_with(&self, others: &[&PublishedList]) -> u64 {
+        let count = |list: &PublishedList| self.engine.conversions(list.lent());
+        count(&self.list) + others.iter().copied().map(count).sum::<u64>()
     }
 
     /// One request by the engine's one entry: the place in the list it was
@@ -3022,47 +3069,39 @@ fn main() {
     admitted::fits(&run);
     waited::fits(&run);
     threads::fits(&run);
+    rebuilt::fits(&run);
+    composed::fits(&run);
+    admitted::met(&run);
     // `--lists 2` is a single request's cell's. A pair's cell and an encode
     // request's are run by their own files below, which turn between no
     // lists, and such a run would print the switch all the same.
-    let by_its_file = ["pair_", "encode_"]
-        .iter()
-        .any(|kind| run.cell.name.starts_with(kind));
     assert!(
-        run.lists == 1 || !by_its_file,
+        run.lists == 1 || run.cell.single_request(),
         "--lists 2 on a single request's cell alone"
     );
     // `--unready` is a single request's cell's too: those files make
     // their own lists.
     assert!(
-        run.unready == 0 || !by_its_file,
+        run.unready == 0 || run.cell.single_request(),
         "--unready on a single request's cell alone"
     );
     assert!(
-        run.priority_tenants.is_none() || !by_its_file,
+        run.priority_tenants.is_none() || run.cell.single_request(),
         "--priority-tenants on a single request's cell alone"
     );
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
-    if pair::runs(&run) {
-        return;
-    }
-    let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
-    assert!(
-        open && run.classes == 1,
-        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
-    );
-    if encode::runs(&run) {
+    if pair::runs(&run) || encode::runs(&run) {
         return;
     }
     let Cell {
         behind,
+        catalog,
         document,
         fits,
         request,
         stores,
-        validated,
         ..
     } = run.cell;
     fits(&run);
@@ -3163,7 +3202,8 @@ fn main() {
     }
     admitted::named(&run, &mut document);
     priority::named(&run, &mut document);
-    let spec = admitted::applied(&run, validated, &document);
+    let validate = admitted::validator(&run, catalog());
+    let spec = validate(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     admitted::counted(&run, engine);
     behind(engine);
@@ -3176,34 +3216,31 @@ fn main() {
         "--engines 2 on a cell whose callers make turns of their own"
     );
     let beside = (run.engines == 2).then(|| -> &'static InProcess {
-        let spec = admitted::applied(&run, validated, &document);
+        let spec = validate(&document);
         let beside: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         admitted::counted(&run, beside);
         beside
     });
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
-    let mut loads = reports(&workers);
-    (run.cell.reports)(&mut loads);
-    let loads = signals::stated(&document, &workers, loads);
+    let loads = signals::stated(&document, &workers, reports(&document, &workers));
     feed.publish(&loads);
-    // What a host does once: it hands its load monitor's channel and spawns
-    // the engine's task, here on a runtime of its own.
     engine.set_loads(receiver.expect("the feed's channel"));
-    let upkeep = Builder::new_current_thread().enable_time().build();
-    let upkeep = upkeep.expect("a runtime");
-    upkeep.spawn(engine.run());
-    let host = Host {
+    let publish_list = || Host {
         engine,
         list: published(&workers),
         request,
         plain: request(0).plain(),
     };
+    let host = publish_list();
     // Under `--admission elsewhere-asked` the other model's own list of the
     // run's workers stands to the run's end: its one ask entered the
     // workers in the admission's pool.
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
-    let (publish, converted) = (|| feed.publish(&loads), || host.conversions());
+    let (publish, converted) = (|| feed.publish(&loads), Some(|| host.conversions()));
+    if rebuilt::measured(&run, &host, publish, &document, validate, &workers) {
+        return;
+    }
     // The one call a host makes for a request, where the run asks it.
     if place::asked(&run, &host) {
         assert!(
@@ -3214,7 +3251,7 @@ fn main() {
         if let Some(table) = priority::TABLE.get() {
             let demands = place::held(&host).unwrap_or_default();
             let ring = place::lent(&host);
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 table.one(&host, seed, demands, ring)
             });
@@ -3225,7 +3262,7 @@ fn main() {
         // (the bench's `place` file).
         if let Some(demands) = place::held(&host) {
             let ring = place::lent(&host);
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 place::one_held(&host, demands, ring)
             });
@@ -3235,7 +3272,7 @@ fn main() {
         // between their turns, so their turns are their own (the bench's
         // `threads` file): the list's first requests here each pass and end.
         if run.ticketed.by_many() {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 threads::passed(&host)
             });
@@ -3247,7 +3284,7 @@ fn main() {
         // A turn that puts one request out, under `--put-out 4`: ahead of
         // the admission's own turn of that run.
         if let Some(turn) = waited::turn_of(&run) {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 turn(&host);
                 Some(0)
@@ -3255,7 +3292,7 @@ fn main() {
             return;
         }
         if let Some(turn) = admitted::turn_of(&run) {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 turn(&host);
                 Some(0)
@@ -3267,12 +3304,12 @@ fn main() {
         // `--put-out 2` and `3`.
         if let Some(listed) = waited::stated(&run) {
             if listed {
-                measure(&run, &host, upkeep, publish, converted, |_| {
+                measure(&run, &host, publish, converted, |_| {
                     ask(beside);
                     waited::one::<true>(&host, rule, ring)
                 });
             } else {
-                measure(&run, &host, upkeep, publish, converted, |_| {
+                measure(&run, &host, publish, converted, |_| {
                     ask(beside);
                     waited::one::<false>(&host, rule, ring)
                 });
@@ -3280,21 +3317,21 @@ fn main() {
             return;
         }
         if worded::stated(&run) {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 worded::one(&host, ring)
             });
             return;
         }
         if handed::stated(&run) {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 place::one::<true, false>(&host, rule, ring)
             });
             return;
         }
         if by_answer::stated(&run) {
-            measure(&run, &host, upkeep, publish, converted, |_| {
+            measure(&run, &host, publish, converted, |_| {
                 ask(beside);
                 place::one::<false, true>(&host, rule, ring)
             });
@@ -3302,7 +3339,7 @@ fn main() {
         }
         if run.entry == place::KEYED && run.new_keys {
             // Each request states a key of its own: its session's first.
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 let mut digits = [0_u8; 16];
                 place::keyed(&host, seed_digits(seed, &mut digits))
@@ -3311,34 +3348,30 @@ fn main() {
         }
         if run.entry == place::KEYED && run.key_body {
             // Each request states its body's size too.
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::keyed_sized(&host, session_key(seed))
             });
             return;
         }
         if run.entry == place::KEYED {
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::keyed(&host, session_key(seed))
             });
             return;
         }
         if admitted::refuses(&run) {
-            assert!(
-                run.entry == "place",
-                "--limit-mode refused at the entry `place`"
-            );
             let tenants = admitted::states_tenants(&run);
             if run.block != admitted::Block::No {
                 // Chosen ahead of the run: no other turn lends a cell.
-                measure(&run, &host, upkeep, publish, converted, |seed| {
+                measure(&run, &host, publish, converted, |seed| {
                     ask(beside);
                     place::limited_lending(&host, seed, tenants)
                 });
                 return;
             }
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)
             });
@@ -3347,38 +3380,26 @@ fn main() {
         if admitted::states_tenants(&run) && run.tenants != 0 {
             // Chosen ahead of the run: a turn among the bench's own
             // tenants divides by no stated number.
-            assert!(run.entry == "place", "--tenants at the entry `place`");
             let tenants = run.tenants;
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::of_tenants(&host, seed, tenants)
             });
             return;
         }
         if admitted::states_tenants(&run) {
-            assert!(run.entry == "place", "--limit tenant at the entry `place`");
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
-                place::of_tenant(&host, seed)
+                place::of_tenants(&host, seed, place::TENANTS)
             });
             return;
         }
-        measure(&run, &host, upkeep, publish, converted, |_| {
+        measure(&run, &host, publish, converted, |_| {
             ask(beside);
             place::one::<false, false>(&host, rule, ring)
         });
         return;
     }
-    assert!(
-        !admitted::states_tenants(&run),
-        "--limit tenant takes the entry `place`: the engine's own entry states no tenant here"
-    );
-    assert!(
-        !admitted::refuses(&run),
-        "--limit-mode refused takes the entry `place`: a turn that a limit sheds counts there"
-    );
-    // The cell's workers published a second time: a list of its own, asked
-    // ahead of each turn's own decision (`--lists 2`).
     assert!(matches!(run.lists, 1 | 2), "one list or two");
     assert!(
         run.lists == 1 || run.cell.caller.is_none(),
@@ -3386,74 +3407,38 @@ fn main() {
     );
     if run.lists == 2 {
         // Chosen ahead of the run: a turn of one list holds no test of it.
-        let other = Host {
-            engine,
-            list: published(&workers),
-            request,
-            plain: request(0).plain(),
-        };
-        measure(&run, &host, upkeep, publish, converted, |seed| {
+        let other = publish_list();
+        let both = Some(|| host.conversions_with(&[&other.list]));
+        measure(&run, &host, publish, both, |seed| {
             ask(beside);
             black_box(other.place(seed, None));
             host.place(seed, None)
         });
         return;
     }
-    measure(&run, &host, upkeep, publish, converted, |seed| {
+    measure(&run, &host, publish, converted, |seed| {
         ask(beside);
         host.place(seed, None)
     });
 }
 
-/// What turns the engine's task behind its first step: a thread of its own,
-/// as a host's runtime does, or nothing (`--upkeep-thread 0`). A runtime
-/// that no thread takes is given back, and its caller keeps it to the run's
-/// end. Nothing reads a publication then, so such a run publishes once.
-fn turned(run: &Run, upkeep: Runtime) -> Option<Runtime> {
-    if run.upkeep_thread {
-        thread::spawn(move || upkeep.block_on(pending::<()>()));
-        return None;
-    }
-    assert_eq!(run.publish_ms, 0, "the task's thread reads a publication");
-    Some(upkeep)
-}
-
 /// The run's decisions, each made by `decide`, and the run's one line.
-/// `host` is the cell's host: `upkeep` is the runtime its engine's task was
-/// spawned on, and a cell whose callers make turns of their own asks it.
-/// `publish` publishes the reports again, as a new snapshot, and
-/// `converted` says how many times the cell's lists had their reports
-/// converted so far.
+/// `publish` sends a new snapshot. `converted` sums every reused list on both
+/// reads, even when two lists have the same workers. A conversion count belongs
+/// to one list under one document, so only runs that keep both can report a difference.
 fn measure(
     run: &Run,
     host: &Host,
-    upkeep: Runtime,
     publish: impl Fn() + Sync,
-    converted: impl Fn() -> u64,
+    converted: Option<impl Fn() -> u64>,
     decide: impl Fn(u64) -> Option<u32> + Sync,
 ) {
-    // The task's first step is taken ahead of the list's first requests:
-    // the runtime is turned for it, then requests are made until one reads
-    // the engine's snapshot, each try a request of its own. A list converts
-    // its reports once its requests have looked up as many as it holds, so
-    // the tries follow the list's length. A thread of its own turns the
-    // runtime from then on, where the run has one (`turned`).
-    let read = || !host.engine.spec().needs().loads || converted() > 0;
-    for probe in 0..1_000 + run.workers as u64 {
-        if read() {
-            break;
-        }
-        if probe < 16 {
-            upkeep.block_on(async { sleep(Duration::from_millis(1)).await });
-        }
-        black_box(decide(mix(probe)));
+    let _upkeep = threads::start(run, host.engine);
+    let warm = (run.workers as u64 * 8).max(4_096);
+    for turn in 0..warm {
+        assert!(decide(mix(turn)).is_some(), "a worker takes it");
     }
-    // One pick reads no report. Where it decides the cell's request, or
-    // nothing but the binding's labels stands between the two, a spec may
-    // state loads for a whole decision that no request of the cell asks.
-    // No request then converts the list's reports, and none is waited for.
-    // So it is where an admission of limits alone stands between the two:
-    // the request is charged and picked, with none made.
+    // A single pick needs no reports, even through labels or a rate limit.
     let spec = host.engine.spec();
     let charged = run.admission.is_none() && run.limit.is_some();
     let one_pick = match spec.place_for(MODEL, Phase::Single) {
@@ -3463,14 +3448,9 @@ fn measure(
         }
         _ => false,
     };
-    assert!(
-        read() || one_pick,
-        "the engine's task keeps the reports at hand"
-    );
-    let _upkeep = turned(run, upkeep);
-    // The list's first requests, untimed: what they build once.
-    for turn in 0..(run.workers as u64 * 8).max(4_096) {
-        assert!(decide(mix(turn)).is_some(), "a worker takes it");
+    let check_list = spec.needs().loads && !one_pick && !admitted::refuses_before_pick(run);
+    if let Some(read) = converted.as_ref().filter(|_| check_list) {
+        assert!(read() > 0, "the list converted its reports during warm-up");
     }
     // A cell of sessions that come back states each of its sessions once
     // more, untimed. The seeds above reach about two of its keys in three,
@@ -3492,12 +3472,13 @@ fn measure(
         return;
     }
 
+    place::warm_tenants(run, warm, &decide);
     // Each caller makes its first decisions untimed; all start together.
     let start = Barrier::new(run.callers + 1);
     let (busy_nanos, placed, allocations) =
         (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let (publications, left, end) = (AtomicU64::new(0), Mutex::new(run.callers), Condvar::new());
-    let converted_before = converted();
+    let conversions = converted.map(|read| (read(), read));
     let cold = vec![1_u8; run.cold_kb * 1024];
     let wall = thread::scope(|scope| {
         let one_caller = |caller: u64| {
@@ -3562,14 +3543,19 @@ fn measure(
         "a counted request pinned a session of its own"
     );
     print!(
-        "cell={} workers={} callers={} overloaded={} publish_ms={} publications={} conversions={} allocations_per_decision={:.4} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
+        "cell={} workers={} callers={} overloaded={} publish_ms={} publications={}",
         run.cell.name,
         run.workers,
         run.callers,
         run.overloaded,
         run.publish_ms,
         publications.into_inner(),
-        converted() - converted_before,
+    );
+    if let Some((prior, read)) = conversions {
+        print!(" conversions={} warmup_conversions={prior}", read() - prior);
+    }
+    print!(
+        " allocations_per_decision={:.4} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         allocations.into_inner() as f64 / total as f64,
         total,
         wall.as_secs_f64(),
@@ -3617,7 +3603,7 @@ fn measure(
         print!(" unready={}", run.unready);
     }
     // A run under `--put-out` says which.
-    print!("{}", waited::word(run));
+    print!("{}{}", waited::word(run), rebuilt::word());
     // The words a file of its own adds, then the cell's, and the line's end.
     print!(
         "{}{}{}",
