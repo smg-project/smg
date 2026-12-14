@@ -2261,6 +2261,7 @@ struct RecordingLoadSink {
     failed_at: Mutex<Option<Instant>>,
     on_tick: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mode: PollMode,
     ranks: PolledRanks,
     needs: bool,
@@ -2310,6 +2311,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, _now: Instant, _interval: Duration) -> PollMode {
+        let decision = self.on_decision.lock().take();
+        if let Some(run) = decision {
+            run();
+        }
         self.said
             .lock()
             .push(Said::PollMode(worker.url().to_string()));
@@ -2411,6 +2416,7 @@ fn build_recording(
         failed_at: Mutex::new(None),
         on_tick: Mutex::new(None),
         on_failure: Mutex::new(None),
+        on_decision: Mutex::new(None),
         mode,
         ranks,
         needs,

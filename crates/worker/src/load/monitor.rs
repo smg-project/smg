@@ -583,6 +583,9 @@ impl PushedFile {
         if self.report.loads.is_empty() {
             return None;
         }
+        for sample in &mut self.samples {
+            sample.unpublished = false;
+        }
         if self.series_held {
             for at in 0..self.report.loads.len() {
                 self.write_rank_series(at, self.pusher.model_id());
@@ -671,6 +674,8 @@ struct RankSample {
     version: Option<(u64, u64)>,
     /// The receipt of the rank's last push. A row a poll laid has none.
     received: Option<Instant>,
+    /// The rank's last push is in no publication yet.
+    unpublished: bool,
     used: Option<Instant>,
     total: Option<Instant>,
 }
@@ -690,6 +695,7 @@ impl RankSample {
         Self {
             version,
             received: None,
+            unpublished: false,
             used: Some(at),
             total: Some(at),
         }
@@ -703,6 +709,7 @@ impl RankSample {
     ) {
         self.version = version;
         self.received = Some(received);
+        self.unpublished = true;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
@@ -823,8 +830,8 @@ pub struct WorkerMonitor<G> {
     group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
     polls: Mutex<PollOrder>,
     delivered: Condvar,
-    /// The workers with a fetch open in a loop ([`FetchClaims`]).
-    fetching: Arc<Mutex<FxHashSet<usize>>>,
+    /// The workers with a fetch open in a loop, with its run ([`FetchClaims`]).
+    fetching: Arc<Mutex<FxHashMap<usize, u64>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     eviction_flush_task: Mutex<Option<JoinHandle<()>>>,
     liveness_sweep_task: Mutex<Option<JoinHandle<()>>>,
@@ -998,7 +1005,7 @@ impl<G: Generation> WorkerMonitor<G> {
             group_handles: Mutex::new(HashMap::new()),
             polls: Mutex::new(PollOrder::default()),
             delivered: Condvar::new(),
-            fetching: Arc::new(Mutex::new(FxHashSet::default())),
+            fetching: Arc::new(Mutex::new(FxHashMap::default())),
             event_task: Mutex::new(None),
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
@@ -1243,9 +1250,10 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Merge each rank once for both the file and the poll. A complete answer
-    /// can retract a rank, but never one that pushed since the poll began.
-    /// A file with a queued push publishes with the poll: no flush of it follows.
+    /// Merge each rank once for both the file and the poll. An omitted row is
+    /// published with the poll only if its push is newer than the poll, or
+    /// is unpublished and its rank does not leave. The poll takes the place
+    /// of the queued flush.
     fn lay_polled(
         &self,
         file: &mut PushedFile,
@@ -1262,7 +1270,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
-        let queued = file.queued;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1284,10 +1291,11 @@ impl<G: Generation> WorkerMonitor<G> {
                     *sample = RankSample::polled(received, version);
                     return true;
                 }
-                if !newer && (leaving || !queued) {
+                if !newer && (leaving || !sample.unpublished) {
                     return !leaving;
                 }
             }
+            sample.unpublished = false;
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
@@ -1298,10 +1306,8 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed += 1;
             true
         });
-        if queued {
-            self.unqueue(file);
-            file.queued = false;
-        }
+        self.unqueue(file);
+        file.queued = false;
         let report = &mut file.report;
         if report.loads.len() < on_file {
             report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
@@ -3422,7 +3428,6 @@ impl<G: Generation> Drop for PollTurn<'_, G> {
 
 /// Fetches outlive their tick. No tick waits past its end or asks an engine twice.
 struct OpenFetches {
-    run: u64,
     answers: FuturesUnordered<BoxFuture<'static, PollAnswer>>,
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
@@ -3430,29 +3435,36 @@ struct OpenFetches {
     claims: FetchClaims,
 }
 
-/// A worker of two models stands in two groups. One fetch of it is open at
-/// a time, from the ask to the delivery of its answer, so its answers and
-/// the overload readings they carry are delivered in the order they complete.
+/// One fetch of a worker is open at a time in a run, from the ask to the
+/// delivery of its answer, so a worker in two groups has its answers
+/// delivered in the order they complete. A loop claims an engine's free
+/// members in one step, and a claim binds no later run.
 struct FetchClaims {
-    fetching: Arc<Mutex<FxHashSet<usize>>>,
+    fetching: Arc<Mutex<FxHashMap<usize, u64>>>,
+    run: u64,
     /// Each claimed worker by its address, held so no other takes that address.
     own: FxHashMap<usize, Arc<dyn Worker>>,
 }
 
 impl FetchClaims {
-    fn claim(&mut self, worker: &Arc<dyn Worker>) -> bool {
-        let key = Arc::as_ptr(worker).addr();
-        let claimed = self.fetching.lock().insert(key);
-        if claimed {
+    fn claim(&mut self, mut members: Vec<Arc<dyn Worker>>) -> Vec<Arc<dyn Worker>> {
+        let mut fetching = self.fetching.lock();
+        members.retain(|worker| {
+            let key = Arc::as_ptr(worker).addr();
+            if fetching.get(&key).is_some_and(|&run| run >= self.run) {
+                return false;
+            }
+            fetching.insert(key, self.run);
             self.own.insert(key, Arc::clone(worker));
-        }
-        claimed
+            true
+        });
+        members
     }
 
     fn release(&mut self, workers: impl IntoIterator<Item = usize>) {
         let mut fetching = self.fetching.lock();
         for key in workers {
-            if self.own.remove(&key).is_some() {
+            if self.own.remove(&key).is_some() && fetching.get(&key) == Some(&self.run) {
                 fetching.remove(&key);
             }
         }
@@ -3461,10 +3473,8 @@ impl FetchClaims {
 
 impl Drop for FetchClaims {
     fn drop(&mut self) {
-        let mut fetching = self.fetching.lock();
-        for (key, _worker) in self.own.drain() {
-            fetching.remove(&key);
-        }
+        let owned: Vec<usize> = self.own.keys().copied().collect();
+        self.release(owned);
     }
 }
 
@@ -3510,11 +3520,11 @@ async fn by<T>(
 impl OpenFetches {
     fn new<G: Generation>(monitor: &WorkerMonitor<G>) -> Self {
         Self {
-            run: monitor.polls.lock().run,
             answers: FuturesUnordered::new(),
             asked: Vec::new(),
             claims: FetchClaims {
                 fetching: Arc::clone(&monitor.fetching),
+                run: monitor.polls.lock().run,
                 own: FxHashMap::default(),
             },
         }
@@ -3528,7 +3538,7 @@ impl OpenFetches {
         workers: &[Arc<dyn Worker>],
         engines: Vec<PollAnswer>,
     ) -> bool {
-        let published = monitor.publish_polled(self.run, model_id, workers, engines);
+        let published = monitor.publish_polled(self.claims.run, model_id, workers, engines);
         if !published {
             *self = Self::new(monitor);
         }
@@ -3547,35 +3557,34 @@ impl OpenFetches {
         workers: &[Arc<dyn Worker>],
     ) {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
-        let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
-        for worker in workers {
-            // Asked in another group: this one asks behind that answer.
-            if !self.claims.claim(worker) {
-                continue;
-            }
-            let mut mode = monitor.sink.poll_mode(worker, now, interval);
-            // A replacement can be polled before eviction drops its predecessor's receipts.
-            if mode != PollMode::Poll && monitor.classic.is_some() {
-                let reports = monitor.pushed_reports.lock();
-                if reports
-                    .get(worker.url())
-                    .is_none_or(|file| !file.pushed_by(worker))
-                {
-                    mode = PollMode::Poll;
-                }
-            }
-            monitor
-                .poll_counts
-                .decided(worker.url(), mode, on_connection);
-            if mode == PollMode::Suppressed {
-                self.claims.release([Arc::as_ptr(worker).addr()]);
-            } else {
-                polled.push(Arc::clone(worker));
-            }
-        }
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
-        for members in polled_engines(&polled) {
-            self.asked.extend(members.first().cloned());
+        for engine in polled_engines(workers) {
+            // A member asked in another group is asked behind that answer.
+            let mut members = self.claims.claim(engine);
+            members.retain(|worker| {
+                let mut mode = monitor.sink.poll_mode(worker, now, interval);
+                // A replacement can be polled before eviction drops its predecessor's receipts.
+                if mode != PollMode::Poll && monitor.classic.is_some() {
+                    let reports = monitor.pushed_reports.lock();
+                    if reports
+                        .get(worker.url())
+                        .is_none_or(|file| !file.pushed_by(worker))
+                    {
+                        mode = PollMode::Poll;
+                    }
+                }
+                monitor
+                    .poll_counts
+                    .decided(worker.url(), mode, on_connection);
+                if mode == PollMode::Suppressed {
+                    self.claims.release([Arc::as_ptr(worker).addr()]);
+                }
+                mode != PollMode::Suppressed
+            });
+            let Some(first) = members.first() else {
+                continue;
+            };
+            self.asked.push(Arc::clone(first));
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
             let counts = Arc::clone(&monitor.poll_counts);
             let connection_mode = group_key.connection_mode;

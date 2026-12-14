@@ -342,10 +342,9 @@ async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
     assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
 }
 
-/// The sink says which omitted rows are newer for an answer with rows, the
-/// receipt for one without. A queued push publishes with the poll.
+/// An omitted rank joins the poll's publication only while its push is unpublished or newer.
 #[tokio::test(start_paused = true)]
-async fn a_poll_publishes_a_queued_push_with_its_own_rows() {
+async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() {
     let now = time::Instant::now().into_std();
     let before = now - Duration::from_millis(1);
     let mut partial = answer_of(0, 0);
@@ -354,23 +353,30 @@ async fn a_poll_publishes_a_queued_push_with_its_own_rows() {
     short.loads.push(answer_of(2, 7).loads.remove(0));
     short.dp_rank_count = 3;
     let empty = WorkerLoadResponse::default();
+    let mut full = answer_of(1, 0);
+    full.loads[0].token_usage = 1.0;
+    full.dp_rank_count = 2;
     let polled = Some(vec![(0, 0), (1, 7)]);
-    let filed = Some(vec![(0, 3), (1, 7)]);
-    let beside = Some(vec![(0, 3), (1, 0), (2, 7)]);
-    // The host's sink, the answer, rank 1's receipt and what the poll publishes.
+    let answered = Some(vec![(1, 0), (2, 7)]);
+    let rank_one = Some(vec![(1, 7)]);
+    // Rank 0 is published. The host's sink, the answer, rank 1's receipt, the publication.
     let cases = [
         (false, &partial, before, polled.clone()),
         (false, &partial, now, polled.clone()),
-        (false, &short, before, beside.clone()),
-        (false, &short, now, Some(vec![(0, 3), (1, 7), (2, 7)])),
+        (false, &short, before, answered.clone()),
+        (false, &short, now, Some(vec![(1, 7), (2, 7)])),
         (false, &empty, before, None),
-        (false, &empty, now, Some(vec![(1, 7)])),
+        (false, &empty, now, rank_one.clone()),
+        (false, &full, before, Some(vec![(1, 0)])),
+        (false, &full, now, rank_one.clone()),
         (true, &partial, before, polled.clone()),
         (true, &partial, now, polled.clone()),
-        (true, &short, before, beside.clone()),
-        (true, &short, now, beside.clone()),
-        (true, &empty, before, filed.clone()),
-        (true, &empty, now, filed.clone()),
+        (true, &short, before, answered.clone()),
+        (true, &short, now, answered.clone()),
+        (true, &empty, before, rank_one.clone()),
+        (true, &empty, now, rank_one.clone()),
+        (true, &full, before, Some(vec![(1, 0)])),
+        (true, &full, now, Some(vec![(1, 0)])),
     ];
     for (host, answer, received, published) in cases {
         let (registry, monitor) = if host {
@@ -381,7 +387,7 @@ async fn a_poll_publishes_a_queued_push_with_its_own_rows() {
         } else {
             build_monitor()
         };
-        let worker = ready_worker("http://w:1", "m");
+        let worker = overload_worker("http://w:1");
         registry.register(Arc::clone(&worker)).expect("registered");
         monitor.apply_pushed_load(&worker, 0, &pushed(3), before - Duration::from_millis(1));
         monitor.flush_pushed();
@@ -394,10 +400,13 @@ async fn a_poll_publishes_a_queued_push_with_its_own_rows() {
         .await;
         let snapshot = monitor.load_snapshot();
         let case = format!(
-            "host={host}, rows={}, received={received:?}",
-            answer.loads.len()
+            "host={host}, rows={:?}, received={received:?}",
+            rows(answer)
         );
         assert_eq!(snapshot.get(worker.url()).map(rows), published, "{case}");
+        // Only the gateway's sink judges: a published idle rank would halve the full one.
+        let vetoed = !host && std::ptr::eq(answer, &full) && received == before;
+        assert_eq!(worker.is_overloaded(), vetoed, "{case}");
         assert_eq!(monitor.pending_pushed_len(), 0, "{case}");
         monitor.flush_pushed();
         assert!(Arc::ptr_eq(&snapshot, &monitor.load_snapshot()), "{case}");
@@ -785,7 +794,7 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
             } else {
                 let (entered, inside) = mpsc::channel();
                 let observer = Arc::clone(&monitor);
-                let run = open.run;
+                let run = open.claims.run;
                 *hook.lock() = Some(Box::new(move || {
                     entered.send(()).expect("callback started");
                     let mut order = observer.polls.lock();
@@ -865,23 +874,62 @@ async fn a_restart_from_a_trim_leaves_no_rank_load_of_the_run_it_ended() {
     monitor.stop().await;
 }
 
-/// A worker of two models stands in two groups, and only one asks it at a time.
+/// Two groups of a two-model engine: one loop of the run claims all its ranks at once.
 #[tokio::test(start_paused = true)]
-async fn a_group_asks_no_worker_whose_fetch_another_group_holds_open() {
-    let (registry, monitor) = build_monitor();
-    let worker = serving_two_models();
-    registry.register(Arc::clone(&worker)).expect("registered");
-    let groups = group_keys_for_worker(&worker);
-    let workers = std::slice::from_ref(&worker);
-    let (interval, now) = (monitor.interval(), time::Instant::now().into_std());
-    let mut first = OpenFetches::new(&monitor);
-    first.ask(&monitor, &groups[0], interval, now, workers);
-    let mut second = OpenFetches::new(&monitor);
-    second.ask(&monitor, &groups[1], interval, now, workers);
-    assert_eq!((first.answers.len(), second.answers.len()), (1, 0));
-    drop(first);
-    second.ask(&monitor, &groups[1], interval, now, workers);
-    assert_eq!(second.answers.len(), 1);
+async fn one_loop_of_the_run_asks_an_engine_for_all_its_ranks() {
+    // Whether the run ends between the asks, and whether the second asks inside the first.
+    for (restarted, inside) in [(false, false), (false, true), (true, false)] {
+        let (registry, monitor, sink) =
+            build_recording(PollMode::Poll, PolledRanks::default(), true, false);
+        let members = [0, 1].map(|rank| {
+            let worker = BasicWorkerBuilder::new("http://engine:8000")
+                .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+                .dp_config(rank, 2)
+                .build();
+            worker.set_status(WorkerStatus::Ready);
+            let worker: Arc<dyn Worker> = Arc::new(worker);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            worker
+        });
+        let groups = group_keys_for_worker(&members[0]);
+        let (interval, now) = (monitor.interval(), time::Instant::now().into_std());
+        let second = Arc::new(Mutex::new(OpenFetches::new(&monitor)));
+        if inside {
+            let beside = Arc::clone(&second);
+            let (asker, group, workers) =
+                (Arc::clone(&monitor), groups[1].clone(), members.clone());
+            *sink.on_decision.lock() = Some(Box::new(move || {
+                beside.lock().ask(&asker, &group, interval, now, &workers);
+            }));
+        }
+        let mut first = OpenFetches::new(&monitor);
+        first.ask(&monitor, &groups[0], interval, now, &members);
+        if restarted {
+            monitor.stop_all_groups();
+            *second.lock() = OpenFetches::new(&monitor);
+        }
+        let mut second = second.lock();
+        if !inside {
+            second.ask(&monitor, &groups[1], interval, now, &members);
+        }
+        let case = format!("restarted={restarted}, inside={inside}");
+        assert_eq!(first.claims.own.len(), 2, "{case}");
+        assert_eq!(second.answers.len(), usize::from(restarted), "{case}");
+        drop(first);
+        if !restarted {
+            second.ask(&monitor, &groups[1], interval, now, &members);
+        }
+        assert_eq!(
+            (second.answers.len(), second.claims.own.len()),
+            (1, 2),
+            "{case}"
+        );
+        assert_eq!(
+            monitor.fetching.lock().len(),
+            2,
+            "the second's claims, {case}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
