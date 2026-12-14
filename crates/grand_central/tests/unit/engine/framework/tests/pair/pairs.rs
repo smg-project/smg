@@ -1132,14 +1132,17 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
         || Box::new(PowerOfTwo),
         || Box::new(PowerOfTwoCountFirst),
     ];
-    for picker in pickers {
+    for (picker, overloaded) in pickers.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+        for prefill in &mut prefills {
+            prefill.health.overloaded = overloaded;
+        }
         let picker = picker();
         let name = picker.name();
         let engine = Engine::new(
             vec![
                 Profile {
                     name: "prefill".into(),
-                    filters: vec![Box::new(Healthy)],
+                    filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
                     scorers: vec![WeightedScorer {
                         scorer: Box::new(LeastRequests),
                         weight: 1.0,
@@ -1184,7 +1187,7 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
                 &mut Scratch::new(),
             );
             let Some(pick) = decision.pick() else {
-                panic!("{name}, seed {seed}: no pair in {decision:?}")
+                panic!("{name}, seed {seed}, overloaded {overloaded}: no pair in {decision:?}")
             };
             let first = pick.targets.first().expect("a target");
             assert_eq!(

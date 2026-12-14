@@ -1,4 +1,4 @@
-shows: Without shed_when_all_vetoed, a request that finds every worker overloaded is still served, by the profile's own picker.
+shows: When every worker is overloaded, the live profile still takes turns while its shadow refuses all four requests.
 
 workers:
   # A slow engine: its open request of 64 tokens, at 3 s a step, outlasts the cell's 120 s limit.
@@ -40,6 +40,14 @@ expect:
       name: smg_worker_overload_fallback_total
       labels: { stage: selection }
       is: 4
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
+      is: 4
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0
   # An open request turns the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total

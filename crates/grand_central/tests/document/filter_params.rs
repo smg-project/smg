@@ -1,7 +1,7 @@
 //! A document supplies the parameters of a filter registered by its host.
 
 use smg_grand_central::{
-    document::{PolicySpec, API_VERSION},
+    document::{FilterSpec, PolicySpec, API_VERSION},
     engine::{
         Candidate, Constraints, Decision, Filter, PoolFacts, RequestFacts, Scratch, WorkerId,
     },
@@ -111,6 +111,30 @@ fn capacity_accepts_a_refusal_and_refuses_unknown_keys() {
         .expect_err("an unknown key is refused")
         .to_string();
     assert!(unknown.contains("unknown field `refuse`"), "{unknown}");
+}
+
+#[test]
+fn capacity_accepts_an_omitted_refusal_but_requires_a_boolean_when_present() {
+    for (params, accepted) in [
+        ("{}", true),
+        (r#"{"refuse_when_all_overloaded":false}"#, true),
+        (r#"{"refuse_when_all_overloaded":true}"#, true),
+        (r#"{"refuse_when_all_overloaded":null}"#, false),
+    ] {
+        let entry = format!(r#"{{"has-capacity":{params}}}"#);
+        assert_eq!(
+            serde_json::from_str::<FilterSpec>(&entry).is_ok(),
+            accepted,
+            "{entry}"
+        );
+        assert_eq!(
+            serde_yaml::from_str::<FilterSpec>(&entry).is_ok(),
+            accepted,
+            "{entry}"
+        );
+    }
+    let blank = "has-capacity:\n  refuse_when_all_overloaded:\n";
+    assert!(serde_yaml::from_str::<FilterSpec>(blank).is_err());
 }
 
 #[test]

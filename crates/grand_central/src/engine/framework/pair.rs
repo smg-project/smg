@@ -142,8 +142,8 @@ impl Engine {
     /// Where no decode is open and some are over their thresholds alone, the
     /// rule lifts that veto once for the pool, and every decode the hard
     /// filters then keep opens its prefills. A prefill is chosen among them
-    /// by its own profile, its partners go to the one of them that holds the
-    /// fewest requests, and the pair's trace says the lifted veto
+    /// by its own profile. The decode profile picks among its partners
+    /// and the pair's trace says the lifted veto
     /// ([`LiftedVeto::Overload`]). On a retry the profile's soft filter keeps
     /// that pick to the partners the request has not tried while one is
     /// left. Under a binding that sheds, such a pool opens no prefill, and
@@ -155,8 +155,9 @@ impl Engine {
     ///
     /// Where that run sheds, a pool whose every usable worker is vetoed
     /// goes to the pair's default: a usable prefill and partner its two
-    /// profiles pick, the pairs the overload veto alone refuses first, with the
-    /// admission limit asked of the prefill taken. A prefill pool refused
+    /// profiles pick, keeping the prefill admission limit. A side placed
+    /// by the sessions rule takes the fewest in flight and pins no key.
+    /// The overload veto is lifted first. A prefill pool refused
     /// whole pairs so, and so does a decode pool the liveness veto refuses
     /// on every worker. Each side's workers are those at the places its
     /// host states.
@@ -589,61 +590,40 @@ impl Engine {
         // decode's shadow: it reads the partners this decision's decode
         // side reads ([`Self::shadow_side`]).
         scratch.among_first = firsts;
-        // The prefill's pick is read where its decision stands: a pick is
-        // 256 bytes, and taking it out copies them.
-        let Decision::Pick(prefill_pick) = &prefill else {
-            // A prefill pool its filters emptied goes to the pair's default,
-            // then to the admission limit's shed, for a prefill with an open
-            // partner alone, and then to the one question that says whether
-            // the request is shed as saturated: the count of the list the
-            // gateway's own pair selection judges, asked over whole lists
-            // alone. Every other shed is named by a stage. It is the
-            // prefill side's where no prefill stands but for its admission
-            // limit, read with that limit set aside, and "none" where that
-            // pass ends at no stage. It is "partnered" for a class with no
-            // decode at all and for a routable prefill of class 0, and else
-            // what the decode pool's own stages say about the partners of
-            // the prefills that stand so (those were dropped by the
-            // partnered test alone). Where those stages name none, the
-            // prefill's own shed stands. Over whole lists each such shed
-            // has no endpoint, and where its stage is the overload veto,
-            // the list judged names it again ([`Half::refused_room`]).
-            // Behind a part a pass the overload veto ended is shed as
-            // saturated. A picker's decline passes through.
-            if let Decision::Shed(prefill_shed) = &prefill {
-                if prefill_shed.reason != ShedReason::PolicyDeclined {
-                    // A refused pool vetoed on every usable worker goes to
-                    // the pair's default ([`vetoed::paired`]). The
-                    // default reads the classes with an open partner, so it
-                    // is asked before they are written over.
-                    let (first, second) = (prefill_index, decode_index);
-                    let sides = [
-                        Half::new(prefill_profile, first, &prefill_facts, prefills, cx),
-                        Half::new(decode_profile, second, &decode_facts, decodes, decode_cx),
-                    ];
-                    // The decision says the list it sheds over as saturated
-                    // under a binding that sheds a list wholly over its
-                    // thresholds, and under no other ([`ShedOver`]).
+        let decode_placed = self.places_side(entry, decode_index, PairSide::Decode, &decode_facts);
+        let decode_half = || {
+            Half::new(
+                decode_profile,
+                decode_index,
+                &decode_facts,
+                decodes,
+                decode_cx,
+            )
+            .placed_by_rule(decode_placed)
+        };
+        if let Decision::Shed(prefill_shed) = &prefill {
+            if prefill_shed.reason != ShedReason::PolicyDeclined {
+                let first = prefill_index;
+                let sides = [
+                    Half::new(prefill_profile, first, &prefill_facts, prefills, cx)
+                        .placed_by_rule(placed),
+                    decode_half(),
+                ];
+                let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
+                // A prefill with an open partner that only needs a slot waits.
+                if takes.waits_among(&scratch.classes) {
+                    let limit = HasCapacity.name();
+                    *room = shed(reason_of(limit), limit, prefill_shed.trace)
+                        .of_side(PairSide::Prefill);
+                    return;
+                }
+                let steers = vetoed == AllVetoed::Steer;
+                if let Some(step) =
+                    vetoed::paired::<false>(sides, &pools.table, steers, pool, scratch)
+                {
+                    prefill = step;
+                } else {
                     let says = vetoed == AllVetoed::Shed;
-                    let words = ((vetoed == AllVetoed::Steer, self.weighs(first)), canary);
-                    if let Some(pair) = vetoed::paired(sides, &pools.table, words, pool, scratch) {
-                        *room = pair;
-                        return;
-                    }
-                    // The admission limit is judged over the prefills with
-                    // an open partner. Where one of them stands but for its
-                    // limit, the limit alone left the run nobody: the shed
-                    // is the limit's, and a host waits on it. Asked before
-                    // the classes with an open partner are written over,
-                    // of a side that reads the constraints the run itself
-                    // read: the default above read the stated ones.
-                    let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
-                    if takes.waits_among(&scratch.classes) {
-                        let limit = HasCapacity.name();
-                        *room = shed(reason_of(limit), limit, prefill_shed.trace)
-                            .of_side(PairSide::Prefill);
-                        return;
-                    }
                     // No stage placed the pair, no default paired it and no
                     // prefill waits on its limit alone. The prefills the
                     // request may take that stand, the limit set aside: one
@@ -653,13 +633,9 @@ impl Engine {
                     // routable under the constraints the run itself read.
                     // Their classes are written over the classes with an
                     // open partner, which nothing below reads.
-                    let has_partner = |c: &Candidate| vetoed::pairs_in(c, &pools.table, decodes);
-                    // Whether a prefill of the pool pairs with a decode of
-                    // it at all, in whatever state, asked once: where none
-                    // does, nothing below looks for a prefill's partner
-                    // again.
-                    let any_pairs = prefills.iter().any(&has_partner);
-                    let pairs = |c: &Candidate| any_pairs && has_partner(c);
+                    let all = &scratch.firsts;
+                    let pairs = |c: &Candidate| classed(all, c.pair_class);
+                    let any_pairs = prefills.iter().any(pairs);
                     // Whether one of them that pairs with a decode of the
                     // pool stands in the pool as it is with no lift: behind
                     // a weighing profile's lifted run the stated
@@ -693,9 +669,8 @@ impl Engine {
                     // sheds for overload under its shed option alone
                     // (`failure_from` there). The count reads the
                     // list's rows once more, by the health stage's and the
-                    // overload veto's tests, behind a shed alone. For the
-                    // prefills a decode that pairs with each is looked for
-                    // too, at worst every decode once a prefill.
+                    // overload veto's tests, behind a shed alone. Only
+                    // prefills with a partner are counted.
                     let judged = || {
                         if pair_stands {
                             (sides[1].count(sides[1].places()), ShedOver::Decodes)
@@ -810,10 +785,12 @@ impl Engine {
                     return;
                 }
             }
-            // A picker's decline passes through, as the prefill side's.
+        }
+        let Decision::Pick(prefill_pick) = &prefill else {
             *room = prefill.of_side(PairSide::Prefill);
             return;
         };
+        let defaulted = scratch.single.lifted != LiftedVeto::None;
         // A pick the weighing lift alone made possible says so, as a kept
         // key's pick does ([`Self::keep`]): where the veto as it stands
         // leaves the prefills nobody, the pair's trace names the lifted
@@ -821,11 +798,12 @@ impl Engine {
         // profile's, and each side's shadow runs beside it
         // ([`Self::shadow_side`]). A pick beside a prefill under its
         // thresholds carries no mark.
-        let lift_placed = lifted_run.is_some() && {
+        let lift_placed = !defaulted && lifted_run.is_some() && {
             let shown = Set::side(prefills, None, Some(&scratch.classes));
             let buf = &mut scratch.single;
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };
+        let named_decode = !defaulted && decode_cx.target_worker.is_some();
         let mut last_shed: Option<Shed> = None;
         for prefill_target in prefill_pick.targets.iter() {
             // A target's position is the host's; a row outside the slice
@@ -840,10 +818,18 @@ impl Engine {
             // alone: the decodes of the classes its class pairs with. A
             // class is a per-candidate fact and the table the decision's
             // own, so no host callback is needed to narrow the set.
-            let partners = pools.partners(&class, firsts);
-            let partners = Set::side(decodes, Some(partners), None).ruled(vetoed);
+            let classes = pools.partners(&class, firsts);
+            let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
             // The decode side's decision is made in the pair's room.
-            if self.places_side(entry, decode_index, PairSide::Decode, &decode_facts) {
+            if defaulted {
+                *room = vetoed::paired_decode(
+                    &decode_half(),
+                    classes,
+                    pool,
+                    &mut scratch.decode,
+                    last_shed.is_some(),
+                );
+            } else if decode_placed {
                 *room = self.placed_side::<true, false>(
                     binding,
                     decode_index,
@@ -940,7 +926,7 @@ impl Engine {
                     // The decode a request names is counted behind the one
                     // prefill: where it is shed, no other prefill's
                     // partners are asked.
-                    if decode_cx.target_worker.is_some() {
+                    if named_decode {
                         break;
                     }
                 }
@@ -960,7 +946,7 @@ impl Engine {
         *room = match last_shed {
             // The shed of the one decode a request names takes the
             // target's name.
-            Some(last) if decode_cx.target_worker.is_some() => target_missed(Decision::Shed(last)),
+            Some(last) if named_decode => target_missed(Decision::Shed(last)),
             Some(last) => Decision::Shed(last),
             None => shed(ShedReason::NoEndpoints, PARTNERS, prefill_pick.trace),
         }
@@ -1401,11 +1387,9 @@ impl Engine {
     /// its run there. The decode's, which makes no run of its own beside
     /// a pair the default made, asks for it there.
     ///
-    /// The decode's shadow is put to the binding's all-vetoed rule by the
-    /// binding's word, as its live side is ([`Set::ruled`]): where a veto
-    /// leaves the live prefill's partners nobody, the rule steers the
-    /// shadow or sheds it as it does that side. The prefill's shadow is
-    /// put to no all-vetoed rule, as its live side is put to none.
+    /// Both shadows use the overload rule their profiles would have if
+    /// promoted. The decode applies it to the live prefill's partners
+    /// ([`Set::ruled`]), the prefill to the pair's default.
     ///
     /// A side's shadow follows the pair's default as its live side does
     /// ([`vetoed::paired`]). It starts where the pair's decision ended, on
@@ -1435,8 +1419,8 @@ impl Engine {
     /// Another filter may answer otherwise there, and the side says `None`.
     ///
     /// The mark on the prefill's buffer says a pair the default made.
-    /// Beside such a pair the decode's shadow is the default's second step
-    /// for the live pair's prefill ([`vetoed::paired_decode`]). It reads
+    /// Under the same overload rule the decode's shadow follows the default's
+    /// second step for the live prefill ([`vetoed::paired_decode`]). It reads
     /// the decodes its own profile's hard filters keep in the pass that
     /// paired. Where they keep no partner of that prefill, it sheds under
     /// `partners`, as a decode side with no partner does.
@@ -1515,6 +1499,10 @@ impl Engine {
         let profile = self.profiles.get(usize::from(index))?;
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
+        // The front vouched for the live pickers only. A shadow may take
+        // turns without implementing the built-in rotation's pick_among.
+        #[cfg(feature = "in-process")]
+        scratch.turnless([false; 2]);
         // A side its binding's sessions rule or its picker's assignment
         // placed: its shadow is put to the rule or to the assignment too
         // ([`Self::places_shadow`]).
@@ -1544,7 +1532,8 @@ impl Engine {
         // tier the pair's default paired in, and none beside a pair the
         // profiles made ([`Self::decide_pair`]).
         let defaulted = scratch.single.lifted;
-        let steers = entry.vetoed == AllVetoed::Steer;
+        let &(_, vetoed) = self.shadow_rules.get(at as usize)?;
+        let steers = vetoed == AllVetoed::Steer;
         Some(match side {
             PairSide::Prefill => {
                 // A shadow that shows its rows to a plugin runs under a
@@ -1562,7 +1551,7 @@ impl Engine {
                 // where each reads a row alone. The shadow's run is lifted
                 // by its own profile's word, as the live run is by the
                 // live profile's ([`Self::weighing_lift`]).
-                let lifted_run = self.weighing_lift(index, entry.vetoed, cx);
+                let lifted_run = self.weighing_lift(index, vetoed, cx);
                 let run_cx = lifted_run.as_ref().unwrap_or(cx);
                 // A refusal the pair's decision goes on from: a shed that is
                 // no picker's decline.
@@ -1660,7 +1649,7 @@ impl Engine {
                     let stated = with_lent(&prefill_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&prefill_facts);
                     let sides = [
-                        Half::new(profile, index, shown, prefills, cx),
+                        Half::new(profile, index, shown, prefills, cx).placed_by_rule(placed),
                         Half::new(
                             live_decode_profile,
                             live_decode,
@@ -1693,14 +1682,12 @@ impl Engine {
                 // prefill's above: opened behind every none of the arm.
                 let _scope =
                     self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
-                if defaulted == LiftedVeto::None {
-                    // The partners of the live pair's prefill, put to the
-                    // binding's all-vetoed rule as the live decode side's
-                    // are: its first partners where the pair's decision
-                    // read those, by the word it left
-                    // ([`Scratch::among_first`]).
+                if defaulted == LiftedVeto::None || vetoed != entry.vetoed {
+                    // A different rule can change which veto the default
+                    // lifts. Ask it over the partners the live pair read.
                     let firsts = scratch.among_first;
-                    let partners = Set::side(decodes, Some(pools.partners(&class, firsts)), None);
+                    let classes = pools.partners(&class, firsts);
+                    let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
                     if placed {
                         // Beside a decode its rule or its assignment
                         // placed, the run is put to the same, from what
@@ -1713,7 +1700,7 @@ impl Engine {
                             profile,
                             stated.as_ref().unwrap_or(&decode_facts),
                             pool,
-                            partners.ruled(entry.vetoed),
+                            partners,
                             decode_cx,
                             false,
                             scratch,
@@ -1724,7 +1711,7 @@ impl Engine {
                             index,
                             &decode_facts,
                             pool,
-                            partners.ruled(entry.vetoed),
+                            partners,
                             decode_cx,
                             &mut scratch.decode,
                             None,
@@ -1733,33 +1720,16 @@ impl Engine {
                         )
                     }
                 } else {
-                    // The pair's default made the live pair: its decode is
-                    // a usable partner of the live prefill, in the pass of
-                    // the tier the mark names. The shadow's is that step's
-                    // answer over the decodes its own profile's hard
-                    // filters keep in that pass. Its stages read what the
-                    // shadow's lender answers, as those of its own run do.
-                    // The lender is asked here: no run of the shadow's
-                    // stands beside such a pair.
+                    // The live default fixes the prefill and tier. No separate
+                    // shadow run asks the lender, so ask here before the shadow
+                    // filters and scores the partners of that prefill.
                     let stated = with_lent(&decode_facts, lent());
                     let shown = stated.as_ref().unwrap_or(&decode_facts);
-                    let half = Half::new(profile, index, shown, decodes, decode_cx);
+                    let half =
+                        Half::new(profile, index, shown, decodes, decode_cx).placed_by_rule(placed);
                     half.usable(defaulted, steers, &mut scratch.decode);
-                    let (table, buf) = (&pools.table, &mut scratch.decode);
-                    match vetoed::paired_decode::<true>(&half, table, class, pool, buf) {
-                        // The shadow's filters kept no partner of the live
-                        // prefill in that pass, and the step's pick names
-                        // nobody. The shadow sheds as a decode side with
-                        // no partner does, and no veto was lifted for it.
-                        Decision::Pick(pick) if pick.targets.is_empty() => {
-                            let trace = Trace {
-                                lifted: LiftedVeto::None,
-                                ..pick.trace
-                            };
-                            shed(ShedReason::NoEndpoints, PARTNERS, trace).of_side(PairSide::Decode)
-                        }
-                        step => step,
-                    }
+                    let classes = pools.table.of(&class);
+                    vetoed::paired_decode(&half, classes, pool, &mut scratch.decode, false)
                 }
             }
         })
@@ -1810,8 +1780,8 @@ impl Engine {
     /// ([`Self::decide_decode`]), made once more with the side's shadow
     /// profile over the rows that call decided over: the decodes that
     /// pair with the held `prefill`, on the call's own draw sequence. They
-    /// are put to the binding's all-vetoed rule as that call's are, its
-    /// liveness tier included ([`Set::ruled`]).
+    /// are put to the shadow's all-vetoed rule, its liveness tier included
+    /// ([`Set::ruled`]).
     /// `at` is the pair binding's position ([`Self::pair_position_of`]). The
     /// run writes the scratch and the shadow profile's stages, and
     /// nothing a commit reads. The shadow is lent the ring its request
@@ -1894,8 +1864,9 @@ impl Engine {
         // The partners the live call read: the held prefill's first
         // partners where it read those, by the word it left.
         let class = prefill.pair_class;
-        let firsts = scratch.among_first;
-        let partners = Set::side(decodes, Some(pools.partners(&class, firsts)), None);
+        let &(_, vetoed) = self.shadow_rules.get(at as usize)?;
+        let classes = pools.partners(&class, scratch.among_first);
+        let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
         // The shadow's own place on a lent ring, as its run asks for it.
         let lent = || self.side_ring_profile(at, side).and_then(lends);
         if placed {
@@ -1910,7 +1881,7 @@ impl Engine {
                 profile,
                 stated.as_ref().unwrap_or(&decode_facts),
                 pool,
-                partners.ruled(entry.vetoed),
+                partners,
                 decode_cx,
                 false,
                 scratch,
@@ -1921,7 +1892,7 @@ impl Engine {
             index,
             &decode_facts,
             pool,
-            partners.ruled(entry.vetoed),
+            partners,
             decode_cx,
             &mut scratch.decode,
             first_decode.filter(|_| keeps_its_first(profile)),

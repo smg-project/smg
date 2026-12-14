@@ -14,7 +14,6 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
-    overload::{check_overload_filters, implicit_binding_sheds, sheds_all_overloaded},
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
@@ -2748,7 +2747,8 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Engine, SpecError> {
-        let (engine, _, _) = self.built(catalog, denied_headers)?;
+        let (mut engine, _, _) = self.built_but_the_overload_rule(catalog, denied_headers)?;
+        self.resolve_overload(&mut engine, catalog, denied_headers, false)?;
         Ok(engine)
     }
 
@@ -2760,16 +2760,11 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
-        let built = self.built_but_the_overload_rule(catalog, denied_headers)?;
-        // A request may name a profile the binding would load under.
-        check_overload_filters(&self.bindings, &self.profiles, |at, name| {
-            self.can_name(at, name, catalog, denied_headers)
-        })?;
+        let mut built = self.built_but_the_overload_rule(catalog, denied_headers)?;
+        self.resolve_overload(&mut built.0, catalog, denied_headers, true)?;
         Ok(built)
     }
 
-    /// [`PolicySpec::built`] by every rule but [`check_overload_filters`],
-    /// which builds the documents an override turns the bindings into.
     fn built_but_the_overload_rule(
         &self,
         catalog: &StageRegistry,
@@ -2968,10 +2963,7 @@ impl PolicySpec {
                 named.flat_map(ProfileNames::names)
             }));
         }
-        // The built bindings whose document sheds a pool the overload veto
-        // empties, and those whose request may name its profile, by their
-        // place in `bindings`.
-        let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
+        let mut overridden = Vec::new();
         let mut asked = Vec::with_capacity(self.bindings.len());
         // The mask of labels each binding holds its workers to, by its
         // place in the document.
@@ -2999,9 +2991,6 @@ impl PolicySpec {
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
             if let Some(built) = built {
-                if sheds_all_overloaded(binding, &self.profiles)? {
-                    sheds.push(bindings.len());
-                }
                 if binding.profile_override == Override::Allowed {
                     overridden.push(bindings.len());
                 }
@@ -3114,9 +3103,6 @@ impl PolicySpec {
         )?;
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
-            if implicit_binding_sheds(&self.profiles)? {
-                sheds.push(bindings.len());
-            }
             bindings.push(Binding {
                 model: "*".into(),
                 plan: Plan::Single,
@@ -3175,9 +3161,6 @@ impl PolicySpec {
             }
         }
         engine.set_explain_sample(self.explain.sample);
-        for at in sheds {
-            engine.shed_when_all_vetoed(at);
-        }
         for at in keyed {
             engine.places_by_key(at);
         }

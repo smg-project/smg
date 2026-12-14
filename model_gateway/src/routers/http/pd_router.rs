@@ -4281,20 +4281,18 @@ impl RouterTrait for PDRouter {
             let placed = match selected {
                 Ok(placed) => placed,
                 Err(miss) => {
-                    // A miss that says nothing keeps the answer below and
-                    // reads no pool for it, as the gateway's own selection
-                    // never did. The engine's word is judged with no shed,
-                    // since the count judges no pool's load: a prefill pool
-                    // nobody is in keeps the answer below too.
-                    let judged = (miss != SingleMiss::UNSAID).then(|| {
+                    // Counts judge no pool load. A classic miss needs no pool read.
+                    let judged = if miss == SingleMiss::UNSAID {
+                        None
+                    } else {
                         let prefills = placement::candidates(
                             &self.worker_registry,
                             model_id,
                             RoutingPool::HttpPrefill,
                             None,
                         );
-                        placement::miss_failure(miss, prefills.as_slice(), model_id, false)
-                    });
+                        miss.failure_before_load(prefills.as_slice(), model_id)
+                    };
                     return match judged {
                         Some(
                             PlacementFailure::NoPlanBound(refusal)

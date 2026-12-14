@@ -1190,7 +1190,7 @@ fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
         let bindings: String = bindings.iter().map(|b| format!("  - {b}\n")).collect();
         let text = format!("apiVersion: smg.policy/v1\nbindings:\n{bindings}profiles:\n{profiles}");
         let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
-        let named = spec.named_build(at, name, &naming, &[]);
+        let named = spec.named_build(at, name, &naming, &[], None);
         assert_eq!(named.is_some(), built, "{name} on {at} of\n{text}");
     }
 }

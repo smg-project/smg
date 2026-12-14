@@ -5013,18 +5013,14 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
     hash.finalize().as_bytes().to_vec()
 }
 
-/// Whether a miss of Grand Central's ask of an encode request with items is
-/// the placement's own to answer
-/// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
-/// limit, and the spec's two verdicts and a decision the engine refused,
-/// which no pool explains. The arm's first ask hands on each of the four
-/// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
-/// a miss hands on the three that no pool explains
-/// ([`WorkerSelectionStage::encode_selection_over`]).
+/// Both encode attempts keep the placement's own answers. Retrying an
+/// overload refusal would count the shed twice. Only the second attempt
+/// leaves the prefill limit to the pair alone.
 fn placement_answers(failure: &PairFailure) -> bool {
     matches!(
         failure.verdict,
         PlacementFailure::PrefillAtCapacity
+            | PlacementFailure::AllOverloaded(_)
             | PlacementFailure::NoPlanBound(_)
             | PlacementFailure::DecisionFailed(_)
             | PlacementFailure::Refused(_)

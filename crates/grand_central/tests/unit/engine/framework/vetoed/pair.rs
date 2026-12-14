@@ -2,7 +2,10 @@
 //! facts, first partners, and a decode asked again behind its prefill.
 
 use super::*;
-use crate::policies::round_robin::RoundRobin;
+use crate::{
+    engine::sticky_sessions::{DecodeVerdict, SessionSides},
+    policies::round_robin::RoundRobin,
+};
 
 /// A pair's prefill pool nobody is usable in is shed by the stage that
 /// refuses its workers. The prefill side's own run is put to no rule,
@@ -132,19 +135,46 @@ fn a_refused_prefill_pool_goes_to_the_pair_its_profiles_pick() {
     assert_eq!(shed_of(&refused), (ShedReason::Saturated, "not-overloaded"));
 }
 
-/// A free prefill no decode pairs with is no prefill of the pool the
-/// default judges: beside it, the prefills that have a partner, all over
-/// their thresholds, pair by their profiles. The gateway's index lists the
-/// prefills with a compatible decode, and its default is judged over
-/// them (`model_gateway/src/routers/common/pair_index.rs:99-103`,
-/// `placement.rs:1395-1404` beside it).
+/// A partner outside the request's places still counts in the gateway's index.
 #[test]
 fn a_free_prefill_no_decode_pairs_with_is_not_of_the_refused_pool() {
     let prefills = [classed(over(0, 1), 1), classed(free(1, 0), 2)];
-    let decodes = [classed(free(0, 0), 1)];
-    let paired = decide_pair(&pair_engine(false), &prefills, &decodes);
-    assert_eq!(pair_of(&paired), (0, 0));
-    assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
+    let decodes = [classed(free(0, 0), 1), classed(free(1, 0), 2)];
+    let same_class = [decodes[0], classed(decodes[1], 1)];
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    let decode_cx = Constraints {
+        places: Some(&[0]),
+        ..cx
+    };
+    let scratch = &mut Scratch::new();
+    for shed in [false, true] {
+        let engine = pair_engine(shed);
+        for table in [PairTable::default(), PairTable::new(&[1, 2], &[1, 2])] {
+            for (rows, both_pair) in [
+                (&decodes[..], true),
+                (&decodes[..1], false),
+                (&same_class[..], false),
+            ] {
+                let pools = PairPools {
+                    prefills: &prefills,
+                    decodes: rows,
+                    table,
+                    ..PairPools::default()
+                };
+                let decision = engine.decide_pair(&req, &pool, pools, &cx, &decode_cx, scratch);
+                if both_pair {
+                    let miss = (ShedReason::NoEndpoints, PARTNERED);
+                    assert_eq!(sided(&decision), (miss, Some(PairSide::Decode)));
+                } else if shed {
+                    let over = (ShedReason::Saturated, NotOverloaded.name());
+                    assert_eq!(sided(&decision), (over, Some(PairSide::Prefill)));
+                } else {
+                    assert_eq!(pair_of(&decision), (0, 0));
+                    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+                }
+            }
+        }
+    }
 }
 
 /// The pair's default keeps each side to the places its host states. A
@@ -1061,9 +1091,67 @@ fn an_overloaded_pair_uses_both_profiles() {
     assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
 }
 
+#[test]
+fn a_vetoed_side_needs_only_the_decodes_kept_for_pairing() {
+    let engine = pair_engine(false);
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    let scratch = &mut Scratch::new();
+    for table in [
+        PairTable::default(),
+        PairTable::new(&[1, 3, 4], &[1, 1, 2, 3]),
+    ] {
+        for lifted in [LiftedVeto::Overload, LiftedVeto::Liveness] {
+            let worker = if lifted == LiftedVeto::Overload {
+                over
+            } else {
+                doubted
+            };
+            let mut prefills: Vec<_> = (0..32).map(|i| classed(worker(i, 4), 3)).collect();
+            let mut decodes: Vec<_> = (0..32).map(|i| classed(free(i, 9), 1)).collect();
+            prefills[0] = classed(worker(0, 1), 1);
+            prefills[1] = classed(worker(1, u32::from(lifted == LiftedVeto::Liveness)), 2);
+            prefills[2] = classed(worker(2, 0), 4);
+            decodes[1] = classed(free(1, 2), 2);
+            decodes[2] = classed(free(2, 0), 3);
+            let pools = PairPools {
+                prefills: &prefills,
+                decodes: &decodes,
+                table,
+                ..PairPools::default()
+            };
+            PAIR_ROW_READS.set(0);
+            PARTNER_ROWS.set(0);
+            let decision = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+            let reads = PAIR_ROW_READS.get();
+            assert_eq!(pair_of(&decision), (1, 1));
+            assert_eq!(decision.trace().lifted, lifted);
+            assert_eq!(PARTNER_ROWS.get(), 0, "{lifted:?}");
+            let bound = 8 * (prefills.len() + decodes.len());
+            assert!((1..=bound).contains(&reads), "{lifted:?}: {reads}");
+
+            let decodes: Vec<_> = (0..32).map(|i| classed(worker(i, i), 1)).collect();
+            let pools = PairPools {
+                prefills: &[classed(free(0, 0), 1)],
+                decodes: &decodes,
+                table,
+                ..PairPools::default()
+            };
+            PARTNER_ROWS.set(0);
+            let decision = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+            assert_eq!(pair_of(&decision), (0, 0));
+            assert_eq!(decision.trace().lifted, lifted);
+            assert_eq!(PARTNER_ROWS.get(), 0, "decode {lifted:?}");
+        }
+    }
+}
+
 /// A pair whose prefill profile picks by `prefill` and decode profile by
 /// `decode`, each behind [`vetoes`] and under no scorer.
-fn pair_engine_picking(prefill: Box<dyn Picker>, decode: Box<dyn Picker>) -> Engine {
+fn pair_engine_picking(
+    prefill: Box<dyn Picker>,
+    decode: Box<dyn Picker>,
+    sessions: Option<SessionRule>,
+) -> Engine {
     let side = |name: &str, picker| Profile {
         name: name.into(),
         filters: vetoes(),
@@ -1079,7 +1167,7 @@ fn pair_engine_picking(prefill: Box<dyn Picker>, decode: Box<dyn Picker>) -> Eng
             decode_profile: Some(1),
             shadow: None,
             decode_shadow: None,
-            sessions: None,
+            sessions,
         }],
         1,
         Needs::default(),
@@ -1090,7 +1178,7 @@ fn pair_engine_picking(prefill: Box<dyn Picker>, decode: Box<dyn Picker>) -> Eng
 /// veto, so the pair's default takes the prefill of fewest requests.
 #[test]
 fn an_overloaded_pair_under_an_assigned_prefill_profile_is_placed() {
-    let engine = pair_engine_picking(Box::new(Manual), Box::new(Best));
+    let engine = pair_engine_picking(Box::new(Manual), Box::new(Best), None);
     let prefills = [classed(over(0, 3), 1), classed(over(1, 1), 1)];
     let decodes = [classed(free(0, 4), 1), classed(free(1, 1), 1)];
     let decision = decide_pair(&engine, &prefills, &decodes);
@@ -1106,7 +1194,7 @@ fn an_overloaded_pair_under_an_assigned_prefill_profile_is_placed() {
 /// the pair's first decision named, so the rotation turns once a request.
 #[test]
 fn an_overloaded_decode_asked_again_keeps_its_first_decode() {
-    let engine = pair_engine_picking(Box::new(Best), Box::new(RoundRobin::new()));
+    let engine = pair_engine_picking(Box::new(Best), Box::<RoundRobin>::default(), None);
     let prefills = [classed(free(0, 0), 1)];
     let decodes = [classed(over(0, 0), 1), classed(over(1, 0), 1)];
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
@@ -1129,5 +1217,138 @@ fn an_overloaded_decode_asked_again_keeps_its_first_decode() {
         );
         assert_eq!(pair_of(&again), (0, named as u32), "named {named}");
         assert_eq!(again.trace().lifted, LiftedVeto::Overload);
+    }
+}
+
+#[test]
+fn a_keyed_pair_takes_the_least_busy_worker_only_on_sides_the_rule_places() {
+    let rows = [classed(over(0, 5), 1), classed(over(1, 1), 1)];
+    let pools = PairPools {
+        prefills: &rows,
+        decodes: &rows,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for (sides, request, expected) in [
+        (SessionSides::Any, facts(1), [(0, 0), (1, 1)]),
+        (SessionSides::Prefill, keyed("k"), [(1, 0), (1, 1)]),
+        (SessionSides::Decode, keyed("k"), [(0, 1), (1, 1)]),
+        (SessionSides::Any, keyed("k"), [(1, 1), (1, 1)]),
+    ] {
+        let rule = SessionRule {
+            assignment: Assignment::MinLoad,
+            inflight_cap: 0,
+            ttl_micros: None,
+            sweep_micros: 0,
+            recovery: Recovery::Original,
+            rule_placed: RulePlaced::Told,
+            sides,
+        };
+        let engine = pair_engine_picking(
+            Box::<RoundRobin>::default(),
+            Box::<RoundRobin>::default(),
+            Some(rule),
+        );
+        let mut pairs = expected.map(|_| {
+            let decision =
+                engine.decide_pair(&request, &pool, pools, &cx, &cx, &mut Scratch::new());
+            let pick = decision.pick().expect("a pair past the overload veto");
+            assert_eq!(pick.session_verdict, SessionVerdict::None);
+            let first = pick
+                .targets
+                .first()
+                .expect("a target")
+                .pair
+                .expect("a pair");
+            assert_eq!(first.decode_verdict, DecodeVerdict::NONE);
+            pair_of(&decision)
+        });
+        pairs.sort_unstable();
+        assert_eq!(pairs, expected, "{sides:?}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rejected_pair_never_spends_a_live_turn_on_either_side_of_the_overload_veto() {
+    let places = [0, 1, 2];
+    let cx = Constraints {
+        places: Some(&places),
+        ..Constraints::default()
+    };
+    let (request, pool) = (facts(1), PoolFacts::default());
+    let rows = |busy: bool| {
+        let worker = if busy { over } else { free };
+        places.map(|i| classed(worker(i, 0), 1))
+    };
+    for [prefill, decode] in [[false, false], [false, true], [true, false], [true, true]] {
+        let engine = pair_engine_picking(
+            Box::<RoundRobin>::default(),
+            Box::<RoundRobin>::default(),
+            None,
+        );
+        let pools = PairPools {
+            prefills: &rows(prefill),
+            decodes: &rows(decode),
+            ..PairPools::default()
+        };
+        let mut scratch = Scratch::new();
+        let mut counts = [[[0; 3]; 2]; 2];
+        for _ in 0..3 {
+            for rejected in [false, false, true] {
+                scratch.turnless([rejected; 2]);
+                let decision = engine.decide_pair(&request, &pool, pools, &cx, &cx, &mut scratch);
+                let (p, d) = pair_of(&decision);
+                let turns = &mut counts[usize::from(rejected)];
+                turns[0][p as usize] += 1;
+                turns[1][d as usize] += 1;
+            }
+        }
+        assert_eq!(counts, [[[2; 3]; 2], [[1; 3]; 2]]);
+    }
+}
+
+#[test]
+fn the_pair_fallback_preserves_a_picker_decline_and_names_its_side() {
+    let rows = [classed(over(0, 1), 1), classed(over(1, 0), 1)];
+    for side in PairSide::BOTH {
+        let picker = |which| -> Box<dyn Picker> {
+            if side == which {
+                Box::new(pair_shadows::Declines)
+            } else {
+                Box::new(Best)
+            }
+        };
+        let engine = pair_engine_picking(picker(PairSide::Prefill), picker(PairSide::Decode), None);
+        let decision = decide_pair(&engine, &rows, &rows);
+        assert_eq!(
+            sided(&decision),
+            ((ShedReason::PolicyDeclined, "declines"), Some(side))
+        );
+    }
+}
+
+#[test]
+fn a_pair_can_shed_for_overload_only_on_a_side_that_tests_it() {
+    let mut down = classed(free(0, 0), 1);
+    down.health.healthy = false;
+    let mut busy = classed(over(1, 1), 2);
+    busy.has_capacity = true;
+    let decodes = [down, busy];
+    let prefills = [classed(free(0, 0), 1)];
+    for (filters, expected) in [
+        (
+            vec![Box::new(Healthy) as Box<dyn Filter>],
+            (ShedReason::NoEndpoints, "healthy"),
+        ),
+        (vetoes(), (ShedReason::Saturated, "not-overloaded")),
+        (
+            vec![Box::new(Healthy) as Box<dyn Filter>, Box::new(HasCapacity)],
+            (ShedReason::Saturated, "not-overloaded"),
+        ),
+    ] {
+        let engine = pair_engine_of(true, [vetoes(), filters]);
+        let decision = decide_pair(&engine, &prefills, &decodes);
+        assert_eq!(sided(&decision), (expected, Some(PairSide::Decode)));
     }
 }

@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock, Weak,
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 use crate::{
@@ -43,6 +46,30 @@ mod overload;
 mod pair;
 mod pair_lift;
 mod pair_shadows;
+
+thread_local! {
+    pub(super) static PAIR_ROW_READS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PARTNER_ROWS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn capacity_spec(binding: &str) -> PolicySpec {
+    serde_yaml::from_str(&format!(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  bare: {{ filter: [healthy, has-capacity], pick: round-robin }}
+  other: {{ filter: [healthy, not-overloaded], pick: round-robin }}
+  refuse:
+    filter: [healthy, {{has-capacity: {{refuse_when_all_overloaded: true}}}}]
+    pick: round-robin
+  steer:
+    filter: [healthy, {{has-capacity: {{refuse_when_all_overloaded: false}}}}]
+    pick: round-robin
+bindings:
+  - {{ match: {{model: "*"}}, {binding} }}"#
+    ))
+    .expect("a binding with capacity filters")
+}
 
 /// A ready worker over its thresholds, holding `in_flight` requests.
 fn over(position: u32, in_flight: u32) -> Candidate {

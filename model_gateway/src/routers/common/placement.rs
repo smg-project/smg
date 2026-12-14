@@ -687,9 +687,26 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
-    /// Whether Grand Central shed the request as saturated ([`Unnamed::Saturated`]).
-    pub(crate) fn is_saturated(&self) -> bool {
-        matches!(self.reason(), Some(Unnamed::Saturated))
+    /// Paired token counts stop here because building an overload reply records a shed.
+    pub(crate) fn failure_before_load(
+        &self,
+        candidates: &[Arc<dyn Worker>],
+        model_id: &str,
+    ) -> Option<PlacementFailure> {
+        if candidates.is_empty() {
+            return Some(PlacementFailure::NoCandidates);
+        }
+        Some(match self.reason()? {
+            Unnamed::Unbound => {
+                PlacementFailure::NoPlanBound(no_plan_bound(model_id, "single-request"))
+            }
+            Unnamed::Profile => PlacementFailure::Refused(unknown_profile()),
+            Unnamed::Refused => PlacementFailure::DecisionFailed(decision_failed(model_id)),
+            Unnamed::Typed(refusal, details) => {
+                PlacementFailure::Refused(refusal_answer(*refusal, details.as_ref())?)
+            }
+            Unnamed::Saturated => return None,
+        })
     }
 
     fn of(unplaced: &Unplaced) -> Self {
@@ -1981,52 +1998,23 @@ pub(crate) fn single_failure(
     )
 }
 
-/// Judge a single placement that placed nobody: what it said of that ([`SingleMiss`]), then the
-/// candidates it drew from. Every single route answers a miss by this one function, in this order.
-/// The pair router's token count asks it only of a miss that says something. A pool nobody is in
-/// keeps its answer, whatever the engine says: a classic pass answers a model nobody serves the
-/// same. Then Grand Central's own verdict, judged from no pool: no plan bound ([`no_plan_bound`]),
-/// a named profile the binding cannot take ([`unknown_profile`]), a decision it refused
-/// ([`decision_failed`]), or a refusal of the policy spec by the engine's typed word
-/// ([`refusal_answer`]). Then the pool's state ([`failure_from`]), and where that is neither empty
-/// nor a shed, the word the engine shed the request under ([`PlacementFailure::ShedUnder`]), or,
-/// shed as saturated, the 503 of a pool all overloaded, whatever the workers' flags. A miss that
-/// says nothing answers what [`failure_from`] answers. `shedding` is `--worker-overload-shed`.
+/// After empty pools and known refusals, saturation means 503 regardless of worker flags.
+/// Other misses, including unknown typed refusals, follow the pool and `--worker-overload-shed`.
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    if candidates.is_empty() {
-        return PlacementFailure::NoCandidates;
+    if let Some(failure) = miss.failure_before_load(candidates, model_id) {
+        return failure;
     }
-    match miss.reason() {
-        Some(Unnamed::Unbound) => {
-            let refusal = no_plan_bound(model_id, "single-request");
-            return PlacementFailure::NoPlanBound(refusal);
-        }
-        Some(Unnamed::Profile) => {
-            return PlacementFailure::Refused(unknown_profile());
-        }
-        Some(Unnamed::Refused) => {
-            return PlacementFailure::DecisionFailed(decision_failed(model_id));
-        }
-        // A typed word this gateway has no answer for is judged by the
-        // pool's state below, as a miss that says nothing.
-        Some(Unnamed::Typed(refusal, details)) => {
-            if let Some(answer) = refusal_answer(*refusal, details.as_ref()) {
-                return PlacementFailure::Refused(answer);
-            }
-        }
-        Some(Unnamed::Saturated) | None => {}
+    if matches!(miss.reason(), Some(Unnamed::Saturated)) {
+        return PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id));
     }
-    match (failure_from(candidates, model_id, shedding), &miss) {
+    match (failure_from(candidates, model_id, shedding), miss) {
         (PlacementFailure::Unavailable, SingleMiss::Shed(name)) => {
             PlacementFailure::ShedUnder(name)
-        }
-        (PlacementFailure::Unavailable, _) if miss.is_saturated() => {
-            PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
         }
         (verdict, _) => verdict,
     }

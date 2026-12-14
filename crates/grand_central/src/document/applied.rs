@@ -331,6 +331,7 @@ impl AppliedSpec {
         let Some(digest) = self.digest else {
             return self;
         };
+        let mut checked = self.engine.take_named_builds();
         let mut named = Vec::new();
         for (at, binding) in document.bindings.iter().enumerate() {
             let Ok(place) = u32::try_from(at) else { break };
@@ -341,11 +342,16 @@ impl AppliedSpec {
                 let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let Some((rewritten, built)) =
-                        document.named_build(at, name, catalog, denied_headers)
-                    else {
+                    let Some((rewritten, mut built)) = document.named_build(
+                        at,
+                        name,
+                        catalog,
+                        denied_headers,
+                        checked.as_deref_mut(),
+                    ) else {
                         continue;
                     };
+                    built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
                     variant.refusals = Arc::clone(&self.refusals);
                     Some(variant)
