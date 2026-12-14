@@ -388,16 +388,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - Older leaders can also omit the log head.
   With no reported head outstanding, an applied batch or a completed restore counts as caught up.
 
-- A release keeps the acquire stamp, even when the leader raises the term on release.
-  A matching release alone preserves a live stream's frame.
-  A missing record or a release below the last held term also leaves the last known holder as the reference.
+- A release records the original holder, term and acquire stamp, even when the leader raises the term on release.
+  All three must match the last acquisition the standby saw held for its frame to count.
 
-- A failed lease read, a holder under a regressed term or a release with another stamp invalidates the match.
+- An older release omits the original holder and term.
+  The standby loses sync on that release but can still honor a matching successor nomination.
+
+- A failed lease read, a holder under a regressed term or an unmatched release invalidates the match.
   A release or missing record cannot establish it again.
   A failed read keeps the stream and its place.
 
-- A standby can miss an acquisition between checks if its record disappears or its release carries the same stamp (#11642).
-  The lease alone cannot distinguish those cases.
+- A missing record or an empty record at term zero leaves the last known holder as the reference.
+  A standby can still miss an acquisition if its record disappears between checks.
 
 - A synced standby can take an ordinary release at its first check.
   An unsynced standby waits two extra renew periods, including on a restart with no running leader.

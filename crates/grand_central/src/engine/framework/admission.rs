@@ -232,7 +232,6 @@ mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
-mod readiness;
 mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
@@ -516,26 +515,6 @@ impl LoadLimitRule {
         }
     }
 
-    /// What the worker's report states under the load limit's sum, `None`
-    /// where the sum names a report field and the report is missing, lacks
-    /// it or is older than `max_age_micros` at `now_micros`. Zero where the
-    /// sum names no report field.
-    fn reported_use(
-        &self,
-        report: Option<&(LoadRow, u64)>,
-        now_micros: u64,
-        max_age_micros: u64,
-    ) -> Option<f64> {
-        if !self.loads {
-            return Some(0.0);
-        }
-        let (row, sampled_at_micros) = report?;
-        if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
-            return None;
-        }
-        self.terms.report_sum(row)
-    }
-
     /// What the load limit holds of one worker and what that worker can hold,
     /// or `None` where the load limit does not count it: its report is missing,
     /// lacks a named value or is older than `max_age_micros` at
@@ -568,8 +547,15 @@ impl LoadLimitRule {
         (now_micros, max_age_micros): (u64, u64),
         before_end: Option<&put_out::Restated>,
     ) -> Option<(f64, f64, f64)> {
-        let reported = self.reported_use(report, now_micros, max_age_micros)?;
-        let mut used = reported;
+        let mut used = 0.0;
+        if self.loads {
+            let (row, sampled_at_micros) = report?;
+            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
+                return None;
+            }
+            used = self.terms.report_sum(row)?;
+        }
+        let reported = used;
         let mut sends = 0.0;
         let mut units = [0_i128; 3];
         // The side's count and the admission's own, one sum: a send is in
@@ -1428,6 +1414,8 @@ struct Held {
 }
 
 impl Held {
+    /// The entry of `worker` as a list names it first: in no pool yet, with
+    /// no report read.
     fn of(worker: &Arc<dyn Worker>) -> Self {
         let spec = &worker.metadata().spec;
         Self {
@@ -1480,15 +1468,6 @@ impl Held {
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
         }
         true
-    }
-
-    fn supplies(&self, rule: &LoadLimitRule, now_micros: u64, max_age_micros: u64) -> bool {
-        let cells = self.cells.row(0).unwrap_or_default();
-        let report = self.report.as_ref();
-        let window = || running_window(&*self.worker, report, now_micros, max_age_micros);
-        rule.reported_use(report, now_micros, max_age_micros)
-            .and_then(|used| rule.by_own((used, used), cells, now_micros, window))
-            .is_some()
     }
 
     /// Restates the worker in every pool it stands in: under each load
@@ -2101,26 +2080,6 @@ impl Admitted {
         !self.admissions.is_empty()
     }
 
-    fn missing_report(
-        &self,
-        worker: &Arc<dyn Worker>,
-        loads: Option<&LoadSnapshot>,
-        clock: &DecisionClock,
-        now_micros: u64,
-    ) -> impl Fn(usize, usize) -> bool + '_ {
-        let mut held = Held::of(worker);
-        held.read(None, loads, clock, &self.columns);
-        move |index: usize, pool: usize| {
-            let admission = &self.admissions[index];
-            let missing = |rule: &LoadLimitRule| {
-                rule.pool == pool
-                    && rule.reads_report()
-                    && !held.supplies(rule, now_micros, self.max_age_micros)
-            };
-            admission.hold.enforce && admission.rules.iter().any(missing)
-        }
-    }
-
     /// Whether a load limit of an admission reads `count`, a count of sends
     /// that its document's build made, as its count of whole sends
     /// ([`LoadLimitRule::sent`]). The count that a load limit's own term reads
@@ -2603,6 +2562,7 @@ impl Admitted {
             Update::Sweep => (true, None, None),
         };
         if whole {
+            // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // Load limits no request asked yet: no list of theirs stands,
