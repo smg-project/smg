@@ -25,11 +25,11 @@ name: Benchmark - Grand Central perf
 # updated in place when the token may write one, and as an artifact. The
 # thresholds are crates/grand_central_perf/gates.toml's.
 #
-# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell at the
-# head's table's pool sizes, or of a cell gone from the head (`--fail-on
-# allocation_calls_per_decision`). The job's last lines and the comment name each
-# such id with its base, its head and the gate. One build's calls differed by at
-# most 0.20 % over every repeat of the 166 runs of 2026-12-11 to 2026-12-13.
+# WHAT FAILS: At the pool sizes in the head's table, the job fails if allocation
+# calls per decision regress (1 % gate) or a base count is missing on the head
+# (`--fail-on allocation_calls_per_decision`). The job's last lines and the
+# comment list each such id, base, head and gate. One build's calls differed by
+# at most 0.20 % over every repeat of the 166 runs of 2026-12-11 to 2026-12-13.
 #
 # WHAT DOES NOT FAIL: instructions, the anonymous resident set and the time. They
 # are reported, and the summary marks the instructions and the memory over their

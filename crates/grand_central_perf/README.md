@@ -142,10 +142,15 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 ## On pull requests
 
-[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every cell at every size on a pull request that touches Grand Central's code or its benches.
+[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs on pull requests that touch Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `failures.md` and `summary.md` as a comment that each run updates, and writes every page to the job's summary.
-It fails where allocation calls per decision are over their gate on any cell at the head's table's pool sizes, or are a dropped cell's, and where the run fails.
+
+Each side runs all its cells at the pool sizes in the head's table.
+The job fails if allocation calls per decision [regress](#the-thresholds) or a count from the base is missing on the head.
+A count can go missing when the head drops a cell or keeps it but removes `allocations` from its program.
+A run error or a cell warning also fails the job.
+
 Instructions, memory and time are reported, and fail nothing.
 Valgrind's count of one build moved by up to 22 % between runs on some cells, so the job reports its gate and does not enforce it.
 

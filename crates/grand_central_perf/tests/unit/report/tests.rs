@@ -426,7 +426,7 @@ fn a_column_whose_rows_differ_in_threshold_names_each_beside_its_entry() {
     );
 }
 
-/// Calls over their gate fail a run that names them; instructions, memory and time do not.
+/// A missing or regressed allocation count fails this run. Instructions, memory and time do not.
 #[test]
 fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
     let base: &[(&str, &[f64])] = &[
@@ -447,14 +447,14 @@ fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
             ("plain/64/ns_per_decision", &[4000.0, 4000.0, 4000.0]),
         ]
     };
-    let judged = |calls: &'static [f64], failing: &FailingMetrics| {
-        let results = results(base, &head(calls));
+    let judged = |rows: &[(&str, &[f64])], failing: &FailingMetrics| {
+        let results = results(base, rows);
         pages(&results, &["plain"], &[], None, None, failing).unwrap()
     };
     let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
 
     // A thousandth of a call is the figure's step: the page shows it.
-    let more_calls = judged(&[0.011, 0.011, 0.011], &calls);
+    let more_calls = judged(&head(&[0.011; 3]), &calls);
     assert_eq!(more_calls.code, 1);
     let failures = &more_calls.failures;
     assert!(
@@ -468,7 +468,8 @@ fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
         "{failures}"
     );
 
-    let level_calls = judged(&[0.010, 0.010, 0.010], &calls);
+    let level = head(&[0.010; 3]);
+    let level_calls = judged(&level, &calls);
     assert_eq!(level_calls.code, 0);
     assert!(level_calls
         .failures
@@ -479,8 +480,17 @@ fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
     let said = "Of the gates, only those of allocation_calls_per_decision fail the run; the verdicts of the others are reported.";
     assert!(gate.contains(said) && level_calls.failures.contains(said));
 
+    let kept_cell = head(&[]);
+    let dropped_cell = [];
+    let missing = "- `plain/64/allocation_calls_per_decision`: 0.010 -> -, gate 1 % **missing**";
+    for rows in [kept_cell.as_slice(), dropped_cell.as_slice()] {
+        let report = judged(rows, &calls);
+        assert_eq!(report.code, 1, "{rows:?}");
+        assert!(report.failures.contains(missing), "{}", report.failures);
+    }
+
     // A run that names none fails on every gated metric, and never on a time.
-    let every = judged(&[0.010, 0.010, 0.010], &FailingMetrics::default());
+    let every = judged(&level, &FailingMetrics::default());
     assert_eq!(every.code, 1);
     assert!(every
         .failures

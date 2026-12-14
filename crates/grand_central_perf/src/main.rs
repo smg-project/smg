@@ -50,7 +50,7 @@ enum Cmd {
     Base(BaseCmd),
     /// Every cell at every pool size, base against head: instructions, allocation calls, memory
     Run(RunCmd),
-    /// Print the Numbers tables, the gate's verdicts, the speed bar and the summary of a finished run's folder
+    /// Print a finished run's Numbers tables, gate verdicts, speed bar, summary and failures
     Report(ReportCmd),
     /// Print the cell table: its programs, and each cell, its part and its line
     Cells(CellsCmd),
