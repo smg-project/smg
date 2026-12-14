@@ -379,7 +379,7 @@ fn deinterleave_contiguous(
 }
 
 /// [`deinterleave_contiguous`] through a per-channel table: one load per byte.
-// Inlined into each caller, whose band closure then holds the whole loop.
+// Inlined so that each band closure that calls it is the whole loop.
 #[inline(always)]
 fn deinterleave_contiguous_by_table(
     rgb: &[u8],
@@ -604,9 +604,9 @@ pub(crate) fn to_tensor_by_table_under_white_rows(
     }
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
-    // A band walk of its own rather than a call of
-    // `deinterleave_rgb_to_planes_by_table`, so that function's two callers
-    // stay its only ones and compile without this one.
+    // The image's rows go through a band walk here rather than through
+    // `deinterleave_rgb_to_planes_by_table`, which serves the two whole-image
+    // table walks; this walk reads a sub-range of the rows and planes.
     deinterleave_banded(
         &raw[top * 3..bottom * 3],
         &mut r_plane[top..bottom],

@@ -652,15 +652,15 @@ fn write_float_tiles_under_white_rows(
         write_floats(&mut word[..dtype.element_size()], &[value], dtype);
         word
     });
+    // `preprocess_wire` returns `None` for the uint8 wire before it calls
+    // this, so `dtype` is a float dtype here and `words` holds that dtype's
+    // word of each channel's white value: in each tile, the rows above the
+    // image's and below them are a fill of it, and the image's own rows are
+    // its floats written as words one run at a time, as `write_floats`
+    // writes any float run.
     debug_assert!(
-        planes.chunks_exact(plane_len).zip(white).all(|(plane, white)| {
-            let band = |rows: Range<usize>| &plane[rows.start * width..rows.end * width];
-            band(0..image_rows.start)
-                .iter()
-                .chain(band(image_rows.end..plane_len / width))
-                .all(|value| value.to_bits() == white.to_bits())
-        }),
-        "a float of the white rows outside {image_rows:?} is not the white value: its word fill differs from its floats"
+        !matches!(dtype, EncoderDtype::Uint8),
+        "the uint8 wire has no float tiles"
     );
     for (index, crop) in tile_slot.chunks_exact_mut(3 * tile * run_bytes).enumerate() {
         let (grid_y, grid_x) = (index / columns, index % columns);
@@ -691,7 +691,7 @@ fn write_float_tiles_under_white_rows(
 fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
     let [a, b, c, d] = word;
     match dtype {
-        EncoderDtype::Uint8 => dst.fill(a),
+        EncoderDtype::Uint8 => dst.fill(a), // not reached: see the caller's assertion
         EncoderDtype::BFloat16 | EncoderDtype::Float16 => dst.as_chunks_mut::<2>().0.fill([a, b]),
         EncoderDtype::Float32 => dst.as_chunks_mut::<4>().0.fill([a, b, c, d]),
     }
@@ -1197,10 +1197,13 @@ mod tests {
     /// stds at their extremes, and five whose `table[c][255]` is `-0.0` or
     /// subnormal, which `validate` accepts, or NaN or an infinity of each
     /// sign, which it refuses and `from_preprocessor_config` does not. The
-    /// kept value is the table's own for 255; a canvas whose
-    /// image rows hold every byte value in every channel, with white rows of
-    /// every height from none to all but one row, reads the same both ways,
-    /// and so does every canvas the HD rule gives the images here. The wire
+    /// kept value is the table's own for 255; a 256x336 canvas whose image
+    /// rows hold every byte value in every channel reads the same both ways
+    /// with white rows above and below of 0 and 0, 0 and 1, 1 and 0, 1 and
+    /// 1, 147 and 147, 168 and 167, 167 and 168, 0 and 335, and 335 and 0
+    /// (every band height is
+    /// [`every_band_height_filled_is_the_table_walked`]'s), and so does
+    /// every canvas the HD rule gives the images here. The wire
     /// of a 16:9 and a 4:3 image in each float dtype is the float path's
     /// floats written out.
     #[test]
@@ -1338,6 +1341,56 @@ mod tests {
         }
     }
 
+    /// Under the checkpoint's normalization, a 256x336 canvas whose image
+    /// rows hold every byte value in every channel reads the same through
+    /// the fill as through the table walk, bit for bit, for every band
+    /// height from 0 to 335 rows split around the image (half above, rounded
+    /// down, the rest below), and at heights 0, 1, 2, 168, 294 and 335 also
+    /// with the band all above and all below: 348 canvases.
+    #[test]
+    fn every_band_height_filled_is_the_table_walked() {
+        let processor = Phi3VisionProcessor::with_config(4);
+        let (width, height) = (256_u32, 336_usize);
+        let image = RgbImage::from_fn(width, height as u32, |x, y| {
+            Rgb([x as u8, (x + y) as u8, (255 - x) as u8])
+        });
+        let row = width as usize * 3;
+        let mut cases = 0;
+        let placed_three_ways = [0, 1, 2, 168, 294, 335];
+        for band in 0..height {
+            let placements = if placed_three_ways.contains(&band) {
+                vec![0, band / 2, band]
+            } else {
+                vec![band / 2]
+            };
+            for above in placements {
+                let below = band - above;
+                let mut canvas = image.clone();
+                let bytes: &mut [u8] = &mut canvas;
+                bytes[..above * row].fill(255);
+                bytes[(height - below) * row..].fill(255);
+                let canvas = DynamicImage::ImageRgb8(canvas);
+                let walked = transforms::to_tensor_by_table(&canvas, &processor.table);
+                let filled = transforms::to_tensor_by_table_under_white_rows(
+                    &canvas,
+                    &processor.table,
+                    processor.white,
+                    above,
+                    below,
+                );
+                assert!(
+                    filled
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(walked.iter().map(|v| v.to_bits())),
+                    "{above} white rows above, {below} below"
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, height + 2 * placed_three_ways.len());
+    }
+
     /// The float path and the wire take the white rows from the kept value:
     /// a processor whose kept value is changed writes it in every white row
     /// of a wide image's tiles, in the floats and in the `bfloat16` and
@@ -1345,9 +1398,9 @@ mod tests {
     /// (the global view reads the white rows, so it is not compared); the
     /// `float16` tiles come from the bytes through the table writer. A square
     /// image and a tall one have no white rows: every output is the table's.
-    /// Both paths read the floats `hd_transform` makes with its canvas, so
-    /// neither can make them otherwise; this test sees the floats and words
-    /// of the tiles, not which function wrote the global view's floats.
+    /// The marked processor's bfloat16 and float32 wires, global view
+    /// included, are its float path written out: a path that walked the
+    /// table for its floats would read the table's band in its global view.
     #[test]
     fn both_paths_take_the_white_rows_from_the_kept_value() {
         use crate::test_support::lcg_rgb_image;
@@ -1413,6 +1466,19 @@ mod tests {
             if path != "float16 wire" {
                 assert_eq!(white_rows, 3 * 2 * 294, "{path}");
             }
+        }
+        // The global view is interpolated from the canvas's floats, white
+        // rows included: the marked processor's bfloat16 and float32 wires,
+        // global view and all, are its float path written out, so the wire
+        // reads the floats `hd_transform` made and not a walk of its own.
+        let floats = marked.preprocess(&[&wide]).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let wire = marked.preprocess_wire(&[&wide], dtype).unwrap().unwrap();
+            assert!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap()
+                    == floats.encoder_input.write_as(dtype),
+                "{dtype}: the marked wire is not the marked floats written out"
+            );
         }
         for image in [lcg_rgb_image(504, 504, 2), lcg_rgb_image(1080, 1920, 3)] {
             assert!(outputs(&processor, &image) == outputs(&marked, &image));
