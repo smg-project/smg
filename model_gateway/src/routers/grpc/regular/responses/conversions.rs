@@ -616,7 +616,7 @@ fn chat_request(
         logprobs,
         // MLX disables scoring at zero. An omitted count requests the sampled
         // score and leaves the answer's list of alternatives empty.
-        top_logprobs: req.top_logprobs.filter(|&count| !logprobs || count > 0),
+        top_logprobs: req.top_logprobs.filter(|&count| logprobs && count > 0),
         top_p: req.top_p,
         // The engine's stop list and the gateway's own trim of a matched
         // sequence both read the chat request's `stop`, on every turn.
@@ -1109,15 +1109,20 @@ impl ResponseProcessor {
         };
         let spans = answer_spans(events);
         let Some(last) = spans.last() else {
+            debug!(request_id, "No answer spans to score");
             return Ok(None);
         };
         let sequence = Sequence::new_with_options(Arc::clone(tokenizer), skip_special_tokens);
         let source = events.text();
         let (text, mut ends, windows) = token_boundaries(ids, sequence, &source, last.end).await?;
-        let Some(prefix) = text.get(..last.end) else {
-            return Ok(None);
-        };
-        if !source.starts_with(prefix) {
+        if !text
+            .get(..last.end)
+            .is_some_and(|prefix| source.starts_with(prefix))
+        {
+            debug!(
+                request_id,
+                "Scoring decoder did not reproduce the parsed text"
+            );
             return Ok(None);
         }
         let decoder = ScoreDecoder {
@@ -1128,6 +1133,10 @@ impl ResponseProcessor {
         };
         let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &decoder).await?
         else {
+            debug!(
+                request_id,
+                "Scored tokens did not align with the answer spans"
+            );
             return Ok(None);
         };
         let mut rows = Vec::with_capacity(positions.len());
@@ -1144,7 +1153,6 @@ impl ResponseProcessor {
                     &mut ranked,
                     score.top_logprobs.iter(),
                     alternatives_at(index),
-                    layout,
                 );
                 let mut top_logprobs = Vec::with_capacity(candidates.len());
                 for &(id, logprob) in candidates {
@@ -1193,24 +1201,15 @@ fn ranked_alternatives(
     ranked: &mut Vec<(u32, f32)>,
     entries: impl Iterator<Item = (u32, f32)>,
     limit: usize,
-    layout: RankLayout,
 ) -> &[(u32, f32)] {
     ranked.clear();
-    let sample = usize::from(layout == RankLayout::SampleFirst);
-    ranked.extend(
-        entries
-            .skip(sample)
-            .take(limit)
-            .filter(|(_, p)| p.is_finite()),
-    );
-    // Stable: a vLLM row's repeated sample stays behind the ranks it ties.
+    ranked.extend(entries.take(limit).filter(|(_, p)| p.is_finite()));
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked
 }
 
 // A missing row shifts every later position. Within a complete set of rows,
-// unpaired candidate IDs and values invalidate just their own row, and so
-// does a vLLM row without the sample's slot, from an older servicer.
+// unpaired candidate IDs and values invalidate just their own row.
 fn checked_alternative_limits(
     request_id: &str,
     scores: ProtoOutputLogProbs<'_>,
@@ -1219,7 +1218,6 @@ fn checked_alternative_limits(
     layout: RankLayout,
 ) -> Option<impl Fn(usize) -> usize> {
     let mut unpaired = HashSet::new();
-    let mut capped = HashSet::new();
     macro_rules! columns {
         ($rows:ident) => {{
             let ranked = &$rows.top_logprobs;
@@ -1227,9 +1225,6 @@ fn checked_alternative_limits(
                 for (index, row) in ranked.iter().enumerate() {
                     if row.values.len() != row.token_ids.len() {
                         unpaired.insert(index);
-                    } else if layout == RankLayout::SampleFirst && row.token_ids.len() <= requested
-                    {
-                        capped.insert(index);
                     }
                 }
             }
@@ -1280,15 +1275,15 @@ fn checked_alternative_limits(
             "Skipped misaligned logprob alternatives"
         );
     }
-    if !shifted && !capped.is_empty() {
+    let legacy = layout == RankLayout::LegacyVllm;
+    if requested > 0 && ranked_rows > 0 && legacy {
         warn!(
             request_id,
-            rows = capped.len(),
-            "Skipped logprob alternatives from a vLLM servicer that predates the sample's slot"
+            "Skipped logprob alternatives from a vLLM servicer without ranked output rows"
         );
     }
     Some(move |index| {
-        if shifted || unpaired.contains(&index) || capped.contains(&index) {
+        if legacy || shifted || unpaired.contains(&index) {
             0
         } else {
             requested
@@ -1309,6 +1304,7 @@ fn decode_at(
     window: &[u32],
     id: u32,
     skip_special_tokens: bool,
+    pending: &[u8],
 ) -> anyhow::Result<String> {
     if window.is_empty() {
         return tokenizer.decode(&[id], skip_special_tokens);
@@ -1318,6 +1314,10 @@ fn decode_at(
     let mut ids = window.to_vec();
     let mut prefix = tokenizer.decode(window, skip_special_tokens)?;
     let mut prefix_index = ids.len();
+    if !pending.is_empty() && tokenizer.uses_byte_fallback() && prefix.ends_with('\u{FFFD}') {
+        // An empty seed lets ByteFallback keep the unfinished run pending.
+        prefix.clear();
+    }
     if let Some(text) = tokenizer.decode_step(
         id,
         &mut ids,
@@ -1432,7 +1432,7 @@ impl ScoreDecoder<'_> {
     /// The raw bytes of a sampled `id`, and whether they are exact: the
     /// vocabulary's own, or none for a skipped token. With `strip` open, a
     /// leading strip takes their first character and closes.
-    fn sampled_raw(&self, id: u32, strip: &mut bool) -> Option<(Vec<u8>, bool)> {
+    fn sampled_raw(&self, index: usize, id: u32, strip: &mut bool) -> Option<(Vec<u8>, bool)> {
         if self.windows.skipped.contains(&id) {
             return Some((Vec::new(), true));
         }
@@ -1440,7 +1440,7 @@ impl ScoreDecoder<'_> {
             return Some((bytes, true));
         }
         let chain = self.chain.as_ref()?;
-        let mut bytes = chain.raw_bytes(id)?;
+        let mut bytes = chain.raw_bytes(id, self.window(index).is_empty())?;
         if *strip && !bytes.is_empty() {
             *strip = false;
             chain.strip_start(&mut bytes);
@@ -1451,12 +1451,18 @@ impl ScoreDecoder<'_> {
     /// The length each of `ids` takes of `release`, the text the stream
     /// wrote when the last of them arrived, where their raw bytes spell it
     /// and later stages leave it as it is.
-    fn raw_split(&self, ids: &[u32], release: &str, mut strip: bool) -> Option<Vec<usize>> {
+    fn raw_split(
+        &self,
+        start: usize,
+        ids: &[u32],
+        release: &str,
+        mut strip: bool,
+    ) -> Option<Vec<usize>> {
         let mut rest = release.as_bytes();
         let mut exact = true;
         let mut lengths = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let (bytes, own) = self.sampled_raw(id, &mut strip)?;
+        for (index, &id) in (start..).zip(ids) {
+            let (bytes, own) = self.sampled_raw(index, id, &mut strip)?;
             exact &= own;
             rest = rest.strip_prefix(bytes.as_slice())?;
             lengths.push(bytes.len());
@@ -1488,7 +1494,7 @@ impl ScoreDecoder<'_> {
                 .as_ref()
                 .is_some_and(|chain| chain.writes_unchanged(pending, raw))
         };
-        let bytes = match self.sampled_raw(id, strip) {
+        let bytes = match self.sampled_raw(index, id, strip) {
             Some((raw, exact)) if exact || unchanged(&raw) || cut_short(&raw, rest) => raw,
             _ if ends => rest.to_vec(),
             _ => decode_at(
@@ -1496,6 +1502,7 @@ impl ScoreDecoder<'_> {
                 self.window(index),
                 id,
                 self.skip_special_tokens,
+                pending,
             )
             .map(String::into_bytes)
             .map_err(|error| format!("Failed to decode scored token {id}: {error}"))?,
@@ -1517,8 +1524,9 @@ impl ScoreDecoder<'_> {
             return Ok(bytes);
         }
         let window = self.window(index);
+        let pending = pending_at(text, at);
         let unchanged = self.chain.as_ref().and_then(|chain| {
-            let mut raw = chain.raw_bytes(id)?;
+            let mut raw = chain.raw_bytes(id, window.is_empty())?;
             // A leading strip takes the first character of the first piece
             // of the output; a piece held before this one may have been it.
             if at == 0 && chain.strips_start() {
@@ -1527,15 +1535,13 @@ impl ScoreDecoder<'_> {
                 }
                 chain.strip_start(&mut raw);
             }
-            chain
-                .writes_unchanged(pending_at(text, at), &raw)
-                .then_some(raw)
+            chain.writes_unchanged(pending, &raw).then_some(raw)
         });
         if let Some(bytes) = unchanged {
             return Ok(bytes);
         }
         let decode = |skip| {
-            decode_at(self.tokenizer, window, id, skip)
+            decode_at(self.tokenizer, window, id, skip, pending)
                 .map_err(|error| format!("Failed to decode alternative token {id}: {error}"))
         };
         let skip = self.skip_special_tokens;
@@ -1749,7 +1755,9 @@ async fn visible_positions(
                 raw_lengths = split
                     .then(|| text.get(start..byte_end))
                     .flatten()
-                    .and_then(|release| decoder.raw_split(&ids[index..group_end], release, strip))
+                    .and_then(|release| {
+                        decoder.raw_split(index, &ids[index..group_end], release, strip)
+                    })
                     .map(Vec::into_iter);
             }
             if split {

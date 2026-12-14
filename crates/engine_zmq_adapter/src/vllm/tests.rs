@@ -113,7 +113,7 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
 }
 
 #[test]
-fn shape_top_logprobs_keeps_the_sample_then_each_rank_and_repeats_it_only_in_a_full_row() {
+fn output_logprobs_keep_each_returned_rank_once() {
     // (requested ranks, the sample's rank, ranks the engine filled)
     for (count, sample_rank, filled) in [
         (0, 1, 0),
@@ -135,13 +135,8 @@ fn shape_top_logprobs_keeps_the_sample_then_each_rank_and_repeats_it_only_in_a_f
                 rank,
             })
             .collect();
-        let row = shape_top_logprobs(&entries, count as usize);
-        let full = sample_rank <= filled && filled == count;
-        let ranks: Vec<_> = std::iter::once(sample_rank)
-            .filter(|_| count > 0)
-            .chain((1..=filled).filter(|&rank| rank != sample_rank))
-            .chain(std::iter::once(sample_rank).filter(|_| full))
-            .collect();
+        let row = shape_output_top_logprobs(&entries, count as usize);
+        let ranks: Vec<_> = (1..=filled).collect();
         assert_eq!(
             row.token_ids,
             ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
@@ -158,8 +153,7 @@ fn shape_top_logprobs_keeps_the_sample_then_each_rank_and_repeats_it_only_in_a_f
 async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
 
-    // One position with the sampled token (actual vocab rank) first, then
-    // the engine's ranked candidates. The wire carries `k + 1` entries.
+    // EngineCore sends the sample before the ranks. The response has separate columns.
     let position = PositionLogprobs {
         entries: vec![
             TokenLogprob {
@@ -230,8 +224,8 @@ async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let mut stream = client.generate_vllm(req).await.expect("generate");
 
     let expected_top = vec![vllm::TopLogProbs {
-        values: vec![-0.5, -0.1, -0.3],
-        token_ids: vec![10, 20, 30],
+        values: vec![-0.1, -0.3],
+        token_ids: vec![20, 30],
     }];
 
     // The finish tick carried a token, so the delta streams as a chunk.

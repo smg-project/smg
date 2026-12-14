@@ -75,6 +75,33 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             ]),
         ),
         (
+            "a strip ahead of ByteFallback sees only real pieces",
+            sequence(json!([
+                {"type": "Strip", "content": "!", "start": 0, "stop": 1},
+                {"type": "ByteFallback"}, {"type": "Fuse"}
+            ])),
+            json!({"Hello!": 0, "x!": 1, "y!": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "Hellox",
+            Some(vec![
+                (-1.0, b"Hello".as_slice(), b"y".as_slice()),
+                (-2.0, b"x", b"y"),
+            ]),
+        ),
+        (
+            "a held byte joins an alternative before replacement",
+            fallback_then(replace("è", "X")),
+            json!({"<0xC3>": 0, "<0xA9>": 1, "<0xA8>": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "é",
+            Some(vec![
+                (-1.0, b"\xc3".as_slice(), b"\xa8".as_slice()),
+                (-2.0, b"\xa9", b"X"),
+            ]),
+        ),
+        (
             "a piece emptied ahead of a leading strip",
             sequence(json!([replace("x", ""), {"type": "Fuse"}, strip])),
             json!({"Hello": 0, "x": 1, " world": 2, "[UNK]": 3}),
@@ -245,7 +272,7 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
         assert_eq!(rows.len(), ids.len());
         for position in [1, 2, 4096] {
             let whole =
-                decode_at(inner.as_ref(), &ids[..position], candidate, true).expect("decode");
+                decode_at(inner.as_ref(), &ids[..position], candidate, true, &[]).expect("decode");
             let bytes = &rows[position]["top_logprobs"][0]["bytes"];
             assert_eq!(bytes, &json!(whole.as_bytes()), "{candidate} at {position}");
         }

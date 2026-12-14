@@ -51,42 +51,35 @@ tokio::task_local! {
 pub(in crate::routers::grpc) enum RankLayout {
     #[default]
     Ranked,
-    SampleFirst,
     Padded,
+    LegacyVllm,
 }
 
 impl RankLayout {
     // ZMQ shares a proto across engines with different candidate orders.
     pub(in crate::routers::grpc) fn for_runtime(runtime: RuntimeType) -> Self {
         match runtime {
-            RuntimeType::Vllm => Self::SampleFirst,
             RuntimeType::TokenSpeed => Self::Padded,
             _ => Self::Ranked,
         }
-    }
-
-    // Limit ranks before deduplicating the sample. Only a separate sample gets another column.
-    fn columns(self, requested: usize) -> usize {
-        requested.saturating_add(usize::from(requested > 0 && self == Self::SampleFirst))
     }
 }
 
 fn trim_completion_ranks(complete: &mut ProtoGenerateComplete, requested: usize) {
     let layout = SCORE_LAYOUT.try_with(Cell::get).unwrap_or_default();
-    let count = layout.columns(requested);
     macro_rules! trim {
         ($completion:ident) => {
             if let Some(scores) = &mut $completion.output_logprobs {
                 for row in &mut scores.top_logprobs {
-                    row.token_ids.truncate(count);
-                    row.values.truncate(count);
+                    row.token_ids.truncate(requested);
+                    row.values.truncate(requested);
                 }
             }
         };
     }
     match complete {
         ProtoGenerateComplete::TokenSpeed(reply) => trim!(reply),
-        ProtoGenerateComplete::Vllm(reply) if layout != RankLayout::Ranked => trim!(reply),
+        ProtoGenerateComplete::Vllm(reply) if layout == RankLayout::Padded => trim!(reply),
         _ => {}
     }
 }
@@ -307,6 +300,22 @@ impl ResponseProcessor {
     {
         let started = generation_start(&execution_result);
         let model = &dispatch.model;
+        if request_logprobs {
+            let _ = SCORE_LAYOUT.try_with(|layout| {
+                let unverified = match &execution_result {
+                    ExecutionResult::Single { stream, .. } => stream.has_unverified_vllm_ranks(),
+                    ExecutionResult::PrefillDecode { decode, .. } => {
+                        decode.has_unverified_vllm_ranks()
+                    }
+                    _ => false,
+                };
+                layout.set(if unverified {
+                    RankLayout::LegacyVllm
+                } else {
+                    RankLayout::Ranked
+                });
+            });
+        }
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;

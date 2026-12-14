@@ -534,10 +534,10 @@ fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
         (scores.clone(), None, None, true, None),
         (scores.clone(), None, Some(0), true, None),
         (both, Some(false), Some(2), true, Some(2)),
-        (scores.clone(), Some(true), Some(0), false, Some(0)),
-        (scores, Some(true), Some(2), false, Some(2)),
-        (reasoning, None, Some(2), false, Some(2)),
-        (None, None, Some(2), false, Some(2)),
+        (scores.clone(), Some(true), Some(0), false, None),
+        (scores, Some(true), Some(2), false, None),
+        (reasoning, None, Some(2), false, None),
+        (None, None, Some(2), false, None),
     ] {
         let request = ResponsesRequest {
             include,

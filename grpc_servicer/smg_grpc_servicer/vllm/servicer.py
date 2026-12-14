@@ -734,6 +734,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                         getattr(output, "num_cached_tokens", 0) or 0,
                         rank=rank_of(output.outputs[0].index if output.outputs else 0),
                     )
+                    if num_logprobs:
+                        await context.send_initial_metadata((("smg-vllm-ranked-logprobs", "1"),))
                 for completion in output.outputs:
                     self._loads.generated(len(completion.token_ids), rank=rank_of(completion.index))
                 if (
@@ -1562,14 +1564,22 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 proto.token_ids.append(token_id)
 
                 if num_top_logprobs:
-                    top = VllmEngineServicer._build_top_logprobs(
-                        logprob_entry, num_top_logprobs + 1
+                    top = vllm_engine_pb2.TopLogProbs()
+                    # A tied sample outside the ranked list can share a rank with a candidate.
+                    ranked = sorted(
+                        (lp.rank, tid == token_id, tid, lp.logprob)
+                        for tid, lp in logprob_entry.items()
+                        if lp.rank is not None
                     )
-                    # A ranked sample is repeated last: every row holds the
-                    # sample and all ranks, longer than an older servicer's.
-                    if len(top.token_ids) == num_top_logprobs:
-                        top.token_ids.append(token_id)
-                        top.values.append(logprob.logprob)
+                    last_rank = 0
+                    for rank, _, tid, value in ranked:
+                        if 0 < num_top_logprobs < rank:
+                            break
+                        if rank == last_rank:
+                            continue
+                        top.token_ids.append(tid)
+                        top.values.append(value)
+                        last_rank = rank
                     proto.top_logprobs.append(top)
 
         return proto if proto.token_ids else None

@@ -6,19 +6,29 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
     use smg_grpc_client::vllm_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
 
     let tokenizer = letter_tokenizer();
-    // After the sample `a`, a row ranks letters scored by their distance from `a`.
-    for (limit, sample, ranks, expected) in [
-        (0, -0.5, "", ""),
-        (1, -0.5, "a", "a"),
-        (1, -1.5, "b", "b"),
-        (2, -1.5, "ba", "ba"),
-        (2, -3.0, "bc", "bc"),
-        (20, -1.5, "bcdefghijklmnopqrsta", "bacdefghijklmnopqrst"),
-        (20, -20.0, "bcdefghijklmnopqrsta", "bcdefghijklmnopqrsta"),
-        (20, -25.0, "bcdefghijklmnopqrstu", "bcdefghijklmnopqrstu"),
-        (1, -5.0, "", ""),
-        (2, -0.5, "b", ""),
-        (2, -3.0, "b", ""),
+    for (limit, sample, ranks, layout, expected) in [
+        (0, -0.5, "", RankLayout::Ranked, ""),
+        (1, -0.5, "a", RankLayout::Ranked, "a"),
+        (1, -1.5, "b", RankLayout::Ranked, "b"),
+        (2, -1.5, "ba", RankLayout::Ranked, "ba"),
+        (2, -3.0, "bc", RankLayout::Ranked, "bc"),
+        (2, -3.0, "b", RankLayout::Ranked, "b"),
+        (
+            20,
+            -20.0,
+            "bcdefghijklmnopqrsta",
+            RankLayout::Ranked,
+            "bcdefghijklmnopqrsta",
+        ),
+        (
+            20,
+            -25.0,
+            "bcdefghijklmnopqrstu",
+            RankLayout::Ranked,
+            "bcdefghijklmnopqrstu",
+        ),
+        (1, -5.0, "a", RankLayout::LegacyVllm, ""),
+        (2, -0.5, "ab", RankLayout::LegacyVllm, ""),
     ] {
         let (request, spec) = scoring_request(limit);
         let score = |letter: char| match letter {
@@ -32,19 +42,17 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
                 token_logprobs: vec![sample],
                 token_ids: vec![100],
                 top_logprobs: vec![TopLogProbs {
-                    values: std::iter::once('a')
-                        .chain(ranks.chars())
-                        .map(score)
-                        .collect(),
-                    token_ids: std::iter::once('a')
-                        .chain(ranks.chars())
+                    values: ranks.chars().map(score).collect(),
+                    token_ids: ranks
+                        .chars()
                         .map(|letter| 100 + u32::from(letter as u8 - b'a'))
                         .collect(),
                 }],
             }),
             ..Default::default()
         }));
-        let choice = read_choice(&spec, &tokenizer, &complete)
+        let choice = SCORE_LAYOUT
+            .scope(layout.into(), read_choice(&spec, &tokenizer, &complete))
             .await
             .expect("answer");
         let output = scored_output(choice, &request);
@@ -58,5 +66,5 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
             .collect::<String>();
         assert_eq!(tokens, expected, "{row}");
     }
-    logs_assert(|lines| log_count(lines, &["WARN", "predates the sample's slot", "rows=1"], 3));
+    logs_assert(|lines| log_count(lines, &["WARN", "without ranked output rows"], 2));
 }

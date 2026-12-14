@@ -65,7 +65,7 @@ impl Coverage {
             .collect();
         let mut cells_by_kind: BTreeMap<String, Vec<String>> = CELL_FILE_KINDS
             .into_iter()
-            .map(|kind| (kind.to_owned(), Vec::new()))
+            .map(|kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
             let spec = read_spec(cell)

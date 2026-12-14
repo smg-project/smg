@@ -55,12 +55,19 @@ pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
     }
 }
 
-/// Shape one position's wire entries (sampled first, then the engine's ranked
-/// candidates) into `top_logprobs`, as the gRPC servicer does: the sample,
-/// then the other ranked candidates, then the sample again if it ranked among
-/// `top_k` candidates the engine filled. The first `top_k` entries stay
-/// distinct; only a full row grows past them.
-pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+/// EngineCore includes the sample before its ranked candidates. Output carries
+/// that score in a separate column, so the first entry never counts as a rank.
+fn shape_output_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+    let (token_ids, values) = entries
+        .iter()
+        .skip(1)
+        .take(top_k)
+        .map(|entry| (entry.token_id, entry.logprob))
+        .unzip();
+    vllm::TopLogProbs { token_ids, values }
+}
+
+fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
     let mut top = vllm::TopLogProbs::default();
     let Some((sampled, ranked)) = entries.split_first() else {
         return top;
@@ -70,18 +77,13 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     }
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
-    let mut sample_ranked = false;
-    for entry in ranked.iter().take(top_k) {
-        if entry.token_id == sampled.token_id {
-            sample_ranked = true;
-            continue;
-        }
+    for entry in ranked
+        .iter()
+        .filter(|entry| entry.token_id != sampled.token_id)
+        .take(top_k - 1)
+    {
         top.values.push(entry.logprob);
         top.token_ids.push(entry.token_id);
-    }
-    if sample_ranked && top.token_ids.len() == top_k {
-        top.values.push(sampled.logprob);
-        top.token_ids.push(sampled.token_id);
     }
     top
 }
@@ -259,7 +261,7 @@ impl MappedGenerateStream for VllmGenerateStream {
                 // The entries arrive sampled-first then rank-ordered; shape the
                 // requested count so one ranked list lands per sampled token.
                 if top_k > 0 {
-                    tick_top_logprobs.push(shape_top_logprobs(&position.entries, top_k));
+                    tick_top_logprobs.push(shape_output_top_logprobs(&position.entries, top_k));
                 }
             }
         }
@@ -305,9 +307,8 @@ impl MappedGenerateStream for VllmGenerateStream {
                 });
                 state.prompt_token_ids.push(selected.token_id);
                 if self.prompt_top_logprobs > 0 {
-                    let mut top = shape_top_logprobs(&position.entries, self.prompt_top_logprobs);
-                    top.token_ids.truncate(self.prompt_top_logprobs);
-                    top.values.truncate(self.prompt_top_logprobs);
+                    let top =
+                        shape_prompt_top_logprobs(&position.entries, self.prompt_top_logprobs);
                     state.prompt_top_logprobs.push(top);
                 }
             }

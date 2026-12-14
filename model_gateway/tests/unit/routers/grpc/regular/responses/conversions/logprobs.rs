@@ -93,15 +93,12 @@ async fn read_choice(
         tokenizer,
         &mut decoder,
     );
-    let layout = match complete {
-        ProtoGenerateComplete::Vllm(_) => RankLayout::SampleFirst,
-        ProtoGenerateComplete::TokenSpeed(_) => RankLayout::Padded,
-        _ => RankLayout::Ranked,
+    let result = if SCORE_LAYOUT.try_get().is_ok() {
+        read.await
+    } else {
+        SCORE_LAYOUT.scope(Default::default(), read).await
     };
-    SCORE_LAYOUT
-        .scope(layout.into(), read)
-        .await
-        .map(|(choice, _)| choice)
+    result.map(|(choice, _)| choice)
 }
 
 fn letter_tokenizer() -> Arc<dyn TokenizerTrait> {
@@ -357,6 +354,7 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
     use axum::body::to_bytes;
     use engine_servicer::{
         ServicerConfig, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
+        VllmModelInfo, VllmServicerConfig, VllmServicerServer,
     };
     use engine_zmq_client::{
         codec::{decode_msgpack, encode_msgpack},
@@ -432,6 +430,9 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
         (Vllm, Zmq, true, 19, 20, Responses("bcdefghijklmnopqrst")),
         (Vllm, Zmq, true, 20, 20, Responses("bcdefghijklmnopqrsta")),
         (Vllm, Zmq, true, 20, 21, Responses("bcdefghijklmnopqrstu")),
+        (Vllm, Grpc, true, 1, 1, Responses("a")),
+        (Vllm, Grpc, true, 1, 5, Responses("b")),
+        (Vllm, Grpc, true, 2, 4, Responses("b")),
     ] {
         let mut ready = default_ready_response();
         if runtime == TokenSpeed && ranked {
@@ -448,9 +449,37 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
         let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
         let (handshake, input, output) = (endpoint("hs"), endpoint("in"), endpoint("out"));
         let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready);
-        let server;
-        let (worker, engine) = if mode == Grpc {
-            server = TokenSpeedServicerServer::start(TokenSpeedServicerConfig {
+        let tokenspeed_server;
+        let vllm_server;
+        let (worker, engine) = if mode == Grpc && runtime == Vllm {
+            vllm_server = VllmServicerServer::start(VllmServicerConfig {
+                servicer: ServicerConfig::new("127.0.0.1:0", endpoint("engine"), &handshake),
+                model: VllmModelInfo {
+                    model_path: MODEL.into(),
+                    served_model_name: MODEL.into(),
+                    is_generation: true,
+                    data_parallel_size: 1,
+                    ..Default::default()
+                },
+                parallel_config: Default::default(),
+                media_processor: None,
+            })
+            .expect("vLLM servicer");
+            let engine = engine.await.expect("engine handshake");
+            tokio::time::timeout(MOCK_DEADLINE, async {
+                while !vllm_server.engine_ready() {
+                    assert!(vllm_server.running(), "{:?}", vllm_server.last_error());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("vLLM servicer ready");
+            (
+                BasicWorkerBuilder::new(format!("grpc://{}", vllm_server.address())),
+                engine,
+            )
+        } else if mode == Grpc {
+            tokenspeed_server = TokenSpeedServicerServer::start(TokenSpeedServicerConfig {
                 servicer: ServicerConfig::new("127.0.0.1:0", endpoint("engine"), &handshake),
                 model: TokenSpeedModelInfo {
                     model_path: MODEL.into(),
@@ -462,15 +491,19 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
             .expect("TokenSpeed servicer");
             let engine = engine.await.expect("scheduler handshake");
             tokio::time::timeout(MOCK_DEADLINE, async {
-                while !server.engine_ready() {
-                    assert!(server.running(), "{:?}", server.last_error());
+                while !tokenspeed_server.engine_ready() {
+                    assert!(
+                        tokenspeed_server.running(),
+                        "{:?}",
+                        tokenspeed_server.last_error()
+                    );
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .expect("TokenSpeed servicer ready");
             (
-                BasicWorkerBuilder::new(format!("grpc://{}", server.address())),
+                BasicWorkerBuilder::new(format!("grpc://{}", tokenspeed_server.address())),
                 engine,
             )
         } else {
@@ -525,8 +558,12 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                     .expect("sampling parameters")
                     .logprobs;
                 assert_eq!(count, Some(limit as i32));
+                let filled = match &expected {
+                    Responses(ranks) => ranks.len() as u32,
+                    Completion(_) => limit,
+                };
                 let entries = std::iter::once(sample_rank)
-                    .chain(1..=limit)
+                    .chain(1..=filled)
                     .map(|rank| TokenLogprob {
                         token_id: if rank == sample_rank { 100 } else { 100 + rank },
                         logprob: -(rank as f32),
@@ -613,7 +650,7 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("response body");
         assert!(
             status.is_success(),
-            "{runtime:?} ranked={ranked} {status} {body}"
+            "{mode:?} {runtime:?} ranked={ranked} limit={limit} {status} {body}"
         );
         let expected = match expected {
             Completion(map) => {

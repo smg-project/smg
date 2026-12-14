@@ -270,9 +270,6 @@ pub struct DecoderChain<'a> {
     tokenizer: &'a HfTokenizer,
     before: Vec<&'a DecoderWrapper>,
     bytes: Option<&'a DecoderWrapper>,
-    /// Every stage before the byte stage spells a piece the same wherever
-    /// it stands.
-    position_free: bool,
     /// The character a leading strip removes at the start of the output.
     strip: Option<char>,
     /// The characters of the literal patterns after the byte stage; `None`
@@ -348,7 +345,6 @@ impl<'a> DecoderChain<'a> {
             .collect();
         Some(Self {
             tokenizer,
-            position_free: before.iter().all(|step| replaces(step)),
             before,
             bytes,
             strip,
@@ -357,20 +353,26 @@ impl<'a> DecoderChain<'a> {
         })
     }
 
-    /// The piece of `id` as it enters the byte stage, read on its own.
-    fn spelling(&self, id: TokenIdType) -> Option<String> {
-        let mut pieces = vec![self.tokenizer.id_to_token(id)?];
+    /// The piece of `id` as it enters the byte stage.
+    fn spelling(&self, id: TokenIdType, first: bool) -> Option<String> {
+        let mut piece = self.tokenizer.id_to_token(id)?;
         for step in &self.before {
-            pieces = step.decode_chain(pieces).ok()?;
+            let pieces = match step {
+                DecoderWrapper::Metaspace(_) if !first => vec![String::new(), piece],
+                DecoderWrapper::Metaspace(_)
+                | DecoderWrapper::Replace(_)
+                | DecoderWrapper::Strip(_) => vec![piece],
+                _ => return None,
+            };
+            piece = step.decode_chain(pieces).ok()?.pop()?;
         }
-        pieces.pop()
+        Some(piece)
     }
 
-    /// The bytes the piece of `id`, read on its own, carries into the byte
-    /// stage; `None` without a byte stage.
-    pub fn raw_bytes(&self, id: TokenIdType) -> Option<Vec<u8>> {
+    /// The bytes the piece of `id` carries into the byte stage at its position.
+    pub fn raw_bytes(&self, id: TokenIdType, first: bool) -> Option<Vec<u8>> {
         let stage = self.bytes?;
-        let piece = self.spelling(id)?;
+        let piece = self.spelling(id, first)?;
         Some(match stage {
             DecoderWrapper::ByteFallback(_) => match byte_token(&piece) {
                 Some(byte) => vec![byte],
@@ -420,9 +422,6 @@ impl<'a> DecoderChain<'a> {
         let Some(patterns) = self.pattern_chars.as_deref() else {
             return false;
         };
-        if !self.position_free || self.bytes.is_none() {
-            return false;
-        }
         let written = [pending, raw].concat();
         !String::from_utf8_lossy(&written)
             .chars()
@@ -446,7 +445,7 @@ impl<'a> DecoderChain<'a> {
         let mut unfinished = Vec::new();
         let mut from = 0;
         for (index, &id) in ids.iter().enumerate() {
-            let piece = self.spelling(id).unwrap_or_default();
+            let piece = self.spelling(id, index == 0).unwrap_or_default();
             match self.bytes {
                 Some(DecoderWrapper::ByteLevel(_)) => {
                     let carried = unfinished.len();
@@ -1011,7 +1010,7 @@ mod tests {
             .expect("decoder");
             tokenizer.with_decoder(Some(decoder));
             let chain = DecoderChain::new(&tokenizer).expect("a decoder");
-            assert_eq!(chain.raw_bytes(id).as_deref(), Some(expected));
+            assert_eq!(chain.raw_bytes(id, true).as_deref(), Some(expected));
         }
     }
 

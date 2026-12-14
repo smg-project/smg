@@ -22,7 +22,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The expectation's key in the file.
+    /// The entry's key in the file.
     pub(crate) fn word(&self) -> &'static str {
         match &self.expectation {
             Expectation::Answers(_) => "answers",

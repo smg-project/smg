@@ -99,6 +99,7 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
     deferred_abort_bound: Duration,
     /// Whether `poll_next` has yielded at least one item (data or error).
     saw_item: bool,
+    ranked_output_logprobs: bool,
     /// How long a drop waits for the worker to end the stream after the
     /// abort before releasing it with a reset (see `Drop`).
     release_drain_bound: Duration,
@@ -121,11 +122,21 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
                 defer_abort_until_first_item: false,
                 deferred_abort_bound: DEFERRED_ABORT_MAX_WAIT,
                 saw_item: false,
+                ranked_output_logprobs: false,
                 release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
                 deadline: None,
                 _marker: PhantomData,
             }),
         }
+    }
+
+    pub(crate) fn set_ranked_output_logprobs(&mut self, ranked: bool) {
+        self.state.ranked_output_logprobs = ranked;
+    }
+
+    /// Whether the servicer explicitly marks its candidate rows as rank-only.
+    pub fn has_ranked_output_logprobs(&self) -> bool {
+        self.state.ranked_output_logprobs
     }
 
     /// Bound the stream by the request's `deadline`: a poll at or past it

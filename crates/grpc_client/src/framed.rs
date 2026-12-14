@@ -61,7 +61,7 @@ use tonic::{
 };
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, RecvBody},
     codec::{encode_prompt_carrier, reserves_for, FrameDecoder, EAGER_BUFFER_BYTES},
     sglang_proto as sg,
     tokenspeed_scheduler::tokenspeed_proto as ts,
@@ -721,6 +721,16 @@ pub(crate) async fn call_with_frames<R>(
 where
     R: Message + Default + Send + 'static,
 {
+    let response = call_with_framed_body(channel, path, headers, frames).await?;
+    response_stream(response, max_decoding_message_size)
+}
+
+pub(crate) async fn call_with_framed_body(
+    channel: &Channel,
+    path: &'static str,
+    headers: http::HeaderMap,
+    frames: Vec<Bytes>,
+) -> Result<http::Response<RecvBody>, Status> {
     let body = tonic::body::Body::new(StreamBody::new(futures::stream::iter(
         frames
             .into_iter()
@@ -731,10 +741,9 @@ where
     poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
         .await
         .map_err(|error| Status::unknown(format!("Service was not ready: {error}")))?;
-    let response = GrpcService::<tonic::body::Body>::call(&mut channel, request)
+    GrpcService::<tonic::body::Body>::call(&mut channel, request)
         .await
-        .map_err(Status::from_error)?;
-    response_stream(response, max_decoding_message_size)
+        .map_err(Status::from_error)
 }
 
 /// The request of a framed call: a POST of `body` to the method's `path`
@@ -772,7 +781,7 @@ fn call_request<B>(
 /// client reads it: a status in the headers (a trailers-only response) is the
 /// error it names, or an empty stream when it is OK; otherwise the body
 /// streams its messages and ends on its trailers.
-fn response_stream<B, R>(
+pub(crate) fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
 ) -> Result<Streaming<R>, Status>
