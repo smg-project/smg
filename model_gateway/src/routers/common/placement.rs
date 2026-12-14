@@ -688,17 +688,17 @@ impl SingleMiss {
     }
 
     #[cold]
-    fn from_call(unplaced: &Unplaced, details: Option<RefusalDetails>) -> Self {
-        if let Some(refusal) = unplaced.refusal() {
-            return Self::unnamed(Unnamed::Typed(refusal, details));
-        }
-        match *unplaced {
-            Unplaced::Refused(_) => Self::unnamed(Unnamed::Refused),
-            Unplaced::Shed { emptied_by, .. } => match unplaced.declined() {
-                Some(Declined::Unbound) => Self::unnamed(Unnamed::Unbound),
-                Some(Declined::Profile) => Self::unnamed(Unnamed::Profile),
-                _ => Self::Shed(emptied_by),
-            },
+    pub(in crate::routers) fn from_call(miss: &Unplaced, details: Option<RefusalDetails>) -> Self {
+        use smg_grand_central::{engine::Filter, stages::NotOverloaded};
+        match (miss.refusal(), miss.declined(), miss) {
+            (Some(refusal), _, _) => Self::unnamed(Unnamed::Typed(refusal, details)),
+            (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
+            (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
+            (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
+                Self::Shed(NotOverloaded.name())
+            }
+            (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
+            (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
             _ => Self::UNSAID,
         }
     }

@@ -1,9 +1,18 @@
 apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 60000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
     pick: round-robin
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.queued }]
 bindings:
   - match: { model: "*" }
     profile: default
+    admission: batch
     overload: { shed_when_all_vetoed: true }

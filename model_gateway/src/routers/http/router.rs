@@ -41,6 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::{engine::Filter, stages::NotOverloaded};
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -1128,20 +1129,8 @@ impl Router {
                 let named = named_by.as_deref();
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
-            match HandedBackRefusal::take(attempt.caller, served) {
-                Some(Carried::Same(refusal)) => return self.streamed_answer(refusal, served),
-                // The streamed route already placed this request once, and that
-                // placement may have charged it. A model nobody serves is
-                // answered without placing it a second time.
-                Some(Carried::Other) => {
-                    let pool = self.selection_candidates(served, attempt.scope);
-                    if pool.as_slice().is_empty() {
-                        let site = "Router::route_typed_request";
-                        let failure = PlacementFailure::NoCandidates;
-                        return self.placement_refusal(site, route_id, attempt.scope, failure);
-                    }
-                }
-                None => {}
+            if let Some(answer) = self.carried_answer(attempt, served) {
+                return answer;
             }
             let decider = own.decider(&self.policy_registry);
             // A request an admission holds waits for its turn here,
@@ -1310,6 +1299,25 @@ impl Router {
         refusal
     }
 
+    /// The first placement may have charged the request. Only another served model needs a new one.
+    fn carried_answer<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Response> {
+        let carried = attempt.caller?.extension::<HandedBackRefusal>()?;
+        let refusal = carried.refusal.lock().take()?;
+        let mut answer = if carried.model.as_ref() == served {
+            self.selection_answer(STREAMED_SITE, served, refusal)
+        } else {
+            let pool = self.selection_candidates(served, attempt.scope);
+            if !pool.as_slice().is_empty() {
+                return None;
+            }
+            let model = attempt.model_id;
+            let response = placement_response(model, attempt.scope, PlacementFailure::NoCandidates);
+            self.report_refusal("Router::route_typed_request", model, response)
+        };
+        mark_non_retryable(&mut answer);
+        Some(answer)
+    }
+
     /// The pool a refusal for `model_id` is judged by, narrowed to `scope`.
     fn selection_candidates(
         &self,
@@ -1324,15 +1332,7 @@ impl Router {
         scoped.map_or(drawn, placement::Candidates::Pinned)
     }
 
-    /// The worker a typed request's placement answered, or the refusal this
-    /// router answers when the pool has none to give. `function` names the
-    /// route in the refusal's line. `model_id` is the route's id: the
-    /// refusal's line keeps it, and so do its words but for one refusal.
-    /// `drew_from` is the model the placement was asked under: the same
-    /// id, but for a request that names no model under an engine
-    /// (`Self::select_worker_for_attempt`). Its pool judges the
-    /// refusal's kind, and the 501 of a model no plan binds names it: the
-    /// spec was searched under that model.
+    /// The pool and any missing binding use the engine's model. Logs keep the route's id.
     fn selected_or_refusal(
         &self,
         function: &'static str,
@@ -1342,81 +1342,59 @@ impl Router {
         selected: Result<placement::Placed, placement::SingleMiss>,
     ) -> Result<placement::Placed, Response> {
         selected.map_err(|miss| {
-            let pool = self.selection_candidates(drew_from, scope);
-            let shedding = self.worker_registry.overload_shed_enabled();
-            // A missing binding names the model we looked up, even when the route names none.
-            let named = if miss.is_unbound() {
-                drew_from
-            } else {
-                model_id
-            };
-            let failure = placement::miss_failure(miss, pool.as_slice(), named, shedding);
-            self.placement_refusal(function, model_id, scope, failure)
+            let refusal = self.selection_refusal(model_id, drew_from, scope, miss);
+            self.selection_answer(function, model_id, refusal)
         })
     }
 
-    /// The streamed route's answer to a miss: `None` hands the request back to the buffered route.
-    /// A shed and a typed refusal are the engine's decision, so they are never decided again.
-    /// A shed that is not an all-overloaded pool goes back with the request, answered only
-    /// where the body names the model it was placed under.
-    fn streamed_refusal(
+    /// A policy can shed for overload before checking health or the request's pool.
+    fn selection_refusal(
         &self,
-        model: &str,
+        model_id: &str,
+        drew_from: &str,
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
-        waited: bool,
-    ) -> Option<StreamedRefusal> {
+    ) -> SelectionRefusal {
         use placement::SingleMiss;
 
-        let shed = matches!(miss, SingleMiss::Shed(_));
-        let decided = shed || miss.is_typed();
-        if !waited && !decided {
-            return None;
-        }
-        let shedding = self.worker_registry.overload_shed_enabled();
-        let pool = self.selection_candidates(model, scope);
+        let pool = self.selection_candidates(drew_from, scope);
         let candidates = pool.as_slice();
-        // Classify without counting a shed until the model is confirmed.
-        let failure = placement::miss_failure(miss, candidates, model, false);
-        let unavailable = matches!(
-            failure,
-            PlacementFailure::Unavailable | PlacementFailure::ShedUnder(_)
-        );
-        if unavailable && shedding && overload::all_overloaded(candidates) {
-            return Some(StreamedRefusal::AllOverloaded);
+        let named = if miss.is_unbound() {
+            drew_from
+        } else {
+            model_id
+        };
+        let shed = matches!(miss, SingleMiss::Shed(_));
+        let failure = placement::miss_failure(miss, candidates, named, false);
+        // A controller hides the filter name. SingleMiss restores it from the shed reason.
+        let saturated =
+            matches!(failure, PlacementFailure::ShedUnder(name) if name == NotOverloaded.name());
+        if self.worker_registry.overload_shed_enabled()
+            && (saturated || matches!(failure, PlacementFailure::Unavailable))
+            && overload::selection_overloaded(candidates, saturated)
+        {
+            return SelectionRefusal::AllOverloaded;
         }
-        // A binding's shed stands only for the model it was placed under, and
-        // is reported only once the body confirms that model.
-        if !waited && shed {
-            let refusal = placement_response(model, scope, failure);
-            return Some(StreamedRefusal::OfModel(refusal));
-        }
-        let refusal = self.placement_refusal(STREAMED_SITE, model, scope, failure);
-        Some(StreamedRefusal::Ready(refusal))
-    }
-
-    /// The response for a streamed refusal of `model`, reported where it was
-    /// not reported yet.
-    fn streamed_answer(&self, refusal: StreamedRefusal, model: &str) -> Response {
-        match refusal {
-            StreamedRefusal::Ready(response) => response,
-            StreamedRefusal::OfModel(response) => {
-                self.report_refusal(STREAMED_SITE, model, response)
-            }
-            StreamedRefusal::AllOverloaded => overload::selection_shed(model),
+        let answer = placement_response(model_id, scope, failure);
+        if shed {
+            SelectionRefusal::OfModel(answer)
+        } else {
+            SelectionRefusal::Ready(answer)
         }
     }
 
-    /// The response for a classified failure, logged under `function`.
-    fn placement_refusal(
+    fn selection_answer(
         &self,
         function: &'static str,
-        model_id: &str,
-        scope: Option<&InferencePoolScope>,
-        failure: PlacementFailure,
+        model: &str,
+        refusal: SelectionRefusal,
     ) -> Response {
-        let refusal = placement_response(model_id, scope, failure);
-        self.report_refusal(function, model_id, refusal)
+        match refusal {
+            SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
+                self.report_refusal(function, model, response)
+            }
+            SelectionRefusal::AllOverloaded => overload::selection_shed(model),
+        }
     }
 
     /// One attempt's inputs for the placement, lent to `place` with the
@@ -3230,31 +3208,23 @@ fn placement_response(
 
 const STREAMED_SITE: &str = "Router::route_streaming_request";
 
-enum StreamedRefusal {
+enum SelectionRefusal {
     Ready(Response),
     // Building the 503 counts a shed. The body may still name another model.
     AllOverloaded,
-    // Answered, and reported, only after the body is read and names the same model.
+    // Before any wait, the streamed route needs the body's model for this shed.
     OfModel(Response),
-}
-
-/// What the typed route finds of a refusal the streamed route carried.
-enum Carried {
-    /// Decided under the model the body names.
-    Same(StreamedRefusal),
-    /// Decided under another model: the request was placed once already.
-    Other,
 }
 
 /// The typed route reuses the refusal only if the body names the same model.
 #[derive(Clone)]
 struct HandedBackRefusal {
     model: Arc<str>,
-    refusal: Arc<parking_lot::Mutex<Option<StreamedRefusal>>>,
+    refusal: Arc<parking_lot::Mutex<Option<SelectionRefusal>>>,
 }
 
 impl HandedBackRefusal {
-    fn carry(req: &mut Request<Body>, model: &str, refusal: StreamedRefusal) {
+    fn carry(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
             let refusal = Arc::new(parking_lot::Mutex::new(Some(refusal)));
             caller.insert_extension(Self {
@@ -3262,17 +3232,6 @@ impl HandedBackRefusal {
                 refusal,
             });
         }
-    }
-
-    fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<Carried> {
-        let handed = caller?.extension::<Self>()?;
-        let refusal = handed.refusal.lock().take()?;
-        let same = *handed.model == *model;
-        Some(if same {
-            Carried::Same(refusal)
-        } else {
-            Carried::Other
-        })
     }
 }
 
@@ -3900,6 +3859,7 @@ impl Router {
         let stated = placement::Stated::nothing;
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let mut served = model_id;
+        let mut waited = false;
         let named_by;
         let selected = if own.0.is_none() {
             let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
@@ -3920,7 +3880,6 @@ impl Router {
             // Wait without reading the body, then ask again with the ticket.
             let mut hold = placement::RequestHold::default();
             let mut stated = stated;
-            let mut waited = false;
             loop {
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
@@ -3941,13 +3900,16 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    break selected
-                        .map_err(|miss| self.streamed_refusal(served, scope, miss, waited));
+                    break selected.map_err(|miss| {
+                        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+                        (waited || shed || miss.is_typed())
+                            .then(|| self.selection_refusal(served, served, scope, miss))
+                    });
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => break Err(Some(StreamedRefusal::Ready(refusal))),
+                    Err(refusal) => break Err(Some(SelectionRefusal::Ready(refusal))),
                 };
                 waited = true;
                 // Keep the earlier statement if a new token limit would require a body read.
@@ -3956,7 +3918,7 @@ impl Router {
         };
         // A second model makes even a refusal ambiguous. A new worker may need
         // a body edit. We do not recheck aliases added after the body path was chosen.
-        let of_model = matches!(selected, Err(Some(StreamedRefusal::OfModel(_))));
+        let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
         if of_model || self.worker_registry.model_count() > 1 {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
@@ -3972,7 +3934,7 @@ impl Router {
         let placed = match selected {
             Ok(placed) => placed,
             Err(Some(refusal)) => {
-                let refusal = self.streamed_answer(refusal, served);
+                let refusal = self.selection_answer(STREAMED_SITE, served, refusal);
                 return Ok(self.refused_unread(route, stream_reason, refusal));
             }
             // Any other miss is answered on the buffered path, which asks
@@ -4715,10 +4677,7 @@ mod tests {
         app_context::testing::create_test_app_context,
         config::types::{PolicyConfig, RoutingKeyOverrideConfig},
         middleware::ReportedRefusal,
-        observability::{
-            cache_trace,
-            logging::test_support::{test_subscriber, RefusalLineCounter},
-        },
+        observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         policies::as_cache_aware,
         routers::{
             common::{
@@ -5665,10 +5624,8 @@ mod tests {
         assert!(select_for(&router, UNKNOWN_MODEL_ID, None).is_err());
     }
 
-    /// A spec whose first binding holds the requests of `model-a` to the
-    /// workers labelled `tier=gold`, taken over the gateway's own table of
-    /// stages, which says that the gateway holds labels.
-    fn holding_model_a_to_gold(policies: &PolicyRegistry) {
+    /// The gateway's stage table supports labels. The first binding limits `model-a` to gold.
+    pub(super) fn router_holding_model_a_to_gold(workers: Vec<BasicWorker>) -> Router {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
 
         use crate::config::types::RouterConfig;
@@ -5681,7 +5638,12 @@ mod tests {
         let document: PolicySpec = serde_json::from_str(HOLDS_MODEL_A).expect("a policy document");
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-        engine_on(policies, spec.expect("the gateway's table holds labels"));
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec.expect("the gateway's table holds labels"));
+        streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers)
     }
 
     /// A worker of `model` at `url` that carries each of `labels`.
@@ -5711,12 +5673,7 @@ mod tests {
             workers.push(labelled_worker(&url, model, labels));
             counts.push(count);
         }
-        let policies = PolicyRegistry::for_engine(
-            PolicyConfig::RoundRobin,
-            RoutingKeyOverrideConfig::default(),
-        );
-        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
-        holding_model_a_to_gold(&router.policy_registry);
+        let router = router_holding_model_a_to_gold(workers);
 
         for _ in 0..4 {
             let typed: GenerateRequest =
@@ -11285,7 +11242,7 @@ mod tests {
 
     /// Two workers that count the generate requests they answer, with their
     /// counts: workers of `model`, or untagged ones.
-    async fn two_counting_workers(
+    pub(super) async fn two_counting_workers(
         model: Option<&str>,
     ) -> (Vec<BasicWorker>, Vec<Arc<AtomicUsize>>) {
         let mut workers = Vec::new();
@@ -11572,61 +11529,6 @@ mod tests {
         shares.sort_unstable();
         assert_eq!(shares, [0, 4], "the model's profile sends the four to one");
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
-    }
-
-    /// A labelled binding names the fleet's one model, and no worker
-    /// carries its label. A typed request that names no model is asked
-    /// under that model: the labelled binding takes it and sheds it, as it
-    /// sheds a request that names the model. A body streamed through unread
-    /// is shed under the label too: its shed goes back with it, and the typed
-    /// route answers it without a second decision. So no road reaches a worker past the
-    /// label, also where a binding of every model stands behind.
-    #[tokio::test]
-    async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
-        let (workers, counts) = two_counting_workers(Some("model-a")).await;
-        let policies = PolicyRegistry::for_engine(
-            PolicyConfig::RoundRobin,
-            RoutingKeyOverrideConfig::default(),
-        );
-        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
-        holding_model_a_to_gold(&router.policy_registry);
-
-        let named: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
-        let named = router
-            .route_typed_request(None, None, named, "/generate", "model-a")
-            .await;
-        assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let shed = typed_of_no_model(&router).await;
-        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            extract_error_code_from_response(&shed),
-            placement::NO_AVAILABLE_WORKERS_CODE
-        );
-        let mut body = streamed_request(&[b"{\"text\":\"hello\"}"]);
-        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-        body.extensions_mut().insert(caller);
-        let handed = cache_trace::scope(true, async {
-            let streamed = router
-                .route_streaming_request(body, "/generate", false)
-                .await;
-            let mut body = streamed.expect_err("the shed goes back with the body");
-            let caller = body.extensions_mut().remove::<TenantRequestMeta>();
-            let caller = caller.expect("the caller stays on the body");
-            let named: GenerateRequest =
-                serde_json::from_value(json!({ "text": "hello" })).unwrap();
-            let answer = router
-                .route_typed_request(None, Some(&caller), named, "/generate", UNKNOWN_MODEL_ID)
-                .await;
-            (answer, cache_trace::captured_selections())
-        });
-        let (answer, decisions) = handed.await;
-        assert_eq!(decisions.len(), 1, "the carried shed is not decided again");
-        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            extract_error_code_from_response(&answer),
-            placement::NO_AVAILABLE_WORKERS_CODE
-        );
-        assert_eq!(answered_by(&counts), [0, 0]);
     }
 
     /// With no engine a typed request that names no model is placed as it

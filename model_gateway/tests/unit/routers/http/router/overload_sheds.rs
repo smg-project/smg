@@ -10,17 +10,29 @@ use axum::{
 use http_body_util::BodyExt;
 use openai_protocol::{model_card::ModelCard, validated::ValidatedJson};
 use serde_json::json;
-use smg_grand_central::document::PolicySpec;
-use smg_worker::test_support::no_health_check;
-use tokio::sync::oneshot::{self, error::TryRecvError};
+use smg_grand_central::{
+    document::PolicySpec,
+    engine::{InProcess, WorkerData},
+};
+use smg_worker::{
+    labels::{DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    test_support::no_health_check,
+};
+use tokio::sync::{
+    oneshot::{self, error::TryRecvError},
+    watch,
+};
 use tower::ServiceExt;
 
 use super::{
     holds::{
-        asking, counted_alike, engine_rows, holding_worker, place_ahead, rows_of, streamed,
-        streamed_chat, with_rows, worker_of,
+        asking, counted_alike, engine_rows, holding_worker, line as load_limit_usage, place_ahead,
+        rows_of, streamed, streamed_chat, with_rows, worker_of,
     },
-    tests::streaming_router,
+    tests::{
+        router_holding_model_a_to_gold, streamed_request, streaming_router, two_counting_workers,
+    },
     *,
 };
 use crate::{
@@ -67,6 +79,24 @@ fn health_only() -> PolicySpec {
         "bindings": [{"match": {"model": "m"}, "profile": "p"}],
     });
     serde_json::from_value(written).expect("a policy document")
+}
+
+fn shedding_policy(policy: PolicyConfig) -> PolicySpec {
+    RouterConfig::builder()
+        .policy(policy)
+        .worker_overload_shed(true)
+        .build_unchecked()
+        .policy_document()
+        .expect("a policy with overload shedding")
+}
+
+fn pool_member(url: &str, pool: &str) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .model(ModelCard::new("m"))
+        .label(INFERENCE_POOL_LABEL, pool)
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
 }
 
 /// Both workers serve `m` and count the chats they receive.
@@ -120,8 +150,7 @@ fn told(answer: &Response) -> (StatusCode, &str) {
     (answer.status(), extract_error_code_from_response(answer))
 }
 
-/// A chat placed while a second model registers goes back unanswered, and the
-/// buffered route decides it by the model its body names.
+/// A second model makes the body's model necessary even after a placement.
 #[tokio::test(start_paused = true)]
 async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body() {
     let mut spec = json!(holding_spec(60_000, false));
@@ -151,9 +180,7 @@ async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body(
 
         let (result, rows) = waiting.await;
         let request = result.expect_err("the second model makes the body necessary");
-        // A load limit of the single role, not the worker's flag, says
-        // whether the worker is overloaded: the engine placed the chat, and
-        // nothing decided is carried to the buffered route.
+        // The single role's load limit replaces the worker flag, so there is no shed to carry.
         assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
         assert_eq!(
             rows_of(&rows, "smg_router_request_body_path_total{"),
@@ -203,7 +230,7 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
         let mut request = streamed(&chat);
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request.extensions_mut().insert(caller);
-        HandedBackRefusal::carry(&mut request, "m", StreamedRefusal::AllOverloaded);
+        HandedBackRefusal::carry(&mut request, "m", SelectionRefusal::AllOverloaded);
         let send = cache_trace::scope(true, async {
             let answer = buffered_chat(&router, request).await;
             (answer, cache_trace::captured_selections())
@@ -220,53 +247,174 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
     assert_eq!(at_workers(&taken_by_m), 0);
 }
 
+/// The catch-all binding must not bypass the label when `/generate` names no model.
+#[tokio::test]
+async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
+    let (workers, counts) = two_counting_workers(Some("model-a")).await;
+    let router = router_holding_model_a_to_gold(workers);
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
+    for model in ["model-a", UNKNOWN_MODEL_ID] {
+        let body: GenerateRequest =
+            serde_json::from_value(json!({"text": "hello"})).expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, body, "/generate", model)
+            .await;
+        assert_eq!(told(&answer), unavailable, "{model}");
+    }
+    let mut request = streamed_request(&[br#"{"text":"hello"}"#]);
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    request.extensions_mut().insert(caller);
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let streamed = router
+            .route_streaming_request(request, "/generate", false)
+            .await;
+        let mut request = streamed.expect_err("the shed goes back with the body");
+        let caller = request.extensions_mut().remove::<TenantRequestMeta>();
+        let caller = caller.expect("the caller stays on the body");
+        let ValidatedJson(body) = ValidatedJson::<GenerateRequest>::from_request(request, &())
+            .await
+            .expect("a valid generate request");
+        assert_eq!(body.model, UNKNOWN_MODEL_ID);
+        let answer = router
+            .route_typed_request(None, Some(&caller), body, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        (answer, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(decisions.len(), 1, "the carried shed is not decided again");
+    assert_eq!(told(&answer), unavailable);
+    assert!(counts.iter().all(|count| count.load(Ordering::SeqCst) == 0));
+}
+
 #[tokio::test]
 async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
-    let document = RouterConfig::builder()
-        .round_robin_policy()
-        .worker_overload_shed(true)
-        .build_unchecked()
-        .policy_document()
-        .expect("the round-robin spec with overload shedding");
+    let document = shedding_policy(PolicyConfig::RoundRobin);
     let shedding = document.shed_word().expect("one overload setting");
     let (router, taken) = overloaded_fleet(shedding, &document).await;
-    let router = Arc::new(router);
-    let app = layered(&router);
+    assert_selection_shed(&Arc::new(router), SHED).await;
+    assert_eq!(at_workers(&taken), 0);
+}
 
-    let (read, mut polled) = oneshot::channel();
+#[tokio::test(start_paused = true)]
+async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_workers() {
+    use PolicyConfig::{Random, RoundRobin};
+
+    for (policy, by_queue, by_label) in [
+        (RoundRobin, true, false),
+        (RoundRobin, false, true),
+        (RoundRobin, true, true),
+        (Random, true, false),
+    ] {
+        let (first, taken, go) = holding_worker().await;
+        let (second, other_taken, other_go) = holding_worker().await;
+        go.notify_one();
+        other_go.notify_one();
+        let gold = pool_member(&first, "ml/gold").label("tier", "gold").build();
+        let silver = pool_member(&second, "ml/silver")
+            .label("tier", "silver")
+            .build();
+        let mut router = streaming_router(policy.clone(), 1024 * 1024, vec![gold, silver]);
+        router.retry_config.max_retries = 1;
+        let router = Arc::new(router);
+        let registry = &router.worker_registry;
+        registry.set_overload_shed(true);
+        let mut spec = json!(shedding_policy(policy));
+        if by_label {
+            spec["view"]["labels"] = json!(["tier=gold"]);
+            spec["bindings"][0]["labels"] = json!(["tier=gold"]);
+        }
+        if by_queue {
+            spec["view"]["max_report_age_ms"] = json!(60_000);
+            spec["admissions"] = json!({"batch": {"load_limits": {
+                "single": [{"limit": 1, "metrics": [{"name": "load.queued"}]}]
+            }}});
+            spec["bindings"][0]["admission"] = json!("batch");
+        } else {
+            let gold = registry.get_by_url(&first).expect("gold worker");
+            assert!(registry.set_worker_overloaded(&gold, true));
+        }
+        assert_eq!(
+            registry.overloaded_worker_count("m"),
+            usize::from(!by_queue)
+        );
+        let document = serde_json::from_value(spec).expect("a shedding policy");
+        let config = RouterConfig::default();
+        let spec = config.hosted_policy(&document, &config.stage_table(None));
+        let queued = |count| one_rank_load_reqs_only(count, 0.0, 0.0);
+        let loads = vec![(first, queued(1)), (second, queued(i32::from(!by_label)))];
+        let (_feed, loads) = watch::channel(LoadSnapshot::from_loads_for_test(loads));
+        let members = Arc::clone(registry);
+        let data = WorkerData::of(members, Some(loads), None);
+        let (engine, task) = InProcess::start(spec.expect("a valid policy"), data);
+        let mut task = std::pin::pin!(task);
+        assert!(futures::poll!(&mut task).is_pending());
+        router.policy_registry.set_engine(engine);
+        assert_selection_shed(&router, SHED).await;
+        #[cfg(feature = "gateway-api")]
+        {
+            assert_pool_refusal(&router, "gold", SHED.1).await;
+            if by_label {
+                assert_pool_refusal(&router, "silver", NO_AVAILABLE_WORKERS_CODE).await;
+            }
+        }
+        if by_queue {
+            let full = if by_label { 1.0 } else { 2.0 };
+            assert_eq!(load_limit_usage(&router), [(full, full)]);
+        }
+        assert_eq!(at_workers(&[taken, other_taken]), 0);
+    }
+}
+
+fn chat_with_read_notice() -> (Request, oneshot::Receiver<()>) {
+    let (read, polled) = oneshot::channel();
     let request = streamed_chat().map(|body| {
         Body::from_stream(stream::once(async move {
             read.send(()).expect("the test holds the receiver");
             to_bytes(body, 1024 * 1024).await
         }))
     });
+    (request, polled)
+}
+
+async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str)) {
+    let app = layered(router);
+    let (mut request, mut polled) = chat_with_read_notice();
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    request.extensions_mut().insert(caller);
     let send = cache_trace::scope(true, async {
         let answer = app.oneshot(request).await.expect("the chat route");
         (answer, cache_trace::captured_selections())
     });
     let ((answer, decisions), rows) = with_rows("smg_", send).await;
-    let sheds = engine_rows(&router, "smg_policy_sheds_total{");
+    let sheds = engine_rows(router, "smg_policy_sheds_total{");
     assert_eq!(
         (decisions.len(), sheds),
         (1, 1),
         "one decision and one shed"
     );
     assert_eq!(decisions[0]["origin"], "engine");
-    assert_eq!(
-        polled.try_recv(),
-        Err(TryRecvError::Closed),
-        "body dropped unread"
-    );
-    assert_eq!(told(&answer), SHED);
+    let worker_sheds = rows_of(&rows, "smg_worker_overload_shed_total{");
+    let path = if expected == SHED {
+        assert_eq!(
+            polled.try_recv(),
+            Err(TryRecvError::Closed),
+            "body dropped unread"
+        );
+        assert_eq!(worker_sheds, [SELECTION_SHED]);
+        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#
+    } else {
+        assert_eq!(polled.try_recv(), Ok(()), "body read for the model");
+        assert_eq!(answer.headers()[RETRY_AFTER], "1");
+        assert!(worker_sheds.is_empty());
+        r#"smg_router_request_body_path_total{path="buffered",reason="no_available_worker"} 1"#
+    };
     assert_eq!(
         rows_of(&rows, "smg_router_request_body_path_total{"),
-        [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
+        [path]
     );
-    assert_eq!(
-        rows_of(&rows, "smg_worker_overload_shed_total{"),
-        [SELECTION_SHED]
-    );
-    assert_eq!(at_workers(&taken), 0);
+    assert_eq!(told(&answer), expected);
+    let buffered = buffered_chat(router, streamed_chat()).await;
+    assert_eq!(told(&buffered), expected);
 }
 
 /// `router`'s chat route behind the layer that streams a body or hands it back.
@@ -279,60 +427,229 @@ fn layered(router: &Arc<Router>) -> axum::Router {
         .route_layer(state.layer())
 }
 
-/// The spec's shed with the gateway's own shed flag off goes back with the body
-/// and is answered there, decided once, as the buffered chat is answered.
+/// Neither a disabled shed flag nor a label mismatch permits a worker overload shed.
 #[tokio::test]
 async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() {
-    let document = RouterConfig::builder()
-        .round_robin_policy()
-        .worker_overload_shed(true)
-        .build_unchecked()
-        .policy_document()
-        .expect("the round-robin spec with overload shedding");
-    let (router, taken) = overloaded_fleet(false, &document).await;
-    let router = Arc::new(router);
-    let mut request = streamed_chat();
-    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    request.extensions_mut().insert(caller);
-    let send = cache_trace::scope(true, async {
-        let answer = layered(&router)
-            .oneshot(request)
-            .await
-            .expect("the chat route");
-        (answer, cache_trace::captured_selections())
-    });
-    let ((answer, decisions), rows) = with_rows("smg_", send).await;
-    let sheds = engine_rows(&router, "smg_policy_sheds_total{");
-    assert_eq!(
-        (decisions.len(), sheds),
-        (1, 1),
-        "one decision and one shed"
-    );
+    let document = shedding_policy(PolicyConfig::RoundRobin);
+    let mut labelled = document.clone();
+    labelled.view.labels = vec!["tier=gold".to_owned()];
+    labelled.bindings[0]
+        .labels
+        .clone_from(&labelled.view.labels);
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
-    assert_eq!(told(&answer), unavailable);
-    assert_eq!(answer.headers()[RETRY_AFTER], "1");
-    assert_eq!(
-        rows_of(&rows, "smg_router_request_body_path_total{"),
-        [r#"smg_router_request_body_path_total{path="buffered",reason="no_available_worker"} 1"#]
-    );
-    assert!(rows_of(&rows, "smg_worker_overload_shed_total{").is_empty());
-    assert_eq!(at_workers(&taken), 0);
-    let buffered = buffered_chat(&router, streamed_chat()).await;
-    assert_eq!(told(&buffered), unavailable);
+    for (shedding, spec) in [(false, &document), (true, &labelled)] {
+        let (router, taken) = overloaded_fleet(shedding, spec).await;
+        assert_selection_shed(&Arc::new(router), unavailable).await;
+        assert_eq!(at_workers(&taken), 0);
+    }
 }
 
-/// A shed of `m`'s binding is not the answer to a chat that names a model
-/// nobody serves: that chat is answered 404, as on the buffered route. The
-/// streamed route placed it once already, so it is not placed again, and the
-/// shed it carried is neither counted nor written.
+#[tokio::test]
+async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_answer() {
+    use smg_grand_central::engine::{
+        ShedReason::{NoEndpoints, PolicyDeclined, Saturated},
+        Unplaced, ADMISSION_PREEMPTED, TARGET_WORKER,
+    };
+
+    let document = shedding_policy(PolicyConfig::RoundRobin);
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
+    let preempted = (StatusCode::SERVICE_UNAVAILABLE, placement::PREEMPTED_CODE);
+    for (reason, emptied_by, flagged, expected) in [
+        (Saturated, "controller", false, SHED),
+        (NoEndpoints, "controller", true, unavailable),
+        (PolicyDeclined, "controller", true, unavailable),
+        (Saturated, ADMISSION_PREEMPTED, true, preempted),
+        (Saturated, TARGET_WORKER, true, unavailable),
+    ] {
+        let worker = worker_of("http://127.0.0.1:9", "m");
+        let router = under_spec(vec![worker], true, &document).await;
+        if flagged {
+            overload_all(&router);
+        }
+        let shed = Unplaced::Shed {
+            reason,
+            emptied_by,
+            retry_after_secs: 1,
+            side: None,
+        };
+        let miss = placement::SingleMiss::from_call(&shed, None);
+        let refusal = router.selection_refusal("m", "m", None, miss);
+        let counted = (expected == SHED).then_some(SELECTION_SHED);
+        assert_eq!(
+            matches!(refusal, SelectionRefusal::AllOverloaded),
+            counted.is_some()
+        );
+        let send = async { router.selection_answer(STREAMED_SITE, "m", refusal) };
+        let (answer, rows) = with_rows("smg_worker_overload_shed_total{", send).await;
+        assert_eq!(told(&answer), expected, "{reason:?} under {emptied_by}");
+        assert_eq!(rows, counted.as_slice());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saturated_worker_behind_an_open_circuit_cannot_trigger_an_overload_shed() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
+    let unhealthy = r#"smg_policy_sheds_total{reason="no-endpoints",name="healthy"} "#;
+    let saturated = r#"smg_policy_sheds_total{reason="saturated",name="not-overloaded"} "#;
+    for (filters, row) in [
+        (["healthy", "not-overloaded"], unhealthy),
+        (["not-overloaded", "healthy"], saturated),
+    ] {
+        let document = json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {"p": {"filter": filters, "pick": "round-robin"}},
+            "bindings": [{"profile": "p", "overload": {"shed_when_all_vetoed": true}}],
+        });
+        let document = serde_json::from_value(document).expect("a shedding policy");
+        let url = "http://127.0.0.1:9";
+        let worker = pool_member(url, "ml/gold")
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .build();
+        let router = Arc::new(under_spec(vec![worker], true, &document).await);
+        overload_all(&router);
+        let worker = router.worker_registry.get_by_url(url).expect("the worker");
+        worker.record_circuit_breaker_outcome(false);
+        assert!(worker.is_healthy() && !worker.circuit_breaker_can_execute());
+        assert_selection_shed(&router, unavailable).await;
+        assert_eq!(engine_rows(&router, row), 2, "{filters:?}");
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+const EMPTY_POOL: &str = "inference_pool_unavailable";
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test(start_paused = true)]
+async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
+    use openai_protocol::worker::WorkerStatus;
+
+    let saturated = r#"smg_policy_sheds_total{reason="saturated",name="not-overloaded"} "#;
+    let excluded = r#"smg_policy_sheds_total{reason="no-endpoints",name="admits"} "#;
+    for (policy, empty_shed) in [
+        (PolicyConfig::Random, saturated),
+        (PolicyConfig::RoundRobin, excluded),
+    ] {
+        let document = shedding_policy(policy);
+        let (busy, busy_taken, busy_go) = holding_worker().await;
+        let (down, down_taken, down_go) = holding_worker().await;
+        busy_go.notify_one();
+        down_go.notify_one();
+        let workers = vec![
+            pool_member(&down, "ml/down")
+                .status(WorkerStatus::NotReady)
+                .build(),
+            pool_member(&busy, "ml/busy").build(),
+        ];
+        let mut router = under_spec(workers, true, &document).await;
+        router.retry_config.max_retries = 2;
+        let router = Arc::new(router);
+        overload_all(&router);
+        assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
+        assert_eq!(
+            engine_rows(&router, empty_shed),
+            3,
+            "one streamed decision and two fresh buffered attempts under {empty_shed}"
+        );
+        for (pool, code) in [("down", NO_AVAILABLE_WORKERS_CODE), ("busy", SHED.1)] {
+            assert_pool_refusal(&router, pool, code).await;
+        }
+        // The health filter can also empty the model before the pool rule runs.
+        let worker = router
+            .worker_registry
+            .get_by_url(&busy)
+            .expect("busy worker");
+        worker.set_status(WorkerStatus::NotReady);
+        assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
+        assert_eq!(at_workers(&[busy_taken, down_taken]), 0);
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Entry {
+        Streamed,
+        Buffered,
+        CarriedFromAnotherModel,
+    }
+
+    let key = InferencePoolKey::new("ml", pool).expect("a pool key");
+    let scope = Arc::new(InferencePoolScope::new(key, None));
+    let sheds = || engine_rows(router, "smg_policy_sheds_total{");
+    let empty = code == EMPTY_POOL;
+    let buffered = if empty {
+        router.retry_config.max_retries
+    } else {
+        1
+    };
+    for (entry, attempts) in [
+        (Entry::Streamed, 1),
+        (Entry::Buffered, buffered),
+        (Entry::CarriedFromAnotherModel, u32::from(!empty)),
+    ] {
+        let before = sheds();
+        let (mut request, mut polled) = chat_with_read_notice();
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        request
+            .extensions_mut()
+            .insert(caller.with_extension(Arc::clone(&scope)));
+        if entry == Entry::CarriedFromAnotherModel {
+            HandedBackRefusal::carry(&mut request, "other", SelectionRefusal::AllOverloaded);
+        }
+        let send = cache_trace::scope(true, async {
+            let answer = if entry == Entry::Streamed {
+                layered(router)
+                    .oneshot(request)
+                    .await
+                    .expect("the chat route")
+            } else {
+                buffered_chat(router, request).await
+            };
+            (answer, cache_trace::captured_selections())
+        });
+        let ((answer, decisions), rows) = with_rows("smg_worker_overload_shed_total{", send).await;
+        assert_eq!(decisions.len(), attempts as usize, "{pool} via {entry:?}");
+        assert_eq!(
+            sheds() - before,
+            u64::from(attempts),
+            "{pool} via {entry:?}"
+        );
+        if entry != Entry::Buffered {
+            assert!(!is_retryable_response(&answer), "{pool} via {entry:?}");
+        }
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(extract_error_code_from_response(&answer), code, "{pool}");
+        match code {
+            EMPTY_POOL => assert!(!answer.headers().contains_key(RETRY_AFTER)),
+            NO_AVAILABLE_WORKERS_CODE => assert_eq!(answer.headers()[RETRY_AFTER], "1"),
+            _ => assert_eq!(told(&answer), SHED),
+        }
+        if entry == Entry::Streamed {
+            let read = if code == SHED.1 {
+                Err(TryRecvError::Closed)
+            } else {
+                Ok(())
+            };
+            assert_eq!(polled.try_recv(), read, "{pool}");
+        }
+        let shed = (code == SHED.1).then_some(SELECTION_SHED);
+        assert_eq!(rows, shed.as_slice(), "{pool}");
+    }
+}
+
+/// An unserved model gets its 404 without another placement or a report for the carried shed.
 #[tokio::test]
 async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
-    let document = RouterConfig::builder()
-        .round_robin_policy()
-        .worker_overload_shed(true)
-        .build_unchecked()
-        .policy_document()
-        .expect("the round-robin spec with overload shedding");
+    let document = shedding_policy(PolicyConfig::RoundRobin);
     let (router, taken) = overloaded_fleet(false, &document).await;
     let router = Arc::new(router);
     let lines = LinesAtWarnOrAbove::default();

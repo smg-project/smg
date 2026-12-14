@@ -142,7 +142,7 @@ pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
 /// What the spec's one load limit reads under `router`'s engine: what it
 /// counts, and what it takes. A load limit of sends reads sends, and a load
 /// limit of the tokens left to prefill reads tokens.
-fn line(router: &Router) -> Vec<(f64, f64)> {
+pub(super) fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
