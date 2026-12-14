@@ -1674,13 +1674,15 @@ mod tests {
 
     /// Every patch side from 1 to 20 writes the two-pass bytes, and one
     /// image's whole sub-patches go to `split_rows_short` at sides 8 to 15
-    /// and to `split_rows` at every other side. The choice is counted on one
-    /// task, which runs on the calling thread, by that thread's own counters,
-    /// so no other test's splits reach the count. The bands of the pool run
-    /// the same writer, its split a type parameter fixed for the whole image,
-    /// and write the bytes of one task in 2, 4 and 8 bands, the last band of
-    /// each a short one. (Which split runs is the choice on every target;
-    /// only on x86-64 with AVX2 does the short one run in place.)
+    /// and to `split_rows` at every other side: through `preprocess_wire`,
+    /// the entry a request takes, and through the band writer alone. Both
+    /// counts are of the calling thread's own counters over work that runs
+    /// on that thread (`on_caller`, and one task), so no other test's splits
+    /// reach them. The bands of the pool run the same writer, its split a
+    /// type parameter fixed for the whole image, and write the bytes of one
+    /// task in 2, 4 and 8 bands, the last band of each a short one. (Which
+    /// split runs is the choice on every target; only on x86-64 with AVX2
+    /// does the short one run in place.)
     #[test]
     fn an_image_takes_the_split_its_patch_side_chooses() {
         use crate::vision::rgb_runs::split_counts;
@@ -1691,9 +1693,6 @@ mod tests {
                 "patch {patch}"
             );
         }
-        let _pool = execution::POOL_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for patch in 1..=20 {
             let config = PreProcessorConfig::from_json(&format!(
                 r#"{{"do_resize":false,"patch_size":{patch},"merge_size":2,"temporal_patch_size":2,
@@ -1706,7 +1705,26 @@ mod tests {
             let (width, height) = (10 * patch as u32, 6 * patch as u32);
             let image = crate::test_support::lcg_rgb_image(width, height, patch as u32);
             let label = format!("patch {patch}");
-            assert_the_one_pass_wire_is_the_written_bytes(&processor, &[&image], &label);
+            // Every sub-patch lies whole in the content.
+            let whole = (width as usize / patch) * (height as usize / patch);
+            let expected = if (8..16).contains(&patch) {
+                (whole, 0)
+            } else {
+                (0, whole)
+            };
+            let before = split_counts();
+            execution::on_caller(|| {
+                assert_the_one_pass_wire_is_the_written_bytes(&processor, &[&image], &label);
+            });
+            let after = split_counts();
+            // One image through `preprocess_wire` once a float dtype; the
+            // two-pass `preprocess` splits a row at a time and counts in
+            // neither.
+            assert_eq!(
+                (after.short - before.short, after.whole - before.whole),
+                (3 * expected.0, 3 * expected.1),
+                "{label}: (short, whole) splits through preprocess_wire"
+            );
             let (params, geometry) = processor.image_geometry(width, height).unwrap();
             assert_eq!(
                 geometry.content,
@@ -1714,8 +1732,6 @@ mod tests {
                 "{label}"
             );
             let (grid_h, grid_w) = params.patch_grid(geometry);
-            // Every sub-patch lies whole in the content.
-            let whole = (width as usize / patch) * (height as usize / patch);
             assert_eq!(grid_h * grid_w, whole, "{label}: sub-patches");
             let rgb = prepare(&image, geometry, processor.pixels.filter, false).unwrap();
             let writer = WireWriter::new(&processor.pixels.norm, EncoderDtype::BFloat16).unwrap();
@@ -1724,15 +1740,10 @@ mod tests {
             let before = split_counts();
             write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut one_task, 1).unwrap();
             let after = split_counts();
-            let expected = if (8..16).contains(&patch) {
-                (whole, 0)
-            } else {
-                (0, whole)
-            };
             assert_eq!(
                 (after.short - before.short, after.whole - before.whole),
                 expected,
-                "{label}: (short, whole) splits"
+                "{label}: (short, whole) splits of the band writer"
             );
             let mut wire = vec![0; len];
             write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
