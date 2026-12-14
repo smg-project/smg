@@ -11275,9 +11275,58 @@ impl Engine {
     /// end trues it up and its place needs no lease for one.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
-        !self.sent_credits.is_empty()
+        (!self.sent_credits.is_empty() || self.admitted_reads_sends())
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Whether an active admission has a load limit that reads sends (such as
+    /// `sent.requests`, `sent.tokens`, `sent.uncached_tokens`, or
+    /// `sent.in_flight`). Report-only load limits do not track sends.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads admission state under `in-process`"
+        )
+    )]
+    fn admitted_reads_sends(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            self.admitted.as_ref().is_some_and(|on| on.reads_sends())
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
+    }
+
+    /// Whether an active admission has a load limit that reads `sent.in_flight`.
+    #[cfg(feature = "in-process")]
+    fn admitted_reads_in_flight(&self) -> bool {
+        self.admitted
+            .as_ref()
+            .is_some_and(|on| on.reads_in_flight())
+    }
+
+    /// Whether a dispatch reaches an admission's send-reading load limits.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads dispatch routing under `in-process`"
+        )
+    )]
+    #[inline(always)]
+    pub(super) const fn tells_load_limits(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            matches!(self.tells, Tells::LoadLimits | Tells::LoadLimitsHolding)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
     }
 
     /// Whether an admission of the document that is on states a limit of
@@ -11317,11 +11366,17 @@ impl Engine {
     /// worker sampled behind them states them. No profile of such a
     /// document writes a time limit of a send: the validation refuses one
     /// where no stage of the profile reads the count.
+    /// Under `sent.in_flight`, an unleased single placement must preserve its
+    /// engine notification target even when no admission pool has listed its
+    /// worker yet: a sibling admission may join the worker before the
+    /// placement acquires its `WorkerLoadGuard`, and acquiring or dropping
+    /// that guard must still update the sibling's latch.
     #[cfg(feature = "in-process")]
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
             && self.seat_flags & ADMISSIONS != 0
             && self.sent_of.iter().all(Option::is_none)
+            && !self.admitted_reads_in_flight()
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -11333,7 +11388,7 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         // An admission's load limits take each send behind the tallies, out of
         // line with them and on a road of their own.
-        let load_limits = self.seat_flags & ADMISSIONS != 0;
+        let load_limits = self.admitted_reads_sends();
         self.tells = match (load_limits, holding) {
             (false, false) => Tells::Whole,
             (false, true) => Tells::Holding,
@@ -11394,7 +11449,7 @@ impl Engine {
     /// [`Self::with_sends`] but for a rate limit's true-up: `hears` with what
     /// the counts of sends and a hold's load limits take.
     fn with_counts(&self, hears: EventSet) -> EventSet {
-        if self.sent_credits.is_empty() {
+        if self.sent_credits.is_empty() && !self.admitted_reads_sends() {
             return hears;
         }
         let hears = hears.with(EventKind::Dispatched);
