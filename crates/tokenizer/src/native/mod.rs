@@ -806,14 +806,14 @@ struct PieceCache {
 /// In test builds, which walk asks by the folded key read and compare: the
 /// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
 /// the units it took, the keys read by `ShortPieceKey::at_folded` and the
-/// probes that compared by `Entry::holds` (`ShortPieceTable::probe_folded`).
+/// compares `Entry::holds` made (in `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
-    folded_probes: [usize; Walks::COUNT],
+    folded_compares: [usize; Walks::COUNT],
 }
 
 #[cfg(test)]
@@ -838,7 +838,7 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
-        folded_probes: [0; Self::COUNT],
+        folded_compares: [0; Self::COUNT],
     };
 
     fn update(change: impl FnOnce(&mut Self)) {
@@ -876,9 +876,9 @@ impl Walks {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
     }
 
-    /// Counts a probe by `Entry::holds` for the walk running.
-    fn count_folded_probe() {
-        Self::update(|walks| walks.folded_probes[walks.walk] += 1);
+    /// Counts a compare by `Entry::holds` for the walk running.
+    fn count_folded_compare() {
+        Self::update(|walks| walks.folded_compares[walks.walk] += 1);
     }
 }
 

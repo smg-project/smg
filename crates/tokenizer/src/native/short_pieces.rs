@@ -277,6 +277,8 @@ impl Entry {
     /// Whether the entry is the one of `key`: their bytes and lengths equal,
     /// the stored count left out, by shifting it out of the high half.
     fn holds(&self, key: ShortPieceKey) -> bool {
+        #[cfg(test)]
+        super::Walks::count_folded_compare();
         const {
             assert!(
                 64 < COUNT_SHIFT && LENGTH_SHIFT + 4 <= COUNT_SHIFT,
@@ -576,8 +578,6 @@ impl ShortPieceTable {
     /// on short warm texts (counted).
     #[inline(always)]
     pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
-        #[cfg(test)]
-        super::Walks::count_folded_probe();
         let (mut slot, tag) = self.first_slot(key);
         loop {
             let found = self.tags[slot];
