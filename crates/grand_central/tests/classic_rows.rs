@@ -102,6 +102,8 @@
 //! worker for every request. The bucket module holds a row on which a
 //! worker serves its model again behind a registration it missed to the
 //! outcome its entry gives: the worker is listed at once here.
+//! The rows [`OVERLOAD_APART`] names are decided apart over a pool whose
+//! every usable worker is over its thresholds: the profile picks there.
 //! The overload module replays a row of several ranks a second time with
 //! one worker object for each rank, where the load monitor judges each
 //! object by its own rank's figures, and holds the rows that answer apart
@@ -186,6 +188,44 @@ struct OwedSheet {
 /// The owed sheets: none.
 const OWED_SHEETS: &[OwedSheet] = &[];
 
+/// The rows decided apart from the gateway where every usable worker is
+/// over its overload thresholds. The gateway takes the fewest in flight
+/// there under every policy. Here the profile's own scorers and picker
+/// choose among those workers, so a row of another policy picks apart.
+const OVERLOAD_APART: &[&str] = &[
+    "bucket-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-equal-loads-over-on-every-worker-are-drawn",
+    "passthrough-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "random-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-tried-worker-is-taken-again-when-it-holds-the-fewest",
+    "round-robin-equal-loads-over-on-every-worker-are-drawn",
+];
+
+/// The profile's eligible pairs. Each takes an equal share on a drawn row.
+fn overload_pairs(name: &str) -> Option<&'static [[usize; 2]]> {
+    Some(match name {
+        "named-both-every-decode-over-goes-by-load" => &[[0, 0], [0, 1]],
+        "named-both-every-prefill-over-pairs-by-load" => &[[0, 0], [0, 1], [1, 0], [1, 1]],
+        "named-decode-every-decode-over-goes-by-load" => &[[1, 0], [1, 1]],
+        "pair-every-decode-over-takes-the-least-loaded-partner"
+        | "pair-one-prefill-over-and-one-stalled" => &[[0, 0], [0, 2]],
+        "pair-every-prefill-over-pairs-by-load" | "pair-the-default-reads-no-room" => {
+            &[[1, 1], [1, 2]]
+        }
+        "pair-the-default-weighs-the-partners-load-between-tied-prefills" => &[[0, 0], [1, 1]],
+        _ => return None,
+    })
+}
+
+/// Whether [`OVERLOAD_APART`] names the row `name`: its picks may differ
+/// from the recorded ones, but a row recorded as placed must still place,
+/// and a refusal must still be the recorded one.
+fn overload_apart(name: &str) -> bool {
+    OVERLOAD_APART.contains(&name)
+}
+
 /// The owed sheet of a policy, when one is owed.
 fn owed_sheet(policy: &str) -> Option<&'static OwedSheet> {
     OWED_SHEETS.iter().find(|owed| owed.policy == policy)
@@ -229,11 +269,12 @@ fn same_outcome(recorded: &Outcome, here: &Outcome) -> bool {
 
 /// `None` when a row's replay is its recorded outcome; the reason
 /// otherwise, a form this crate refuses to build among them.
-fn verdict(recorded: &Outcome, replayed: &Replayed) -> Option<String> {
+fn verdict(row: &impl Recorded, replayed: &Replayed) -> Option<String> {
     match replayed {
         Replayed::Refused(why) => Some(format!("refused here: {why}")),
-        Replayed::Ran(here) => (!same_outcome(recorded, here))
-            .then(|| format!("recorded {recorded:?}, replayed {here:?}")),
+        Replayed::Ran(here) => {
+            (!row.accepts(here)).then(|| format!("recorded {:?}, replayed {here:?}", row.outcome()))
+        }
     }
 }
 
@@ -246,6 +287,10 @@ trait Recorded: DeserializeOwned {
     fn name(&self) -> &str;
 
     fn outcome(&self) -> &Outcome;
+
+    fn accepts(&self, here: &Outcome) -> bool {
+        same_outcome(self.outcome(), here)
+    }
 
     /// This crate's outcome for the row in the shape of the recorded one,
     /// or its refusal of the row's form.
@@ -278,8 +323,7 @@ fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
         .rows
         .iter()
         .filter_map(|row| {
-            verdict(row.outcome(), &row.replay())
-                .map(|why| format!("{source}: {}: {why}", row.name()))
+            verdict(row, &row.replay()).map(|why| format!("{source}: {}: {why}", row.name()))
         })
         .collect();
     (sheet.rows.len(), defects)
@@ -788,6 +832,45 @@ fn the_classic_all_vetoed_rows_replay_pick_for_pick_and_share_for_share() {
     let (rows, defects) = replay_sheet(classic::all_vetoed::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn an_overload_replay_can_change_workers_but_must_place_every_request() {
+    let sheet: Value = serde_json::from_str(classic::all_vetoed::INLINE).expect("the sheet");
+    let row = &sheet["rows"][0];
+    assert!(overload_apart(row["name"].as_str().expect("a row name")));
+    for (state, shed, picks, drawn, valid) in [
+        ("over", false, 3, false, true),
+        ("over", true, 3, false, false),
+        ("down", false, 3, false, false),
+        ("over", false, 2, false, false),
+        ("over", false, 3, true, true),
+        ("over", true, 3, true, false),
+        ("down", false, 3, true, false),
+        ("over", false, 2, true, false),
+    ] {
+        let mut row = row.clone();
+        for worker in row["workers"].as_array_mut().expect("workers") {
+            worker["state"] = state.into();
+        }
+        row["shed"] = shed.into();
+        if drawn {
+            let counts = &[0, 0, 2][..picks];
+            row["outcome"] = serde_json::json!({"counts": {"draws": 2, "counts": counts}});
+            if state == "down" {
+                row["steps"][1] = serde_json::json!({"states": ["over", "over", "over"]});
+            }
+        } else {
+            row["outcome"]["sequence"]
+                .as_array_mut()
+                .expect("picks")
+                .truncate(picks);
+        }
+        let text = serde_json::json!({"rows": [row]}).to_string();
+        let (rows, defects) = replay_rows::<classic::all_vetoed::Row>(&text, "overload");
+        assert_eq!(rows, 1);
+        assert_eq!(defects.is_empty(), valid, "{text} {defects:?}");
+    }
 }
 
 /// The ring rows of the all-vetoed sheet list their workers in their key's
