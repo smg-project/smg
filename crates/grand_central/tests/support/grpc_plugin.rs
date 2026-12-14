@@ -36,7 +36,7 @@ pub enum Behaviour {
     /// For pick alone, take the lowest nonnegative combined score to differ from the native picker.
     #[default]
     Honest,
-    /// Keep and pick only row 0. Native stages would drop this row, the busiest in these pools.
+    /// Keep and pick only row 0, the busiest here. With all stages native, the least busy row wins.
     KeepFirst,
     /// More in-flight requests score higher, reversing the built-in scorer's preference.
     ScoreMostLoaded,
