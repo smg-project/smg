@@ -98,11 +98,17 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `filter` | list | Each a name, or `has-room` with its rule | `[]` | The filters, in order. |
+| `filter` | list | Each a name, `has-room` with its rule, or `has-capacity` with its setting | `[]` | The filters, in order. |
 | `score` | list | Each a name, or a name with its weight and settings | `[]` | The scorers. |
 | `pick` | string or map | One picker | Required | The picker: a name, or `best` or `best-with-temperature` with settings. |
 | `sent_ttl_ms` | integer | 1 or above | Unset: sends do not expire by age | How long a send counts, in milliseconds. |
 | `sent_report_delay_ms` | integer | 1 or above | Unset | How long after a send a report must be sampled to end it, in milliseconds. |
+
+### `has-capacity` with a setting
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 
 ### `has-room` with a rule
 

@@ -45,7 +45,7 @@ use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{AdmissionResult, TEXT_BYTES_PER_TOKEN},
+    engine::{AdmissionResult, Refusal, TEXT_BYTES_PER_TOKEN},
 };
 use smg_worker::test_support::no_health_check;
 use tokio::sync::Notify;
@@ -58,7 +58,9 @@ use super::{
 use crate::{
     config::types::PolicyConfig,
     routers::{
-        common::placement::hold::{engine_under, lending_engine_under, limited_spec, until},
+        common::placement::hold::{
+            engine_under, holding_spec, lending_engine_under, limited_spec, until,
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
@@ -600,6 +602,91 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
         1,
         "the chat reaches the other model's worker"
     );
+}
+
+/// Rows: a miss decided under `m` and handed back, the model the chat names,
+/// whether `m`'s worker leaves before the body is read, the answer and the
+/// overload sheds counted. The answer is judged where the chat was decided;
+/// an overload's shed counts where it is answered, and nowhere for another model.
+#[tokio::test(start_paused = true)]
+async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answered() {
+    let (url, taken, let_go) = holding_worker().await;
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 1;
+    for (model, at) in [("m", "http://127.0.0.1:9"), ("other", url.as_str())] {
+        let worker = worker_of(at, model);
+        router.worker_registry.register_or_replace(Arc::new(worker));
+    }
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let_go.notify_one();
+    let limited = Refusal::Limit { retry_after: None };
+    let saturated = placement::SingleMiss::Shed("not-overloaded");
+    let typed =
+        placement::SingleMiss::Unnamed(Some(Box::new(placement::Unnamed::Typed(limited, None))));
+    for (miss, names, leaves, status, sheds) in [
+        (saturated.clone(), "other", false, StatusCode::OK, 0),
+        (saturated, "m", false, StatusCode::SERVICE_UNAVAILABLE, 1),
+        (typed, "m", true, StatusCode::TOO_MANY_REQUESTS, 0),
+    ] {
+        let mut chat = asking("hello", false);
+        chat.model = names.to_owned();
+        let mut request = streamed(&chat);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        request.extensions_mut().insert(caller);
+        let answered = async {
+            let refusal = router.selection_refusal("m", "m", None, miss);
+            HandedBackRefusal::carry(&mut request, "m", refusal);
+            if leaves {
+                let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
+                assert!(left.is_some(), "m's worker leaves");
+            }
+            let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+            let caller = caller.expect("the chat's caller");
+            router
+                .route_chat(None, &caller, Arc::new(chat), names)
+                .await
+        };
+        let (answer, rows) = with_rows("smg_worker_overload_shed", answered).await;
+        assert_eq!(answer.status(), status, "{names}");
+        assert_eq!(rows.len(), sheds, "{names}: {rows:?}");
+        assert!(rows.iter().all(|row| row.ends_with(" 1")), "{rows:?}");
+    }
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the other model's worker");
+}
+
+/// A retryable refusal carried under `m` is the answer to a chat of `m`, once.
+#[tokio::test(start_paused = true)]
+async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 2;
+    let (url, taken, let_go) = holding_worker().await;
+    let_go.notify_one();
+    let worker = worker_of(&url, "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let mut request = streamed(&asking("hello", false));
+    request
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+    let refusal = SelectionRefusal::Ready(pool_unavailable("No eligible workers in InferencePool"));
+    HandedBackRefusal::carry(&mut request, "m", refusal);
+    let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+    let caller = caller.expect("the chat's caller");
+    let mut chat = asking("hello", false);
+    chat.model = "m".to_owned();
+    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+    let code = extract_error_code_from_response(&answer).to_owned();
+    let answered = (answer.status(), code.as_str());
+    let carried = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference_pool_unavailable",
+    );
+    assert_eq!(answered, carried);
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no second placement");
 }
 
 /// A worker of `model` at `url`.

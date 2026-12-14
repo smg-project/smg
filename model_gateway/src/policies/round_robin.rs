@@ -1,4 +1,5 @@
-//! Round-robin load balancing policy
+//! A shared round-robin counter can pin interleaved candidate sets to subsets of their workers.
+//! Keep a separate rotation for each set, such as each PD cohort's decode partners.
 
 use std::{
     hash::Hasher,
@@ -14,12 +15,10 @@ use smg_worker::identity::basic::Worker;
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
 
-/// Distinct candidate sets one instance keeps a rotation for; past this a
-/// new set evicts the least recently used one. Sets come and go with worker
-/// health, so this is a bound on memory, not a limit on fleets.
+/// Health changes can create new sets. Evicting the least recently used set at capacity
+/// bounds rotation memory without limiting fleet size.
 const MAX_TRACKED_SETS: usize = 4096;
 
-/// One candidate set's rotation.
 #[derive(Debug)]
 struct Rotation {
     next: AtomicUsize,
@@ -27,34 +26,13 @@ struct Rotation {
     last_used: AtomicU64,
 }
 
-/// Round-robin selection policy
+/// For unnamed or narrowed lists, rotate through admitted workers in caller order. Keep that
+/// order and the worker handles stable. A new handle changes the set even at the same URL.
+/// New rotations share an advancing start so membership changes don't favor index zero.
 ///
-/// Selects workers in sequential order, cycling through all healthy workers.
-/// The rotation is kept per candidate set: one instance serves several sets
-/// (the decode partners of each PD cohort, say), and each set walks its own
-/// workers in turn. A single counter would advance on every call whatever
-/// the set, so its position modulo one set's size would follow how the sets
-/// happen to interleave, pinning each set to a subset of its workers.
-///
-/// A set is identified by its healthy workers in the order the caller lists
-/// them, each by its handle and never by its URL. Callers hand over a stable
-/// order and the same handles for the same workers (a pool snapshot, a pair
-/// index's partners), which the rotation relies on either way: a worker
-/// under a new handle is a new member, and the sets that hold it start
-/// again. A set seen for the first time starts from a shared, advancing
-/// position rather than its first worker, so a fleet whose shape keeps
-/// changing does not lean on index 0.
-///
-/// A list the caller names whole (a routing snapshot's pool) is rotated by
-/// row instead: its rotation is kept under the list's own address, and the
-/// row the count lands on is the pick when the request may use that worker.
-/// Nothing is asked of the other workers and nobody is listed, so the pick
-/// costs the same at any pool size. While every worker is admitted that is
-/// the set's own walk. A row the request may not use falls to the set's
-/// rotation over the admitted workers: each of them keeps its own turns and
-/// takes an even share of the refused rows', so the spread stays even while
-/// the order is no longer one strict rotation. A narrowed list (the decode
-/// partners of a cohort) is a set as before.
+/// A whole named list rotates by row. An admitted row needs just one worker read at any pool size.
+/// If all rows are admitted, rotation is strict. Otherwise admitted workers keep their turns
+/// and share refused turns evenly through a separate rotation. The order can then vary.
 #[derive(Debug, Default)]
 pub struct RoundRobinPolicy {
     counters: DashMap<u64, Rotation>,
@@ -71,12 +49,7 @@ impl RoundRobinPolicy {
         }
     }
 
-    /// The identity of a candidate set: its healthy workers in order, each
-    /// by its handle's address, one word hashed a candidate. Nothing of a
-    /// worker is read, so a selection's cost does not grow with its
-    /// workers' URLs. A worker replaced under its URL is a new handle: its
-    /// sets start again from the shared position, which is harmless, as is
-    /// a freed address that a later worker takes over.
+    /// Hash one address per admitted worker to keep the cost independent of URL length.
     fn set_key(workers: &[Arc<dyn Worker>], healthy: &[usize]) -> u64 {
         let mut hasher = FxHasher::default();
         for &i in healthy {
@@ -85,27 +58,18 @@ impl RoundRobinPolicy {
         hasher.finish()
     }
 
-    /// The identity of a list the caller names whole: the list's own
-    /// address, one word. A snapshot never changes its list, so the address
-    /// stands for the members in their order until the registry publishes
-    /// another list, whose rotation starts from the shared position while
-    /// the old one ages out as a set's does. A list's key meets a set's only
-    /// through an address reused after a free, which is as harmless here as
-    /// it is there.
+    /// A snapshot list is immutable, so its address identifies its members in order. A new list
+    /// gets its own rotation while the old one ages out. Reusing a freed worker or list address
+    /// is harmless even if a list inherits a set's rotation.
     fn list_key(list: &Arc<[Arc<dyn Worker>]>) -> u64 {
         let mut hasher = FxHasher::default();
         hasher.write_usize(Arc::as_ptr(list).addr());
         hasher.finish()
     }
 
-    /// This set's next position, creating its rotation on first sight.
-    ///
-    /// Age is measured in misses, since only misses evict: the steady state
-    /// is a read guard, a relaxed load of the miss count and two per-set
-    /// atomics, with no shared write. A miss is a new shape: at the cap it
-    /// evicts the least recently used set first, a scan of the tracked sets
-    /// that only a churning fleet at the cap pays. `last_used` only moves
-    /// forward, so selections completing out of order cannot age a set.
+    /// Only misses can evict, so count age in misses to avoid a shared counter write on hits.
+    /// Only misses at capacity scan for eviction. `last_used` must never move backwards when
+    /// selections finish out of order.
     fn advance(&self, key: u64) -> usize {
         if let Some(rotation) = self.counters.get(&key) {
             rotation
@@ -115,8 +79,7 @@ impl RoundRobinPolicy {
         }
         let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
         if self.counters.len() >= MAX_TRACKED_SETS {
-            // The iterator's shard guards are dropped with the statement,
-            // before the removal takes its shard's write lock.
+            // Drop the iterator's shard guards before removal takes a shard write lock.
             let stale = self
                 .counters
                 .iter()
@@ -126,9 +89,8 @@ impl RoundRobinPolicy {
                 self.counters.remove(&stale);
             }
         }
-        // The shared position advances only for the request that inserts,
-        // so concurrent first sightings of one set do not skip starts; a
-        // set another request inserted meanwhile is refreshed as used now.
+        // Only the inserter advances the shared start so races on one set don't skip starts.
+        // Refresh `last_used` even if another request inserted the rotation.
         let rotation = self.counters.entry(key).or_insert_with(|| Rotation {
             next: AtomicUsize::new(self.next_start.fetch_add(1, Ordering::Relaxed)),
             last_used: AtomicU64::new(now),
@@ -140,8 +102,6 @@ impl RoundRobinPolicy {
 
 impl LoadBalancingPolicy for RoundRobinPolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
-        // A list named whole is rotated by row: the row's worker is the only
-        // one asked anything. A refused row falls to the set's rotation.
         if let Some(named) = info.named.filter(|named| named.positions.is_none()) {
             debug_assert!(
                 std::ptr::eq(&named.list[..], workers),
