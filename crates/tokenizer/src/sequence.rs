@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::Result;
 use tokenizers::{decoders::DecoderWrapper, Decoder as _};
@@ -6,6 +6,7 @@ use tokenizers::{decoders::DecoderWrapper, Decoder as _};
 use crate::{
     byte_fallback::byte_token,
     byte_level::cut_start,
+    huggingface::remainder_after_rewrite,
     traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
     CachedTokenizer, HuggingFaceTokenizer,
 };
@@ -53,7 +54,9 @@ pub struct Sequence {
 }
 
 /// A held token owns only the complete prefix that survives in the release.
-/// Record IDs as they arrive and decode a prefix only when a boundary needs it.
+/// The run mirrors the decoder's window: its emitted prefix, then the tokens
+/// still pending past it. Record IDs as they arrive and decode a prefix only
+/// when a boundary needs it, reading it as the live step does.
 #[derive(Default)]
 pub(crate) struct HeldText {
     first: usize,
@@ -74,6 +77,11 @@ impl HeldText {
     }
 
     pub(crate) fn hold(&mut self, seq: &Sequence, id: TokenIdType) {
+        // A rewrite can take the token into the emitted prefix with no text.
+        if seq.incremental.is_none() && seq.prefix_index >= seq.token_ids.len() {
+            self.ids.clear();
+            return;
+        }
         if self.ids.is_empty() {
             self.first = seq.len();
             self.prefix_ids = seq.prefix_index;
@@ -102,26 +110,11 @@ impl HeldText {
                 decoder.step_into(id, &mut self.text)?;
             }
             decoder.finish_into(&mut self.text)?;
-        } else {
-            // A split character or a skipped ID often contributes nothing.
-            // Check the live table before asking for a possibly lazy pipeline.
-            if seq.tokenizer.uses_byte_fallback() {
-                let text = seq.tokenizer.decode(ids, seq.skip_special_tokens)?;
-                if text
-                    .strip_prefix(&self.prefix)
-                    .is_some_and(|tail| common_bytes(tail, released) == 0)
-                {
-                    return Ok(0);
-                }
-            }
-            self.text = seq.complete_text(ids)?;
-            if let Some(tail) = self.text.strip_prefix(&self.prefix) {
-                return Ok(common_bytes(tail, released));
-            }
-            // A collapsed byte run cannot rewrite the prefix already sent.
-            self.text = seq.complete_text(&ids[self.prefix_ids..])?;
+            return Ok(common_bytes(&self.text, released));
         }
-        Ok(common_bytes(&self.text, released))
+        self.text = seq.complete_text(ids)?;
+        let tail = seq.past_prefix(ids, self.prefix_ids, &self.prefix, &self.text)?;
+        Ok(common_bytes(&tail, released))
     }
 
     pub(crate) fn token_at(
@@ -442,13 +435,17 @@ impl Sequence {
         self.tokenizer.decode(&[id], self.skip_special_tokens)
     }
 
+    fn huggingface(&self) -> Option<&HuggingFaceTokenizer> {
+        let mut tokenizer = self.tokenizer.as_ref();
+        while let Some(cache) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
+            tokenizer = cache.inner().as_ref();
+        }
+        tokenizer.as_any().downcast_ref()
+    }
+
     fn complete_text(&self, ids: &[TokenIdType]) -> Result<String> {
         if self.tokenizer.uses_byte_fallback() {
-            let mut tokenizer = self.tokenizer.as_ref();
-            while let Some(cache) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
-                tokenizer = cache.inner().as_ref();
-            }
-            if let Some(hf) = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>() {
+            if let Some(hf) = self.huggingface() {
                 let pipeline = hf.tokenizers_pipeline();
                 if let Some(decoder) = pipeline.get_decoder() {
                     let added = pipeline.get_added_vocabulary();
@@ -472,6 +469,33 @@ impl Sequence {
             self.skip_special_tokens,
         )?;
         Ok(step.into_text())
+    }
+
+    /// The text a window's `decoded` adds past the emitted `prefix`, read as
+    /// the live step reads it when the decoder rewrote that prefix. Counts
+    /// no recovery.
+    fn past_prefix<'a>(
+        &self,
+        ids: &[TokenIdType],
+        prefix_index: usize,
+        prefix: &str,
+        decoded: &'a str,
+    ) -> Result<Cow<'a, str>> {
+        if let Some(tail) = decoded.strip_prefix(prefix) {
+            return Ok(Cow::Borrowed(tail));
+        }
+        if let Some(hf) = self.huggingface() {
+            let start =
+                hf.streamed_run_start(ids, prefix_index, self.skip_special_tokens, prefix)?;
+            return Ok(Cow::Owned(
+                remainder_after_rewrite(decoded, prefix, start).0,
+            ));
+        }
+        let mut split = prefix.len().min(decoded.len());
+        while !decoded.is_char_boundary(split) {
+            split -= 1;
+        }
+        Ok(Cow::Borrowed(&decoded[split..]))
     }
 
     pub(crate) fn preserves_strings(

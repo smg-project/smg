@@ -278,7 +278,7 @@ fn window_vocabulary(decoder: serde_json::Value) -> tokenizers::Tokenizer {
         "version": "1.0",
         "model": {"type":"WordLevel", "unk_token":"[UNK]", "vocab":{
             "[UNK]":0, "x":1, "�":2, "[EOS]":3, "<0xEF>":4, "<0xBF>":5, "<0xBD>":6,
-            "<0xC3>":7, "<0xA9>":8, "<0x20>":9, " �":10
+            "<0xC3>":7, "<0xA9>":8, "<0x20>":9, " �":10, "a":11, "b":12
         }},
         "added_tokens": [{
             "id":3, "content":"[EOS]", "special":true, "single_word":false,
@@ -349,6 +349,7 @@ fn held_bytes_follow_the_whole_decoder_chain() {
         (false, "�", &[2]),
         (false, "�", &[4, 5, 6]),
         (false, "��", &[2, 2]),
+        (false, "x�", &[2]),
     ] {
         let replace = json!({"type":"Replace", "pattern":{"String":from}, "content":"ok�"});
         let mut stages = vec![json!({"type":"ByteFallback"}), json!({"type":"Fuse"})];
@@ -373,6 +374,43 @@ fn held_bytes_follow_the_whole_decoder_chain() {
             assert_eq!(decoder.matched_stop(), matched.then_some(stop), "{case:?}");
             assert_eq!(decoder.tokens_resolved(), through, "{case:?}");
         }
+    }
+}
+
+#[test]
+fn a_held_run_holds_only_what_the_decoder_window_still_holds() {
+    let replace = |from, to| json!({"type":"Replace", "pattern":{"String":from}, "content":to});
+    let fallback = [json!({"type":"ByteFallback"}), json!({"type":"Fuse"})];
+    for (stages, ids, stop, floor, text, matched, through) in [
+        // The rewrite takes the second token into the prefix with no text.
+        (
+            vec![json!({"type":"Fuse"}), replace("ab", "")],
+            &[11, 12, 12][..],
+            "b",
+            2,
+            "a",
+            true,
+            3,
+        ),
+        // The run renders as two replacement characters until its last byte is cut.
+        (
+            [&fallback[..], &[replace(" ", "ok�")]].concat(),
+            &[1, 9, 7, 8],
+            "ok",
+            3,
+            "xok�é",
+            false,
+            4,
+        ),
+    ] {
+        let tokenizer = window_tokenizer(json!({"type":"Sequence", "decoders":stages}));
+        let config = StopSequenceConfig::default().with_stop_sequence(stop);
+        let mut decoder = scoped_decoder(tokenizer, config, floor);
+        let (_, mut output) = fed(&mut decoder, ids);
+        decoder.finish_into(&mut output).expect("end");
+        assert_eq!(output, text, "{ids:?} at {floor}");
+        assert_eq!(decoder.matched_stop(), matched.then_some(stop), "{ids:?}");
+        assert_eq!(decoder.tokens_resolved(), through, "{ids:?} at {floor}");
     }
 }
 

@@ -3894,8 +3894,8 @@ impl<'a> ChatStream<'a> {
         Ok(())
     }
 
-    /// Speculative counts exist only on Complete. Both usage views can take
-    /// them only if that frame covers the output we kept for this choice.
+    /// Speculative counts exist only on Complete. Both usage views take its
+    /// counts unless the choice's local stop left out chunks it counts.
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
@@ -3908,8 +3908,8 @@ impl<'a> ChatStream<'a> {
         }
 
         let (flushed, through) = choice.finish_decoding(&mut self.tail_tokens)?;
-        let local = through.filter(|_| choice.stopped);
-        if local.is_none_or(|end| end.output().0 == complete.completion_tokens()) {
+        let local = through.filter(|_| choice.stopped && choice.chunk_ends.left_out_chunks());
+        if local.is_none() {
             choice.prompt_tokens = Some(complete.prompt_tokens());
             choice.cached_tokens = complete.cached_tokens();
             choice.reasoning_tokens = complete.reasoning_tokens();
@@ -4546,10 +4546,14 @@ impl<'a> MessagesStream<'a> {
             .stop_decoder
             .matched_stop()
             .map(|s| Value::String(s.to_string()));
-        if let Some(through) = chunk.or_else(|| {
+        let through = chunk.or_else(|| {
             self.chunk_ends
                 .finish(&self.stop_decoder, &mut self.tail_tokens)
-        }) {
+        });
+        // A Complete counts the kept output unless the stop left out chunks.
+        if let Some(through) =
+            through.filter(|_| !self.saw_complete || self.chunk_ends.left_out_chunks())
+        {
             (self.prompt_tokens, self.cached_tokens) = through.input();
             let (completion, reasoning) = through.output();
             self.engine_thinking_tokens = reasoning;

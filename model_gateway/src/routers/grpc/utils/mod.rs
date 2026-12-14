@@ -94,7 +94,8 @@ pub(crate) struct PendingLogprobs {
 
 impl PendingLogprobs {
     // A cumulative token count can come with per-chunk scores. Only a score
-    // list that cannot fit the chunk proves that it repeats earlier rows.
+    // list that cannot fit the chunk proves that it repeats earlier rows. A
+    // chunk then owns only the scores that align with its IDs from the end.
     fn first_new(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
@@ -105,17 +106,17 @@ impl PendingLogprobs {
         }
         let count = scores.len();
         let previous = self.previous_scores;
+        let ids = chunk.token_ids();
         if self.cumulative {
             self.previous_scores = previous.max(count);
-            return previous.min(count);
-        }
-        self.previous_scores = count;
-        let ids = chunk.token_ids();
-        if count <= ids.len() && (previous == 0 || count < previous) {
-            return 0;
+        } else {
+            self.previous_scores = count;
+            if count <= ids.len() && (previous == 0 || count < previous) {
+                return 0;
+            }
         }
         let repeated = count - latest_score_positions(ids, scores, 0).count();
-        if repeated == 0 {
+        if repeated == 0 && !self.cumulative {
             return 0;
         }
         self.cumulative = true;
@@ -219,6 +220,7 @@ fn latest_score_positions<'a>(
 pub(crate) struct ChunkEnds {
     latest: ChunkEnd,
     unresolved: VecDeque<ChunkEnd>,
+    left_out: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -285,6 +287,12 @@ impl ChunkEnds {
         Some(self.through(decoder.tokens_resolved(), matched, tail))
     }
 
+    /// Whether a matched stop settled before chunks read after it. Only then
+    /// does a later Complete count output the client never received.
+    pub(crate) fn left_out_chunks(&self) -> bool {
+        self.left_out
+    }
+
     fn through(&mut self, resolved: usize, matched: bool, tail: &mut u64) -> ChunkEnd {
         while self
             .unresolved
@@ -296,6 +304,7 @@ impl ChunkEnds {
         let through = self.unresolved.front().copied().unwrap_or(self.latest);
         if matched {
             *tail += (self.latest.tokens - through.tokens) as u64;
+            self.left_out |= self.latest.tokens > through.tokens;
             self.latest = through;
             self.unresolved.clear();
         }

@@ -1112,6 +1112,38 @@ async fn cumulative_scores_skip_only_rows_already_seen_by_that_choice() {
 }
 
 #[tokio::test]
+async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
+    let frame = |text, scores| {
+        let ids = marked_ids(scores);
+        sglang::GenerateResponse {
+            response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
+                token_ids: marked_ids(text),
+                output_logprobs: Some(sglang::OutputLogProbs {
+                    token_logprobs: vec![-0.5; ids.len()],
+                    token_ids: ids,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    };
+    // The third frame sends no scores; a later list may fill its row in.
+    for last in ["abd", "abcd"] {
+        let mut spec = streaming_spec("<|im_start|>assistant\n", "z", 0, 1);
+        spec.logprobs = true;
+        let frames = vec![
+            frame("a", "a"),
+            frame("b", "ab"),
+            frame("c", ""),
+            frame("d", last),
+        ];
+        let events = marked_stream(spec, scheduler_stream(frames).await).await;
+        assert_eq!(scored_tokens(&events, 0), "abd", "{last}");
+    }
+}
+
+#[tokio::test]
 async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
     for (stop, chunks, expected) in [
         (STOP, &["answer STOP extra"][..], "answer STOP"),
@@ -1276,8 +1308,9 @@ async fn prediction_counts_must_cover_the_same_chunks_as_completion_usage() {
         (&["<", "thin"], 5, 1, true, 2, 1, None),
         (&["<", "x"], 2, 1, true, 2, 1, None),
         (&["<", "x", "more"], 6, 3, true, 2, 1, None),
-        (&["<"], 2, 1, true, 2, 1, None),
+        (&["<"], 1, 1, true, 2, 2, Some(2)),
         (&["<"], 1, 1, false, 1, 1, Some(1)),
+        (&["a", "b<"], 2, 1, false, 3, 1, Some(1)),
         (&["<x"], 2, 1, true, 3, 2, Some(2)),
         (&["<", "think>"], 7, 3, false, 7, 3, Some(1)),
     ] {
@@ -1360,23 +1393,27 @@ async fn events_with_stop(
 async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-    let frame = |text, completion_tokens, reasoning_tokens| sglang::GenerateResponse {
+    // Only the last row's worker counts the prompt on its Complete alone.
+    let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
-            prompt_tokens: 8,
+            prompt_tokens: 8 * prompt,
             completion_tokens,
-            cached_tokens: 2,
+            cached_tokens: 2 * prompt,
             reasoning_tokens,
             ..Default::default()
         })),
         ..Default::default()
     };
     for (next, count, reasoning, complete) in [
-        ("x<think>abcd</think>", 10, 5, false),
-        ("t", 4, 2, true),
-        ("t", 4, 2, false),
+        (Some("x<think>abcd</think>"), 10, 5, false),
+        (Some("t"), 4, 2, true),
+        (Some("t"), 4, 2, false),
+        (None, 3, 1, true),
     ] {
-        let mut frames = vec![frame("a</think><", 3, 1), frame(next, count, reasoning)];
+        let prompt = u32::from(next.is_some());
+        let mut frames = vec![frame("a</think><", 3, 1, prompt)];
+        frames.extend(next.map(|text| frame(text, count, reasoning, prompt)));
         if complete {
             frames.push(sglang::GenerateResponse {
                 response: Some(SchedulerEvent::Complete(sglang::GenerateComplete {
@@ -1412,17 +1449,22 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
             assert_eq!(
                 backend.settlements(),
                 [expected],
-                "chat={chat} {next} {complete}"
+                "chat={chat} {next:?} {complete}"
             );
             if chat {
                 for event in &events {
                     let usage = &event["usage"];
                     assert_eq!(usage["completion_tokens"], 3, "{event}");
-                    let details = &usage["completion_tokens_details"];
-                    assert_eq!(details["accepted_prediction_tokens"], 0, "{event}");
-                    assert_eq!(details["rejected_prediction_tokens"], 0, "{event}");
-                    assert_eq!(details["reasoning_tokens"], 1, "{event}");
+                    assert_eq!(
+                        usage["completion_tokens_details"]["reasoning_tokens"], 1,
+                        "{event}"
+                    );
                 }
+                // A Complete with no chunk left out settles the predictions too.
+                let [accepted, rejected] = if next.is_none() { [2, 1] } else { [0, 0] };
+                let details = &events.last().expect("usage")["usage"]["completion_tokens_details"];
+                assert_eq!(details["accepted_prediction_tokens"], accepted, "{next:?}");
+                assert_eq!(details["rejected_prediction_tokens"], rejected, "{next:?}");
             } else {
                 let delta = events
                     .iter()
