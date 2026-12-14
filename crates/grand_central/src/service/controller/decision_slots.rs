@@ -256,7 +256,6 @@ pub(crate) fn decider_of(model: &str, deciders: usize) -> usize {
 /// also counts the time of every answer ([`DecideStats::answer_times`]).
 #[derive(Debug, Default)]
 pub(crate) struct DecideStats {
-    /// `Busy` answers, each at its reason's number on the wire.
     busy: [AtomicU64; 9],
     /// Decisions that panicked.
     faults: AtomicU64,
@@ -289,16 +288,16 @@ pub(crate) struct DecideStats {
     /// Requests with no pick under the unbound start (no document, or the start's document
     /// waits for the replica's first lead): `Busy` with no reason.
     awaited: AtomicU64,
-    /// Requests their gateway said it asked again: at 0 those that found no lease of the
-    /// request waiting for a dispatch, at 1 those whose earlier lease was ended.
     again: [AtomicU64; 2],
 }
 
 /// Decision counts and answer times have multiple writers when deciders outnumber parts.
 const PARTS: usize = 16;
 
+/// Identifies the metric series for a count reported by [`DecideStats::observe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DecideCounter {
+    /// The reason's wire number indexes [`DecideStats::BUSY`].
     Busy(usize),
     Fault,
     PairSide,
@@ -310,6 +309,7 @@ pub(super) enum DecideCounter {
     HashesCut,
     QueueFull,
     StreamGone,
+    /// A gateway retry ended no lease (0, `none`) or one awaiting dispatch (1, `ended`).
     AskedAgain(usize),
     Undialed,
     BudgetOutlasted,
