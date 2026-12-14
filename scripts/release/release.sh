@@ -906,20 +906,22 @@ else:
 after_text() { # <count> <bump|publish time>: the commits a published version misses, and from where they are counted
   if [ "$2" = bump ]; then printf '%s commit(s) after its bump; the registry gave no publish time' "$1"; else printf '%s commit(s) after it was published (%s)' "$1" "$2"; fi
 }
-commits_changing() { # <ref> <path> <manifest> <publish time or empty>
+commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text diff options...>
   # Skip commits that only refresh lock versions. A failed history read or diff filter invalidates the count.
   local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff
+  shift 4
+  local diff_options=("$@")
   if [ -n "$published" ]; then
     # Committer dates count a pick merged after publication even if it was written earlier.
     set -- --after="$published" "$ref"
   else
-    moved=$(git log -1 --format=%H -G'^version = ' "$ref" -- "$manifest") || return 1
+    moved=$(git log -1 "${diff_options[@]}" --format=%H -G'^version = ' "$ref" -- "$manifest") || return 1
     set -- "${moved:-$ref}..$ref"
   fi
   changed=$(git rev-list "$@" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
   touched=$(git rev-list "$@" -- "$locks") || return 1
   for commit in $touched; do
-    diff=$(git show --no-color --text --format= -U0 "$commit" -- "$locks") || return 1
+    diff=$(git show "${diff_options[@]}" --format= -U0 "$commit" -- "$locks") || return 1
     changed+=$'\n'$(awk -v commit="$commit" '
       /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { print commit; exit }
     ' <<< "$diff") || return 1
@@ -928,7 +930,13 @@ commits_changing() { # <ref> <path> <manifest> <publish time or empty>
 }
 registry_report() { # <ref> <list>: "name version held|free|unread <commits after> <bump|publish time>" per line of <list> (publishable's output), one registry read at a time
   # Both the gate and the plan need a complete report, even under `if` where set -e is off.
-  local ref=$1 list=$2 kind name version manifest path published after state line when pypi=0
+  local ref=$1 list=$2 kind name version manifest path published after state line when pypi=0 options
+  local -a diff_options
+  options=$(PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -c '
+from check_release_versions import TEXT_DIFF_OPTIONS
+
+print(" ".join(TEXT_DIFF_OPTIONS))') || { note "the release diff options could not be read"; return 1; }
+  read -r -a diff_options <<< "$options"
   while read -r kind name version manifest path; do
     state=free; published=""
     if [ "${REGISTRY:-1}" = 0 ]; then
@@ -940,7 +948,7 @@ registry_report() { # <ref> <list>: "name version held|free|unread <commits afte
         [ "$line" = "$version" ] && { state=held; published=$when; }
       done < <(registry_versions "$kind" "$name")
     fi
-    after=$(commits_changing "$ref" "$path" "$manifest" "$published") || die "the commits on $path could not be read"
+    after=$(commits_changing "$ref" "$path" "$manifest" "$published" "${diff_options[@]}") || die "the commits on $path could not be read"
     printf '%s %s %s %s %s\n' "$name" "$version" "$state" "$after" "${published:-bump}"
   done < "$list" | sort
 }

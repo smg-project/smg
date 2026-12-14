@@ -168,8 +168,13 @@ def lock_reason(
         }:
             return f"{path}: {name}: more than its version changed"
         old_version, new_version = was.get("version"), now.get("version")
-        if not isinstance(old_version, str) or not isinstance(new_version, str):
-            return f"{path}: {name}: missing version string"
+        if (
+            not isinstance(old_version, str)
+            or not isinstance(new_version, str)
+            or not VERSION.fullmatch(old_version)
+            or not VERSION.fullmatch(new_version)
+        ):
+            return f"{path}: {name}: invalid or missing version string"
         moved.add((old_version, new_version))
     return None
 

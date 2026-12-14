@@ -800,7 +800,15 @@ def test_the_fix_names_the_refresh_of_a_lock_file_its_own_edits_leave_behind(mod
     assert "  ✗ bench/harness/Cargo.lock — beta v1.0.0, expected v1.0.1" in out
 
 
-@pytest.mark.parametrize("key,value", [("color.ui", "always"), ("core.bigFileThreshold", "64")])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("color.ui", "always"),
+        ("core.bigFileThreshold", "64"),
+        ("diff.external", "echo"),
+        ("diff.lock.textconv", "grep '^version = '"),
+    ],
+)
 def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(
     mod, tmp_path, key, value
 ):
@@ -810,6 +818,8 @@ def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
     git(root, "config", key, value)
+    if key == "diff.lock.textconv":
+        put(root, ".gitattributes", "Cargo.lock diff=lock\n")
     put(root, "Cargo.toml", root_manifest({"tok": "3.0.0"}))
     put(root, "crates/tok/Cargo.toml", manifest("tok", "3.0.0"))
     put(root, "crates/tok/src/lib.rs", "// tok\n")
@@ -842,6 +852,10 @@ def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(
     )
     put(root, harness, more)
     git(root, "commit", "-q", "-am", "chore(bench): a dependency more")
+    if key == "core.bigFileThreshold":
+        assert git(root, "diff", "--numstat", "HEAD^", "HEAD", "--", harness).strip() == (
+            f"-\t-\t{harness}"
+        )
     code, out = check()
     assert code == 1, out
     assert (

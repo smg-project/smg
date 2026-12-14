@@ -6,21 +6,50 @@ import pytest
 from test_release_tools import CANDIDATE_DISPATCHES, Sandbox, ship_lines
 
 
-def test_registry_counts_a_lock_change_git_reports_as_binary(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("core.bigFileThreshold", "64"),
+        ("core.bigFileThreshold", "32"),
+        ("diff.lock.textconv", "grep '^version = '"),
+    ],
+    ids=["binary-lock", "binary-manifest-and-lock", "textconv"],
+)
+def test_registry_counts_substantive_lock_changes(tmp_path: Path, key: str, value: str) -> None:
     repo = Sandbox(tmp_path)
     lock = "crates/symphony/bench/Cargo.lock"
-    original = 'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+    original = (
+        'version = 4\n\n[[package]]\nname = "openapi-gen"\nversion = "0.2.0"\n'
+        '\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "00"\n'
+    )
     repo.commit_main("chore(symphony): a bench lock", lock, original)
+    if key == "diff.lock.textconv":
+        repo.commit_main("chore: configure lock diffs", ".gitattributes", "Cargo.lock diff=lock\n")
     repo.cut()
     repo.git("switch", "--quiet", "release/1.14")
-    repo.git("config", "core.bigFileThreshold", "64")
-    repo.put(lock, original + '\n[[package]]\nname = "serde"\nversion = "1.0.0"\n')
-    repo.git("commit", "--quiet", "-am", "chore(symphony): the bench takes serde")
+    repo.git("config", key, value)
+    refreshed = original.replace("0.2.0", "0.2.1")
+    repo.put(lock, refreshed)
+    repo.git("commit", "--quiet", "-am", "chore(symphony): refresh lock versions")
     repo.land_on_release()
-    assert repo.git("diff", "--numstat", "HEAD^", "HEAD", "--", lock) == f"-\t-\t{lock}"
 
     done = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
-    assert "smg-symphony 0.6.0 (1 commit(s) after its bump" in done.stdout
+    assert "[ok]   registry:" in done.stdout
+    assert "smg-symphony 0.6.0" in done.stdout.split("[note] registry:")[-1]
+
+    updated = refreshed.replace("1.0.0", "1.0.1").replace('checksum = "00"', 'checksum = "11"')
+    repo.put(lock, updated)
+    repo.git("commit", "--quiet", "-am", "chore(symphony): the bench updates a dependency")
+    repo.land_on_release()
+    if key == "core.bigFileThreshold":
+        assert repo.git("diff", "--numstat", "HEAD^", "HEAD", "--", lock) == f"-\t-\t{lock}"
+        manifest = "crates/symphony/Cargo.toml"
+        manifest_diff = repo.git("diff", "--numstat", "v1.13.0", "HEAD", "--", manifest)
+        assert (manifest_diff == f"-\t-\t{manifest}") == (value == "32")
+
+    done = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    assert "smg-symphony 0.6.0 (1 commit(s) after its bump" in done.stdout, done.stdout
 
 
 @pytest.mark.parametrize(
