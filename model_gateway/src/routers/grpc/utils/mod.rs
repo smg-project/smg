@@ -118,7 +118,7 @@ impl PendingLogprobs {
         }
         let requested = Some(requested_alternatives(top));
         let decode = token_decoder(tokenizer);
-        let mut positions = scored_positions(ids, view);
+        let mut positions = scored_positions(ids, view, |id| decoder.stops_on_id(id));
         if decoder.is_stopped() {
             let kept = decoder.tokens_resolved().saturating_sub(prior);
             positions.truncate(positions.partition_point(|&(_, at)| at < kept));
@@ -153,8 +153,13 @@ impl PendingLogprobs {
 // A chunk's scores are its last run of rows equal to its IDs, else the list's
 // longest tail following its IDs in order, matched backward so a repeated ID
 // waits for its last position. Rows before it scored other chunks, and a last
-// row no ID takes scored a stop the worker trimmed: neither is published.
-fn scored_positions(ids: &[u32], scores: ProtoOutputLogProbs<'_>) -> Vec<(usize, usize)> {
+// stop ID no ID of the chunk takes scored a stop the worker trimmed: neither
+// is published.
+fn scored_positions(
+    ids: &[u32],
+    scores: ProtoOutputLogProbs<'_>,
+    stops_on: impl Fn(u32) -> bool,
+) -> Vec<(usize, usize)> {
     let id_at = |row| scores.position(row).map(|score| score.token_id);
     let whole_run = (0..=scores.len().saturating_sub(ids.len()))
         .rev()
@@ -168,7 +173,7 @@ fn scored_positions(ids: &[u32], scores: ProtoOutputLogProbs<'_>) -> Vec<(usize,
     }
     let mut unmatched = ids.iter().enumerate().rev();
     let tail_end = match scores.len().checked_sub(1) {
-        Some(last) if id_at(last).is_some_and(|id| !ids.contains(&id)) => last,
+        Some(last) if id_at(last).is_some_and(|id| stops_on(id) && !ids.contains(&id)) => last,
         _ => scores.len(),
     };
     let mut found = Vec::with_capacity(tail_end.min(ids.len()));

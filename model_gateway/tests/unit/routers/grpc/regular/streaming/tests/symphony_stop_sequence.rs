@@ -1536,8 +1536,15 @@ async fn the_last_local_string_stop_finishes_chat_before_a_worker_error() {
 fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let stop = StringOrArray::String("d".into());
-    let mut decoder =
-        utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
+    let stop_ids = marked_ids("g");
+    let mut decoder = utils::create_stop_decoder(
+        &tokenizer,
+        Some(&stop),
+        Some(&stop_ids),
+        false,
+        false,
+        false,
+    );
     decoder
         .process_tokens(&marked_ids("abcdef"))
         .expect("tokens");
@@ -1576,9 +1583,11 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         // Rows before one no token of the chunk takes scored earlier chunks.
         ("cdef", "cbd", &[2]),
         ("cdef", "cbe", &[]),
-        // A last row no token of the chunk takes scored a stop the worker trimmed.
+        // A last stop ID no token of the chunk takes scored a stop the worker
+        // trimmed; any other such last row scored earlier chunks.
         ("cdef", "dg", &[0]),
         ("cdef", "bdg", &[1]),
+        ("adef", "ab", &[]),
     ] {
         let ids = marked_ids(scored);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {

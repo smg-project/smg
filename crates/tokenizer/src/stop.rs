@@ -355,14 +355,20 @@ impl StopSequenceDecoder {
         self.rules.matcher.is_some()
     }
 
+    /// Whether `token_id` is one of the request's stop token IDs, hidden or visible.
+    pub fn stops_on_id(&self, token_id: TokenIdType) -> bool {
+        self.rules.hidden_stop_ids.contains(token_id)
+            || self.rules.visible_stop_ids.contains(token_id)
+    }
+
     /// The nonempty string stops if every marker ID decodes exactly and filtering
     /// hides no part of a stop except one already enforced by ID.
     pub fn preserved_string_stops(&self, markers: &[&str]) -> Option<&[String]> {
         let patterns = self.rules.matcher.as_ref()?.patterns.as_slice();
-        let stops_on = |id| {
-            self.rules.hidden_stop_ids.contains(id) || self.rules.visible_stop_ids.contains(id)
-        };
-        match self.sequence.preserves_strings(patterns, markers, stops_on) {
+        match self
+            .sequence
+            .preserves_strings(patterns, markers, |id| self.stops_on_id(id))
+        {
             Ok(true) => Some(patterns),
             Ok(false) => None,
             Err(_) => {
