@@ -1128,18 +1128,20 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
             ..Default::default()
         }
     };
-    // The third frame sends no scores; a later list may fill its row in.
-    for last in ["abd", "abcd"] {
+    // A frame may send no scores, and a later list may fill in an earlier row.
+    for (chunks, expected) in [
+        (
+            &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abd")][..],
+            "abd",
+        ),
+        (&[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")], "abd"),
+        (&[("abc", "a"), ("d", "ad"), ("d!x", "abcd")], "ad"),
+    ] {
         let mut spec = streaming_spec("<|im_start|>assistant\n", "z", 0, 1);
         spec.logprobs = true;
-        let frames = vec![
-            frame("a", "a"),
-            frame("b", "ab"),
-            frame("c", ""),
-            frame("d", last),
-        ];
-        let events = marked_stream(spec, scheduler_stream(frames).await).await;
-        assert_eq!(scored_tokens(&events, 0), "abd", "{last}");
+        let frames = chunks.iter().map(|&(text, scores)| frame(text, scores));
+        let events = marked_stream(spec, scheduler_stream(frames.collect()).await).await;
+        assert_eq!(scored_tokens(&events, 0), expected, "{chunks:?}");
     }
 }
 
@@ -1149,10 +1151,11 @@ async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
         (STOP, &["answer STOP extra"][..], "answer STOP"),
         (STOP, &["answer ST", "OP extra"], "answer STOP"),
         (STOP, &["answer ", "STOP extra"], "answer STOP"),
-        ("�", &["answer �<think>extra"], "answer �"),
-        ("�", &["answer �", "<think>extra"], "answer �"),
-        ("�", &["answer �", "�", "<think>extra"], "answer �"),
-        ("�", &["answer ��"], "answer �"),
+        // The decoder holds a literal U+FFFD until the token that releases it.
+        ("�", &["answer �<think>extra"], "answer �<"),
+        ("�", &["answer �", "<think>extra"], "answer �<"),
+        ("�", &["answer �", "�", "<think>extra"], "answer ��<"),
+        ("�", &["answer ��"], "answer ��"),
         ("<", &["answer <tx"], "answer <"),
         ("<", &["answer <", "t", "x"], "answer <"),
         ("th", &["answer <t", "h", "ix"], "answer <th"),
@@ -1393,7 +1396,8 @@ async fn events_with_stop(
 async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-    // Only the last row's worker counts the prompt on its Complete alone.
+    // Rows with no second chunk count the prompt on the Complete alone. The
+    // last one's Complete also counts an end token trimmed past the stop.
     let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
@@ -1410,6 +1414,7 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
         (Some("t"), 4, 2, true),
         (Some("t"), 4, 2, false),
         (None, 3, 1, true),
+        (None, 4, 1, true),
     ] {
         let prompt = u32::from(next.is_some());
         let mut frames = vec![frame("a</think><", 3, 1, prompt)];
@@ -1460,8 +1465,8 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                         "{event}"
                     );
                 }
-                // A Complete with no chunk left out settles the predictions too.
-                let [accepted, rejected] = if next.is_none() { [2, 1] } else { [0, 0] };
+                // A Complete that counts no output past the stop settles the predictions too.
+                let [accepted, rejected] = if count == 3 { [2, 1] } else { [0, 0] };
                 let details = &events.last().expect("usage")["usage"]["completion_tokens_details"];
                 assert_eq!(details["accepted_prediction_tokens"], accepted, "{next:?}");
                 assert_eq!(details["rejected_prediction_tokens"], rejected, "{next:?}");
@@ -1796,7 +1801,7 @@ fn a_stop_can_cross_a_literal_marker_in_a_call_even_at_eof() {
 }
 
 #[test]
-fn a_token_held_until_after_the_close_keeps_its_place_for_min_tokens() {
+fn a_token_held_until_after_the_close_counts_at_the_token_that_releases_it() {
     use llm_tokenizer::mock::MockTokenizer;
 
     let prefix = r#"plan</think><tool_call>{"name":"lookup","arguments":{"city":"<think"#;
@@ -1808,7 +1813,7 @@ fn a_token_held_until_after_the_close_keeps_its_place_for_min_tokens() {
     let stop = StringOrArray::String(">x".into());
     let spec = streaming_spec(OPENED, ">x", 0, 1);
     let rest = spec.stop_rest.as_ref().expect("local stops");
-    for (min_tokens, matched) in [(0, Some(">x")), (1, None)] {
+    for (min_tokens, matched) in [(0, Some(">x")), (1, Some(">x")), (2, None)] {
         let mut decoder =
             utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
         rest.apply(&mut decoder, Some(declared_tools()), min_tokens);
@@ -1818,10 +1823,7 @@ fn a_token_held_until_after_the_close_keeps_its_place_for_min_tokens() {
         }
         decoder.finish_into(&mut text).expect("end");
         assert_eq!(decoder.matched_stop(), matched, "min_tokens {min_tokens}");
-        assert_eq!(
-            decoder.tokens_resolved(),
-            if matched.is_some() { 1 } else { 2 }
-        );
+        assert_eq!(decoder.tokens_resolved(), 2);
     }
 }
 

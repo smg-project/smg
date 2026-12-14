@@ -3895,7 +3895,7 @@ impl<'a> ChatStream<'a> {
     }
 
     /// Speculative counts exist only on Complete. Both usage views take its
-    /// counts unless the choice's local stop left out chunks it counts.
+    /// counts unless it counts output past the choice's local stop.
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
@@ -3908,7 +3908,9 @@ impl<'a> ChatStream<'a> {
         }
 
         let (flushed, through) = choice.finish_decoding(&mut self.tail_tokens)?;
-        let local = through.filter(|_| choice.stopped && choice.chunk_ends.left_out_chunks());
+        let local = through
+            .filter(|_| choice.stopped)
+            .and_then(|end| choice.chunk_ends.settle(end, complete));
         if local.is_none() {
             choice.prompt_tokens = Some(complete.prompt_tokens());
             choice.cached_tokens = complete.cached_tokens();
@@ -4539,7 +4541,11 @@ impl<'a> MessagesStream<'a> {
     }
 
     /// A local stop takes precedence over a later engine finish.
-    fn note_local_stop(&mut self, chunk: Option<ChunkEnd>) {
+    fn note_local_stop(
+        &mut self,
+        chunk: Option<ChunkEnd>,
+        complete: Option<&ProtoGenerateComplete>,
+    ) {
         self.stopped = true;
         self.finish_reason_str = "stop".to_string();
         self.matched_stop = self
@@ -4550,10 +4556,11 @@ impl<'a> MessagesStream<'a> {
             self.chunk_ends
                 .finish(&self.stop_decoder, &mut self.tail_tokens)
         });
-        // A Complete counts the kept output unless the stop left out chunks.
-        if let Some(through) =
-            through.filter(|_| !self.saw_complete || self.chunk_ends.left_out_chunks())
-        {
+        let through = match complete {
+            Some(complete) => through.and_then(|end| self.chunk_ends.settle(end, complete)),
+            None => through,
+        };
+        if let Some(through) = through {
             (self.prompt_tokens, self.cached_tokens) = through.input();
             let (completion, reasoning) = through.output();
             self.engine_thinking_tokens = reasoning;
@@ -4769,7 +4776,7 @@ impl<'a> MessagesStream<'a> {
         }
         self.spare = events.recycle();
         if should_stop {
-            self.note_local_stop(through);
+            self.note_local_stop(through, None);
         }
         Ok(())
     }
@@ -4795,7 +4802,7 @@ impl<'a> MessagesStream<'a> {
         self.engine_thinking_tokens = complete.reasoning_tokens();
         self.cached_tokens = complete.cached_tokens();
         if self.stop_decoder.is_stopped() {
-            self.note_local_stop(None);
+            self.note_local_stop(None, Some(complete));
         }
         // A local stop-decoder match already pinned "stop"; don't let
         // the engine's finish reason overwrite it.
@@ -4835,7 +4842,7 @@ impl<'a> MessagesStream<'a> {
         }
         let flushed = self.finish_decoding()?;
         if self.stop_decoder.is_stopped() {
-            self.note_local_stop(None);
+            self.note_local_stop(None, None);
         }
         let (reader, machine) = &mut self.symphony;
         let finish = if self.finish_reason_str.is_empty() {

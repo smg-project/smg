@@ -3139,11 +3139,7 @@ const fn step_renders_every_token() -> bool {
 /// it is kept out of that path's text.
 #[cold]
 #[inline(never)]
-pub(crate) fn remainder_after_rewrite(
-    decoded: &str,
-    emitted: &str,
-    run_start: usize,
-) -> (String, bool) {
+fn remainder_after_rewrite(decoded: &str, emitted: &str, run_start: usize) -> (String, bool) {
     let common = decoded
         .char_indices()
         .zip(emitted.chars())
@@ -3166,12 +3162,11 @@ impl HuggingFaceTokenizer {
     /// `prefix`, the emitted text of `ids[..prefix_index]`: the length of the
     /// text the ids before the run's first byte piece decode to; `prefix.len()`
     /// when the emitted ids end in no byte piece, or the vocabulary has none.
-    /// Cold, like [`remainder_after_rewrite`], which each of its callers (the
-    /// step, the end-of-input path and a held run's boundary) calls right after
-    /// it, on the rewrite path only.
+    /// Cold, like [`remainder_after_rewrite`], which both of its callers (the
+    /// step and the end-of-input path) call right after it, on the rewrite path only.
     #[cold]
     #[inline(never)]
-    pub(crate) fn streamed_run_start(
+    fn streamed_run_start(
         &self,
         ids: &[TokenIdType],
         prefix_index: usize,

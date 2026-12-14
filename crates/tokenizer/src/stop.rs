@@ -4,7 +4,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, Input};
 use anyhow::Result;
 
 use crate::{
-    sequence::{HeldText, Sequence},
+    sequence::Sequence,
     traits::{self, TokenIdType},
 };
 
@@ -251,9 +251,9 @@ struct Rest {
     inside: bool,
     context: Option<Box<dyn StopContext>>,
     pending: String,
-    // For min_tokens and scores, delayed bytes count at the token that completed them.
+    // Pending text counts at the token whose step released it, where vLLM's
+    // detokenizer counts it for min_tokens.
     token_ends: Vec<(usize, usize)>,
-    held: HeldText,
     matched_at: Option<usize>,
     min_tokens: usize,
     bytes_before_min: usize,
@@ -377,8 +377,8 @@ impl StopSequenceDecoder {
     /// Skip string matches from each opener through its close, inclusive, where
     /// the parser places them in the decoded text; either may span tokens. Set
     /// this before decoding. Stop IDs always apply. Reset restores `inside`. A
-    /// string stop must end past the first `min_tokens` generated tokens, even
-    /// if it starts earlier.
+    /// string stop counts only where the token whose step released its last
+    /// character comes after the first `min_tokens`, even if it starts earlier.
     pub fn rest_string_stops_in(
         &mut self,
         open: Arc<str>,
@@ -396,7 +396,6 @@ impl StopSequenceDecoder {
                 context,
                 pending: String::new(),
                 token_ends: Vec::new(),
-                held: HeldText::default(),
                 matched_at: None,
                 min_tokens: min_tokens as usize,
                 bytes_before_min: 0,
@@ -422,7 +421,6 @@ impl StopSequenceDecoder {
             .and_then(|rest| {
                 rest.matched_at
                     .or_else(|| rest.token_ends.first().map(|&(_, token)| token))
-                    .or_else(|| rest.held.first())
             })
             .unwrap_or_else(|| self.tokens_read())
     }
@@ -574,7 +572,6 @@ impl StopSequenceDecoder {
                 .sequence
                 .append_token_into(token_id, &mut rest.pending)?
             {
-                rest.held.hold(&self.sequence, token_id);
                 return Ok((SequenceDecoderStep::Held, None));
             }
             let text = &rest.pending[before..];
@@ -656,19 +653,10 @@ impl StopSequenceDecoder {
         finish: bool,
         previous: usize,
     ) -> Result<()> {
-        let released = &rest.pending[previous..];
-        let offset = self.decoded_bytes - released.len();
+        let released = rest.pending.len() - previous;
+        let offset = self.decoded_bytes - released;
         if self.sequence.len() <= rest.min_tokens {
             rest.bytes_before_min = self.decoded_bytes;
-        } else if rest
-            .held
-            .first()
-            .is_some_and(|first| first <= rest.min_tokens)
-        {
-            rest.bytes_before_min = offset
-                + rest
-                    .held
-                    .through(&self.sequence, rest.min_tokens, released)?;
         }
         let mut sent = if rest.inside { previous } else { 0 };
         let mut text = rest.pending.as_str();
@@ -713,12 +701,7 @@ impl StopSequenceDecoder {
                             .find(|&&(byte, _)| byte >= last)
                             .map(|&(_, token)| token)
                     } else {
-                        Some(rest.held.token_at(
-                            &self.sequence,
-                            released,
-                            last - offset,
-                            rest.min_tokens,
-                        )?)
+                        Some(self.sequence.len())
                     };
                     text = "";
                     break;
@@ -737,18 +720,11 @@ impl StopSequenceDecoder {
         } else {
             rest.token_ends
                 .retain(|&(byte, _)| byte > self.decoded_bytes - text.len());
-            let mut byte = released.len().saturating_sub(text.len());
-            while byte < released.len() {
-                let token = rest.held.token_at(&self.sequence, released, byte + 1, 0)?;
-                byte = if token == self.sequence.len() {
-                    released.len()
-                } else {
-                    rest.held.through(&self.sequence, token, released)?
-                };
-                rest.token_ends.push((offset + byte, token));
+            if released > 0 {
+                rest.token_ends
+                    .push((self.decoded_bytes, self.sequence.len()));
             }
         }
-        rest.held.clear();
         rest.pending.drain(..consumed);
         Ok(())
     }
@@ -885,7 +861,6 @@ impl StopSequenceDecoder {
             rest.pending.clear();
             rest.token_ends.clear();
             rest.matched_at = None;
-            rest.held.clear();
             rest.bytes_before_min = 0;
             if let Some(context) = &mut rest.context {
                 context.reset();

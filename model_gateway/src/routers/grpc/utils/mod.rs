@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Arc};
 use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
 use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
 
-use super::proto_wrapper::{ProtoGenerateStreamChunk, ProtoOutputLogProbs};
+use super::proto_wrapper::{ProtoGenerateComplete, ProtoGenerateStreamChunk, ProtoOutputLogProbs};
 
 mod chat_utils;
 pub(crate) mod isolation;
@@ -88,39 +88,39 @@ impl StreamLogprobs<'_> {
 #[derive(Default)]
 pub(crate) struct PendingLogprobs {
     rows: Vec<(usize, ChatLogProbsContent)>,
-    previous_scores: usize,
+    /// The last score list's length and last row.
+    previous: (usize, Option<(u32, u32)>),
     cumulative: bool,
 }
 
 impl PendingLogprobs {
     // A cumulative token count can come with per-chunk scores. Only a score
-    // list that cannot fit the chunk proves that it repeats earlier rows. A
-    // chunk then owns only the scores that align with its IDs from the end.
+    // list longer than its chunk proves the lists cumulative; each such list
+    // must repeat the last one before its new rows. A chunk owns only the new
+    // rows that align with its IDs from the end. `None` when a list changed
+    // an earlier row, so none of its rows can be placed.
     fn first_new(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
         scores: ProtoOutputLogProbs<'_>,
-    ) -> usize {
+    ) -> Option<usize> {
         if chunk.chunk_semantics().is_delta() || scores.is_empty() {
-            return 0;
+            return Some(0);
         }
         let count = scores.len();
-        let previous = self.previous_scores;
+        let row = |index| {
+            scores
+                .position(index)
+                .map(|row| (row.token_id, row.logprob.to_bits()))
+        };
+        let (previous, last) = std::mem::replace(&mut self.previous, (count, row(count - 1)));
         let ids = chunk.token_ids();
-        if self.cumulative {
-            self.previous_scores = previous.max(count);
-        } else {
-            self.previous_scores = count;
-            if count <= ids.len() && (previous == 0 || count < previous) {
-                return 0;
-            }
+        self.cumulative |= count > ids.len();
+        let start = if self.cumulative { previous } else { 0 };
+        if start > count || (start > 0 && row(start - 1) != last) {
+            return None;
         }
-        let repeated = count - latest_score_positions(ids, scores, 0).count();
-        if repeated == 0 && !self.cumulative {
-            return 0;
-        }
-        self.cumulative = true;
-        previous.max(repeated).min(count)
+        Some(count - latest_score_positions(ids, scores, start).count())
     }
 
     pub(crate) fn read<'a>(
@@ -134,7 +134,9 @@ impl PendingLogprobs {
         let Some(view) = chunk.output_logprobs() else {
             return self.release(decoder);
         };
-        let skip = self.first_new(chunk, view);
+        let Some(skip) = self.first_new(chunk, view) else {
+            return self.release(decoder);
+        };
         let ids = chunk.token_ids();
         let count = ids.len();
         let through = decoder.tokens_resolved();
@@ -287,10 +289,23 @@ impl ChunkEnds {
         Some(self.through(decoder.tokens_resolved(), matched, tail))
     }
 
-    /// Whether a matched stop settled before chunks read after it. Only then
-    /// does a later Complete count output the client never received.
-    pub(crate) fn left_out_chunks(&self) -> bool {
-        self.left_out
+    /// What a matched stop settles at once the Complete arrives: the stop's
+    /// chunk with the Complete's prompt and cache counts when the worker
+    /// counted output past that chunk, or `None` to keep the Complete's counts.
+    pub(crate) fn settle(
+        &self,
+        through: ChunkEnd,
+        complete: &ProtoGenerateComplete,
+    ) -> Option<ChunkEnd> {
+        // A delta stream's Complete counts only its last delta.
+        let past = self.left_out
+            || (!complete.chunk_semantics().is_delta()
+                && complete.completion_tokens() > through.completion);
+        past.then_some(ChunkEnd {
+            prompt: complete.prompt_tokens(),
+            cached: complete.cached_tokens(),
+            ..through
+        })
     }
 
     fn through(&mut self, resolved: usize, matched: bool, tail: &mut u64) -> ChunkEnd {
