@@ -8,8 +8,6 @@
 //! size of the pools they would select from, so traffic can migrate between
 //! HTTP and gRPC and between regular and disaggregated fleets gradually.
 
-mod lora;
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -59,6 +57,7 @@ use crate::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
+            lora,
             pair_index::PdWire,
             placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
@@ -822,6 +821,62 @@ impl Gateway {
             })
     }
 
+    /// Preserve HTTP-only native contracts. When the model has a SGLang
+    /// gRPC pool, an explicit adapter must not fall through to a family
+    /// that may ignore it, even if that family's router is the default.
+    fn select_router_for_adapter(
+        &self,
+        scope: Option<&InferencePoolScope>,
+        model: &str,
+        adapter: Option<&str>,
+        normalized: bool,
+    ) -> Result<Arc<dyn RouterTrait>, Response> {
+        let pool = scope.map(InferencePoolScope::key);
+        let lora = normalized
+            || (adapter.is_some()
+                && lora::has_sglang_grpc(&self.worker_registry, self.enable_igw, pool, model));
+        if let Some(scope) = scope {
+            return self.select_scoped_router(scope, Some(model), lora);
+        }
+        if lora {
+            self.select_lora_router(model)
+        } else {
+            self.select_router_for_request(Some(model))
+        }
+        .ok_or_else(no_router)
+    }
+
+    /// A normalized adapter must stay on a gRPC router, including under a scope.
+    fn single_router(&self, lora: bool) -> Option<Arc<dyn RouterTrait>> {
+        let default = self.default_router.load();
+        let default = default.as_ref()?;
+        if lora
+            && !matches!(
+                default.id,
+                router_ids::GRPC_REGULAR | router_ids::GRPC_PD | router_ids::GRPC_EPD
+            )
+        {
+            return None;
+        }
+        default.router.clone()
+    }
+
+    fn select_lora_router(&self, model: &str) -> Option<Arc<dyn RouterTrait>> {
+        if !self.enable_igw {
+            return self.single_router(true);
+        }
+        let snapshot = self.worker_registry.generation(model);
+        let size = |pool| snapshot.routing().sglang_grpc_count(pool);
+        let weights = self.family_weights(size);
+        self.pick_router_by_weights(&weights).or_else(|| {
+            self.incomplete_disaggregated_router(
+                size(RoutingPool::GrpcEncode),
+                size(RoutingPool::GrpcPrefill) + size(RoutingPool::GrpcDecode),
+                0,
+            )
+        })
+    }
+
     /// The router that serves `model_id`, or the default router when the
     /// fleet gives no answer.
     pub fn select_router_for_request(
@@ -1096,11 +1151,16 @@ impl RouterTrait for Gateway {
         // borrows the request in place.
         let request = Arc::make_mut(&mut body);
         let scope = scope_of_meta(Some(tenant_meta));
-        let lora_model =
-            match self.normalize_model(scope, &mut request.model, &mut request.lora_path) {
-                Ok(model) => model,
-                Err(response) => return response,
-            };
+        let lora_model = match lora::normalize_model(
+            &self.worker_registry,
+            self.enable_igw,
+            scope.map(InferencePoolScope::key),
+            &mut request.model,
+            &mut request.lora_path,
+        ) {
+            Ok(model) => model,
+            Err(response) => return response,
+        };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         match self.select_router_for_adapter(
             scope,
@@ -1125,7 +1185,13 @@ impl RouterTrait for Gateway {
         model_id: &str,
     ) -> Response {
         let scope = scope_of_meta(Some(tenant_meta));
-        let lora_model = match self.normalize_model(scope, &mut body.model, &mut body.lora_path) {
+        let lora_model = match lora::normalize_model(
+            &self.worker_registry,
+            self.enable_igw,
+            scope.map(InferencePoolScope::key),
+            &mut body.model,
+            &mut body.lora_path,
+        ) {
             Ok(model) => model,
             Err(response) => return response,
         };
@@ -1678,6 +1744,10 @@ mod labelled_draw;
 #[cfg(all(test, feature = "gateway-api"))]
 #[path = "../../tests/unit/routers/gateway/inference_pool.rs"]
 mod inference_pool;
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/lora_routing.rs"]
+mod lora_routing;
 
 #[cfg(test)]
 mod tests {
