@@ -1570,12 +1570,15 @@ impl Format {
             return Some(body);
         };
         let (_, closes) = self.thought_markers(reasoning)?;
-        let begin = match self.thought_from_the_turn_start() {
-            Some((open, _)) if model_opens => {
+        let begin = match model_opens
+            .then(|| self.thought_from_the_turn_start())
+            .flatten()
+        {
+            Some((open, _)) => {
                 let before = self.around(|layout| layout.thought.as_ref()).0;
                 format!("{before}{open}")
             }
-            _ => String::new(),
+            None => String::new(),
         };
         let end = match closes.as_slice() {
             [close] => Bound::Text((*close).to_string()),

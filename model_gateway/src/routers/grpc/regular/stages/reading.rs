@@ -1794,15 +1794,14 @@ mod tests {
                         .and_then(|(_, tag)| serde_json::from_str(tag).ok())
                         .unwrap_or_default();
                     let lead = &tag["format"]["elements"][0];
-                    if lead["type"] != "tag" || !decided.first_token {
-                        wrong.push(format!("{case}: no thought leads {tag}"));
+                    if lead["type"] != "tag" || lead["end"] != "</think>" || !decided.first_token {
+                        wrong.push(format!(
+                            "{case}: no thought closed by `</think>` leads {tag}"
+                        ));
                         continue;
                     }
-                    let output = format!(
-                        "{}plan{}",
-                        lead["begin"].as_str().unwrap_or_default(),
-                        lead["end"].as_str().unwrap_or_default()
-                    );
+                    let output =
+                        format!("{}plan</think>", lead["begin"].as_str().unwrap_or_default());
                     let (reasoning, content) = read_whole(&decided.assignment, &tools, &output);
                     if (reasoning.as_str(), content.as_str()) != ("plan", "") {
                         wrong.push(format!(
