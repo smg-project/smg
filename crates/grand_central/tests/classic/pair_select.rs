@@ -29,8 +29,8 @@
 //! ([`Shed::side`](smg_grand_central::engine::Shed::side)), and the
 //! gateway the pool its search failed on.
 //!
-//! Every recorded row replays so: this crate decides none of them apart
-//! from the gateway.
+//! On the overloaded rows in `overload_pairs` the profiles' draws
+//! replace the gateway's selection by load.
 //!
 //! A row's pair classes are numbered by the replay from the row itself
 //! ([`pairing`]). A sheet replays a second way over the classes a
@@ -474,9 +474,9 @@ fn replayed(row: &Row, by_rule: bool) -> Result<Replayed, String> {
 /// Whether an answer of this crate is the recorded one: the pair, or no
 /// pair for the recorded reason and for the recorded role, which is the
 /// side the shed names.
-fn same(recorded: &Answer, here: &Here, apart: bool) -> bool {
+fn same(recorded: &Answer, here: &Here) -> bool {
     match (recorded, here) {
-        (Answer::Pair(pair), Here::Pair(ours)) => apart || pair == ours,
+        (Answer::Pair(pair), Here::Pair(ours)) => pair == ours,
         (Answer::None { role, why }, Here::None(ours, _, side)) => {
             why == ours && side.is_some_and(|side| side.as_str() == role)
         }
@@ -487,13 +487,20 @@ fn same(recorded: &Answer, here: &Here, apart: bool) -> bool {
 /// What separates this crate's answers from the recorded ones: a sequence
 /// answer for answer, a drawn row pair for pair and share for share. Each
 /// side's shares are of its own draws: the sheet's `draws` counts the
-/// recording's, and a replay's are the sum of its counts. Under `apart`
-/// ([`crate::overload_apart`]) any pair stands for a recorded pair.
-pub(super) fn differences(recorded: &Outcome, here: &Replayed, apart: bool) -> Vec<String> {
-    match (recorded, here) {
+/// recording's, and a replay's are the sum of its counts.
+pub(super) fn differences(
+    recorded: &Outcome,
+    here: &Replayed,
+    eligible: Option<&[[usize; 2]]>,
+) -> Vec<String> {
+    let expected = eligible.map(|pairs| Outcome::Counts {
+        draws: pairs.len() as u32,
+        pairs: pairs.iter().map(|&[p, d]| (p, d, 1)).collect(),
+    });
+    match (expected.as_ref().unwrap_or(recorded), here) {
         (Outcome::Sequence(recorded), Replayed::Sequence(here)) if recorded.len() == here.len() => {
             (recorded.iter().zip(here).enumerate())
-                .filter(|(_, (recorded, here))| !same(recorded, here, apart))
+                .filter(|(_, (recorded, here))| !same(recorded, here))
                 .map(|(at, (recorded, here))| {
                     format!("request {at}: recorded {recorded:?}, replayed {here:?}")
                 })
@@ -508,7 +515,7 @@ pub(super) fn differences(recorded: &Outcome, here: &Replayed, apart: bool) -> V
                 let pair = |&(prefill, decode, _): &(usize, usize, u32)| {
                     *answer == Here::Pair([prefill, decode])
                 };
-                (apart && matches!(answer, Here::Pair(_))) || pairs.iter().any(pair)
+                pairs.iter().any(pair)
             };
             let mut found: Vec<String> = (here.iter())
                 .filter(|(answer, _)| !listed(answer))
@@ -525,7 +532,7 @@ pub(super) fn differences(recorded: &Outcome, here: &Replayed, apart: bool) -> V
                 .iter()
                 .map(|&(prefill, decode, count)| (count, count_of(prefill, decode)))
                 .unzip();
-            if !apart && !same_shares(&shares(&ours, made), &shares(&recorded, *draws), made) {
+            if !same_shares(&shares(&ours, made), &shares(&recorded, *draws), made) {
                 found.push(format!(
                     "recorded {pairs:?} of {draws} draws, replayed those pairs {ours:?} of {made}"
                 ));
@@ -540,7 +547,7 @@ pub(super) fn differences(recorded: &Outcome, here: &Replayed, apart: bool) -> V
 /// answers are the recorded ones.
 fn replay(row: &Row, by_rule: bool) -> Vec<String> {
     match replayed(row, by_rule) {
-        Ok(here) => differences(&row.outcome, &here, crate::overload_apart(&row.name)),
+        Ok(here) => differences(&row.outcome, &here, crate::overload_pairs(&row.name)),
         Err(refused) => vec![format!("refused here: {refused}")],
     }
 }
@@ -611,6 +618,27 @@ fn the_rows_a_pairs_own_shed_once_parted_replay_as_recorded() {
             (1, Vec::new()),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn an_overload_replay_checks_both_partners_and_their_shares() {
+    let name = "pair-one-prefill-over-and-one-stalled";
+    let recorded = Outcome::Counts {
+        draws: 6_000,
+        pairs: vec![(0, 0, 6_000)],
+    };
+    for (other, count, valid) in [
+        (Here::Pair([0, 2]), 3_000, true),
+        (Here::Pair([0, 2]), 1, false),
+        (Here::Pair([1, 1]), 3_000, false),
+        (Here::Pair([0, 1]), 3_000, false),
+        (Here::Pair([0, 3]), 3_000, false),
+        (Here::None("unavailable", "healthy", None), 3_000, false),
+    ] {
+        let here = Replayed::Counts(vec![(Here::Pair([0, 0]), 6_000 - count), (other, count)]);
+        let found = differences(&recorded, &here, crate::overload_pairs(name));
+        assert_eq!(found.is_empty(), valid, "{here:?}: {found:?}");
     }
 }
 

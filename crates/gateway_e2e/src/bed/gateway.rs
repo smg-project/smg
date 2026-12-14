@@ -1,22 +1,31 @@
-//! The gateway of a bed: its command, the wait until it reads every worker
-//! as healthy, and what its worker list says of a worker's load.
+//! The gateway of a bed: its command, the wait until it serves every
+//! worker, and what its worker list says of a worker's load.
 
 use std::{path::Path, time::Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, ensure, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, Bed, Worker, HOST};
+use super::{rows, tokenizer::TOKENIZER, topology::GatewayPlace, Bed, Worker, HOST};
 use crate::{
-    cell::{self, ATTEMPTS, SPEC_FILE},
+    cell::{self, HarnessFlag, SPEC_FILE},
     http,
 };
 
 /// How often the gateway reads its workers' load reports, in milliseconds:
 /// a cell waits for a report to be read, so the read is frequent.
 const LOAD_READ_MS: &str = "100";
+
+/// One gateway of a bed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gateway {
+    pub(super) name: String,
+    pub(super) url: String,
+    /// The address of the gateway's metrics page.
+    pub(super) metrics: String,
+}
 
 /// What a load report counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,19 +37,15 @@ pub struct Load {
 }
 
 impl Bed {
-    /// Starts the gateway `program` in front of the bed's workers, and waits
-    /// until it reads every one of them as healthy.
+    /// Starts the gateway at `place` for `cell`, with its output in
+    /// `<name>.log` of the run folder, and waits by `deadline` until it
+    /// serves every worker that has started.
     pub(super) async fn start_gateway(
         &mut self,
-        program: &Path,
+        place: &GatewayPlace,
         cell: &cell::Cell,
-        dir: &Path,
-        ports: (u16, u16),
-        client: &Client,
         deadline: Instant,
     ) -> Result<()> {
-        let command = self.launch(program, cell, dir, ports);
-        self.spawn("gateway".to_string(), command, dir)?;
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.
         let urls: Vec<String> = self
@@ -48,21 +53,80 @@ impl Bed {
             .iter()
             .map(|worker| worker.url.clone())
             .collect();
-        let workers = format!("{}/workers", self.gateway);
-        self.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
+        ensure!(
+            !urls.is_empty(),
+            "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
+        );
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+        self.spawn(place.name.clone(), command, &dir)?;
+        let (port, metrics_port) = place.ports;
+        let url = format!("http://{HOST}:{port}");
+        self.gateways.push(Gateway {
+            name: place.name.clone(),
+            url: url.clone(),
+            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+        });
+        let tokenizes = cell.workers.iter().any(cell::Worker::speaks_grpc);
+        self.until_serves(&client, &url, &urls, tokenizes, deadline)
             .await
+    }
+
+    /// Waits by `deadline` until the gateway at `url` reads every one of
+    /// `urls` as healthy and, where it `tokenizes` for gRPC workers, answers
+    /// ready: it loads such a worker's tokenizer after it reads it healthy.
+    async fn until_serves(
+        &mut self,
+        client: &Client,
+        url: &str,
+        urls: &[String],
+        tokenizes: bool,
+        deadline: Instant,
+    ) -> Result<()> {
+        let workers = format!("{url}/workers");
+        self.until_ready(client, &workers, deadline, |list| all_healthy(list, urls))
+            .await?;
+        if tokenizes {
+            let readiness = format!("{url}/readiness");
+            self.until_ready(client, &readiness, deadline, |_| true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The address of the gateway `name`, or of the bed's first gateway
+    /// where none is named.
+    pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.url)
+    }
+
+    /// The address of the metrics page of the gateway `name`, or of the
+    /// bed's first gateway where none is named.
+    pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.metrics)
+    }
+
+    fn gateway_named(&self, name: Option<&str>) -> Result<&Gateway> {
+        let mut gateways = self.gateways.iter();
+        let found = gateways.find(|gateway| name.is_none_or(|name| gateway.name == name));
+        found.ok_or_else(|| match name {
+            Some(name) => anyhow!("the bed has no gateway `{name}`"),
+            None => anyhow!("the bed has no gateway"),
+        })
     }
 
     /// The command of the gateway `program` for a cell and this bed's
     /// workers, on a port and a metrics port: the harness's own words, then
-    /// the cell's. The gateway of a cell that leaves requests to it open
-    /// gets one attempt a request: each request then reaches one worker,
-    /// once, and the wait for the workers' count is exact. The limit stands
-    /// among the harness's own words, ahead of the cell's: none of those can
-    /// take it for a value. Every other cell's gateway retries as the cell's
-    /// own words say.
+    /// the cell's. The flags the harness sets for the cell stand among its
+    /// own words, ahead of the cell's: none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
-        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
+        let harness = cell.harness_flags().flat_map(|flag| {
+            let value = match flag {
+                HarnessFlag::OneAttempt => "1",
+                HarnessFlag::Tokenizer => TOKENIZER,
+            };
+            [flag.word(), value]
+        });
         let mut command = Command::new(program);
         command
             .arg("launch")
@@ -73,7 +137,7 @@ impl Bed {
             .arg(dir.join(SPEC_FILE))
             .arg("--debug-headers")
             .args(["--load-monitor-interval-ms", LOAD_READ_MS])
-            .args(one_attempt.into_iter().flatten())
+            .args(harness)
             .arg("--worker-urls")
             .args(self.workers.iter().map(|worker| worker.url.as_str()))
             .args(&cell.gateway.args);
@@ -83,7 +147,7 @@ impl Bed {
     /// What the gateway last read of a worker's load report, or `None`
     /// where it has read none yet.
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
-        let list = http::get_json(client, &format!("{}/workers", self.gateway)).await?;
+        let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
     }
 }

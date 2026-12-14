@@ -1,4 +1,7 @@
-shows: With has-capacity set to refuse, a request that finds every worker overloaded is refused with 503 worker_overload_protection_shed and a Retry-After, with no overload block on the binding.
+shows: A streamed request gets one overload 503 under a one-request budget. The bare shadow agrees because another binding keeps the refusing profile available as an override.
+
+gateway:
+  args: [--retry-max-retries, "1"]
 
 workers:
   - name: a
@@ -25,11 +28,18 @@ expect:
         retry-after: "1"
   - received: { a: 0, b: 0 }
   - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 1
+  - metric:
       name: smg_worker_overload_shed_total
       labels: { stage: selection }
       is: 1
-  # No request stays open, so the gateway reads the body whole.
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: batch, result: passed }
+      is: 1
   - metric:
       name: smg_router_request_body_path_total
-      labels: { path: buffered }
+      labels: { path: streamed }
       is: 1

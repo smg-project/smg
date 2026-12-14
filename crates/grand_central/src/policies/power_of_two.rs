@@ -7,6 +7,7 @@ use crate::{
         decision::Targets,
         framework::{DrawUnit, Picker, Shortlist, TieBand, DRAW_BOUND, DRAW_FROM},
         view::{Candidate, PoolFacts, RequestFacts},
+        RefusedPlaces,
     },
     policies::standard_filters,
     stages::{
@@ -84,44 +85,125 @@ const SMALL_POOL_BOUND: u32 = 1;
 // The small pool's bound is counted against the pickers' own.
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 
-/// The two rows the two-draw pickers compare, drawn first: two distinct
-/// uniform draws over the rows the whole pass keeps, each drawn again while
-/// its row is refused. `false` once [`DRAW_BOUND`] rows were refused before
-/// both were held, a pool with one row kept among them, or
-/// [`SMALL_POOL_BOUND`] row of a pool under [`DRAW_FROM`] rows: the whole
-/// pass decides.
+/// Both pickers draw distinct rows and return the number of retries.
 ///
-/// A pool under [`DRAW_FROM`] rows is drawn from a copy of `draw`, which
-/// leaves the caller's stream where it stood: the whole pass decided such a
-/// pool before a draw did, and orders two rows that tie by the request's own
-/// seed ([`push_two`]). A stream left as it came orders the two drawn rows by
-/// that seed too, so with every row kept the pick of a seed is the pass's;
-/// and the pass behind a refused row reads the stream as if nothing had been
-/// drawn, so its pick of the seed is the one it makes with no draw before it.
+/// Under [`DRAW_FROM`], a draw without retries leaves the tie stream as the
+/// whole pass sees it. A single's fallback keeps that stream. A pair's
+/// fallback masks the seed after a refusal or a lost rank.
 fn draw_two_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> bool {
+    held: Option<(&dyn RefusedPlaces, usize)>,
+) -> Option<u32> {
     // A small pool's count starts as far over zero as its bound stands
     // under the one `draw_kept` counts against: its first refused row ends
     // the draw.
-    let mut own;
-    let (draw, mut refused) = if candidates.len() < DRAW_FROM {
-        own = *draw;
+    let mut own = *draw;
+    let (stream, start) = if candidates.len() < DRAW_FROM {
         (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
     } else {
-        (draw, 0)
+        (&mut *draw, 0)
     };
-    let Some(first) = draw_kept(draw, candidates, None, keep, &mut refused) else {
-        return false;
+    let mut refused = start;
+    let misses = if let Some((held, open)) = held {
+        draw_two_open(stream, candidates, keep, kept, &mut refused, held, open)?
+    } else {
+        let first = draw_kept(stream, candidates, None, keep, &mut refused)?;
+        let second = draw_kept(stream, candidates, Some(first), keep, &mut refused)?;
+        kept.extend([first as u32, second as u32]);
+        0
     };
-    let Some(second) = draw_kept(draw, candidates, Some(first), keep, &mut refused) else {
-        return false;
+    if misses != 0 && start != 0 {
+        *draw = own;
+    }
+    Some(refused - start + misses)
+}
+
+/// An exact hint uses the same ranks as [`two_below`] in the pass.
+/// A refused position spends the budget once, even if it disappears from the hint.
+/// An empty range or the rank miss bound switches the draw to live positions.
+#[inline(never)]
+fn draw_two_open(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    refused: &mut u32,
+    held: &dyn RefusedPlaces,
+    open: usize,
+) -> Option<u32> {
+    let mut misses = 0;
+    let mut open = (1..candidates.len()).contains(&open).then_some(open);
+    let mut rejected = [0; DRAW_BOUND as usize];
+    let mut rejected_len = 0;
+    let mut next = |except, open: &mut Option<usize>| {
+        while *refused < DRAW_BOUND {
+            let seen = &rejected[..rejected_len];
+            let at = if let Some(places) = *open {
+                match held.open_at(except, draw.below(places)) {
+                    Ok(at)
+                        if at < candidates.len() && Some(at) != except && !seen.contains(&at) =>
+                    {
+                        at
+                    }
+                    unusable => {
+                        misses += 1;
+                        let available = unusable.err().unwrap_or(places);
+                        *open = (available != 0 && misses < DRAW_BOUND).then_some(available);
+                        continue;
+                    }
+                }
+            } else {
+                let places = candidates.len() - usize::from(except.is_some());
+                if places == seen.len() {
+                    return None;
+                }
+                let rank = draw.below(places);
+                let at = rank + usize::from(except.is_some_and(|first| first <= rank));
+                if seen.contains(&at) {
+                    misses += 1;
+                    // A fresh uniform rank distributes repeats evenly over untried places.
+                    let mut rank = draw.below(places - seen.len());
+                    let (before, after) = seen.split_at(
+                        except.map_or(seen.len(), |first| seen.partition_point(|&at| at < first)),
+                    );
+                    for &skip in before.iter().chain(except.as_slice()).chain(after) {
+                        if rank < skip {
+                            break;
+                        }
+                        rank += 1;
+                    }
+                    rank
+                } else {
+                    at
+                }
+            };
+            if keep(&candidates[at]) {
+                return Some(at);
+            }
+            rejected[rejected_len] = at;
+            rejected_len += 1;
+            rejected[..rejected_len].sort_unstable();
+            *refused += 1;
+        }
+        None
     };
-    kept.extend([first as u32, second as u32]);
-    true
+    let first = next(None, &mut open)?;
+    if open == Some(1) || candidates.len() == 1 {
+        kept.push(first as u32);
+        return Some(misses);
+    }
+    let mut remaining = open.map(|places| places - 1);
+    let second = next(Some(first), &mut remaining)?;
+    // The pass hands out two rows in place order.
+    if open == Some(2) && remaining == Some(1) {
+        kept.extend([first.min(second) as u32, first.max(second) as u32]);
+    } else {
+        kept.extend([first as u32, second as u32]);
+    }
+    Some(misses)
 }
 
 /// Two distinct uniform positions below `n` (two at least), from the next two
@@ -263,7 +345,20 @@ impl Picker for PowerOfTwo {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept)
+        draw_two_kept(draw, candidates, keep, kept, None).is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    fn draw_first_open(
+        &self,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+        refused: &dyn RefusedPlaces,
+        open: usize,
+    ) -> Option<u32> {
+        draw_two_kept(draw, candidates, keep, kept, Some((refused, open)))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {
@@ -321,7 +416,20 @@ impl Picker for PowerOfTwoCountFirst {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept)
+        draw_two_kept(draw, candidates, keep, kept, None).is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    fn draw_first_open(
+        &self,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+        refused: &dyn RefusedPlaces,
+        open: usize,
+    ) -> Option<u32> {
+        draw_two_kept(draw, candidates, keep, kept, Some((refused, open)))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {

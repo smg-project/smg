@@ -170,8 +170,10 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
-        let find = || {
-            let found = self.load_limits_found(own, (model, phase), pool, loads, now);
+        let mut reopened = false;
+        let mut find = || {
+            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            reopened = woke;
             // What an encode request reads off its prefills' list.
             self.keep_encoders_load_limit(&found);
             found
@@ -180,6 +182,9 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
+        if reopened {
+            own.object.tickets.reported(own.document, now);
+        }
         let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
     }
@@ -197,21 +202,23 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-    ) -> LoadLimitsWord {
+    ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
         let engine = spec.engine();
-        let admitted = engine.admitted()?;
-        let (admission, every, labels) = engine.admission_for(model, phase)?;
-        // An empty pool has no verdicts. Only a scheduler needs its membership.
-        if self.workers.is_empty() && !admitted.schedules(admission) {
-            return None;
-        }
-        let load_limits = admitted.load_limits(admission, model)?;
+        let Some(admitted) = engine.admitted() else {
+            return (None, false);
+        };
+        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+            return (None, false);
+        };
+        let Some(load_limits) = admitted.load_limits(admission, model) else {
+            return (None, false);
+        };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        Some((load_limits, every))
+        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        (Some((load_limits, every)), reopened)
     }
 
     /// Whether an encode request over this list, its prefills', may read
@@ -394,7 +401,14 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        admitted.refresh(&self.clock, now);
+        if admitted.refresh(&self.clock, now) {
+            self.object.tickets.reported(self.document, now);
+        }
+        if limits.needs_unobservable_recheck()
+            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
+        {
+            self.object.tickets.reported(self.document, now);
+        }
         Some((admitted, limits))
     }
 }

@@ -31,11 +31,11 @@ use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
 use super::{
+    decision::PairFallback,
     demands::Demands,
     records::{PoolRecords, RowWords},
+    RefusedPlaces,
 };
-#[cfg(feature = "in-process")]
-use crate::document::NamedBuilds;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -966,6 +966,21 @@ pub trait Picker: Lifecycle + Debug {
         _draw: &mut Draw,
     ) -> bool {
         false
+    }
+
+    /// [`Picker::draw_first`] by rank among `open` places, or by position if the view cannot narrow them.
+    /// Return the number of retries, including lost ranks, or `None` to run the pass.
+    #[cfg(feature = "in-process")]
+    fn draw_first_open(
+        &self,
+        _candidates: &[Candidate],
+        _keep: &mut dyn FnMut(&Candidate) -> bool,
+        _kept: &mut Vec<u32>,
+        _draw: &mut Draw,
+        _refused: &dyn RefusedPlaces,
+        _open: usize,
+    ) -> Option<u32> {
+        None
     }
 
     /// Orders the rows [`Picker::draw_first`] left in `kept`; `scores[i]`
@@ -6249,10 +6264,7 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
     from != usize::MAX && DRAWS_ITS_PASS.contains(&profile.picker.name())
 }
 
-/// One side of a pair asked by its draw: the
-/// fixed rows of its list, the buffer a record is written into, and the
-/// writer of one record, which stamps the pair's host's answer of the
-/// record's place.
+/// Fixed rows, their buffer and a writer that stamps the host's gate answer at each drawn place.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
@@ -6798,53 +6810,34 @@ fn pick_drawn_admitted(
     targets.as_slice().first().copied()
 }
 
-/// One side of a pair by its draw ([`Engine::decide_pair_drawn`]): the two
-/// rows the seed's stream draws over `fixed`, each written at its place
-/// (`write`) and put to the profile's tests, then scored and ordered as
-/// [`run_drawn_written`] orders a single's.
+/// Draw, test and order one side in `room` to avoid copying targets. Read it only on success.
+/// A lost rank can retry at any size. A refused row can retry from [`DRAW_FROM`] rows.
 ///
-/// Where no row is refused, two rows that tie are ordered by the seed as
-/// it came, as the whole pass orders them. From [`DRAW_FROM`] rows a pick
-/// of two draws again past a refused row, as a single's draw does, and
-/// orders a tie by its stream past the draws. A side whose draw is its
-/// pass's would hand out fewer alternates behind a refused row, so a
-/// refused row leaves it no pick. `None` where the draw names no pick: the
-/// caller decides the pair whole, by a stream nothing was drawn from.
-///
-/// The pick is made in `room`, which the caller lends, and answered where
-/// it stands there: the picker pushes its targets there and the trace is
-/// written there, as a side's run makes its pick ([`score_side`]).
-/// Answered as a value, the pick's targets were copied into it. A draw
-/// that names no pick leaves `room` with nothing a caller reads.
-///
-/// One copy a kind of side, chosen where the side is entered: a pick of
-/// two's holds no test of the other kinds. `PASS` is a side whose draw is
-/// its whole pass's ([`draws_its_pass`]): its trace is the pass's
-/// own, the list's first rows. `ONE` is such a side that hands out one
-/// target, a pair's prefill: the join takes its first target and drops
-/// the rest ([`Targets::pair_under`]). Behind the first row it keeps, the
-/// draw is told yes of a row nobody writes or tests, and the rows kept
-/// are cut to that first one before any is read.
+/// Specialize by side so a pick of two pays no test for the other kinds.
+/// Under `PASS` the draw has the whole pass's trace and would lose alternates
+/// on a refusal, so it gives up. For a `ONE` prefill [`Targets::pair_under`]
+/// takes only the first target. Accept later rows without writing or testing
+/// them and drop them before any read.
 #[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the draw's inputs, the host's two halves of a row (the fixed rows, the buffer and the write) and the room"
+    reason = "the draw's inputs, the side, its refused places, scratch and both outputs"
 )]
 #[inline(never)]
 fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     engine: &Engine,
-    index: u16,
+    (index, tests_gate): (u16, bool),
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
-    fixed: &[Candidate],
-    rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    (fixed, rows, write): DrawnSide<'_>,
+    refused_places: Option<(&dyn RefusedPlaces, usize)>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
+    fallback: &mut PairFallback,
 ) -> Option<&'r mut Pick> {
     let at = usize::from(index);
-    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
+    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]?);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     #[cfg(debug_assertions)]
     for (row, fixed) in rows.iter_mut().zip(fixed) {
@@ -6855,50 +6848,53 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     buf.reserve_empty(fixed.len());
-    let masked = tests.is_some_and(|tests| tests.masked(cx));
-    let mut refused = false;
-    // The row a draw lands on, written at its place with its host's answer:
-    // the written record is the one the tests are asked about, as in the pass.
+    let masked = tests.masked(cx);
+    let (mut retried, mut gate_refused) = (false, false);
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
             write(fixed, row);
-            let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            if tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)) {
+                return true;
             }
+            let admitted = match facts.phase {
+                Phase::Prefill => row.has_capacity,
+                Phase::Decode => row.has_room,
+                Phase::Single | Phase::Encode => true,
+            };
+            gate_refused |= tests_gate && !admitted;
+            false
         });
-        refused |= !kept;
+        retried |= !kept;
         kept
     };
-    // The stream is the draw's own: the order below reads the seed of
-    // `facts` unless a row was refused.
     let mut draw = Draw::new(facts.seed);
     let picker = &*profile.picker;
     let drew = if ONE {
-        // Behind the first row the side keeps, its draw is told yes of a
-        // row nobody writes or tests. The flag is this closure's own: a
-        // side of another kind builds neither.
         let mut held = false;
         let mut first = |fixed: &Candidate| {
-            held || {
-                held = ask(fixed);
-                held
-            }
+            held = held || ask(fixed);
+            held
         };
         buf.draw_first(picker, facts, pool, fixed, &mut first, &mut draw)
+    } else if let Some((set, open)) = refused_places {
+        let retries = picker.draw_first_open(fixed, &mut ask, &mut buf.kept, &mut draw, set, open);
+        retried |= retries != Some(0);
+        retries.is_some()
     } else {
         buf.draw_first(picker, facts, pool, fixed, &mut ask, &mut draw)
     };
-    if !drew || (PASS && refused) {
+    if retried {
+        fallback.retry(gate_refused);
+    }
+    if !drew || (PASS && retried) {
         return None;
     }
     if ONE {
         buf.keep_front(1);
     }
-    // Behind a refused row the draws read the values the pass's order reads.
+    // Any retry can spend the value the pass would use for a tie.
     let resumed;
-    let order = if refused {
+    let order = if retried {
         resumed = RequestFacts {
             seed: draw.state(),
             ..*facts
@@ -6938,8 +6934,8 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
     };
-    // A draw that refused no row counts every row; one that refused counts none.
-    pick.trace.survivors = if refused {
+    let narrowed = refused_places.is_some_and(|(_, open)| (1..fixed.len()).contains(&open));
+    pick.trace.survivors = if retried || narrowed {
         Survivors::NOT_COUNTED
     } else {
         Survivors::counted(fixed.len() as u32)
@@ -7844,8 +7840,6 @@ pub struct Engine {
     /// ([`Self::names_any`]).
     #[cfg(feature = "in-process")]
     names_any: bool,
-    #[cfg(feature = "in-process")]
-    named_builds: Option<Box<NamedBuilds<Self>>>,
     /// Per profile, whether no stage of it reads a fact of a request
     /// beside its seed and the decision's instant: every scorer and the
     /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
@@ -9495,16 +9489,6 @@ impl RowTest<'_> {
 }
 
 impl Engine {
-    #[cfg(feature = "in-process")]
-    pub(crate) fn keep_named_builds(&mut self, builds: NamedBuilds<Self>) {
-        self.named_builds = Some(Box::new(builds));
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn take_named_builds(&mut self) -> Option<Box<NamedBuilds<Self>>> {
-        self.named_builds.take()
-    }
-
     /// The engine of `profiles` under `bindings`. `needs` is what no stage
     /// declares: a sessions rule's counts and the view's list of headers.
     /// Every profile's stages are folded in here, so the summary
@@ -10138,8 +10122,6 @@ impl Engine {
             some_hold_ahead,
             #[cfg(feature = "in-process")]
             names_any: false,
-            #[cfg(feature = "in-process")]
-            named_builds: None,
             reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
@@ -11297,9 +11279,58 @@ impl Engine {
     /// end trues it up and its place needs no lease for one.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
-        !self.sent_credits.is_empty()
+        (!self.sent_credits.is_empty() || self.admitted_reads_sends())
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Whether an active admission has a load limit that reads sends (such as
+    /// `sent.requests`, `sent.tokens`, `sent.uncached_tokens`, or
+    /// `sent.in_flight`). Report-only load limits do not track sends.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads admission state under `in-process`"
+        )
+    )]
+    fn admitted_reads_sends(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            self.admitted.as_ref().is_some_and(|on| on.reads_sends())
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
+    }
+
+    /// Whether an active admission has a load limit that reads `sent.in_flight`.
+    #[cfg(feature = "in-process")]
+    fn admitted_reads_in_flight(&self) -> bool {
+        self.admitted
+            .as_ref()
+            .is_some_and(|on| on.reads_in_flight())
+    }
+
+    /// Whether a dispatch reaches an admission's send-reading load limits.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads dispatch routing under `in-process`"
+        )
+    )]
+    #[inline(always)]
+    pub(super) const fn tells_load_limits(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            matches!(self.tells, Tells::LoadLimits | Tells::LoadLimitsHolding)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
     }
 
     /// Whether an admission of the document that is on states a limit of
@@ -11339,11 +11370,17 @@ impl Engine {
     /// worker sampled behind them states them. No profile of such a
     /// document writes a time limit of a send: the validation refuses one
     /// where no stage of the profile reads the count.
+    /// Under `sent.in_flight`, an unleased single placement must preserve its
+    /// engine notification target even when no admission pool has listed its
+    /// worker yet: a sibling admission may join the worker before the
+    /// placement acquires its `WorkerLoadGuard`, and acquiring or dropping
+    /// that guard must still update the sibling's latch.
     #[cfg(feature = "in-process")]
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
             && self.seat_flags & ADMISSIONS != 0
             && self.sent_of.iter().all(Option::is_none)
+            && !self.admitted_reads_in_flight()
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -11355,7 +11392,7 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         // An admission's load limits take each send behind the tallies, out of
         // line with them and on a road of their own.
-        let load_limits = self.seat_flags & ADMISSIONS != 0;
+        let load_limits = self.admitted_reads_sends();
         self.tells = match (load_limits, holding) {
             (false, false) => Tells::Whole,
             (false, true) => Tells::Holding,
@@ -11416,7 +11453,7 @@ impl Engine {
     /// [`Self::with_sends`] but for a rate limit's true-up: `hears` with what
     /// the counts of sends and a hold's load limits take.
     fn with_counts(&self, hears: EventSet) -> EventSet {
-        if self.sent_credits.is_empty() {
+        if self.sent_credits.is_empty() && !self.admitted_reads_sends() {
             return hears;
         }
         let hears = hears.with(EventKind::Dispatched);
@@ -14350,15 +14387,10 @@ impl Engine {
         let (model, phase) = (facts.model, facts.phase);
         // Reuse the binding the live decision kept. Otherwise look up the
         // binding and its shadow rules together, by table or by a walk.
+        let binding_and_rules = |at: usize| self.bindings.get(at).zip(self.shadow_rules.get(at));
         let (entry, &(placing, vetoed)) = match &self.by_model {
-            _ if FOUND => {
-                let at = scratch.found? as usize;
-                (self.bindings.get(at)?, self.shadow_rules.get(at)?)
-            }
-            Some(by_model) => {
-                let at = by_model.find(&self.bindings, model, phase)?;
-                (self.bindings.get(at)?, self.shadow_rules.get(at)?)
-            }
+            _ if FOUND => binding_and_rules(scratch.found? as usize)?,
+            Some(by_model) => binding_and_rules(by_model.find(&self.bindings, model, phase)?)?,
             None => {
                 let mut bound = self.bindings.iter().zip(&self.shadow_rules);
                 bound.find(|(entry, _)| entry.takes(model, phase))?

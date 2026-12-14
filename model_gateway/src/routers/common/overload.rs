@@ -66,11 +66,19 @@ pub(crate) fn routable_but_for_veto(worker: &dyn Worker) -> bool {
 /// exactly the worker-type / connection-mode filter selection used. Unhealthy
 /// or circuit-blocked workers must not suppress the verdict on the ready pool.
 pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
+    selection_overloaded(candidates, false)
+}
+
+/// A binding may restrict the pool or replace worker flags with a load limit.
+pub(crate) fn selection_overloaded(
+    candidates: &[Arc<dyn Worker>],
+    saturated_by_policy: bool,
+) -> bool {
     let mut ready = candidates
         .iter()
         .filter(|w| routable_but_for_veto(w.as_ref()))
         .peekable();
-    ready.peek().is_some() && ready.all(|w| w.is_overloaded())
+    ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
 }
 
 /// Shed when every worker selection could have used is flagged overloaded
@@ -85,15 +93,10 @@ pub fn shed_if_all_overloaded(
     model_id: &str,
     shedding: bool,
 ) -> Option<Response> {
-    if !shedding || !all_overloaded(candidates) {
-        return None;
-    }
-    Some(refuse_all_overloaded(model_id))
+    (shedding && all_overloaded(candidates)).then(|| selection_shed(model_id))
 }
 
-/// The 503 for a pool whose every worker is overloaded, by the workers'
-/// own flags or by the policy's load limits.
-pub(crate) fn refuse_all_overloaded(model_id: &str) -> Response {
+pub(crate) fn selection_shed(model_id: &str) -> Response {
     shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,

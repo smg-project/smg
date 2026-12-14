@@ -89,14 +89,13 @@ fn door_in(term: u64) -> (Arc<MemoryStore>, MembershipCalls) {
 }
 
 /// A life's number at a door whose count starts at zero.
-fn life(term: u64, epoch: u64) -> u64 {
-    super::life(term, 0, epoch)
+fn life(term: u64, used: u64) -> u64 {
+    store::membership::life(term, 0, used)
 }
 
-/// The id of the life the door numbers under [`TERM`] in a store that
-/// stands at `epoch`.
-fn numbered(url: &str, epoch: u64) -> WorkerId {
-    identity(url, life(TERM, epoch))
+/// The next id under [`TERM`] after `used` registrations.
+fn numbered(url: &str, used: u64) -> WorkerId {
+    identity(url, life(TERM, used))
 }
 
 fn spec(url: &str) -> proto::WorkerSpec {

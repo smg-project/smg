@@ -649,12 +649,22 @@ A report ends the count of the sends before it, and such a load limit reads noth
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 
-**Placement and queue capacity.**
-A failed HTTP poll preserves the record and its sample time.
-Withdrawing a record removes its measured capacity and overload marks, so the worker can still serve if it passes the other filters.
+**Missing or stale measurements close the limits that need them.**
+A failed poll leaves the last sample and its original time intact.
+A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
+A limit on sends alone needs neither.
 
-Limits reject records missing required values or exceeding the spec's optional age bound (`view.max_report_age_ms`).
-Signals use their own `max_age_ms`, while limits on sends alone need no report or signal.
+**A worker starts idle until its first report.**
+At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.
+If the worker has no report or withdrawal, the monitor starts it with an idle record for admission alone.
+A `load.` limit counts it as idle until the record goes stale or the engine answers.
+The starting record acknowledges no sends.
+
+Only the latest successful poll can withdraw a pinned rank by omitting it.
+A failed fetch for another model leaves that answer in force, even if the failure reaches the monitor first.
+A push received since that poll began keeps the rank's record.
+A registry rebuild preserves the last publication for each registration without refreshing its sample.
+A full stop clears those records, so the next start can count the same workers anew.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.
@@ -1581,12 +1591,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - A new leader files an older leader's tickets by queue priority, then by number, ahead of its own in the same queue.
   A ticket a gateway minted counts as a new arrival.
 
-- A controller that runs alone leads the same term at each start, and each run starts its count of tickets at a number it draws.
-  So a number of the run before names no ticket of the new run, and the request that states it is a new arrival.
-
-- Two draws can still meet: the odds are about the tickets that both runs issue inside one longest wait, in 2^31.
-  A held request can then be answered another request's ticket.
-  Whichever of the two asks first at its turn is placed, and the other is a new arrival.
+- After a lone controller restarts under a higher term, a request that queues again keeps its older ticket number if the new controller has it free.
 
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.

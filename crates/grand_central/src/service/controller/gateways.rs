@@ -404,8 +404,8 @@ impl SessionPlace {
         Ok(step())
     }
 
-    /// Waits until every frame handed before the call is applied. Frames handed later, by any
-    /// gateway, do not extend the wait.
+    /// Waits until every frame handed before the call is applied. A file's mark may also cover
+    /// frames handed after the call.
     pub(super) async fn wait_for_reports(&self, term: u64) -> Result<(), Refused> {
         let store = &self.gateways.store;
         let mut marks = Vec::new();

@@ -1,6 +1,3 @@
-# Every request goes to one of two workers in turn, among those under the
-# load limit of 8 waiting requests.
-# Where every worker is at it, the profile refuses the request.
 apiVersion: smg.policy/v1
 view: { max_report_age_ms: 30000 }
 admissions:
@@ -12,7 +9,20 @@ profiles:
   default:
     filter: [healthy, { has-capacity: { refuse_when_all_overloaded: true } }]
     pick: round-robin
+  bare:
+    filter: [healthy, has-capacity]
+    pick: round-robin
+admissions:
+  batch:
+    share: 1.0
+    rate_limits:
+      - { by: admission, requests_per_minute: 1, mode: enforce }
 bindings:
+  - match: { model: mock-model }
+    profile: default
+    admission: batch
+    shadow: bare
+    override: allowed
   - match: { model: "*" }
     profile: default
     admission: worker_load

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{canary_names, own_names, Engine, StageRegistry};
+use super::{canary_names, own_names, BuildFor, Engine, StageRegistry};
 use crate::{
     document::spec::{
         sheds, BindingSpec, FilterSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames,
@@ -17,34 +17,6 @@ use crate::{
     document::{Build, NamedBuilds},
     stages::filters::HasCapacity,
 };
-
-/// Refuses the first of `bindings` whose overload block is on or sheds where
-/// a profile that can decide its requests lists no `not-overloaded`. Under
-/// `override: allowed` that is also each profile `nameable` takes, by the
-/// binding's place and the profile's name.
-fn check_overload_filters(
-    bindings: &[BindingSpec],
-    profiles: &BTreeMap<String, ProfileSpec>,
-    nameable: impl Fn(usize, &str) -> bool,
-) -> Result<(), SpecError> {
-    let lacks = |name: &&str| !vetoes(profiles, name);
-    for (index, binding) in bindings.iter().enumerate() {
-        if !asks_veto(binding) {
-            continue;
-        }
-        let own = binding.profile.iter().flat_map(ProfileNames::names);
-        let mut lacking = own.chain(canary_names(binding)).find(lacks);
-        if lacking.is_none() && binding.profile_override == Override::Allowed {
-            let mut named = profiles.keys().map(String::as_str).filter(lacks);
-            lacking = named.find(|name| nameable(index, name));
-        }
-        if let Some(profile) = lacking {
-            let profile = profile.to_owned();
-            return Err(SpecError::OverloadWithoutFilter { index, profile });
-        }
-    }
-    Ok(())
-}
 
 fn refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, bool)> + '_ {
     profile
@@ -182,138 +154,150 @@ impl PolicySpec {
         Ok(refusal)
     }
 
-    fn include_overrides(
+    fn binding_refusal(
         &self,
-        at: usize,
-        rules: &mut [Option<bool>],
+        binding: &BindingSpec,
         mut eligible: impl FnMut(&str) -> bool,
-    ) -> Result<(), SpecError> {
+    ) -> Result<bool, SpecError> {
+        let block = binding
+            .overload
+            .as_ref()
+            .and_then(|block| block.shed_when_all_vetoed.then_some(true));
+        let own = binding.profile.iter().flat_map(ProfileNames::names);
+        let mut rule = self.refusal_of(block, own.chain(canary_names(binding)))?;
+        if binding.profile_override != Override::Allowed {
+            return Ok(rule == Some(true));
+        }
         for (name, profile) in &self.profiles {
-            let changes = |(_, said)| rules.iter().any(|rule| *rule != Some(said));
-            if !refusals(profile).any(changes)
-                || !self.has_required_veto(at, name)
-                || !eligible(name)
+            if refusals(profile).any(|(_, said)| rule != Some(said))
+                && self.has_required_veto(binding, name)
+                && eligible(name)
             {
+                rule = self.refusal_of(rule, [name.as_str()])?;
+            }
+        }
+        Ok(rule == Some(true))
+    }
+
+    /// Named variants inherit the binding's rule so they never judge their own eligibility.
+    pub(super) fn resolve_overload(
+        &self,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+        mut purpose: BuildFor<'_, Engine>,
+    ) -> Result<Option<Vec<(bool, bool)>>, SpecError> {
+        if matches!(purpose, BuildFor::Override) {
+            return Ok(None);
+        }
+        let mut rules = Vec::with_capacity(self.bindings.len());
+        let mut audit = None;
+        if self.bindings.is_empty() {
+            let names = self.profiles.keys().map(String::as_str);
+            let sheds = self.refusal_of(None, names)? == Some(true);
+            rules.push((sheds, false));
+        }
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let live = self.binding_refusal(binding, |name| {
+                let Some(turned) = self.naming_on(at, name) else {
+                    return false;
+                };
+                let built = turned.build_for(catalog, denied_headers, BuildFor::Override);
+                if let BuildFor::Application(builds) = &mut purpose {
+                    return builds.check(at, name, built.ok());
+                }
+                built.is_ok()
+            })?;
+            let shadow = match &binding.shadow {
+                None => live,
+                Some(_) if binding.profile_override == Override::Locked => {
+                    let mut promoted = binding.clone();
+                    promote(&mut promoted, false);
+                    self.binding_refusal(&promoted, |_| false)?
+                }
+                Some(shadow) => {
+                    let ordinary;
+                    let promoted: &Self = if is_audit(shadow) {
+                        audit.get_or_insert_with(|| self.promoted(None))
+                    } else {
+                        ordinary = self.promoted(Some(at));
+                        &ordinary
+                    };
+                    promoted.binding_refusal(&promoted.bindings[at], |name| {
+                        promoted.can_name(at, name, catalog, denied_headers)
+                    })?
+                }
+            };
+            rules.push((live, shadow));
+        }
+        Ok(Some(rules))
+    }
+
+    /// A block that enables the veto or sheds needs `not-overloaded` on
+    /// every deciding profile, including overrides the host would accept.
+    pub(super) fn check_overload_filters(
+        &self,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<(), SpecError> {
+        let lacks = |name: &&str| !vetoes(&self.profiles, name);
+        for (index, binding) in self.bindings.iter().enumerate() {
+            if !asks_veto(binding) {
                 continue;
             }
-            for rule in &mut *rules {
-                *rule = self.refusal_of(*rule, [name.as_str()])?;
+            let own = binding.profile.iter().flat_map(ProfileNames::names);
+            let mut lacking = own.chain(canary_names(binding)).find(lacks);
+            if lacking.is_none() && binding.profile_override == Override::Allowed {
+                let mut named = self.profiles.keys().map(String::as_str).filter(lacks);
+                lacking = named.find(|name| self.can_name(index, name, catalog, denied_headers));
+            }
+            if let Some(profile) = lacking {
+                let profile = profile.to_owned();
+                return Err(SpecError::OverloadWithoutFilter { index, profile });
             }
         }
         Ok(())
     }
 
-    /// A shadow replaces just the sides it names. Resolve that binding separately
-    /// so an audit cannot change what the live decision serves.
-    pub(super) fn resolve_overload(
-        &self,
-        engine: &mut Engine,
-        catalog: &StageRegistry,
-        denied_headers: &[&str],
-        applying: bool,
-    ) -> Result<(), SpecError> {
-        #[cfg(not(feature = "in-process"))]
-        let _ = applying;
-        #[cfg(feature = "in-process")]
-        let mut checked = None;
-        let mut promotion = None;
-        if self.bindings.is_empty() {
-            let names = self.profiles.keys().map(String::as_str);
-            let sheds = self.refusal_of(None, names)? == Some(true);
-            engine.set_overload_refusal(0, sheds, false);
-        }
-        for (at, binding) in self.bindings.iter().enumerate() {
-            let block = binding
-                .overload
-                .as_ref()
-                .and_then(|block| block.shed_when_all_vetoed.then_some(true));
-            let canary = canary_names(binding);
-            let own = binding.profile.iter().flat_map(ProfileNames::names);
-            let live = self.refusal_of(block, own.chain(canary.iter().copied()))?;
-            let shadow = match &binding.shadow {
-                None => live,
-                Some(ShadowSpec::Profile(name)) => {
-                    let names = std::iter::once(name.as_str()).chain(canary);
-                    self.refusal_of(block, names)?
-                }
-                Some(ShadowSpec::Sides(sides)) => {
-                    let own = binding.profile.iter().flat_map(ProfileNames::sides);
-                    let names =
-                        own.map(|(side, name)| sides.get(side).map_or(name, String::as_str));
-                    self.refusal_of(block, names.chain(canary))?
-                }
-            };
-            let mut rules = [live, shadow];
-            if binding.profile_override == Override::Allowed {
-                let audited = binding.shadow.as_ref().is_some_and(is_audit);
-                let count = if audited { 1 } else { 2 };
-                self.include_overrides(at, &mut rules[..count], |name| {
-                    let Some(turned) = self.naming_on(at, name) else {
-                        return false;
-                    };
-                    let built = turned.built_but_the_overload_rule(catalog, denied_headers);
-                    #[cfg(feature = "in-process")]
-                    if applying {
-                        let builds = checked.get_or_insert_with(NamedBuilds::new);
-                        return builds.check(at, name, built.ok());
-                    }
-                    built.is_ok()
-                })?;
-                if audited {
-                    let promoted = promotion.get_or_insert_with(|| self.promoted_audit());
-                    promoted.include_overrides(at, &mut rules[1..], |name| {
-                        promoted.can_name(at, name, catalog, denied_headers)
-                    })?;
-                }
-            }
-            let [live, shadow] = rules;
-            engine.set_overload_refusal(at, live == Some(true), shadow == Some(true));
-        }
-        #[cfg(feature = "in-process")]
-        if let Some(builds) = checked {
-            engine.keep_named_builds(builds);
-        }
-        check_overload_filters(&self.bindings, &self.profiles, |at, name| {
-            self.can_name(at, name, catalog, denied_headers)
-        })
-    }
-
-    /// Restore audited names before checking overrides. A renamed profile
-    /// can still be live on another binding or its canary.
-    fn promoted_audit(&self) -> Self {
+    /// An ordinary shadow replaces one binding. An audit replaces all its
+    /// bindings together, each side running the definition the audited
+    /// revision gives it, and carries its override-only profiles under `audit/`.
+    fn promoted(&self, ordinary: Option<usize>) -> Self {
         let mut promoted = self.clone();
-        let mut replaced: BTreeSet<_> = self.bindings.iter().flat_map(own_names).collect();
-        for binding in &mut promoted.bindings {
-            if !binding.shadow.as_ref().is_some_and(is_audit) {
-                continue;
-            }
-            match (binding.shadow.take(), &mut binding.profile) {
-                (Some(ShadowSpec::Profile(name)), own) => {
-                    *own = Some(ProfileNames::One(
-                        name.trim_start_matches(AUDIT_PREFIX).to_owned(),
-                    ));
+        if let Some(at) = ordinary {
+            promote(&mut promoted.bindings[at], false);
+        } else {
+            for binding in &mut promoted.bindings {
+                if binding.shadow.as_ref().is_some_and(is_audit) {
+                    promote(binding, true);
                 }
-                (Some(ShadowSpec::Sides(shadows)), Some(ProfileNames::Sides(sides))) => {
-                    for (side, name) in shadows {
-                        sides.insert(side, name.trim_start_matches(AUDIT_PREFIX).to_owned());
-                    }
-                }
-                _ => {}
             }
         }
-        for binding in &promoted.bindings {
-            for name in own_names(binding).into_iter().chain(canary_names(binding)) {
-                replaced.remove(name);
+        let bound: BTreeSet<_> = promoted
+            .bindings
+            .iter()
+            .flat_map(|binding| own_names(binding).into_iter().chain(canary_names(binding)))
+            .collect();
+        if let Some(at) = ordinary {
+            for name in self.bindings[at]
+                .profile
+                .iter()
+                .flat_map(ProfileNames::names)
+            {
+                if !bound.contains(name) {
+                    promoted.profiles.remove(name);
+                }
             }
-        }
-        promoted
-            .profiles
-            .retain(|name, _| !replaced.contains(name.as_str()));
-        for (name, profile) in &self.profiles {
-            if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
-                promoted
-                    .profiles
-                    .insert(original.to_owned(), profile.clone());
+        } else {
+            promoted
+                .profiles
+                .retain(|name, _| bound.contains(name.as_str()));
+            // An audit shadows every side it names or defines otherwise; no other reads a copy.
+            for (name, profile) in &self.profiles {
+                if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
+                    promoted
+                        .profiles
+                        .insert(original.to_owned(), profile.clone());
+                }
             }
         }
         promoted.plugins.retain(|name, _| {
@@ -333,7 +317,7 @@ impl PolicySpec {
     fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
         let shadow = self.bindings.iter().any(|binding| shadows(binding, name));
-        if shadow || self.is_own_profile(at, name) {
+        if name.starts_with(AUDIT_PREFIX) || shadow || self.is_own_profile(at, name) {
             return None;
         }
         let single = binding.plan.unwrap_or_default() == PlanName::Single;
@@ -366,8 +350,8 @@ impl PolicySpec {
         own == Some(name)
     }
 
-    fn has_required_veto(&self, at: usize, name: &str) -> bool {
-        !self.bindings.get(at).is_some_and(asks_veto) || vetoes(&self.profiles, name)
+    fn has_required_veto(&self, binding: &BindingSpec, name: &str) -> bool {
+        !asks_veto(binding) || vetoes(&self.profiles, name)
     }
 
     /// Exclude the overload rule here because it depends on which names pass.
@@ -380,7 +364,7 @@ impl PolicySpec {
     ) -> bool {
         self.naming_on(at, name).is_some_and(|turned| {
             turned
-                .built_but_the_overload_rule(catalog, denied_headers)
+                .build_for(catalog, denied_headers, BuildFor::Override)
                 .is_ok()
         })
     }
@@ -394,22 +378,36 @@ impl PolicySpec {
         name: &str,
         catalog: &StageRegistry,
         denied_headers: &[&str],
-        checked: Option<&mut NamedBuilds<Engine>>,
+        checked: &mut NamedBuilds<Engine>,
     ) -> Option<(Self, Build<Engine>)> {
-        if !self.has_required_veto(at, name) {
+        if !self.has_required_veto(self.bindings.get(at)?, name) {
             return None;
         }
         let turned = self.naming_on(at, name)?;
-        let build = || {
+        let built = checked.take(at, name, || {
             turned
-                .built_but_the_overload_rule(catalog, denied_headers)
+                .build_for(catalog, denied_headers, BuildFor::Override)
                 .ok()
-        };
-        let built = match checked {
-            Some(builds) => builds.take(at, name, build)?,
-            None => build()?,
-        };
+        })?;
         Some((turned, built))
+    }
+}
+
+fn promote(binding: &mut BindingSpec, restore_names: bool) {
+    let original = |mut name: String| {
+        if restore_names && name.starts_with(AUDIT_PREFIX) {
+            name.replace_range(..AUDIT_PREFIX.len(), "");
+        }
+        name
+    };
+    match (binding.shadow.take(), &mut binding.profile) {
+        (Some(ShadowSpec::Profile(name)), own) => *own = Some(ProfileNames::One(original(name))),
+        (Some(ShadowSpec::Sides(shadows)), Some(ProfileNames::Sides(sides))) => {
+            for (side, name) in shadows {
+                sides.insert(side, original(name));
+            }
+        }
+        _ => {}
     }
 }
 

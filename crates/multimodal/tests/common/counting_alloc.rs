@@ -39,6 +39,11 @@ thread_local! {
     /// path that runs on its own thread.
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
+    /// The bytes of the buffers of [`LARGE`] bytes or more the calling thread holds now,
+    /// and the most it has held at once since a window set the second to the first;
+    /// counted as [`HELD`] counts its buffers.
+    pub static HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+
     /// The one request size the calling thread's allocations are refused at while a
     /// [`Refusal`] lives, 0 for none.
     static REFUSED: Cell<usize> = const { Cell::new(0) };
@@ -131,6 +136,15 @@ fn hold(size: usize, taken: bool) {
             now + 1
         } else {
             now.saturating_sub(1)
+        };
+        held.set([now, most.max(now)]);
+    });
+    HELD_BYTES.with(|held| {
+        let [now, most] = held.get();
+        let now = if taken {
+            now + size
+        } else {
+            now.saturating_sub(size)
         };
         held.set([now, most.max(now)]);
     });

@@ -1924,7 +1924,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` role takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that. A load limit of the\n`prefill` or `decode` role takes it too in a host's own process,\nwhere `pd-pair` and `epd` bindings alone name its admission: the\nstandalone service refuses it there. A decode worker prefills\nnothing, so the name reads whole tokens in that role.",
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), or a signal the document\ndeclares, written `signal.<name>`. A load limit names a value once.\nA load limit of the `single` role takes two names more:\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that) and `sent.in_flight` (every\nworker load guard the host holds on that worker, under a host that\nsays `counting_worker_load`). A load limit of the `prefill` or\n`decode` role takes `sent.uncached_tokens` too in a host's own\nprocess, where `pd-pair` and `epd` bindings alone name its admission:\nthe standalone service refuses it there. A decode worker prefills\nnothing, so `sent.uncached_tokens` reads whole tokens in that role.",
           "type": "string"
         },
         "multiplier": {

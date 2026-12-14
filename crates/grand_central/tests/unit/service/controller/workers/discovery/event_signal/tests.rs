@@ -63,30 +63,23 @@ const CALLED: &str = "grpc://10.0.0.3:9000";
 const PLAIN: &str = "http://10.0.0.4:8000";
 /// A data-parallel engine of two ranks.
 const RANKED: &str = "grpc://10.0.0.5:9000";
-/// The one model a case's rows serve.
 const MODEL: &str = "served";
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(1);
-/// The pause between a wake's two passes: the check interval's default. No
-/// case's clock reaches it but one that moves a paused clock there.
+/// The pause between a wake's two passes: the default check interval. Only tests that advance a
+/// paused clock reach it.
 const PAUSE: Duration = Duration::from_secs(30);
-/// The check interval of a case's own provider ([`leading`]).
 const INTERVAL: Duration = Duration::from_secs(1);
-/// The workers one model's index holds at once: the worker host's own
-/// ceiling of its KV tables.
+/// Workers one model's KV index holds at once: the worker host's `INDEX_WORKERS`.
 const BOUND: usize = 1_024;
 
-/// What another writer does ahead of a turn of the door: it is handed the
-/// turn's number, from one.
+/// Another writer's step ahead of a door turn, handed the turn's number from one.
 type Ahead = Box<dyn FnMut(usize) + Send>;
 
-/// What a case does behind a turn of the door that wrote a row: it is
-/// handed the row's URL.
+/// The hook receives the URL only after a turn writes a row.
 type Behind = Box<dyn FnMut(&str) + Send>;
 
-/// The replica's door behind a count of the turns a pass asks of it. A case
-/// sets what another writer does ahead of each ([`Ahead`]), and what it
-/// does itself behind each that wrote a row ([`Behind`]).
+/// Counts the replica door's turns and injects races through the before and after hooks.
 struct Asked {
     door: ReplicaMembershipWriter,
     turns: AtomicUsize,
@@ -143,15 +136,11 @@ impl MembershipWriter for Asked {
     }
 }
 
-/// What a case stands on: a leader's store in [`TERM`] with its log, the
-/// holder of its worker objects, the replica's own door over both and the
-/// signals' pass at that door.
 struct Bed {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     log: Arc<Log>,
     door: Arc<Asked>,
-    /// Whether the door leads [`TERM`]: a case turns it.
     leads: Arc<AtomicBool>,
     signals: EventSignals,
 }
@@ -199,9 +188,7 @@ impl Bed {
         }
     }
 
-    /// Lays a row of one served model under `url` on `wire`, made by
-    /// `maker`, at the holder: no door states its event signal, so it
-    /// stands as the facts' default, off.
+    /// Bypass the door so the event signal keeps its default of off.
     fn lay(&self, url: &str, wire: WireModes, maker: Registrant) {
         let facts = WorkerFacts {
             key: url.to_owned(),
@@ -214,9 +201,7 @@ impl Bed {
         assert!(laid.is_some(), "the store takes the row under {url}");
     }
 
-    /// Lays the two rows of a data-parallel engine of two ranks at
-    /// `engine`, as [`Self::lay`] lays a row: each under its rank's own
-    /// URL, on the gRPC wire, made by the discovery.
+    /// Lay both gRPC ranks with separate URLs under the discovery registrant.
     fn lay_ranks(&self, engine: &str) {
         for rank in 0..2_u16 {
             let facts = WorkerFacts {
@@ -233,8 +218,7 @@ impl Bed {
         }
     }
 
-    /// Whether the registry lists the engine's rank 0 row's object ahead
-    /// of its rank 1 row's: the order a pass meets the two rows in.
+    /// Registry order is the order a pass encounters rank rows.
     fn lists_rank_0_first(&self, engine: &str) -> bool {
         let listed = self.objects.registry().get_all_with_ids();
         let place = |rank| {
@@ -245,9 +229,8 @@ impl Bed {
         place(0) < place(1)
     }
 
-    /// Engines of two ranks, laid until the registry lists one's rank 0
-    /// row first and another's rank 1 row first: no case chooses the
-    /// registry's order, and a pass must hold in both.
+    /// Find both registry orders without depending on which order the registry gives
+    /// a particular engine.
     fn engines_listed_both_ways(&self) -> Vec<String> {
         let mut engines = Vec::new();
         loop {
@@ -265,14 +248,10 @@ impl Bed {
         }
     }
 
-    /// Whether the row of rank `rank` of the engine at `engine` asks for
-    /// its engine's cache events.
     fn rank_asks(&self, engine: &str, rank: usize) -> bool {
         self.asks(&rank_url(engine, rank))
     }
 
-    /// Another writer's patch of the row under `url`, in place: the label
-    /// `tier` takes `value`.
     fn relabel(&self, url: &str, value: &str) {
         relabel(&self.objects, &self.store, url, value);
     }
@@ -281,55 +260,43 @@ impl Bed {
         self.objects.read_row_under(url).expect("the row stands")
     }
 
-    /// Whether the row under `url` asks for its engine's cache events.
     fn asks(&self, url: &str) -> bool {
         self.row(url).facts.signals.events
     }
 
-    /// How many turns the passes asked of the door.
     fn turns(&self) -> usize {
         self.door.turns.load(Relaxed)
     }
 
-    /// The worker object that stands for the row under `url`.
     fn object(&self, url: &str) -> Arc<dyn Worker> {
         let registry = self.objects.registry();
         registry.get_by_url(url).expect("the row's object")
     }
 
-    /// What a pass can move, counted: the turns asked of the door, the
-    /// store's epoch, and the number of the last write in the leader's
-    /// log, which a watcher and a standby are told each write of.
+    /// Count door turns, store epoch and log position to detect both local and replicated writes.
     fn counted(&self) -> (usize, u64, u64) {
         (self.turns(), self.store.epoch(), self.log.head().seq)
     }
 
-    /// Sets what another writer does ahead of each turn of the door.
     fn ahead(&self, writer: impl FnMut(usize) + Send + 'static) {
         *self.door.ahead.lock() = Some(Box::new(writer));
     }
 
-    /// Sets what the case does behind each turn of the door that wrote a
-    /// row.
     fn behind(&self, case: impl FnMut(&str) + Send + 'static) {
         *self.door.behind.lock() = Some(Box::new(case));
     }
 
-    /// Enters the preset `name` as generation `generation`, by the store's
-    /// own entry.
     fn enter(&self, name: &str, generation: u64) {
         enter(&self.store, name, generation);
     }
 
-    /// Hands `follower` each membership write the leader's log holds after
-    /// `after`, as a standby's applier lays it. Returns the place of the
-    /// last entry read.
+    /// Replay membership writes after `after` through the standby's applier; returns
+    /// the last position read.
     fn hand(&self, follower: &Follower, after: Position) -> Position {
         self.hand_each(follower, after, &mut |_| {})
     }
 
-    /// [`Self::hand`], with `behind` run behind each write the follower
-    /// took that states a row: it is handed the row.
+    /// Call `behind` only for an applied write that carries a row.
     fn hand_each(
         &self,
         follower: &Follower,
@@ -366,11 +333,8 @@ impl Bed {
     }
 }
 
-/// A replica that follows the leader's log: its store, the holder of its
-/// worker objects and the cache-event follow over them. No monitor says
-/// whose loads are wanted here, so a worker whose row is not indexed gets
-/// no stream. Under a controller, whose monitor wants every worker's loads,
-/// such a worker's stream starts again with its load records alone.
+/// The fixture omits the load monitor, so an unindexed gRPC worker has no stream here.
+/// The controller opens load-only streams for unindexed gRPC workers whose load the monitor wants.
 struct Follower {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -389,12 +353,10 @@ impl Follower {
         }
     }
 
-    /// Whether the follow holds a stream of the worker at `url`.
     async fn streams(&self, url: &str) -> bool {
         self.feed.collector().slot_ids(url).await.0.is_some()
     }
 
-    /// Runs the follow beside `case`, to the case's end.
     async fn following(&self, case: impl Future<Output = ()>) {
         let (stop, stopped) = watch::channel(false);
         let both = async {
@@ -407,10 +369,7 @@ impl Follower {
     }
 }
 
-/// A replica's side of its workers' event streams, with no stream: the
-/// host its cache-event follow hands a collector, over the replica's worker
-/// objects. A case hands it what an engine answers a stream's start with
-/// ([`Self::snapshot`]).
+/// Feed snapshot batches directly into the collector's host without a transport.
 struct Streams {
     objects: Arc<Objects<Members>>,
     host: KvHost<Members>,
@@ -424,11 +383,8 @@ impl Streams {
         }
     }
 
-    /// The engine at `engine` answers the start of its events stream,
-    /// which its rank 0 row's object opens: the snapshot's start, then one
-    /// chunk a rank of one stored block each, as a collector hands them.
-    /// Returns what the replica's sink made of rank 0's chunk and of rank
-    /// 1's.
+    /// Open on rank 0 and admit one snapshot block per rank through the same sink; returns the
+    /// sink's outcome for rank 0's chunk and for rank 1's.
     fn snapshot(&self, engine: &str) -> [BatchOutcome; 2] {
         let lowest = self.objects.registry().get_by_url(&rank_url(engine, 0));
         let lowest = lowest.expect("the rank 0 row's object");
@@ -439,22 +395,19 @@ impl Streams {
         [0, 1].map(|rank| sink.admit(row, rank, chunk(), &stored(rank)))
     }
 
-    /// The blocks the replica's index holds of the row `row` at `rank`.
     fn blocks(&self, row: WorkerId, rank: u16) -> usize {
         let tables = self.objects.kv_tables().expect("the holder's tables");
         tables.indexed_blocks(row, rank)
     }
 }
 
-/// The engine whose events stream starts where `row` is laid: `row` stands
-/// at rank 0 of a data-parallel engine and holds the signal.
+/// The engine opens through its rank 0 row when that row carries the signal.
 fn starts(row: &WorkerRow) -> Option<&str> {
     let facts = &row.facts;
     let starts = facts.dp_size > 1 && facts.dp_rank == 0 && facts.signals.events;
     starts.then_some(facts.engine.as_str())
 }
 
-/// The header of one chunk of a snapshot, as a collector reads it.
 fn chunk() -> BatchFacts {
     BatchFacts {
         sequence: 1,
@@ -463,7 +416,6 @@ fn chunk() -> BatchFacts {
     }
 }
 
-/// One stored block of `rank`, alone in its batch.
 fn stored(rank: u16) -> KvEventBatch {
     let block = KvBlock {
         block_hash: i64::from(rank) + 1,
@@ -498,12 +450,10 @@ fn relabel(objects: &Objects<Members>, store: &MemoryStore, url: &str, value: &s
     assert!(patched.is_some(), "the store takes the patch");
 }
 
-/// The provider `discovery` as the maker of the row under `url`.
 fn discovery(url: &str) -> Registrant {
     Registrant::provider(DISCOVERY, url).expect("a provider's key")
 }
 
-/// What a pass that moved `moved` rows and skipped none counts.
 fn moved(moved: usize) -> Passed {
     Passed {
         moved,
@@ -511,7 +461,6 @@ fn moved(moved: usize) -> Passed {
     }
 }
 
-/// Polls `running` `times` times: it ends at none of them.
 async fn polled(mut running: impl Future<Output = Infallible> + Unpin, times: usize) {
     for _ in 0..times {
         tokio::select! {
@@ -522,8 +471,6 @@ async fn polled(mut running: impl Future<Output = Infallible> + Unpin, times: us
     }
 }
 
-/// Polls `serving`, a discovery's task, `times` times: it ends at none of
-/// them.
 async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
     for _ in 0..times {
         tokio::select! {
@@ -534,10 +481,8 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
     }
 }
 
-/// The lines this thread says while it stands, by a subscriber of the
-/// case's own. A second dispatcher stays registered beside it: with one
-/// alone a line is on or off by the thread that reaches it first, and a
-/// case beside this one reaches it under none.
+/// Keep a second dispatcher registered so callsite interest stays per thread,
+/// even if a test without a subscriber reaches the callsite first.
 struct Lines {
     written: Logged,
     _beside: Dispatch,
@@ -559,7 +504,6 @@ impl Lines {
         }
     }
 
-    /// The lines the passes said since the last read.
     fn passes(&self) -> Vec<String> {
         let said = mem::take(&mut *self.written.0.lock());
         let said = String::from_utf8(said).expect("a line is text");
@@ -570,10 +514,7 @@ impl Lines {
     }
 }
 
-/// A discovery's task under a lead of its own, over the bed's rows: a file
-/// source that is never read, with a check interval of [`INTERVAL`], and
-/// the signals' passes at the bed's door beside the watch `told`. The
-/// elector is handed back: its fence reads the lead until a case leaves it.
+/// The provider source is never read; the returned elector lets a test hold or release its fence.
 fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
     let lease = ElectionSettings {
         duration: Duration::from_secs(60),
@@ -598,7 +539,6 @@ fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
     (task, elector)
 }
 
-/// A provider's start: its task ends at no word.
 async fn started() -> Started {
     #[expect(
         clippy::disallowed_methods,
@@ -608,13 +548,6 @@ async fn started() -> Started {
     Ok(provider)
 }
 
-/// An apply that turns the index on: a pass turns the word of each row a
-/// discovery made, in one write of the row in place, under the row's own
-/// maker. The row keeps its id and its life, and steps one revision. A
-/// follower that is handed the leader's log lays the row's object again
-/// in place, and its follow opens the worker's stream. A pass that finds
-/// each word as the spec asks it takes no turn of the door and writes
-/// nothing.
 #[tokio::test]
 async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
     let bed = Bed::new();
@@ -628,7 +561,7 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
     let place = bed.hand(&follower, place);
     let object = follower.objects.object(first.id).expect("its object");
 
-    // The spec a store starts with reads no index: no turn, no write.
+    // The starting spec reads no index.
     let written = bed.store.epoch();
     assert_eq!(bed.signals.pass().await, Ok(moved(0)));
     assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
@@ -662,14 +595,11 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
         })
         .await;
 
-    // Each word stands: the next pass takes no turn and writes nothing.
     let written = bed.store.epoch();
     assert_eq!(bed.signals.pass().await, Ok(moved(0)));
     assert_eq!((bed.turns(), bed.store.epoch()), (2, written));
 }
 
-/// An apply that turns the index off: a pass turns the word back, and a
-/// follower's stream of the worker ends behind the leader's write.
 #[tokio::test]
 async fn an_apply_that_reads_no_index_turns_the_word_back_and_the_stream_ends() {
     let bed = Bed::new();
@@ -697,9 +627,7 @@ async fn an_apply_that_reads_no_index_turns_the_word_back_and_the_stream_ends() 
         .await;
 }
 
-/// A control call's row states its own signal, and a worker on another
-/// wire streams none: under a spec that reads the index a pass takes no
-/// turn of the door for either, and both stand as they were.
+/// Control registrations own their signal. HTTP-only rows do not subscribe to cache events.
 #[tokio::test]
 async fn a_control_calls_row_and_a_row_on_another_wire_take_no_turn() {
     let bed = Bed::new();
@@ -713,8 +641,6 @@ async fn a_control_calls_row_and_a_row_on_another_wire_take_no_turn() {
     assert!(!bed.asks(CALLED) && !bed.asks(PLAIN));
 }
 
-/// A draining row leaves: a pass takes no turn of the door for it, and
-/// its word stands.
 #[tokio::test]
 async fn a_draining_row_is_left() {
     let bed = Bed::new();
@@ -735,11 +661,8 @@ async fn a_draining_row_is_left() {
     assert!(!bed.asks(STREAMS));
 }
 
-/// The passes of a term. The first runs where the task starts, and
-/// settles a spec that entered before it. A spec that enters with no word
-/// of the document door asks none. A generation told while a pass runs
-/// asks one more behind it, and the words that stand are the last
-/// generation's.
+/// The first pass settles the spec entered before the task. A spec entered with no word asks no
+/// pass, and a generation told during a pass asks one more behind it.
 #[tokio::test]
 async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     let bed = Bed::new();
@@ -751,7 +674,6 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     let running = bed.signals.run(told, PAUSE);
     tokio::pin!(running);
 
-    // The task's first pass: the spec entered ahead of it.
     polled(&mut running, 8).await;
     assert!(
         bed.asks(STREAMS) && bed.asks(OTHER),
@@ -759,13 +681,10 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     );
     assert_eq!(bed.turns(), 2);
 
-    // A spec that enters with no word of the door: no pass.
     bed.enter("least_load", 2);
     polled(&mut running, 8).await;
     assert!(bed.asks(STREAMS) && bed.asks(OTHER), "a pass with no word");
 
-    // The door tells that generation, and the next enters and is told
-    // ahead of the pass's second turn.
     entered.send(2).expect("the task holds the watch");
     let store = Arc::clone(&bed.store);
     bed.ahead(move |turn| {
@@ -775,8 +694,7 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
         }
     });
     polled(&mut running, 16).await;
-    // The pass under generation 2 turned one word off before generation 3
-    // entered, and the pass behind it turned that word on again.
+    // Five turns mean generation 2 wrote one row before generation 3 restored it.
     assert!(
         bed.asks(STREAMS) && bed.asks(OTHER),
         "the last generation's"
@@ -784,9 +702,7 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     assert_eq!(bed.turns(), 5);
 }
 
-/// A lead lost in a pass ends it at that row, with the door's reason, and
-/// the rows behind it keep their word. The next lead's first pass settles
-/// them.
+/// Loss of leadership surfaces the door's reason and leaves later rows for the next term.
 #[tokio::test]
 async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
     let bed = Bed::new();
@@ -816,9 +732,7 @@ async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
     assert_eq!(bed.turns(), 3);
 }
 
-/// A pass states the facts that stand on the row, and reads nothing of the
-/// row's source again: a row patched in place since its registration
-/// keeps the patch, and its word alone moves.
+/// Use current row facts so a patch survives without rereading the registration source.
 #[tokio::test]
 async fn a_row_patched_since_its_registration_keeps_the_patch() {
     let bed = Bed::new();
@@ -842,10 +756,8 @@ async fn a_row_patched_since_its_registration_keeps_the_patch() {
     );
 }
 
-/// A row another writer moved between a pass's read and the door's turn
-/// is read and asked once more: it takes the word, and keeps what that
-/// writer laid. A row moved under both asks is left to the next pass, and
-/// the pass counts it.
+/// Retry a conflicting row once if its signal still needs a change. Count and
+/// defer a second conflict.
 #[tokio::test]
 async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
     let bed = Bed::new();
@@ -867,7 +779,6 @@ async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
         Some("gold")
     );
 
-    // Moved under both asks: two turns and no more, and the word stands.
     bed.enter("least_load", 2);
     let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
     bed.ahead(move |turn| relabel(&objects, &store, STREAMS, &format!("turn-{turn}")));
@@ -880,11 +791,8 @@ async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
     assert!(bed.asks(STREAMS), "the next pass states it");
 }
 
-/// A pass over as many found rows as one model's index holds workers
-/// ([`BOUND`]), counted. Where no word moves it asks the door no turn, and
-/// neither the store nor the leader's log is written. Where every word
-/// moves it asks one turn a row, and each turn is one write of the store,
-/// one write of the log and one object laid again in its place.
+/// At `BOUND` rows, an unchanged pass asks no door turn and writes nothing; each changed row takes
+/// one turn, one store write, one log entry and one replacement object.
 #[tokio::test]
 async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     let bed = Bed::new();
@@ -896,7 +804,6 @@ async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     }
     let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
 
-    // The spec a store starts with reads no index: no word moves.
     let before = bed.counted();
     assert_eq!(bed.signals.pass().await, Ok(moved(0)));
     assert_eq!(bed.counted(), before);
@@ -914,14 +821,8 @@ async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     assert_eq!(laid_again, BOUND);
 }
 
-/// A data-parallel engine stands as one row a rank, and the object of its
-/// rank 0 row alone opens its events stream. An apply that turns the index
-/// on: a pass writes each engine's row above rank 0 ahead of its rank 0
-/// row, whichever the registry lists first. So where an engine answers its
-/// stream's start with a snapshot, the higher rank's row holds its lane:
-/// its chunk is taken and its block stands in the index, on the leader and
-/// on a follower that lays the leader's log. An apply that turns the index
-/// off: a pass writes each engine's rank 0 row first.
+/// Rank 0 opens cache events after higher ranks have registered their index lanes for
+/// the initial snapshot.
 #[tokio::test]
 async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     let bed = Bed::new();
@@ -932,7 +833,7 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     let taken = vec![[BatchOutcome::Applied; 2]; engines.len()];
     let upper = |engine: &String| bed.row(&rank_url(engine, 1)).id;
 
-    // An engine answers where its rank 0 row is written with the signal.
+    // Offer the initial snapshot at the rank 0 write so later writes cannot hide an ordering bug.
     bed.enter("cache_aware", 1);
     let leader = Arc::new(Streams::over(&bed.objects));
     let written = Arc::new(Mutex::new(Vec::new()));
@@ -958,7 +859,7 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
         assert_eq!(leader.blocks(upper(engine), 1), 1, "{engine} on the leader");
     }
 
-    // A follower lays the leader's log, and each engine answers it there.
+    // Repeat at each replayed rank 0 write to check the follower's lane ordering too.
     let streams = Streams::over(&follower.objects);
     let mut answered = Vec::new();
     bed.hand_each(&follower, place, &mut |row| {
@@ -981,10 +882,7 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     }
 }
 
-/// A pass that ends between the two rows of an engine leaves its rank 0
-/// row without the signal, whichever way the signal turns: no events
-/// stream of the engine stands between that pass and the next. The next
-/// lead's pass writes the row that is left.
+/// Either interrupted transition keeps rank 0's cache-event signal off between rank writes.
 #[tokio::test]
 async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_signal() {
     let bed = Bed::new();
@@ -996,7 +894,6 @@ async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_sign
         );
     };
 
-    // The lead is lost ahead of the pass's second turn.
     bed.enter("cache_aware", 1);
     let leads = Arc::clone(&bed.leads);
     bed.ahead(move |turn| leads.store(turn != 2, Relaxed));
@@ -1021,11 +918,8 @@ async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_sign
     assert_eq!(bed.turns(), 6);
 }
 
-/// A rank 0 row takes the signal only behind every row of its engine that
-/// takes it. Where another writer moves the higher rank's row under both
-/// asks of a pass, the pass holds the rank 0 row back: it asks the door no
-/// turn for it, and counts it. The next pass writes both. The other way, a
-/// row above rank 0 loses the signal only behind its engine's rank 0 row.
+/// Two conflicts on the higher rank defer rank 0 before its door turn.
+/// Disabling uses reverse order.
 #[tokio::test]
 async fn a_row_is_held_back_while_a_row_of_its_engine_waits_for_its_write() {
     let bed = Bed::new();
@@ -1036,7 +930,6 @@ async fn a_row_is_held_back_while_a_row_of_its_engine_waits_for_its_write() {
         held: 1,
         ..Passed::default()
     };
-    // Another writer's patch of the row under `url`, ahead of each turn.
     let moving = |url: &str| {
         let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
         let url = url.to_owned();
@@ -1060,10 +953,6 @@ async fn a_row_is_held_back_while_a_row_of_its_engine_waits_for_its_write() {
     assert!(bed.asks(&lower) && bed.asks(&upper));
 }
 
-/// The discovery's task polls the rows' passes beside its provider, for as
-/// long as the replica leads under a term: one pass runs while the
-/// provider starts, and one behind a generation told while the provider
-/// runs.
 #[tokio::test]
 async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     let bed = Bed::new();
@@ -1073,7 +962,6 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     let (task, _elector) = leading(&bed, told);
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, _) = watch::channel(false);
-    // The provider's start waits for the case's word.
     let (go, gone) = watch::channel(false);
     let start = || {
         let mut gone = gone.clone();
@@ -1084,12 +972,10 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     };
     let serve = task.run_with(standing.subscribe(), stop.subscribe(), start);
     let case = async {
-        // The term's first pass, while its provider starts.
         while !bed.asks(STREAMS) {
             sleep(POLL).await;
         }
         go.send_replace(true);
-        // A generation the door tells, while the provider runs.
         bed.enter("least_load", 2);
         entered.send(2).expect("the task holds the watch");
         while bed.asks(STREAMS) {
@@ -1101,12 +987,7 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     timeout(WAIT, both).await.expect("the case ends in time");
 }
 
-/// A wake passes twice. The first pass leaves an engine's two rows: another
-/// writer moves the higher rank's row under both asks, and the rank 0 row is
-/// held back. Its line says one more pass follows. No pass runs ahead of the
-/// check interval. At the interval the second pass writes both rows, and its
-/// line says none follows. None does: at two intervals a row whose signal a
-/// spec moved with no word of the document door keeps it.
+/// The pass log reports whether a second pass is scheduled.
 #[tokio::test(start_paused = true)]
 async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follows() {
     let lines = Lines::kept();
@@ -1114,8 +995,6 @@ async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follo
     bed.lay_ranks(RANKED);
     let (lower, upper) = (rank_url(RANKED, 0), rank_url(RANKED, 1));
     bed.enter("cache_aware", 1);
-    // Another writer's patch of the higher rank's row, ahead of both asks
-    // of the first pass.
     let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
     let patched = upper.clone();
     bed.ahead(move |turn| {
@@ -1158,7 +1037,7 @@ async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follo
         assert!(second.contains(word), "{word} in {second}");
     }
 
-    // A spec that moves the signal with no word of the door: no third pass.
+    // Apply silently so a stray third pass would visibly flip the signals.
     bed.enter("least_load", 2);
     for _ in 0..2 {
         time::advance(PAUSE).await;
@@ -1171,9 +1050,7 @@ async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follo
     assert_eq!(bed.turns(), 4);
 }
 
-/// A generation told during a wake's wait takes the second pass's place: it
-/// passes at once, as a wake of its own, and the wait it took over ends with
-/// no pass. Its own second pass comes one interval behind its first.
+/// A notified generation cancels the pending second pass and starts its own interval.
 #[tokio::test(start_paused = true)]
 async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() {
     let bed = Bed::new();
@@ -1189,21 +1066,18 @@ async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() 
         "the first pass"
     );
 
-    // One millisecond short of the interval, the door tells a generation.
     time::advance(PAUSE - POLL).await;
     bed.enter("least_load", 2);
     entered.send(2).expect("the task holds the watch");
     polled(&mut running, 8).await;
     assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "at once");
 
-    // The first wake's interval ends. A spec that entered with no word of
-    // the door moved the signal, and no pass reads it.
+    // Change the spec silently so a pass at the superseded deadline would be visible.
     bed.enter("cache_aware", 3);
     time::advance(POLL).await;
     polled(&mut running, 8).await;
     assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "no pass");
 
-    // One interval behind the generation's first pass.
     time::advance(PAUSE - POLL - POLL).await;
     polled(&mut running, 8).await;
     assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "not yet");
@@ -1212,9 +1086,8 @@ async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() 
     assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 3), "its second");
 }
 
-/// A second pass that finds each signal as the spec asks it takes no turn
-/// of the door, writes neither the store nor the leader's log, and says no
-/// line. Neither does a first pass that finds the same.
+/// Both passes must stay silent and leave the door, store and log untouched when
+/// every signal matches.
 #[tokio::test(start_paused = true)]
 async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_line() {
     let lines = Lines::kept();
@@ -1235,7 +1108,6 @@ async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_
     polled(&mut running, 8).await;
     assert_eq!(bed.counted(), written, "the second pass");
 
-    // A generation that moves no signal: two passes, and nothing of either.
     bed.enter("cache_aware", 2);
     let entered_at = bed.counted();
     entered.send(2).expect("the task holds the watch");
@@ -1246,11 +1118,8 @@ async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_
     assert_eq!(lines.passes(), Vec::<String>::new());
 }
 
-/// A row the first pass did not read: a registration whose turn stood
-/// astride the generation's entry states the earlier generation's signal,
-/// and its object is laid behind the pass's listing. That pass found no
-/// signal to move and counted nothing. The wake's second pass reads the row
-/// and writes it all the same.
+/// A registration can use the earlier signal and publish its object after the
+/// first pass lists rows.
 #[tokio::test(start_paused = true)]
 async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     let bed = Bed::new();
@@ -1260,7 +1129,6 @@ async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     tokio::pin!(running);
     polled(&mut running, 8).await;
 
-    // Laid at the holder behind the first pass, with the signal off.
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
     time::advance(PAUSE - POLL).await;
     polled(&mut running, 8).await;
@@ -1271,10 +1139,7 @@ async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 1));
 }
 
-/// The discovery's task hands the passes its provider's check interval. A
-/// row laid behind the term's first pass with the earlier signal is a row
-/// that pass did not read. With no generation told, the term's second pass
-/// writes it one check interval behind the first, and not before.
+/// The provider supplies the interval before the second pass, even with no generation notification.
 #[tokio::test(start_paused = true)]
 async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
     let bed = Bed::new();
@@ -1304,9 +1169,7 @@ async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
     assert_eq!((bed.asks(OTHER), bed.turns()), (true, 2), "the second pass");
 }
 
-/// A term that ends during a wake's wait passes no more: the task drops
-/// the passes with the term's provider. A row the first pass did not read
-/// keeps its signal past the interval, and the door is asked nothing.
+/// Ending the term cancels both the provider and the pending pass.
 #[tokio::test(start_paused = true)]
 async fn a_term_that_ends_in_the_wait_passes_no_more() {
     let bed = Bed::new();
@@ -1327,7 +1190,6 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
     );
     bed.lay(OTHER, WireModes::GRPC, discovery(OTHER));
 
-    // The replica leaves the lead in the wait, and the election says so.
     elector
         .step_down(None, Instant::now())
         .expect("the lead is left");

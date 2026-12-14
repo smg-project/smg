@@ -11,7 +11,7 @@ use tracing::warn;
 use super::{
     host::POOL_TLS_SUPERSEDED,
     model_list::ModelsResponse,
-    reach::http_base_url,
+    reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     runtimes::{http_runtime, MetadataRead},
 };
 use crate::{
@@ -21,11 +21,12 @@ use crate::{
     },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
-        metadata::check_worker_key,
+        endpoint::Endpoint,
+        metadata::{check_worker_key, http_route_url},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
+    worker::EngineDial,
 };
 
 /// Per-request deadline for metadata fetches.
@@ -125,7 +126,7 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
 ) -> Result<T, MetadataError> {
     match http_get_json_classified(
         client,
-        &format!("{base_url}/{endpoint}"),
+        &http_route_url(base_url, endpoint),
         api_key,
         policy_guard,
     )
@@ -136,7 +137,7 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
             warn!("'/{endpoint}' returned 404, falling back to deprecated '/get_{endpoint}'");
             http_get_json_classified(
                 client,
-                &format!("{base_url}/get_{endpoint}"),
+                &http_route_url(base_url, &format!("get_{endpoint}")),
                 api_key,
                 policy_guard,
             )
@@ -250,7 +251,8 @@ pub async fn discover_engine_labels_guarded(
             Ok((labels, None))
         }
         ConnectionMode::Grpc => {
-            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, policy_guard)
+            let dial = EngineDial::for_key(api_key).with_policy_guard(policy_guard.cloned());
+            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial)
                 .await
                 .map(|(labels, runtime)| (labels, Some(runtime)))
         }
@@ -331,7 +333,7 @@ async fn read_info_routes_guarded(
     // local frontend does not expose the info routes.
     match http_get_json_classified::<ModelsResponse>(
         client,
-        &format!("{base}/v1/models"),
+        &http_route_url(&base, "/v1/models"),
         api_key,
         policy_guard,
     )
@@ -391,7 +393,7 @@ async fn read_model_list_and_path_guarded(
     // /v1/models: `root` is the model path, `id` the served model name
     match http_get_json_classified::<ModelsResponse>(
         client,
-        &format!("{base}/v1/models"),
+        &http_route_url(&base, "/v1/models"),
         api_key,
         policy_guard,
     )
@@ -418,7 +420,7 @@ async fn read_model_list_and_path_guarded(
     // The row's path
     match http_get_json_classified::<VersionResponse>(
         client,
-        &format!("{base}{path}"),
+        &http_route_url(&base, path),
         api_key,
         policy_guard,
     )
@@ -437,11 +439,6 @@ async fn read_model_list_and_path_guarded(
     Ok(labels)
 }
 
-/// The gRPC model and server info as labels. Registration tolerates a
-/// server-info failure (`strict == false`: the model info alone is kept); a
-/// refresh must not mistake it for an engine that reports less, so with
-/// `strict` it is an error. The engine is reached through `connector`, as the
-/// runtime `runtime_type` names.
 #[cfg(test)]
 pub(super) async fn fetch_grpc_metadata(
     connector: &dyn EngineConnector,
@@ -449,38 +446,33 @@ pub(super) async fn fetch_grpc_metadata(
     runtime_type: &str,
     strict: bool,
 ) -> Result<(HashMap<String, String>, String), String> {
-    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, None).await
+    let dial = EngineDial::default();
+    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial).await
 }
 
+/// Registration can keep model labels alone if server info fails. A strict
+/// refresh must distinguish a failed read from labels the engine dropped.
 pub(super) async fn fetch_grpc_metadata_guarded(
     connector: &dyn EngineConnector,
     url: &str,
     runtime_type: &str,
     strict: bool,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
+    dial: &EngineDial,
 ) -> Result<(HashMap<String, String>, String), String> {
-    check_metadata_policy(policy_guard)?;
-    let grpc_url = grpc_base_url(url);
-
     let runtime: RuntimeType = runtime_type
         .parse()
         .map_err(|_| format!("Failed to connect to gRPC: Unknown runtime type: {runtime_type}"))?;
-    let connection = connector
-        .connect_grpc(&grpc_url, runtime)
+    let connection = connect_grpc_for_probe(connector, url, runtime, dial)
         .await
         .map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
 
-    check_metadata_policy(policy_guard)?;
-    let mut labels = connection
-        .model_labels()
-        .await
-        .map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
+    let model = grpc_probe(dial, connection.model_labels()).await?;
+    let mut labels = model.map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
 
-    check_metadata_policy(policy_guard)?;
-    match connection.server_labels().await {
+    let server = grpc_probe(dial, connection.server_labels()).await?;
+    match server {
         Ok(server) => labels.extend(server),
-        // An engine that does not implement the call offers nothing to read;
-        // any other failure fails a strict read.
+        // An engine that does not implement the call offers nothing to read.
         Err(e) if strict && e.code() != tonic::Code::Unimplemented => {
             return Err(format!("Failed to fetch gRPC server info: {e}"));
         }

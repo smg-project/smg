@@ -1871,3 +1871,133 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
         }
     }
 }
+
+/// `sent.in_flight` is valid on the `single` role alone, and an admission
+/// that a binding names asks its host for `counting_worker_load`. An unused
+/// `single` admission passes shape validation on any catalog; non-`single`
+/// roles fail shape validation everywhere, even when unused.
+#[test]
+fn sent_in_flight_is_validated_by_role_and_host_capability() {
+    let metric = |role: &str, multiplier: f64| {
+        json!({
+            "load_limits": {
+                role: [{
+                    "limit": 4,
+                    "metrics": [{ "name": "sent.in_flight", "multiplier": multiplier }],
+                }]
+            },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }],
+            },
+        })
+    };
+    let doc = |admissions: Value, bindings: Value| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "plain": { "filter": ["healthy"], "pick": "random" },
+            },
+            "admissions": admissions,
+            "bindings": bindings,
+        }))
+        .expect("policy spec")
+    };
+    let named_single = |role: &str, multiplier: f64| {
+        doc(
+            json!({ "held": metric(role, multiplier) }),
+            json!([{ "match": { "model": "*" }, "profile": "plain", "admission": "held" }]),
+        )
+    };
+    let unused = |role: &str| {
+        doc(
+            json!({ "held": metric(role, 1.0) }),
+            json!([{ "match": { "model": "*" }, "profile": "plain" }]),
+        )
+    };
+
+    // Unused `single` admission passes shape validation on the stock catalog.
+    assert!(unused("single").validate().is_ok());
+
+    // Non-`single` roles fail shape validation even when unused.
+    for role in ["prefill", "decode", "encode"] {
+        let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
+        assert_eq!(
+            refused_field(&unused(role)),
+            bad(&path, "sent.in_flight"),
+            "unused {role}"
+        );
+        assert_eq!(
+            refused_field(&named_single(role, 1.0)),
+            bad(&path, "sent.in_flight"),
+            "named {role}"
+        );
+    }
+
+    // Multiplier bounds still apply.
+    let mult_path = "admissions.held.load_limits.single[0].metrics[0].multiplier";
+    for (multiplier, written) in [(0.0, "0"), (-1.0, "-1")] {
+        assert_eq!(
+            refused_field(&named_single("single", multiplier)),
+            bad(mult_path, written)
+        );
+    }
+
+    // Named `single` admission is refused on a catalog without `counting_worker_load`.
+    let metric_path = "admissions.held.load_limits.single[0].metrics[0].name";
+    let stock_refusal = SpecError::NotInBuild {
+        path: metric_path.to_owned(),
+        what: IN_FLIGHT_WITHOUT_WORKER_LOAD,
+    };
+    let refused_in = |document: &PolicySpec, host: &StageRegistry| {
+        document
+            .validate_in(host, &[])
+            .expect_err("a refused document")
+    };
+    assert_eq!(
+        refused_in(&named_single("single", 1.0), &StageRegistry::builtin()),
+        stock_refusal
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let holds_only = StageRegistry::builtin().holding_requests();
+        assert_eq!(
+            refused_in(&named_single("single", 1.0), &holds_only),
+            stock_refusal
+        );
+
+        // Accepted once the host states `counting_worker_load`.
+        let counting = StageRegistry::builtin().counting_worker_load();
+        let applied = named_single("single", 1.0)
+            .validate_in(&counting, &[])
+            .expect("host counts worker load");
+        assert!(applied.needs().loads, "load snapshots stay enabled");
+
+        // Works with `limit: load.max_running` too.
+        let mut window_doc = named_single("single", 1.0);
+        window_doc
+            .admissions
+            .get_mut("held")
+            .unwrap()
+            .load_limits
+            .get_mut("single")
+            .unwrap()[0]
+            .limit = Some(Capacity::Field("load.max_running".to_owned()));
+        assert!(window_doc.validate_in(&counting, &[]).is_ok());
+
+        // Standalone controller clears `counting_worker_load` even if set earlier.
+        #[cfg(feature = "controller")]
+        {
+            let frames = StageRegistry::builtin()
+                .counting_worker_load()
+                .stating_places_by_frames();
+            assert_eq!(
+                refused_in(&named_single("single", 1.0), &frames),
+                stock_refusal
+            );
+            assert!(unused("single").validate_in(&frames, &[]).is_ok());
+        }
+    }
+}
