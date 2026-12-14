@@ -3905,11 +3905,11 @@ fn a_byte_level_vocabulary_with_an_outlying_id_keeps_its_table() {
 
 /// Under `Lowercase` and the chain `[Replace(q -> Q), ByteFallback, Fuse]`
 /// (a stage ahead of `ByteFallback`, so the byte table is the probe by
-/// content, as on main), a normalized added `<0xC3>`, found by content and
-/// spelled `<0xc3>`, is the byte `C3` at `ByteFallback`: `x <0xC3> <0xA9>`
-/// gives `xé` from the decode and from both streams, kept and skipped. A
-/// rule that cleared the entry where spelling and content differ would
-/// break this case, which main has right.
+/// content), a normalized added `<0xC3>`, found by content and spelled
+/// `<0xc3>`, is the byte `C3` at `ByteFallback`: `x <0xC3> <0xA9>` gives `xé`
+/// from the decode and from both streams, and `x <0xC3>` ends `x` in both
+/// (the cut lead byte comes off), kept and skipped. A rule that cleared the
+/// entry where spelling and content differ breaks both.
 #[test]
 fn a_byte_token_found_by_content_stays_a_byte_on_a_chain_with_a_stage_ahead() {
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
@@ -3940,5 +3940,275 @@ fn a_byte_token_found_by_content_stays_a_byte_on_a_chain_with_a_stage_ahead() {
         {
             assert_eq!(all, "x\u{e9}", "skip={skip} {path}");
         }
+        for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+            .into_iter()
+            .zip(steps_of_both_streams(&tokenizer, &[1, c3], skip))
+        {
+            assert_eq!(all, "x", "skip={skip} {path}: x <0xC3>");
+        }
     }
+}
+
+/// The full-byte vocabulary (`[UNK]`, `x`, byte `b` on `b + 2`) with `extra`
+/// tokens, `added` tokens, a normalizer and a decoder.
+fn spelled_byte_file(
+    extra: &[(&str, u32)],
+    added: serde_json::Value,
+    normalizer: serde_json::Value,
+    decoder: serde_json::Value,
+) -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("[UNK]".into(), 0.into());
+    vocab.insert("x".into(), 1.into());
+    for value in 0u32..256 {
+        vocab.insert(format!("<0x{value:02X}>"), (value + 2).into());
+    }
+    for &(token, id) in extra {
+        vocab.insert(token.into(), id.into());
+    }
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": added, "normalizer": normalizer,
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
+        "decoder": decoder,
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    (native, tokenizer)
+}
+
+/// The id of byte `value` in [`spelled_byte_file`].
+fn spelled_byte(value: u8) -> u32 {
+    u32::from(value) + 2
+}
+
+/// The text an unseeded `Sequence` sends for `ids`, its end included.
+fn unseeded_text(tokenizer: &Arc<dyn crate::TokenizerTrait>, ids: &[u32], skip: bool) -> String {
+    let mut sequence = crate::Sequence::new_with_options(tokenizer.clone(), skip);
+    let mut text: String = ids
+        .iter()
+        .map(|&id| sequence.append_token(id).unwrap())
+        .collect();
+    text.push_str(&sequence.finish().unwrap());
+    text
+}
+
+/// The text a `DecodeStream` with `prompt` sends for `ids`, its flush
+/// included.
+fn decode_stream_text(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    prompt: &[u32],
+    ids: &[u32],
+    skip: bool,
+) -> String {
+    let mut stream = crate::stream::DecodeStream::new(tokenizer.clone(), prompt, skip);
+    let mut text: String = ids
+        .iter()
+        .map(|&id| stream.step(id).unwrap().unwrap_or_default())
+        .collect();
+    text.push_str(&stream.flush().unwrap().unwrap_or_default());
+    text
+}
+
+/// `[Replace(q -> Q), ByteFallback, Fuse]` with a special `N` that a
+/// `Replace` normalizer spells `<0x82>` (on id 300, plain or special), under
+/// `decoder`.
+fn n_spelled_as_a_byte(
+    decoder: serde_json::Value,
+    special: bool,
+) -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
+    spelled_byte_file(
+        &[("N", 300)],
+        serde_json::json!([{
+            "id": 300, "content": "N", "special": special, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }]),
+        serde_json::json!({"type": "Replace", "pattern": {"String": "N"}, "content": "<0x82>"}),
+        decoder,
+    )
+}
+
+fn replace_q() -> serde_json::Value {
+    serde_json::json!({"type": "Replace", "pattern": {"String": "q"}, "content": "Q"})
+}
+
+/// The chain `[Replace(q -> Q), ByteFallback, Fuse]`.
+fn q_byte_fallback_fuse() -> serde_json::Value {
+    serde_json::json!({"type": "Sequence", "decoders": [
+        replace_q(), {"type": "ByteFallback"}, {"type": "Fuse"}
+    ]})
+}
+
+/// On `[Replace(q -> Q), ByteFallback, Fuse]`, a token whose spelling
+/// reaches `ByteFallback` otherwise than its content: an unseeded stream's
+/// end reads the spelling. A special `<0xC3>` spelled `ok\u{FFFD}` ends
+/// `x <0xC3>` as `xok\u{FFFD}` (the table, by content, cut it as the byte
+/// `C3`), and `N` spelled `<0x82>`, plain or special, ends `x <0xE2> N` as
+/// `x` (the end cuts that character short; the table saw no byte in `N`).
+/// Kept and skipped, through the stop-sequence decoder and an unseeded
+/// `Sequence`. `DecodeStream`'s flush reads by the table, as before:
+/// `x` and `x\u{FFFD}\u{FFFD}`.
+#[test]
+fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
+    let b = spelled_byte;
+    let (native, tokenizer) = spelled_byte_file(
+        &[],
+        serde_json::json!([{
+            "id": b(0xC3), "content": "<0xC3>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }]),
+        serde_json::json!({"type": "Replace", "pattern": {"String": "<0xC3>"}, "content": "ok\u{FFFD}"}),
+        q_byte_fallback_fuse(),
+    );
+    for skip in [false, true] {
+        let ids = [1, b(0xC3)];
+        assert_eq!(native.decode(&ids, skip).unwrap(), "xok\u{FFFD}");
+        let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip).map(|(_, all)| all);
+        assert_eq!(stop, "xok\u{FFFD}", "skip={skip}");
+        assert_eq!(
+            unseeded_text(&tokenizer, &ids, skip),
+            "xok\u{FFFD}",
+            "skip={skip}"
+        );
+        assert_eq!(
+            decode_stream_text(&tokenizer, &[], &ids, skip),
+            "x",
+            "skip={skip}"
+        );
+    }
+    for special in [true, false] {
+        let (_, plain) = n_spelled_as_a_byte(q_byte_fallback_fuse(), special);
+        // Through the cache too, which forwards `finish_unseeded_decode`.
+        let cached: Arc<dyn crate::TokenizerTrait> = Arc::new(crate::cache::CachedTokenizer::new(
+            plain.clone(),
+            crate::cache::CacheConfig::default(),
+        ));
+        for (tokenizer, skip) in [
+            (&plain, false),
+            (&plain, true),
+            (&cached, false),
+            (&cached, true),
+        ] {
+            let ids = [1, b(0xE2), 300];
+            let [stop, _] = steps_of_both_streams(tokenizer, &ids, skip).map(|(_, all)| all);
+            assert_eq!(stop, "x", "special={special} skip={skip}");
+            assert_eq!(unseeded_text(tokenizer, &ids, skip), "x");
+            assert_eq!(
+                decode_stream_text(tokenizer, &[], &ids, skip),
+                "x\u{FFFD}\u{FFFD}"
+            );
+        }
+    }
+}
+
+/// The bounds of the end's reading through the stages ahead, each a case
+/// where it does not apply and the stream sends what the table gives
+/// (`x <0xE2> N` with `N` spelled `<0x82>`, as in
+/// `an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback`): a
+/// seeded sequence; an id with no token after, before or inside the held
+/// ids; a run that reaches the held ids' start with nothing emitted or
+/// behind an emitted byte; a stage behind `ByteFallback` other than `Fuse`
+/// and a trailing `Strip(" ", 1, 0)`; a stage ahead other than `Replace`
+/// and `Strip` (`CTC`).
+#[test]
+fn an_end_reads_by_the_table_outside_the_safe_set() {
+    let b = spelled_byte;
+    let gap = 4_000;
+    let (_, tokenizer) = n_spelled_as_a_byte(q_byte_fallback_fuse(), true);
+    for skip in [false, true] {
+        assert_eq!(
+            seeded_text(&tokenizer, &[1], &[b(0xE2), 300], skip),
+            "\u{FFFD}\u{FFFD}"
+        );
+        for ids in [
+            vec![1, b(0xE2), 300, gap],
+            vec![1, gap, b(0xE2), 300],
+            vec![1, b(0xE2), gap, 300],
+        ] {
+            assert_eq!(
+                unseeded_text(&tokenizer, &ids, skip),
+                "x\u{FFFD}\u{FFFD}",
+                "{ids:?}"
+            );
+        }
+        // A run with nothing emitted before it may go on in ids the window
+        // never held, so the table reads it: it sees no byte in `N`, cuts
+        // nothing, and `<0xE2> N` ends as two U+FFFD. The view through the
+        // stages would read E2 82, the start of a character, and cut both.
+        assert_eq!(
+            unseeded_text(&tokenizer, &[b(0xE2), 300], skip),
+            "\u{FFFD}\u{FFFD}"
+        );
+        let after_a_character = [b(0xC3), b(0xA9), b(0xE2), 300];
+        assert_eq!(
+            unseeded_text(&tokenizer, &after_a_character, skip),
+            "\u{e9}\u{FFFD}\u{FFFD}"
+        );
+    }
+    let strip_behind = serde_json::json!({"type": "Sequence", "decoders": [
+        replace_q(), {"type": "ByteFallback"},
+        {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+    ]});
+    let (_, tokenizer) = n_spelled_as_a_byte(strip_behind, true);
+    assert_eq!(
+        unseeded_text(&tokenizer, &[1, b(0xE2), 300], false),
+        "x\u{FFFD}\u{FFFD}"
+    );
+    let ctc_ahead = serde_json::json!({"type": "Sequence", "decoders": [
+        replace_q(),
+        {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": false},
+        {"type": "ByteFallback"}, {"type": "Fuse"}
+    ]});
+    let (_, tokenizer) = n_spelled_as_a_byte(ctc_ahead, true);
+    assert_eq!(
+        unseeded_text(&tokenizer, &[1, b(0xE2), b(0xE2), 300], false),
+        "x\u{FFFD}\u{FFFD}"
+    );
+}
+
+/// `[Replace(@@ -> <0xC3>), ByteFallback, Fuse]`, where `@@` reaches
+/// `ByteFallback` as the byte `C3`: an unseeded `x @@` ends `x` (the cut
+/// lead byte comes off; the table saw no byte in `@@`). A `DecodeStream`
+/// with the prompt `x`, given a literal U+FFFD token and `@@`, flushes
+/// `\u{FFFD}\u{FFFD}`, as without this change; and an unseeded sequence given
+/// `<0x41>`, an id with no token and `@@` sends `A\u{FFFD}`, as without it.
+#[test]
+fn a_byte_spelled_by_a_stage_ahead_is_cut_only_inside_the_safe_set() {
+    let b = spelled_byte;
+    let (_, tokenizer) = spelled_byte_file(
+        &[("@@", 400), ("\u{FFFD}", 401)],
+        serde_json::json!([]),
+        serde_json::Value::Null,
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "@@"}, "content": "<0xC3>"},
+            {"type": "ByteFallback"}, {"type": "Fuse"}
+        ]}),
+    );
+    assert_eq!(unseeded_text(&tokenizer, &[1, 400], false), "x");
+    assert_eq!(
+        decode_stream_text(&tokenizer, &[1], &[401, 400], false),
+        "\u{FFFD}\u{FFFD}"
+    );
+    assert_eq!(
+        unseeded_text(&tokenizer, &[b(0x41), 4_000, 400], false),
+        "A\u{FFFD}"
+    );
+}
+
+/// The text a sequence seeded with `seed` generates for `then`, and its end.
+fn seeded_text(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    seed: &[u32],
+    then: &[u32],
+    skip: bool,
+) -> String {
+    let mut sequence =
+        crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.to_vec(), skip);
+    let mut text: String = then
+        .iter()
+        .map(|&id| sequence.append_token(id).unwrap())
+        .collect();
+    text.push_str(&sequence.finish().unwrap());
+    text
 }
