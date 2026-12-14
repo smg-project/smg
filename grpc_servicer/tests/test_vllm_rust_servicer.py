@@ -93,14 +93,18 @@ def test_python_servicer_refuses_to_start_under_the_servicers_tls_variables():
     """A launcher the switch never ran in (one run as a file path) reaches
     the Python servicer with the switch's refusal skipped. Chosen explicitly,
     it is refused here under the TLS variables: it would come up in plain
-    text, and the launch that asked for TLS would not be told."""
+    text, and the launch that asked for TLS would not be told. Nothing in
+    such a launcher reads the switch's flag, so the way out it names is the
+    launch that does."""
     chosen = {"SMG_VLLM_SERVICER_IMPL": "python"}
     rust.require_python_impl(environ=chosen)
     for name in rust_lifecycle.TLS_ENVS:
         with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
             rust.require_python_impl(environ={**chosen, name: "/tls/value"})
-        assert str(refused.value).startswith(
-            f"{name} is set, and vLLM's Python servicer serves no TLS"
+        assert str(refused.value) == (
+            f"{name} is set, and vLLM's Python servicer serves no TLS: it would come up in "
+            "plain text. Start through `vllm serve <model> --grpc` with --servicer-impl rust, "
+            "which serves TLS, or unset the variable"
         )
 
 

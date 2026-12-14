@@ -74,6 +74,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_TIMEOUT_SECS,
     DRAIN_LINGER_SECS,
     IMPLS,
+    SERVICER_IMPL_FLAG,
     SOURCE_DEFAULT,
     EngineProcess,
     EngineProcessGroup,
@@ -1499,10 +1500,16 @@ def require_python_impl(environ: Mapping[str, str] | None = None) -> None:
     A Python servicer that was chosen is refused all the same under the
     servicer's TLS variables (:func:`refuse_servicer_tls`): its listener is
     plain. The switch refuses that launch first, with its exit code. This is
-    the answer for a launcher the switch never ran in."""
+    the answer for a launcher the switch never ran in: its flag for the Rust
+    servicer is read by nothing here, so the refusal names the launch that
+    reads it."""
     impl, origin = servicer_impl_source(environ=environ)
     if impl == "python":
-        refuse_servicer_tls("vLLM's Python servicer", environ=environ)
+        refuse_servicer_tls(
+            "vLLM's Python servicer",
+            rust_by=f"Start through `vllm serve <model> --grpc` with {SERVICER_IMPL_FLAG} rust",
+            environ=environ,
+        )
         return
     asked = (
         f"{SERVICER_IMPL_ENV}={impl}, but"
