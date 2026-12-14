@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Runs the fuzz targets for a bounded time each, spec_bytes seeded from the crate's spec fixtures
 # (../tests/specs), and prints one row per target: executions, executions per second, coverage
-# edges, corpus units and crashes. Exits 1 when any target found a crash, or never ran; a crash's
-# artifact is under artifacts/<label>/<target>/ and the log under logs/<label>/<target>.log.
+# edges, corpus units and crashes. Exits 1 when any target found a crash, never ran, or ended with
+# an error and no artifact; a crash's artifact is under artifacts/<label>/<target>/ and the log
+# under logs/<label>/<target>.log.
 #
 #   run.sh [--minutes N] [--jobs J] [--sanitizer none|address] [--max-len BYTES] [--label NAME]
 #          [--summary-only] [target ...]
@@ -12,9 +13,9 @@
 # target's artifacts by the `breach <name>` the harness names when it replays them. A spec_shaped
 # artifact means a document only beside the bases of the commit that found it, so its document is
 # written to documents/<label>/spec_shaped/<artifact>.yaml, which replays through spec_bytes at any
-# later commit. --label NAME keeps a run's logs, artifacts and documents under logs/NAME,
-# artifacts/NAME and documents/NAME, apart from other runs'; --summary-only prints the table of a
-# run already made.
+# later commit; a document already there is kept as it is. --label NAME keeps a run's logs,
+# artifacts and documents under logs/NAME, artifacts/NAME and documents/NAME, apart from other
+# runs'; --summary-only prints the table of a run already made.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,9 +34,15 @@ while [ $# -gt 0 ]; do
     --max-len) max_len=$2; shift 2 ;;
     --label) label=$2; shift 2 ;;
     --summary-only) summary_only=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     -*) echo "run.sh: unknown option $1" >&2; exit 2 ;;
     *) targets+=("$1"); shift ;;
+  esac
+done
+# A run is bounded: libFuzzer reads a total time of zero as no bound at all.
+for number in "$minutes" "$jobs" "$max_len"; do
+  case $number in
+    ''|*[!0-9]*|0*) echo "run.sh: not a positive number: $number" >&2; exit 2 ;;
   esac
 done
 
@@ -79,30 +86,35 @@ run_one() {
       [ -e "$dest" ] || cp "$seed" "$dest"
     done
   fi
+  # A run that ends with an error leaves its exit code beside its log: with a crash there is an
+  # artifact too, and without one (a target the host killed, an artifact that could not be
+  # written) the code is all that says so.
+  rm -f "$logs/$target.exit"
   cargo +nightly fuzz run --sanitizer "$sanitizer" "${target_dir[@]}" "$target" "corpus/$target" -- \
     -max_total_time=$((minutes * 60)) -max_len="$max_len" -timeout=10 -print_final_stats=1 \
-    -artifact_prefix="$artifacts/$target/" > "$logs/$target.log" 2>&1 || true
+    -artifact_prefix="$artifacts/$target/" > "$logs/$target.log" 2>&1 || echo $? > "$logs/$target.exit"
 }
 
 # The breach each artifact of `target` names when the target's binary replays it, counted; at
-# most two hundred artifacts are replayed.
+# most two hundred artifacts are replayed, each under the run's own bound on one input.
 classes_of() {
   local target=$1 binary="$build_dir/$triple/release/$1" class
   local -a found
   mapfile -t found < <(find "$artifacts/$target" -type f | sort)
   for artifact in "${found[@]:0:200}"; do
-    class=$("$binary" "$artifact" 2>&1 | grep -oE 'breach [a-z-]+' | head -1 | cut -d' ' -f2 || true)
+    class=$("$binary" -timeout=10 "$artifact" 2>&1 | grep -oE 'breach [a-z-]+' | head -1 | cut -d' ' -f2 || true)
     echo "${class:-other}"
   done | sort | uniq -c | sort -rn | awk '{printf "%s%s (%d)", (NR>1?", ":""), $2, $1}'
 }
 
 # The document a spec_shaped artifact means, as `cargo fuzz fmt` prints it, written to `document`.
 # fmt prints the build's output and a preamble before the document, all on stderr; the document is
-# what follows the preamble's blank line, without the blank lines after it.
+# what follows the preamble's blank line, without the one line fmt ends it with. A blank line of
+# the document's own stays: at the end of a block scalar it is part of a value.
 document_of() {
   local artifact=$1 document=$2
   cargo +nightly fuzz fmt --sanitizer "$sanitizer" "${target_dir[@]}" spec_shaped "$artifact" 2>&1 |
-    awk 'kept { if ($0 == "") blank++; else { for (; blank > 0; blank--) print ""; print }; next }
+    awk 'kept { if (held) print line; line = $0; held = 1; next }
          $0 == "Output of `std::fmt::Debug`:" { kept = 1; getline }' > "$document"
   [ -s "$document" ]
 }
@@ -127,12 +139,14 @@ if [ -z "$summary_only" ]; then
   [ ${#runs[@]} -eq 0 ] || wait "${runs[@]}"
   # A spec_shaped artifact's bytes mean a document only beside the bases they were made with, so
   # its document is kept as YAML, outside artifacts/, where every file counts as a crash. A
-  # document fmt does not give leaves the crash, and the exit code, as they are.
+  # document fmt does not give leaves the crash, and the exit code, as they are. A document
+  # already there was written beside the bases its artifact was found with, and stays.
   if [ -d "$artifacts/spec_shaped" ]; then
     mapfile -t shaped < <(find "$artifacts/spec_shaped" -type f | sort)
     for artifact in "${shaped[@]}"; do
       mkdir -p "$documents/spec_shaped"
       document="$documents/spec_shaped/$(basename "$artifact").yaml"
+      [ ! -e "$document" ] || continue
       if ! document_of "$artifact" "$document"; then
         echo "run.sh: cargo fuzz fmt gave no document for $artifact" >&2
         rm -f "$document"
@@ -152,8 +166,9 @@ for target in "${targets[@]}"; do
   # The last status line carries the executions (`#N`), the rate (`exec/s`, over the time the
   # target ran: less than its budget when it stopped at a crash) and the edges (`cov:`). No
   # execution count and no crash means the target never ran (a flag libFuzzer refused, a missing
-  # binary): that fails the run as a crash does. A crash while the corpus loads comes before the
-  # first status line, so the crashes are read first.
+  # binary): that fails the run as a crash does, and so does an exit code with no artifact. A
+  # crash while the corpus loads comes before the first status line, so the crashes are read
+  # first.
   executions=$(grep -oE '^#[0-9]+' "$log" | tail -1 | tr -d '#' || true)
   per_second=$(grep -oE 'exec/s:? *[0-9]+' "$log" | tail -1 | grep -oE '[0-9]+$' || true)
   edges=$(grep -o 'cov: [0-9]*' "$log" | tail -1 | awk '{print $2}' || true)
@@ -170,6 +185,9 @@ for target in "${targets[@]}"; do
   elif [ -z "$executions" ]; then
     failed=1
     classes="never ran"
+  elif [ -e "$logs/$target.exit" ]; then
+    failed=1
+    classes="exit $(cat "$logs/$target.exit"), no artifact"
   fi
   echo "| $target | $minutes | ${executions:-?} | ${per_second:-?} | ${edges:-?} | $units | $crashes | $classes |"
 done

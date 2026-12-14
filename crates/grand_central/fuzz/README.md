@@ -34,6 +34,8 @@ cd crates/grand_central/fuzz
 ./run.sh --minutes 30 --jobs 2 spec_shaped
 ```
 
+The build also needs `protoc`: Grand Central's `in-process` feature builds the worker's messages with `prost-build`.
+
 The script takes these options, and the targets to run after them:
 
 ```text
@@ -52,10 +54,12 @@ It then runs each target for the bounded time and prints a Markdown table, one r
 | target | minutes | executions | exec/s | edges | corpus units | crashes | classes |
 ```
 
-It exits 1 when any target has a crash or never ran, and 2 for an unknown option.
+It exits 1 when any target has a crash, never ran, or ended with an error and no artifact.
+It exits 2 for an unknown option or a number that is not positive.
 Logs go to `logs/<label>/<target>.log` and crash inputs to `artifacts/<label>/<target>/`.
 The growing corpus is under `corpus/<target>/`, shared by every label.
 For each `spec_shaped` crash, `run.sh` also writes the document its bytes meant to `documents/<label>/spec_shaped/<artifact-name>.yaml`.
+A document already there is kept, so a later run under the same label does not write it again from other bases.
 With `CARGO_TARGET_DIR` set, the instrumented build goes to `$CARGO_TARGET_DIR/grand-central-fuzz`.
 
 One target by hand, with libFuzzer's own options after `--`:
@@ -92,7 +96,7 @@ Either change also changes what every stored `spec_shaped` corpus input and arti
 ## When a target crashes
 
 libFuzzer writes the input under `artifacts/<label>/<target>/crash-<hash>`, or `timeout-` or `oom-` in place of `crash-`.
-The log ends with the panic message.
+The log holds the panic message, above libFuzzer's own report.
 A breach of the harness's own starts with `breach <name>:`.
 
 1. Reproduce: `cargo +nightly fuzz run --sanitizer none <target> artifacts/<label>/<target>/crash-<hash>`.

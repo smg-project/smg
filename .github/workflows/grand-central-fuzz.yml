@@ -35,6 +35,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
+      # Grand Central's in-process feature builds the worker's messages with prost-build, which
+      # needs protoc, and the runner image carries none.
+      - name: Install the build's native dependencies
+        run: bash scripts/ci_install_build_deps.sh
       # The crate is a workspace of its own, outside the repository's fmt, clippy and rustdoc jobs.
       - name: Format, lint, document and test the fuzz crate
         run: |
