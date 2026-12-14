@@ -15,9 +15,10 @@ use crate::{
 };
 
 /// A document of generation 1 whose `bindings` name the admission `batch`:
-/// on under `count-only` with the one load limit `load_limit`, and holding
-/// band 0 alone. It is validated over the catalog a controller serves.
-pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
+/// on under `count-only` with `load_limit` under `role`, and holding
+/// band 0 and every band under it. It is validated over the catalog a
+/// controller serves.
+pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
@@ -25,11 +26,11 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "load_limits": [{load_limit}],
+                "load_limits": {{ "{role}": [{load_limit}] }},
                 "scheduler": {{
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
-                    "priority": {{ "min": 0, "max": 0 }}, "size": 8, "timeout_ms": 60000
+                    "priority": 0, "size": 8, "timeout_ms": 60000
                   }}]
                 }}
               }} }},
@@ -41,6 +42,37 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
     let digest = document.digest().expect("the document digests");
     AppliedSpec::validate_digested(&document, digest, &catalog, &[])
         .expect("a controller's catalog takes an admission under count-only")
+}
+
+/// A controller answers no request, so it says no word of a `refusal`
+/// block, whatever catalog it is handed. Over the catalog a controller
+/// serves, a document whose admission that is on writes one is refused at
+/// the block's path, as under any host that answers by none: over the
+/// stock catalog, and over one that came saying the word.
+#[test]
+fn a_controllers_catalog_refuses_a_written_refusal_block() {
+    use crate::document::spec::SpecError;
+
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [
+            { "requests_per_minute": 600, "refusal": { "status": 529 } }
+          ] } },
+          "bindings": [{ "profile": "p", "admission": "batch" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let path = "admissions.batch.rate_limits[0].refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = document.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
+            "{refused:?}"
+        );
+    }
 }
 
 /// What the bed's admission counted of band 0: the requests that passed,
@@ -85,8 +117,12 @@ fn counted(bed: &Bed) -> u32 {
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
-        r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
-    let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
+        r#"{ "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] }"#;
+    let spec = admitting(
+        "single",
+        load_limit,
+        r#"{ "profile": "p", "admission": "batch" }"#,
+    );
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
@@ -123,16 +159,20 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
 
 /// A pair's frame is judged at its prefill, by the engine's own pair
 /// decision, which a controller's decider runs. The load limit reads the sends
-/// to the prefills alone: it counts the pool's worker with no report, and
+/// to the prefills alone. It counts the role's worker with no report, and
 /// the pair passes and is placed.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
-    let load_limit =
-        r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
-    let bindings = r#"{ "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                        "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+    let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
+    let bindings = r#"{ "plan": "pd-pair",
+                        "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
-    let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
+    let mut bed = bed(
+        Some(admitting("prefill", load_limit, bindings)),
+        true,
+        (2, 8),
+        [],
+    );
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
     assert_eq!(judged(&bed), [1, 0]);
@@ -152,8 +192,8 @@ fn limiting_pairs() -> AppliedSpec {
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
           } },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
             { "profile": "p" }
           ]
         }"#;
@@ -164,12 +204,7 @@ fn limiting_pairs() -> AppliedSpec {
         .expect("a controller's catalog takes a rate limit")
 }
 
-/// A decode call's answer that does not leave takes its own issue back,
-/// and no word of the file says so. Under a document that states a limit
-/// of tokens the word of the pair's charge waited behind that call for the
-/// pair's next word. It stands with the decode again, chosen as the side
-/// is: the prefill's last word still ends the word of a pair whose decode
-/// never went.
+/// The release of a withdrawn decode leaves the pair's charge with the chosen side.
 #[tokio::test]
 async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);

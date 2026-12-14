@@ -170,11 +170,11 @@ fn pinned(cap: u16, fewest: bool) -> AppliedSpec {
             profile.pick = "count-first".into();
         }
     }
-    let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
-    let ruled = rule.as_mut().expect("the stock rule");
+    let mut stock = PolicySpec::preset("manual").expect("a built-in preset");
+    let ruled = stock.sessions.get_mut("manual").expect("the stock rule");
     (ruled.inflight_cap, ruled.assignment) = (cap, Assignment::MinLoad);
-    document.bindings[0].sessions = rule;
+    document.sessions = stock.sessions;
+    document.bindings[0].sessions = stock.bindings[0].sessions.take();
     document.view.headers.push(KEY_HEADER.to_owned());
     AppliedSpec::validate(&document).expect("the document validates")
 }

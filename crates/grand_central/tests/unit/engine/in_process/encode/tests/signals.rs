@@ -121,7 +121,7 @@ fn epd(signals: &str, [prefill, decode, encode]: [&str; 3]) -> String {
             "signals":{{{signals}}},
             "profiles":{{"prefill":{prefill},"decode":{decode},"encode":{encode}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"epd",
-                          "profiles":{{"prefill":"prefill","decode":"decode",
+                          "profile":{{"prefill":"prefill","decode":"decode",
                                        "encode":"encode"}}}}]}}"#
     )
 }
@@ -332,40 +332,6 @@ fn a_side_of_an_encode_request_that_reads_no_signal_is_lent_no_cells() {
         let lent = SIDES.map(|side| (side, side == reads));
         assert_eq!(seen_of(&reading), lent, "{reads:?}");
     }
-}
-
-/// The encode side of an encode request runs under its pair's binding,
-/// whatever binding covers the encode phase first, and it is lent its
-/// encoders' cells by that binding's encode profile. Here a binding of one
-/// profile that reads no signal takes the encode phase ahead of the pair's
-/// binding, whose encode profile reads one: that profile's stage is asked,
-/// and it reads the encoders' values. The pair's two sides read no signal
-/// and are lent none.
-#[test]
-fn the_encode_side_reads_its_values_behind_a_binding_that_takes_the_encode_phase() {
-    let document = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "signals":{{{HELD}}},
-            "profiles":{{"prefill":{SEES},"decode":{SEES},"encode":{READS},"alone":{PLAIN}}},
-            "bindings":[{{"match":{{"model":"*","phase":["encode"]}},"profile":"alone"}},
-                        {{"match":{{"model":"*"}},"plan":"epd",
-                          "profiles":{{"prefill":"prefill","decode":"decode",
-                                       "encode":"encode"}}}}]}}"#
-    );
-    let mut reading = reading(&document, [2, 2, 2]);
-    let bases = [10.0, 100.0, 1_000.0];
-    reading.host.loads = Some(stepped(&reading.host, bases));
-    let host = &reading.host;
-    let said = (&[of(1), of(1)][..], &[1, 1][..]);
-    let keys = [Identity::plain("item")];
-    let (mut placed, now) = (EncodePlaced::new(), Instant::now());
-    let asks = host.asks(said);
-    let decided = (host.engine).decide_encode_at(&asks, items(&keys), &mut placed, || now);
-    let (decided, _) = decided.expect("a decision");
-    assert!(decided.decision.pick().is_some() && placed.encoders().len() == 1);
-    assert_eq!(read_of(&reading), stepped_sides(bases, [&[], &[], &[0, 1]]));
-    let lent = SIDES.map(|side| (side, side == Phase::Encode));
-    assert_eq!(seen_of(&reading), lent);
 }
 
 /// A request whose items narrow its rows reads each admitted worker's own

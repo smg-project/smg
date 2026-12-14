@@ -66,13 +66,9 @@ fn rings_of(depth: usize) -> Vec<(&'static str, RoutingSettings, usize)> {
     ]
 }
 
-/// A prefix ring of fewer tokens than one block of the default size has no
-/// key in that size, and a gateway's check refused its stage. The gateway's
-/// own policy keys a prompt by that many tokens. Where no policy names a
-/// size the settings name one, the ring's depth: at 8, 12 and 4 tokens the
-/// view says it, the ring keeps its depth, a gateway's check takes the
-/// document, and every family the gateway serves has its binding. A request
-/// then carries one block.
+/// A prefix ring of fewer tokens than one block of the default size has no key
+/// in that size. The gateway's own policy keys a prompt by that many tokens, so
+/// where no policy names a size the settings name one: the ring's depth.
 #[test]
 fn the_settings_name_the_size_a_ring_under_one_block_counts_in() {
     for depth in [8, 12, 4] {
@@ -98,9 +94,6 @@ fn the_settings_name_the_size_a_ring_under_one_block_counts_in() {
     }
 }
 
-/// A ring that holds a block of the default size names none, and neither
-/// does its document: at 16 tokens, at the default depth and between them
-/// the view says no size, as it said none.
 #[test]
 fn a_ring_of_a_whole_block_names_no_size() {
     for depth in [16, 17, 100, 256, 4096] {
@@ -118,11 +111,9 @@ fn a_ring_of_a_whole_block_names_no_size() {
     }
 }
 
-/// Rings of unlike depths count in one size, the largest that each depth
-/// ends on a whole block of: 8 and 12 tokens count in blocks of 4, and each
-/// ring's key ends at its own whole depth. A cache boundary is a depth the
-/// ring's key ends at too, and counts the same way. A ring of the default
-/// depth beside one of 8 tokens counts in blocks of 8.
+/// Rings of unlike depths count in the largest size each depth ends on a whole
+/// block of (8 and 12 tokens: blocks of 4). A cache boundary is a depth the key
+/// ends at too, and counts the same way.
 #[test]
 fn rings_of_unlike_depths_count_in_the_largest_size_they_share() {
     let unlike = RoutingSettings {
@@ -155,13 +146,11 @@ fn rings_of_unlike_depths_count_in_the_largest_size_they_share() {
     }
 }
 
-/// The settings name a size only where a gateway's check takes each depth
-/// in it: one whole block at least, and no more blocks than a request
-/// carries, 256 of any size. So a small depth never makes a request carry
-/// more blocks than it carries at most in the default size. A ring of 8
-/// tokens over a boundary of 2,048 counts 256 blocks of 8. Over a boundary
-/// of 4,096 it would count 512: the settings name no size there, and the
-/// check refuses the ring's stage as it did.
+/// The settings name a size only where the check takes each depth in it: one
+/// whole block at least, and at most 256 blocks of any size, the most a request
+/// carries. So a small depth never makes a request carry more blocks than it
+/// carries at most in the default size. Over a boundary of 4,096 a ring of 8
+/// tokens would count 512: no size is named, and the check refuses its stage.
 #[test]
 fn a_size_past_the_blocks_a_request_carries_is_not_named() {
     /// A ring's depth and its boundaries, then the size the settings name
@@ -206,11 +195,10 @@ fn a_size_past_the_blocks_a_request_carries_is_not_named() {
 }
 
 /// A size a policy names is never turned. Beside `cache_aware` a ring of 8
-/// tokens stands as it stood. Under that policy's default size the
-/// document of both families is said and a gateway's check refuses the
-/// ring's stage. Under a size a flag gives it, 32, the ring's family is
-/// left out by the sentence it had. Under blocks of 8 the ring counts in
-/// them, as it did.
+/// tokens: under that policy's default size the document of both families is
+/// said and the check refuses the ring's stage; under a size a flag gives it,
+/// 32, the ring's family is left out with that refusal; under blocks of 8 the
+/// ring counts in them.
 #[test]
 fn a_ring_under_one_block_beside_a_named_size_stands_as_it_did() {
     let beside = |blocks: usize| RoutingSettings {

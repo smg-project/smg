@@ -159,7 +159,7 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
     // A source of a routing value, over a catalog that says its host keys
     // a request by the binding that takes it.
     let mut keyed = by_size();
-    keyed.bindings[1].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-conversation".to_owned()),
             ..KeySourceSpec::default()
@@ -336,11 +336,11 @@ fn held_by_its_binding(
         );
         assert!(said.is_none(), "no shadow");
         let first = picked(&decision).and_then(|pick| {
-            let first = pick.targets.first();
-            first.copied().ok_or(Unplaced::NoWorkers)
+            let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+            Ok((*first, pick.trace.lifted))
         });
         assert_eq!(target, first, "seed {seed}");
-        if let Ok(target) = target {
+        if let Ok((target, _)) = target {
             placed.insert(target.position as usize);
         }
     }

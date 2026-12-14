@@ -19,25 +19,35 @@ const RING: &str = "consistent_hashing";
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The load limits of the cases' admission: one a pool, of `capacity` sends a
+/// The cases' admission has one load limit per role, of `capacity` sends a
 /// worker.
 fn pool_load_limits(capacity: u32) -> serde_json::Value {
-    serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
-    ])
+    serde_json::json!({
+        "prefill": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
+    })
 }
 
 /// A store under `document` that mints its leases under term 1, with two
 /// prefills and two decodes of [`PAIRED`] that every gateway dials.
 fn pair_bed(document: AppliedSpec) -> Bed {
+    bed_of(document, (&["p0", "p1"], &["d0", "d1"]))
+}
+
+/// [`pair_bed`] with one prefill and one decode: under a load limit that
+/// judges each worker by itself, that one worker's load is the role's.
+fn one_each_bed(document: AppliedSpec) -> Bed {
+    bed_of(document, (&["p0"], &["d0"]))
+}
+
+fn bed_of(document: AppliedSpec, (prefills, decodes): (&[&str], &[&str])) -> Bed {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store.apply(document).expect("above the unbound start");
-    for name in ["p0", "p1"] {
+    for name in prefills {
         side_member(&store, &objects, name, Role::Prefill, None);
     }
-    for name in ["d0", "d1"] {
+    for name in decodes {
         side_member(&store, &objects, name, Role::Decode, None);
     }
     MemoryStore::set_term(&store, 1);
@@ -118,7 +128,7 @@ fn prefill_ended(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// A pair that fits books its part on the load limits of both its pools, under
+/// A pair that fits books its part on the load limits of both its roles, under
 /// its lease from the filing on. The prefills' part books on to the
 /// prefill's dispatch. A decode issued with its prefill is in the count of
 /// sends from that issue. So the decodes' part ends behind it, at the

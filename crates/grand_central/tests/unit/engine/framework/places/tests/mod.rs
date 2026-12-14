@@ -117,7 +117,6 @@ fn bare(name: &str, scorers: Vec<Box<dyn Scorer>>, picker: Box<dyn Picker>) -> P
 fn single(shadow: Option<u16>) -> Binding {
     Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -196,7 +195,6 @@ fn the_filter_half_opens_with_the_places_under_a_profile_of_no_filter() {
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,

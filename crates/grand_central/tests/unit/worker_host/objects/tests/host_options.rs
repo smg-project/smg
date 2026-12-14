@@ -6,11 +6,10 @@ use smg_worker::health::circuit_breaker::CircuitState;
 
 use super::*;
 
-/// A host that is no gateway asks for a host-local row's object with
-/// its checks off, whatever the row's policy says. The object of a row
-/// any gateway dials keeps its checks, and so does the row's own once
-/// its reach turns. A holder that was not asked builds each as its
-/// policy says.
+/// A host that is no gateway asks for a host-local row's object
+/// unchecked, whatever its policy says. A row any gateway dials keeps its
+/// checks, and so does the row's own once its reach turns. A holder not
+/// asked builds each as its policy says.
 #[test]
 fn a_host_local_rows_object_is_unchecked_where_the_host_asked() {
     let checked = |replica: &Replica, url| {
@@ -70,7 +69,6 @@ fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
         assert_eq!(stated(&replica, A), if asked { defaults } else { none });
         assert_eq!(stated(&replica, B), if asked { own } else { none });
 
-        // The row's thresholds move: its object is laid again.
         let moved = Overload {
             kv_usage_permille: None,
             waiting_requests: Some(3),
@@ -90,12 +88,11 @@ fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
     }
 }
 
-/// A gateway's refresh grows a worker's cards, and the host's overload
-/// switch then lays the worker's object again. That lay writes no row.
-/// So a read of the row states the cards the object serves, the row
-/// before a write states the models the row stated, and the removal
-/// behind it hands the store the row its table holds: a debug build's
-/// hold of the handed row stands.
+/// A gateway's refresh grows a worker's cards, then the host's overload
+/// switch lays the object again, writing no row. So a read of the row
+/// states the cards the object serves, the row before a write states the
+/// models the row stated, and the removal behind it hands the store the row
+/// its table holds: a debug build's hold of the handed row stands.
 #[test]
 fn a_row_laid_again_behind_a_refresh_keeps_the_models_its_row_stated() {
     let defaults = OverloadThresholds {
@@ -179,8 +176,6 @@ fn an_engine_id_read_again_is_told_behind_the_overload_switch() {
         assert_eq!(in_force(), read, "on the object laid again");
         assert_eq!(engine_id_stated(&replica), stated, "the lay wrote no row");
 
-        // The probe that passes next tells it, and the one behind it
-        // finds nothing to tell.
         let probed = replica.at(A).revision();
         let laid = tell(&replica, probed).expect("the object stands");
         assert_ne!(laid, probed, "the row is written, and its object laid");
@@ -190,9 +185,8 @@ fn an_engine_id_read_again_is_told_behind_the_overload_switch() {
     }
 }
 
-/// The object the switch lays again is built of the labels its row
-/// states. So an id that goes back to the row's own behind the lay
-/// leaves nothing to tell, and no row is written.
+/// The object laid again is built of its row's labels, so an id that goes
+/// back to the row's own behind the lay leaves nothing to tell.
 #[test]
 fn an_engine_id_back_at_its_rows_own_behind_the_switch_writes_no_row() {
     let replica = engine_row(Some("engine-1"));
@@ -205,10 +199,9 @@ fn an_engine_id_back_at_its_rows_own_behind_the_switch_writes_no_row() {
     assert_eq!(replica.row(A).revision, written, "the row stands");
 }
 
-/// A worker whose re-read of its KV transfer engine id did not complete
-/// stays unconfirmed across the switch's lay: the object laid again
-/// shares the standing object's mark, so its next probe reads the id
-/// again.
+/// A re-read of the KV transfer engine id that did not complete stays
+/// owed across the switch's lay: the object laid again shares the
+/// standing object's mark, so its next probe reads the id again.
 #[test]
 fn an_engine_id_re_read_still_owed_stays_owed_behind_the_overload_switch() {
     let replica = engine_row(Some("engine-1"));
@@ -276,7 +269,6 @@ fn the_overload_switch_lays_again_the_rows_whose_default_it_changes() {
     });
     let urls = [A, B, C, D];
     let stated = |replica: &Replica, url| replica.at(url).metadata().overload;
-    // Every standing object runs: a request in flight, ready, vetoed.
     let before = urls.map(|url| replica.at(url));
     let ids = urls.map(|url| replica.id(url));
     for worker in &before {
@@ -292,7 +284,6 @@ fn the_overload_switch_lays_again_the_rows_whose_default_it_changes() {
     // On is the word a holder starts under: stated again, it lays none.
     assert_eq!(switch(&replica, true), 0);
     assert!(replica.told().is_empty());
-    // Off: the two rows that took a default are laid again.
     assert_eq!(switch(&replica, false), 2);
     let mut replaced = replica.told();
     replaced.retain(|told| told.0 == "replaced");
@@ -317,15 +308,12 @@ fn the_overload_switch_lays_again_the_rows_whose_default_it_changes() {
         assert_eq!(after.is_overloaded(), !again, "{url}: the verdict alone");
     }
 
-    // The same word again lays nothing.
     assert_eq!(switch(&replica, false), 0);
     assert!(replica.told().is_empty());
-    // A row that comes under the word is built by it, once.
     replica.write(facts(E, 1));
     assert_eq!(replica.told(), [("registered", replica.id(E))]);
     assert_eq!(stated(&replica, E), set(None, None));
 
-    // On again: each row that takes a default is laid again.
     assert_eq!(switch(&replica, true), 3);
     let replaced = replica
         .told()
@@ -398,7 +386,6 @@ fn the_overload_switch_lays_no_row_the_holder_has_not_read() {
     before.set_status(ObjectStatus::Ready);
     replica.told();
 
-    // The second life stands in the store alone.
     replica.remove_around(A);
     assert_eq!(replica.store.upsert(labelled(A, 1, "gold")).id(), first);
     assert_eq!(switch(&replica, false), 1);
@@ -407,8 +394,6 @@ fn the_overload_switch_lays_no_row_the_holder_has_not_read() {
         .into_iter()
         .filter(|told| told.0 == "replaced");
     assert_eq!(replaced.collect::<Vec<_>>(), [("replaced", old_id)]);
-    // The first life's object under the word: its status and its count,
-    // and no label of the second life.
     let laid = replica.at(A);
     assert_eq!(
         replica.tier(A).as_deref(),
@@ -468,13 +453,12 @@ fn the_overload_switch_leaves_no_verdict_a_report_set_inside_a_replacement() {
     });
 }
 
-/// The overload switch settles a status with the table behind each
-/// lay. A health driver moved the standing object, and its telling
-/// finds that object replaced and tells nothing: the object laid again
-/// took the moved status, and the table holds its own. On a replica
-/// that leads the table is told the object's status by the time the
-/// call returns. One that does not lead writes no row, and its object
-/// takes the status its row holds.
+/// The overload switch settles a status with the table behind each lay.
+/// A health driver moved the standing object, and its telling finds that
+/// object replaced and tells nothing: the object laid again took the
+/// moved status, and the table holds its own. A replica that leads tells
+/// the table the object's status by the time the call returns; one that
+/// does not lead writes no row, and its object takes its row's status.
 #[test]
 fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
     let defaults = OverloadThresholds {
@@ -591,7 +575,6 @@ fn the_overload_switch_leaves_a_row_that_takes_no_signal_of_the_default() {
         waiting_requests,
         token_usage,
     };
-    // Each default with the row that takes it and the row that names it.
     for (defaults, takes, names) in [
         (stating(Some(8), None), usage, count),
         (stating(None, Some(0.8)), count, usage),
@@ -716,7 +699,6 @@ fn an_objects_card_carries_the_hosts_aliases_for_its_model() {
         assert_eq!(resolved.as_deref(), asked.then_some("m"));
         assert_eq!(found("another"), 0, "an alias of a model no row names");
 
-        // The row's labels move: its object is laid again, with the alias.
         replica.write(labelled(A, 1, "gold"));
         let labels = replica.at(A).metadata().spec.labels.clone();
         assert_eq!(labels.get("tier").map(String::as_str), Some("gold"));
@@ -802,7 +784,7 @@ fn an_objects_breaker_takes_the_hosts_settings() {
 }
 
 /// A holder that was handed no breaker settings builds each object on the
-/// worker crate's default, as before: five failures in a row open it.
+/// worker crate's default: five failures in a row open it.
 #[test]
 fn with_no_settings_handed_an_objects_breaker_runs_on_the_worker_crates_default() {
     let replica = Replica::new();
@@ -828,7 +810,6 @@ fn a_lay_again_keeps_a_standing_breaker_under_the_hosts_settings() {
     standing.record_outcome(502);
     standing.record_outcome(502);
 
-    // The row's labels move: its object is laid again.
     replica.write(labelled(A, 1, "gold"));
     let again = replica.at(A);
     let labels = again.metadata().spec.labels.clone();
@@ -874,9 +855,8 @@ fn a_row_that_names_another_gateway_is_put_alone_where_the_host_was_told_its_own
         incarnation,
         ..rank_facts(A, C, 0)
     };
-    // Whether the row's entry stands alone: under the id reserved for
-    // its address, with no object in the registry, among no engine's
-    // ranks and with no lane.
+    // Whether the row's entry stands alone: the reserved id, no object,
+    // no ranks, no lane.
     let alone = |replica: &Replica, row: WorkerId| {
         let objects = &replica.objects;
         let registry = objects.registry();

@@ -5,8 +5,9 @@
 //! five asks one state twice: under a rule that refuses one worker of the
 //! list, and over a list of the workers the rule takes alone. A router
 //! that narrows its candidates by the rule ahead of its policy answers
-//! the second. The last two hold which stock scorers say the word, and
-//! what the call asks its rule of under one that does.
+//! the second. The last three hold which stock scorers say the word, what
+//! a model answers for its hold, and what the call asks its rule of under
+//! a scorer that says the word.
 
 use kv_index::ChainIndex;
 
@@ -16,7 +17,10 @@ use super::{
 };
 use crate::{
     document::spec::WarmupSliceParams,
-    engine::in_process::single::tests::{lent, Also},
+    engine::{
+        framework::HeldAhead,
+        in_process::single::tests::{lent, Also},
+    },
     policies::power_of_two::PowerOfTwoMetric,
 };
 
@@ -322,7 +326,10 @@ async fn an_unreported_worker_is_priced_over_the_workers_a_routes_rule_takes() {
 /// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)).
 fn held(document: &PolicySpec) -> Option<bool> {
     let spec = AppliedSpec::validate(document).expect("the document validates");
-    spec.engine().turns_for(MODEL, Phase::Single)
+    match spec.engine().turns_for(MODEL, Phase::Single) {
+        HeldAhead::Yes(rotation) => Some(rotation),
+        HeldAhead::No | HeldAhead::ByRequest => None,
+    }
 }
 
 /// The `least_load` preset with `score` in its scorers' place.
@@ -428,6 +435,39 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     let mut turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     turns.generation = 1;
     assert!(held(&turns).is_some(), "round_robin");
+}
+
+/// A model answers for the hold of its ruled requests in three ways
+/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)).
+/// Here the first binding asks the requests of the model `sized` their
+/// prompt's size, and the second takes every other request. A model the
+/// second binding alone takes answers for itself, whatever the document
+/// asks of `sized`: yes, with the rotation's word, under a picker that
+/// takes turns, and no under one that draws. `sized` has no one profile:
+/// it answers that its request says, whichever of its two profiles holds
+/// one. Under a document none of whose profiles holds a request it
+/// answers no, by the build's mark.
+#[test]
+fn a_model_answers_for_its_hold_or_leaves_it_to_its_request() {
+    let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
+    let draws = r#"{"filter":["healthy","not-tried"],"pick":"random"}"#;
+    let asked = |first: &str, second: &str, model: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"first":{first},"second":{second}}},
+            "bindings":[
+              {{"match":{{"model":"sized","prompt_tokens":{{"min":8}}}},"profile":"first"}},
+              {{"match":{{"model":"*"}},"profile":"second"}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let spec = AppliedSpec::validate(&document).expect("the document validates");
+        spec.engine().turns_for(model, Phase::Single)
+    };
+    assert_eq!(asked(draws, turns, MODEL), HeldAhead::Yes(true));
+    assert_eq!(asked(turns, draws, MODEL), HeldAhead::No);
+    assert_eq!(asked(draws, turns, "sized"), HeldAhead::ByRequest);
+    assert_eq!(asked(turns, draws, "sized"), HeldAhead::ByRequest);
+    assert_eq!(asked(draws, draws, "sized"), HeldAhead::No);
 }
 
 /// Under a scorer that orders by its rows a single request's rule is

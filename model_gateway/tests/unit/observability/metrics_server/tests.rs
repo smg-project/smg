@@ -1,8 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+};
 
 use http::HeaderMap;
 use serde_json::json;
-use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::test_support::ready_worker;
 
 use super::*;
@@ -152,6 +155,29 @@ async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     assert!(!classic.contains("smg_policy_spec_"), "{classic}");
 }
 
+/// `smg_policy_hosts` reads 0 until a count, then the last; none with no engine.
+#[tokio::test]
+async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
+    let preset = PolicySpec::preset("round_robin").expect("a stock preset");
+    let plain = AppliedSpec::validate(&preset).expect("a valid policy document");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(plain)));
+    let mut state = || engine.set_hosts(NonZeroU32::new(3).expect("a count"));
+    let scrapes = scraped_around(Some(engine), &mut [&mut state]).await;
+    assert!(
+        scrapes[0].contains("smg_policy_hosts 0\n"),
+        "{}",
+        scrapes[0]
+    );
+    assert!(
+        scrapes[1].contains("smg_policy_hosts 3\n"),
+        "{}",
+        scrapes[1]
+    );
+
+    let classic = scraped(None).await;
+    assert!(!classic.contains("smg_policy_hosts"), "{classic}");
+}
+
 /// A scrape of a gateway that started Grand Central shows the size of
 /// that engine's session table, under the gauge of the classic manual
 /// cache. After requests of three keys under a sessions rule it shows
@@ -242,15 +268,15 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     let config = RouterConfig::default();
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let admission = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+        "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission = serde_json::from_value(admission).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let spec = config.hosted_policy(&document, &config.stage_table(None));
     let policies = PolicyRegistry::for_engine(
         PolicyConfig::RoundRobin,
@@ -286,7 +312,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     );
     assert!(second.contains(&passed(1)), "{second}");
     let workers = format!(
-        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",load_limit=\"0\"}} 1\n"
+        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",role=\"single\",load_limit=\"0\"}} 1\n"
     );
     assert!(second.contains(&workers), "{second}");
     for (family, kind) in ADMISSION_FAMILIES {

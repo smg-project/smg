@@ -1663,6 +1663,318 @@ fn test_iter_entries_preserves_utf8_paths() {
     assert_eq!(paths, vec!["", "你好", "你好世界", "你好朋友"]);
 }
 
+#[test]
+fn test_iter_entries_reconstructs_full_path_after_mid_walk_split() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w0");
+    tree.insert_text("hello", "w1");
+
+    let mut iter = tree.iter_entries();
+    let first = iter.next().expect("root entry");
+    assert_eq!(first.0, "");
+    let second = iter.next().expect("alpha entry");
+    assert_eq!(second.0, "alpha");
+
+    // Split `hello` (`hel` -> `lo`) while queued on the root frame.
+    tree.insert_text("help", "w2");
+
+    let remaining: Vec<(String, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == "hello" && ts == &["w1"]),
+        "resumed walk must emit full 'hello' path after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == "lo"),
+        "resumed walk must never emit contracted edge suffix 'lo', got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_truncates_shared_path_across_splits_and_deep_chains() {
+    let tree = Tree::new();
+    tree.insert_text("aaabbb", "w0");
+    tree.insert_text("aaabbbccc", "w1");
+    tree.insert_text("aaabbbddd", "w2");
+    tree.insert_text("aaazzz", "w3");
+
+    let mut iter = tree.iter_entries();
+    for (path, _) in iter.by_ref() {
+        if path == "aaabbbccc" {
+            break;
+        }
+    }
+
+    // Split both an ancestor frame and the queued sibling.
+    tree.insert_text("aa", "w4");
+    tree.insert_text("aaabbbdde", "w5");
+
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert!(
+        remaining.iter().any(|p| p == "aaabbbddd"),
+        "resumed walk must rebuild full 'aaabbbddd' path after split, got: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|p| p == "aaazzz"),
+        "resumed walk must truncate path back to 'aaa' before sibling 'zzz', got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|p| p == "d" || p == "zzz"),
+        "resumed walk must never emit contracted edge suffixes, got: {remaining:?}"
+    );
+
+    // A deep chain retains only one shared path buffer (`O(path_len)`), not
+    // per-frame prefix copies.
+    let deep = Tree::new();
+    let depth = 200;
+    let full = "ab".repeat(depth);
+    for step in (1..=depth).rev() {
+        deep.insert_text(&full[..step * 2], "w0");
+    }
+    let mut deep_iter = deep.iter_entries();
+    let mut count = 0;
+    for (path, _) in deep_iter.by_ref() {
+        count += 1;
+        if path.len() == full.len() {
+            break;
+        }
+    }
+    assert_eq!(count, depth + 1, "expected root plus {depth} depth nodes");
+    assert_eq!(
+        deep_iter.stack.len(),
+        depth,
+        "all {depth} parent frames should still be stacked at the leaf"
+    );
+    assert_eq!(
+        deep_iter.path.len(),
+        full.len(),
+        "single shared buffer should hold only the leaf path length"
+    );
+    assert!(
+        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, u64, std::vec::IntoIter<NodeRef>)>(),
+        "EntryFrame must store only scalars, not an owned String"
+    );
+}
+
+#[test]
+fn iter_entries_skips_detached_and_replaced_queued_children() {
+    let tree = Tree::new();
+    tree.insert_text("hello", "w0");
+    tree.insert_text("help", "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_hello = false;
+    for (path, _) in iter.by_ref() {
+        if path == "hello" {
+            saw_hello = true;
+            break;
+        }
+    }
+    assert!(saw_hello, "iterator must reach 'hello' first");
+    assert!(
+        iter.stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "'p' must still be queued on the paused 'hel' frame"
+    );
+
+    // Replace `'p'` with a fresh node while leaving the old queued node's
+    // tenant map intact so only attachment verification suppresses it.
+    let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+    let replacement = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("p".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&hel))),
+        last_tenant: RwLock::new(Some(intern_tenant("w2"))),
+        path_hash: AtomicU64::new(0),
+    });
+    replacement
+        .tenant_last_access_time
+        .insert(intern_tenant("w2"), 2);
+    hel.children.insert('p', replacement);
+
+    let remaining: Vec<(String, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip detached/replaced queued child 'p', got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_releases_root_when_exhausted_while_active_iter_outlives_tree() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w0");
+
+    let root_weak = Arc::downgrade(&tree.root);
+    let mut active = tree.iter_entries();
+    assert!(active.next().is_some(), "yield root entry while active");
+
+    let mut exhausted = tree.iter_entries();
+    while exhausted.next().is_some() {}
+    assert!(exhausted.root.is_none());
+    assert!(exhausted.stack.is_empty());
+
+    drop(tree);
+    assert!(
+        root_weak.upgrade().is_some(),
+        "active iterator must keep tree root alive until exhausted"
+    );
+
+    drop(active);
+    assert!(
+        root_weak.upgrade().is_none(),
+        "once active iterators are dropped or exhausted, tree root must drop"
+    );
+}
+
+#[test]
+fn entries_iter_skips_subtrees_detached_by_clear() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w1");
+    tree.insert_text("beta", "w1");
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root entry").0, "");
+    assert_eq!(iter.next().expect("first child").0, "alpha");
+
+    tree.clear();
+    assert!(
+        iter.next().is_none(),
+        "paused iterator must skip children detached by clear()"
+    );
+
+    // Pause on a deep interior frame (`gamma/` -> `gamma/left/`) and clear.
+    tree.insert_text("gamma/left/a", "w1");
+    tree.insert_text("gamma/left/b", "w1");
+    tree.insert_text("gamma/right", "w1");
+    let mut deep_iter = tree.iter_entries();
+    assert_eq!(deep_iter.next().expect("root").0, "");
+    assert_eq!(deep_iter.next().expect("prefix 1").0, "gamma/");
+    assert_eq!(deep_iter.next().expect("prefix 2").0, "gamma/left/");
+    assert_eq!(deep_iter.next().expect("first deep leaf").0, "gamma/left/a");
+    tree.clear();
+    assert!(
+        deep_iter.next().is_none(),
+        "paused deep iterator must skip descendants detached by clear()"
+    );
+}
+
+#[test]
+fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w1");
+    let mut captured: Option<EntriesIter> = None;
+    // Capture `iter` deterministically after `root.children.clear()` and before
+    // `root.tenant_last_access_time.clear()`; advancing `clear_epoch` at the
+    // end of `clear_inner` must suppress the staged root entry.
+    tree.clear_inner(|| {
+        let iter = tree.iter_entries();
+        assert!(
+            iter.pending.is_some(),
+            "iterator created before root tenants are cleared must capture pending root"
+        );
+        captured = Some(iter);
+    });
+    let yielded: Vec<_> = captured
+        .expect("callback must run during clear_inner")
+        .collect();
+    assert!(
+        yielded.is_empty(),
+        "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+    );
+}
+
+#[test]
+fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix() {
+    let tree = Tree::new();
+    tree.insert_text("hello", "w0");
+    tree.insert_text("help", "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_hello = false;
+    for (path, _) in iter.by_ref() {
+        if path == "hello" {
+            saw_hello = true;
+            break;
+        }
+    }
+    assert!(saw_hello);
+
+    // A completed unrelated merge revalidates the live parked frame once and
+    // advances its `verified_merge_epoch` so subsequent descendants reuse the
+    // fast path instead of rebuilding from the root on every step.
+    let live_tree = Tree::new();
+    live_tree.insert_text("aaabbb", "w0");
+    live_tree.insert_text("aaabbbccc", "w1");
+    live_tree.insert_text("aaabbbddd", "w2");
+    let mut live_iter = live_tree.iter_entries();
+    for (path, _) in live_iter.by_ref() {
+        if path == "aaabbbccc" {
+            break;
+        }
+    }
+    live_tree.merge_tree(&Tree::new());
+    let epoch_after = live_tree.merge_epoch.load(Ordering::Acquire);
+    let next_entry = live_iter.next().expect("surviving sibling");
+    assert_eq!(next_entry.0, "aaabbbddd");
+    assert_eq!(
+        live_iter
+            .stack
+            .last()
+            .expect("parked frame")
+            .verified_merge_epoch,
+        epoch_after,
+        "revalidated frame must record the completed merge epoch for fast-path reuse"
+    );
+
+    // Replace root's `'h'` branch directly while simulating a concurrent
+    // `merge_tree` (which bumps `merge_epoch`) so the parked `hel` frame still
+    // owns its old `'p'` child with a live tenant.
+    let remote = Tree::new();
+    remote.insert_text("zzz", "w2");
+    tree.root.children.remove(&'h');
+    tree.merge_tree(&remote);
+
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip descendants of a branch replaced during merge_tree, got: {remaining:?}"
+    );
+
+    // Shorter `self.path` must rebuild from root instead of panicking inside
+    // `String::truncate`.
+    let utf8_tree = Tree::new();
+    utf8_tree.insert_text("你好世界", "w0");
+    utf8_tree.insert_text("你好朋友", "w1");
+    let mut utf8_iter = utf8_tree.iter_entries();
+    for (path, _) in utf8_iter.by_ref() {
+        if path == "你好世界" {
+            break;
+        }
+    }
+    utf8_iter.path = "你".to_string();
+    let rest: Vec<String> = utf8_iter.map(|(p, _)| p).collect();
+    assert_eq!(rest, vec!["你好朋友"]);
+
+    // Longer `self.path` whose parked `prefix_len` (6 bytes for "你好") lands
+    // inside a multi-byte character must also rebuild instead of panicking.
+    let mut utf8_boundary_iter = utf8_tree.iter_entries();
+    for (path, _) in utf8_boundary_iter.by_ref() {
+        if path == "你好世界" {
+            break;
+        }
+    }
+    utf8_boundary_iter.path = "a你你好".to_string();
+    assert!(utf8_boundary_iter.path.len() > 6 && !utf8_boundary_iter.path.is_char_boundary(6));
+    let boundary_rest: Vec<String> = utf8_boundary_iter.map(|(p, _)| p).collect();
+    assert_eq!(boundary_rest, vec!["你好朋友"]);
+}
+
 /// Run the same op sequence two ways — `match_prefix_with_counts` +
 /// `insert_text` (legacy pair) vs the fused `match_and_insert` — and assert
 /// the match counts and resulting per-tenant char counts agree. Timestamps
@@ -3049,4 +3361,146 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
 
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
+}
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = Tree::new();
+    let text = "hello prefix path";
+    let hash = crate::hash_node_path(text);
+    assert!(tree.entry_by_hash(0).is_none());
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_text_with_hash(text, "http://w1:8000", hash);
+    // Split the hashed leaf; read-path reconstruction still resolves `"hello prefix path"`.
+    tree.insert_text("hello other path", "http://w2:8000");
+
+    let (found_text, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_text, text);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+
+    // A tentative map entry whose node now carries another hash is rejected.
+    let node = tree
+        .hashed
+        .get(&hash)
+        .and_then(|e| e.value().upgrade())
+        .expect("live hashed node");
+    let tentative = hash.wrapping_add(2);
+    tree.hashed.insert(tentative, Arc::downgrade(&node));
+    assert!(
+        tree.entry_by_hash(tentative).is_none(),
+        "entry_by_hash must reject tentative map entries whose node carries a different hash"
+    );
+    tree.hashed.remove(&tentative);
+
+    // Detached nodes must return None even while an Arc still keeps `node` and
+    // its stale `parent` link alive.
+    tree.remove_tenant_all(&intern_tenant("http://w1:8000"));
+    assert!(tree.entry_by_hash(hash).is_none());
+    assert!(tree.path_of(&node).is_none());
+
+    // Clearing the tree invalidates any live hashed lookup too.
+    tree.insert_text_with_hash("cleared path", "http://w3:8000", 77);
+    assert!(tree.entry_by_hash(77).is_some());
+    tree.clear();
+    assert!(tree.entry_by_hash(77).is_none());
+}
+
+#[test]
+fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhausted() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::Found("alpha".to_string())
+    );
+
+    // Concurrent split keeps `leaf` reachable through its new split parent.
+    tree.insert_text("alps", "t2");
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::Found("alpha".to_string())
+    );
+
+    // Replacing the root slot detaches the previous child with `same_link == true`.
+    let old_split = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let replacement = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("apex".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    tree.root.children.insert('a', replacement);
+    assert_eq!(
+        path_from_root_status(
+            &tree.root,
+            &old_split,
+            &tree.active_merges,
+            &tree.merge_epoch
+        ),
+        PathLookup::Detached
+    );
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::Detached
+    );
+
+    // Retry exhaustion during parked frame revalidation must keep the frame
+    // intact and validate queued siblings individually instead of popping them.
+    let iter_tree = Tree::new();
+    iter_tree.insert_text("alpha/first", "t1");
+    iter_tree.insert_text("alpha/second", "t2");
+    let mut iter = iter_tree.iter_entries();
+    for (path, _) in iter.by_ref() {
+        if path == "alpha/first" {
+            break;
+        }
+    }
+    iter_tree.merge_tree(&Tree::new());
+    PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(0)));
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert_eq!(
+        remaining,
+        vec!["alpha/second"],
+        "retry exhaustion on parked frame revalidation must not discard queued live siblings"
+    );
+}
+
+#[test]
+fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    // Simulate a merge Case 3 split between reparenting `leaf` to `split_node`
+    // and inserting `leaf` into `split_node.children`: `same_link` is true
+    // while `active_merges > 0`, so lookup must report `RetryExhausted` rather
+    // than falsely confirming `Detached`.
+    let split_node = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("al".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    *leaf.parent.write() = Some(Arc::downgrade(&split_node));
+    *leaf.text.write() = NodeText::new("pha".to_string());
+
+    tree.active_merges.fetch_add(1, Ordering::AcqRel);
+    PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::RetryExhausted,
+        "a half-linked merge split must not be confirmed detached while a merge is active"
+    );
+    tree.active_merges.fetch_sub(1, Ordering::AcqRel);
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::Detached
+    );
 }

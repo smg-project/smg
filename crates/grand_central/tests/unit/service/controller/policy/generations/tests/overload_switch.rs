@@ -5,7 +5,7 @@
 //! An admission that is on: the catalog a controller serves takes it
 //! under `count-only` and under `enforce`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     health::overload::OverloadThresholds, identity::basic::Worker, registry::WorkerRegistry,
@@ -13,7 +13,7 @@ use smg_worker::{
 };
 
 use super::{
-    super::{states_on, Generations},
+    super::{states_on, Generations, Lag},
     bind, election, enforce, followed, generations, generations_under, roll_back, sent, switched,
     switched_by, yaml, DIFFERS,
 };
@@ -136,11 +136,11 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     let admitting = |mode: &str| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
-        let lines = "    load_limits:\n      - used: { sent.requests: 1 }\n";
-        let room = "        capacity_per_worker: 4\n    scheduler:\n";
+        let lines = "    load_limits:\n      single:\n        - limit: 4\n";
+        let room = "          metrics: [{ name: sent.requests }]\n    scheduler:\n";
         let mode = format!("      mode: {mode}\n");
         let hint = "      retry_after_s: { min: 1, max: 2 }\n      queues:\n";
-        let queue = "        - priority: { max: -1 }\n          size: 8\n";
+        let queue = "        - priority: -1\n          size: 8\n";
         let wait = "          timeout_ms: 60000\n";
         let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
         format!("{head}admissions:\n  batch:\n{lines}{room}{mode}{hint}{queue}{wait}{bindings}")
@@ -187,7 +187,8 @@ fn stating_under(
     let store = Arc::new(MemoryStore::new());
     let holder = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START);
     let holder = Arc::new(holder);
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence);
+    let lag = Lag::new(Duration::ZERO).1;
+    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence, lag);
     (store, holder, door)
 }
 
@@ -287,7 +288,7 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let stock_pass = AppliedSpec::validate_digested;
     let door = DocumentManager::validating(Arc::clone(&store), stock(), Vec::new(), stock_pass);
     let entered = states_on(Arc::clone(&holder), None);
-    let door = Generations::over(door.telling(entered), None);
+    let door = Generations::over(door.telling(entered), None, Lag::new(Duration::ZERO).1);
     register(&store, &holder, a);
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
     assert_eq!(stated(&holder, a), none);

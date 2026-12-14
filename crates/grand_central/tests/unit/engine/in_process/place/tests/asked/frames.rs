@@ -106,12 +106,13 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
     assert_eq!(sent.facts.map(|facts| facts.budget_micros), Some(u32::MAX));
 }
 
-/// Under a document whose binding names a target source, as the stock
-/// hash ring's does, the frame states the number the request names its
-/// worker by.
+/// The stock hash ring's view names a target source. The frame states
+/// the number the request carries, whatever profile decides it: under
+/// the stock rotation with the same source in its view, the frame states
+/// the number too. Its controller says whether the profile reads it.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_number_a_request_names_its_worker_by() {
-    let mut peer = Peer::new(2);
+    let mut peer = Peer::new(3);
     peer.read_hello().await;
     let host = Host::of(preset("consistent_hashing"), 3, &peer);
     assert!(host.engine.spec().names_target());
@@ -127,6 +128,17 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
         ..host.request()
     };
     assert_eq!(host.frame(&mut peer, &unnamed).named_worker, None);
+
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    target::names_target(&mut document);
+    let turns = Host::of(engine_of(&document), 3, &peer);
+    assert!(turns.engine.spec().names_target());
+    let carried = PlaceRequest {
+        request_id: Some("\u{3}"),
+        headers: &headers,
+        ..turns.request()
+    };
+    assert_eq!(turns.frame(&mut peer, &carried).named_worker, Some(2));
 }
 
 /// The frame of a request that lends its host's ring states the places
@@ -334,17 +346,16 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
     let text = "conv-1".len() as u64;
     let mut asks = 0_u8;
     for (long, short) in [("ring", "near"), ("near", "ring")] {
-        let by_header = r#""routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#;
         let document = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{{"routing_key":{{"sources":[{{"header":"x-smg-routing-key"}}]}}}},
                 "profiles":{{
                   "near":{{"score":[{{"consistent-hash":{{"prefix_tokens":16}}}}],
                           "pick":"best"}},
                   "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
                 "bindings":[
-                  {{"match":{{"model":"*","prompt_tokens":{{"min":32}}}},"profile":"{long}",
-                    {by_header}}},
-                  {{"match":{{"model":"*"}},"profile":"{short}",{by_header}}}]}}"#
+                  {{"match":{{"model":"*","prompt_tokens":{{"min":32}}}},"profile":"{long}"}},
+                  {{"match":{{"model":"*"}},"profile":"{short}"}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&document).expect("a well-formed document");
         // A gateway's catalog: it lends its ring and asks by the placing
@@ -543,10 +554,10 @@ async fn nothing_of_a_request_that_is_not_asked_is_made() {
     let host = Host::of(preset("consistent_hashing"), 3, &peer);
     let hurried = target::Counted::of(&carried);
     let (link, request) = (&host.link, asked_with(&host, &hurried));
-    let no_wait = host
-        .engine
-        .place_asked(link, &host.objects, &request, Duration::from_nanos(999));
-    drop(no_wait.await);
+    for wait in [Duration::ZERO, Duration::from_nanos(999)] {
+        let no_wait = host.engine.place_asked(link, &host.objects, &request, wait);
+        assert_eq!(no_wait.await.heard(), None, "no frame for {wait:?}");
+    }
     assert_eq!(hurried.every.get(), 0, "no time the frame can state");
 
     let standing = target::Counted::of(&carried);
@@ -563,6 +574,85 @@ async fn nothing_of_a_request_that_is_not_asked_is_made() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
     assert_eq!(placement.profile, "consistent_hashing");
     assert!(away.every.get() > 0, "the host's own call made it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_and_its_decode_count_one_round_trip_per_queued_frame() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        ClosedBeforeSend,
+        ClosedAfterSend,
+        Unreadable,
+        Timeout,
+        Busy,
+        Pick,
+    }
+
+    async fn finish<T>(peer: &mut Peer, ask: impl Future<Output = T>, end: End, pick: Answer) -> T {
+        let mut ask = pin!(ask);
+        if !matches!(end, End::ClosedBeforeSend) {
+            assert!(poll(ask.as_mut()).is_pending());
+            peer.requests.next().await.expect("the frame left");
+        }
+        let term = peer.link.term_floor();
+        match end {
+            End::ClosedBeforeSend | End::ClosedAfterSend => peer.end_session().await,
+            End::Unreadable => peer.answer(1, term, Answer::Decision(proto::Decision::default())),
+            End::Timeout => {}
+            End::Busy => peer.answer(1, term, Answer::Busy(proto::Busy::default())),
+            End::Pick => peer.answer(1, term, pick),
+        }
+        ask.await
+    }
+
+    for (end, expected) in [
+        (End::ClosedBeforeSend, None),
+        (End::ClosedAfterSend, Some(false)),
+        (End::Unreadable, Some(false)),
+        (End::Timeout, Some(false)),
+        (End::Busy, Some(true)),
+        (End::Pick, Some(true)),
+    ] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer);
+        let ask = pair.host.ask(&again(&pair));
+        let pick = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let asked = finish(&mut peer, ask, end, pick).await;
+        assert_eq!(asked.heard(), expected, "pair {end:?}");
+
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer);
+        let request = again(&pair);
+        let mut placement = chosen(&pair, &mut peer, &request).await;
+        let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+        let pick = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+        let asked = finish(&mut peer, ask, end, pick).await;
+        assert_eq!(asked.heard(), expected, "decode {end:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_decode_counts_only_if_its_frame_left() {
+    for sent in [false, true] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let mut placement = chosen(&pair, &mut peer, &request).await;
+        let mut ask = pin!(placement.decode_asked(&host.objects, &request, WAIT));
+        if sent {
+            assert!(poll(ask.as_mut()).is_pending());
+            peer.requests.next().await.expect("the decode frame left");
+        }
+        peer.end_session().await;
+        let asked = ask.await;
+        assert_eq!(asked.heard(), sent.then_some(false), "sent: {sent}");
+        let untaken = Err(Unplaced::NoWorkers);
+        assert_eq!(placement.decode_placed(asked, &request), untaken);
+        assert!(!placement.decode_chosen(), "the side is given up");
+    }
 }
 
 /// A controller's placement names the routing value the host's document
@@ -622,11 +712,12 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk","x-chat"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"}},
+           "sessions":"talk"},
           {"match":{"model":"*"},"profile":"turns",
-           "sessions":{"sticky_header":"x-chat"}}]}"#;
+           "sessions":"chat"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().keying_by_binding();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -674,7 +765,7 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
 }
 
 /// A host's engine over `document`, a plan's stock presets, stated by two
-/// bindings with a routing key each beside a match by a prompt's size. A
+/// bindings with a sessions rule each beside a match by a prompt's size. A
 /// prompt of eight token ids or more is keyed by the header `x-talk`, and
 /// every other request by `x-chat`. A pair's decode is picked after its
 /// prefill, and the host asks by the placing calls alone.
@@ -685,10 +776,10 @@ fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
     document.bindings.insert(0, long);
-    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
-        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
-        let block = serde_json::from_str(&block).expect("a routing key");
-        binding.routing_key = Some(block);
+    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+        let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
+        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+        document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -718,7 +809,7 @@ fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Op
 }
 
 /// Each of a pair's two frames states the key of the binding that takes
-/// its request, under a document whose pair bindings state a routing key
+/// its request, under a document whose pair bindings name a sessions rule
 /// each beside a match by a prompt's size. A long prompt's key is the
 /// value of `x-talk`, and a short prompt's the value of `x-chat`. The
 /// pair's first frame states the key of its own binding's header, and the
@@ -781,8 +872,8 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
 }
 
 /// Each of an encode request's two frames states the key of the binding
-/// that takes its request too, under `epd` bindings that state a routing
-/// key each beside a match by a prompt's size. The request's first frame
+/// that takes its request too, under `epd` bindings that name a sessions
+/// rule each beside a match by a prompt's size. The request's first frame
 /// states the key of its own binding's header, and the controller's
 /// placement names that key. The frame of its decode call states the key
 /// of the binding that call's request takes.
@@ -872,9 +963,10 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#;
+           "sessions":"sticky"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

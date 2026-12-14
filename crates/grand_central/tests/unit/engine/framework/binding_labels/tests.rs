@@ -57,9 +57,9 @@ fn engine_of(bindings: &str) -> Engine {
 #[test]
 fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     let engine = engine_of(
-        r#"{"match":{"model":"gold-*","labels":["pool=fast","tier=gold"]},"profile":"turns"},
-           {"match":{"model":"zoned-*","labels":["zone"]},"profile":"turns"},
-           {"match":{"model":"other-*","labels":["tier=gold","pool=fast"]},"profile":"turns"},
+        r#"{"match":{"model":"gold-*"},"labels":["pool=fast","tier=gold"],"profile":"turns"},
+           {"match":{"model":"zoned-*"},"labels":["zone"],"profile":"turns"},
+           {"match":{"model":"other-*"},"labels":["tier=gold","pool=fast"],"profile":"turns"},
            {"match":{"model":"*"},"profile":"turns"}"#,
     );
     let held = [0, 1, 2, 3, 4].map(|at| engine.labels_at(at));
@@ -71,10 +71,10 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     let places = [0b010, 0b101].map(|mask| engine.mask_place(mask));
     assert_eq!(places, [0, 1]);
     let twice_below = engine_of(
-        r#"{"match":{"model":"a-*","labels":["zone"]},"profile":"turns"},
-           {"match":{"model":"b-*","labels":["zone"]},"profile":"turns"},
-           {"match":{"model":"c-*","labels":["pool=fast","tier=gold"]},"profile":"turns"},
-           {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}"#,
+        r#"{"match":{"model":"a-*"},"labels":["zone"],"profile":"turns"},
+           {"match":{"model":"b-*"},"labels":["zone"],"profile":"turns"},
+           {"match":{"model":"c-*"},"labels":["pool=fast","tier=gold"],"profile":"turns"},
+           {"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}"#,
     );
     let masks = twice_below.label_masks();
     assert_eq!(masks, [0b001, 0b010, 0b101]);
@@ -102,10 +102,10 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
 fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     let engine = engine_of(
         r#"{"match":{"model":"sized-*","prompt_tokens":{"min":8}},"profile":"turns"},
-           {"match":{"model":"sized-*","labels":["zone"]},"profile":"turns"},
+           {"match":{"model":"sized-*"},"labels":["zone"],"profile":"turns"},
            {"match":{"model":"plain-*","prompt_tokens":{"min":8}},"profile":"turns"},
            {"match":{"model":"plain-*"},"profile":"turns"},
-           {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}"#,
+           {"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}"#,
     );
     let models = ["sized-1", "plain-1", "m"];
     let held = models.map(|model| engine.holds_labels_for(model, Phase::Single));
@@ -130,7 +130,7 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
 #[test]
 fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     let sized = engine_of(
-        r#"{"match":{"model":"sized-*","prompt_tokens":{"min":8},"labels":["zone"]},
+        r#"{"match":{"model":"sized-*","prompt_tokens":{"min":8}},"labels":["zone"],
             "profile":"turns"},
            {"match":{"model":"sized-*"},"profile":"turns"}"#,
     );
@@ -138,7 +138,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         r#"{"match":{"model":"a"},"profile":"turns"},
            {"match":{"model":"b"},"profile":"turns"},
            {"match":{"model":"c"},"profile":"turns"},
-           {"match":{"model":"sized-1","labels":["zone"]},"profile":"turns"}"#,
+           {"match":{"model":"sized-1"},"labels":["zone"],"profile":"turns"}"#,
     );
     let of = |prompt_tokens| RequestFacts {
         model: "sized-1",
@@ -210,7 +210,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     drop(lending);
     assert!(sized.resolve_lent(&stray).is_none(), "by its own lookup");
 
-    let walked = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
+    let walked = engine_of(r#"{"match":{"model":"*"},"labels":["zone"],"profile":"turns"}"#);
     let (held, at) = walked.labels_lent(&of(8));
     assert!(held == 0b010 && at.is_none(), "a document the engine walks");
 }
@@ -225,9 +225,9 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
 #[test]
 fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     let unlisted =
-        document(r#"{"match":{"model":"*","labels":["tier=gold","tier"]},"profile":"turns"}"#);
+        document(r#"{"match":{"model":"*"},"labels":["tier=gold","tier"],"profile":"turns"}"#);
     let refused = checked(&unlisted).expect_err("the entry is refused");
-    let path = "bindings[0].match.labels[1]";
+    let path = "bindings[0].labels[1]";
     assert_eq!(
         refused,
         SpecError::LabelNotListed {
@@ -239,15 +239,15 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     assert_eq!(refused.to_string(), said);
     assert_eq!(refused.field_path(), path);
 
-    let listed = document(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
+    let listed = document(r#"{"match":{"model":"*"},"labels":["zone"],"profile":"turns"}"#);
     let not_in_build = |refused: Result<Engine, SpecError>| match refused {
         Err(SpecError::NotInBuild { path, what }) => (path, what),
         other => panic!("validated as {other:?}"),
     };
-    let field = "bindings[0].match.labels".to_owned();
+    let field = "bindings[0].labels".to_owned();
     assert_eq!(
         not_in_build(listed.validate()),
-        (field.clone(), "the label matcher")
+        (field.clone(), "holding a binding's workers to labels")
     );
     assert!(checked(&listed).is_ok());
 
@@ -258,10 +258,10 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
     for (plan, encode) in sides {
         let several = document(&format!(
-            r#"{{"match":{{"model":"*","labels":["zone"]}},"plan":{plan},
-                "profiles":{{{encode}"prefill":"turns","decode":"turns"}}}}"#
+            r#"{{"match":{{"model":"*"}},"labels":["zone"],"plan":{plan},
+                "profile":{{{encode}"prefill":"turns","decode":"turns"}}}}"#
         ));
-        let unheld = (field.clone(), "the label matcher");
+        let unheld = (field.clone(), "holding a binding's workers to labels");
         assert_eq!(not_in_build(several.validate()), unheld, "{plan}");
         let engine = checked(&several).expect("the plan takes the field");
         let pair = engine.pair_labels_lent(&request, &mut None);
@@ -269,7 +269,7 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         assert!(engine.holds_labels_for("m", Phase::Prefill), "{plan}");
     }
     // A model no pair binding takes is held to no mask as a pair.
-    let single = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
+    let single = engine_of(r#"{"match":{"model":"*"},"labels":["zone"],"profile":"turns"}"#);
     assert_eq!(single.pair_labels_lent(&request, &mut None), 0);
 }
 
@@ -287,7 +287,7 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
 #[test]
 fn the_place_of_a_labelled_binding_is_not_one_picks() {
     let engine = engine_of(
-        r#"{"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"},
+        r#"{"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"},
            {"match":{"model":"*"},"profile":"turns"}"#,
     );
     let in_the_way = InTheWay::Labels;
@@ -319,8 +319,8 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(labelled(&engine, "chat-1"), None);
 
     let two = engine_of(
-        r#"{"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"turns"},
-           {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"}"#,
+        r#"{"match":{"model":"zoned-*"},"labels":["zone","tier=gold"],"profile":"turns"},
+           {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"}"#,
     );
     assert_eq!(two.label_masks(), [0b01, 0b11]);
     assert_eq!(labelled(&two, "gold-1"), Some(0));
@@ -445,7 +445,7 @@ fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
     };
     let labelled = |document: &mut PolicySpec| {
         document.view.labels = vec!["tier=gold".to_owned()];
-        document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+        document.bindings[0].labels = vec!["tier=gold".to_owned()];
     };
     for (preset, stage) in [
         ("manual", InTheWay::Picker("manual")),
@@ -464,9 +464,7 @@ fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
     let mut ruled = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     ruled.view.headers.clone_from(&manual.view.headers);
-    ruled.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    ruled.set_rule(0, manual.rule(0).cloned());
     assert_eq!(short(&ruled), (true, Some(InTheWay::Sessions)));
 
     labelled(&mut ruled);

@@ -2,6 +2,9 @@
 //! what a standby holds while it follows, what its probes say, and what it
 //! serves once it leads.
 
+#[path = "../../common/loopback_alias.rs"]
+mod loopback_alias;
+
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
@@ -62,6 +65,10 @@ impl Replica {
     /// leader, on its standby's address too ([`pair::free`]): the number a
     /// standby of this replica then binds on its own address.
     async fn serve(id: &str, ip: IpAddr, port: u16, place: LeasePlace) -> Self {
+        Self::polling(id, ip, port, place, Config::DEFAULT_LOAD_POLL_INTERVAL).await
+    }
+
+    async fn polling(id: &str, ip: IpAddr, port: u16, place: LeasePlace, every: Duration) -> Self {
         let listener = |name: &str, scopes: &[Scope], port| {
             Listener::of(
                 name.to_owned(),
@@ -83,6 +90,7 @@ impl Replica {
             configuration.shutdown_settle = Duration::from_millis(50);
             configuration.shutdown_grace = Duration::from_secs(5);
             configuration.decide_shards = 2;
+            configuration.load_poll_interval = every;
             configuration.election.lease = place.clone();
             configuration.election.settings = settings();
             configuration.election.advertise = None;
@@ -217,11 +225,13 @@ async fn promoted(addr: SocketAddr) -> proto::Snapshot {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_promoted_standby_holds_every_row_of_its_leader() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_promoted_standby_holds_every_row_of_its_leader",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
@@ -343,11 +353,13 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_message() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_message",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
@@ -384,11 +396,13 @@ async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_me
 /// reader that holds nothing is fed it whole, then the new term's start. A
 /// standby restored from a snapshot tells such a reader to start again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_first_write() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_first_write",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
@@ -452,11 +466,66 @@ async fn sample(admin: SocketAddr, series: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
+async fn a_settings_mismatch_shows_in_readiness_without_stopping_replication() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_settings_mismatch_shows_in_readiness_without_stopping_replication",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
+    leader.leads().await;
+    let mut standby = Replica::polling(
+        "replication-2",
+        FOLLOWER,
+        leader.replication.port(),
+        shared(&dir),
+        Duration::from_secs(3),
+    )
+    .await;
+    standby.reads(State::Follower).await;
+    let (status, body) = http_get(leader.admin, "/readiness").await.expect("probe");
+    assert_eq!(status, 200);
+    let ready: serde_json::Value = serde_json::from_str(&body).expect("readiness JSON");
+    assert_eq!(ready["role"], "leader");
+    assert_eq!(ready["settings_mismatches"], 1);
+    let series = "smg_grand_central_settings_mismatches";
+    assert_eq!(sample(leader.admin, series).await, "1");
+    assert_eq!(sample(standby.admin, series).await, "0");
+    for (digest, count) in [(Vec::new(), "1"), (vec![1; 32], "2")] {
+        let mut hello = place(0, 0);
+        hello.settings_digest = digest;
+        let mut extra = replicate(leader.replication, hello)
+            .await
+            .expect("a second standby");
+        assert_eq!(sample(leader.admin, series).await, count);
+        drop(extra.frames);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while extra
+                .batches
+                .message()
+                .await
+                .expect("a clean end")
+                .is_some()
+            {}
+        })
+        .await
+        .expect("the leader ends the stream");
+        assert_eq!(sample(leader.admin, series).await, "1");
+    }
+    standby.stop().await;
+    leader.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
@@ -488,6 +557,8 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     // its leader's head, and says so on its metrics page.
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
+    let series = "smg_grand_central_settings_mismatches";
+    assert_eq!(sample(leader.admin, series).await, "0");
     let (status, body) = http_get(standby.admin, "/readiness")
         .await
         .expect("the probe");
@@ -519,11 +590,13 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
 /// its member. Its holder reads the row under its key, and the holder's
 /// cut over the store holds it under that key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_followed_row_reaches_the_published_world_of_a_standby() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_followed_row_reaches_the_published_world_of_a_standby",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;

@@ -85,6 +85,7 @@ fn spec_validate_index(c: &mut Criterion) {
 /// bound to a model of its own.
 #[cfg(feature = "in-process")]
 fn grown(profiles: usize, generation: u64) -> PolicySpec {
+    use smg_grand_central::document::ProfileNames;
     let mut document = PolicySpec::preset("round_robin").expect("a preset's name");
     document.generation = generation;
     let own = document.profiles["round_robin"].clone();
@@ -94,7 +95,7 @@ fn grown(profiles: usize, generation: u64) -> PolicySpec {
         document.profiles.insert(name.clone(), own.clone());
         let mut bound = binding.clone();
         bound.matcher.model.clone_from(&name);
-        bound.profile = Some(name);
+        bound.profile = Some(ProfileNames::One(name));
         document.bindings.insert(0, bound);
     }
     document

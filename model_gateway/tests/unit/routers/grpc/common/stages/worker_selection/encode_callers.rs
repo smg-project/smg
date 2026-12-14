@@ -12,7 +12,7 @@
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, an
 //! encode profile for each binding, a shadow for each side of a binding's
-//! pair, labels of a binding's own, a routing key of a binding's own, and
+//! pair, a binding's labels, a sessions rule keyed by its own header, and
 //! a match on the estimate of a prompt's uncached tokens. Each spec is
 //! checked as the first two are, and requests are placed under it.
 
@@ -32,10 +32,7 @@ use crate::{
         types::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode},
         RouterConfig,
     },
-    middleware::{
-        scheduler::{Class, StaticTenantPolicyResolver},
-        TenantRequestMeta,
-    },
+    middleware::TenantRequestMeta,
     policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
@@ -60,8 +57,8 @@ const MODEL: &str = "test-model";
 ///
 /// The spec is checked as a gateway checks the one it hosts
 /// (`RouterConfig::hosted_policy`), over the table of a gateway in the
-/// encode mode whose scheduler is on (`RouterConfig::stage_table`). Every
-/// tenant's highest class is `system`.
+/// encode mode whose scheduler is on (`RouterConfig::stage_table`). The
+/// spec caps every tenant at 200.
 fn stage_under(
     says: &[&'static str],
     turns: &[&str],
@@ -79,11 +76,11 @@ fn stage_under(
 }
 
 /// [`stage_under`] over the workers of `registry`, under a spec that states
-/// `view` ahead of its profiles: a `view` field with the comma behind it,
-/// or nothing.
+/// `fields` ahead of its profiles: whole fields, each with the comma behind
+/// it, or nothing.
 fn stage_over(
     registry: Arc<WorkerRegistry>,
-    view: &str,
+    fields: &str,
     says: &[&'static str],
     turns: &[&str],
     bindings: &str,
@@ -104,11 +101,18 @@ fn stage_over(
     }
     let profiles = profiles.join(",");
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{fields}
+            "tenants":{{"*":{{"max_priority":200}}}},
             "profiles":{{{profiles}}},
             "bindings":[{bindings}]}}"#
     );
-    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    for binding in &document.bindings {
+        let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for tenant in binding.matcher.tenant.iter().chain(canary) {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
+    }
     let config = RouterConfig {
         mode: RoutingMode::EncodePrefillDecode {
             encode_urls: vec![],
@@ -131,8 +135,6 @@ fn stage_over(
         PolicyConfig::RoundRobin,
         RoutingKeyOverrideConfig::default(),
     );
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    policies.callers().set_classes(classes);
     engine_on(&policies, spec);
     let stage = WorkerSelectionStage::new(
         Arc::clone(&registry),
@@ -152,7 +154,7 @@ fn stage_over(
 fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -174,8 +176,8 @@ fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
 fn canary_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let binding = format!(
         r#"{{"match":{{"model":"*"}},"plan":"epd",
-            "profiles":{{"encode":"items","prefill":"live","decode":"later"}},
-            "canary":{{"profiles":{{"prefill":"next","decode":"after"}},
+            "profile":{{"encode":"items","prefill":"live","decode":"later"}},
+            "canary":{{"profile":{{"prefill":"next","decode":"after"}},
                        "tenants":["{OWN_TENANT}"]}}}}"#
     );
     stage_under(&["live", "next"], &["items", "later", "after"], &binding)
@@ -216,8 +218,8 @@ fn encoders_of(ctx: &RequestContext) -> usize {
 /// input, with an image and with none: the tenant's own profile takes the
 /// requests of its tenant and no other's, and the bands' profile another
 /// tenant's request in a band over `default`. A request whose input holds
-/// no meta states no caller. A request that carries an image is placed an
-/// encoder, and one that carries none is not.
+/// no tenant meta still matches by its priority header. A request that
+/// carries an image gets an encoder.
 #[tokio::test]
 async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = encode_stage();
@@ -227,7 +229,8 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
             (Some(OWN_TENANT), Some("interactive"), "own"),
             (Some("auth:other"), None, "rest"),
             (Some("auth:other"), Some("interactive"), "high"),
-            (None, Some("interactive"), "rest"),
+            (None, Some("interactive"), "high"),
+            (None, None, "rest"),
         ] {
             let mut ctx = encode_ctx(&registry, tenant, class, pictured);
             stage.execute(&mut ctx).await.expect("a placement");
@@ -239,7 +242,7 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
 }
 
 /// An encode request's retry selects its pair alone, and holds the request
-/// no more. It states the caller again off the meta the build kept, so the
+/// no more. Its retained meta and headers reach the engine, so the
 /// binding its caller names decides each retry as it decided the first
 /// attempt. The caller is read where the retry is made, as a pair's retry
 /// reads it: a retry whose meta names another tenant goes by that tenant's
@@ -346,7 +349,7 @@ async fn refused_naming(
 #[tokio::test]
 async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400() {
     let binding = r#"{"match":{"model":"*"},"plan":"pd-pair",
-        "profiles":{"prefill":"own","decode":"own"},"override":"allowed"}"#;
+        "profile":{"prefill":"own","decode":"own"},"override":"allowed"}"#;
     let (stage, registry, _) = stage_under(&[], &["own", "other"], binding);
     let lacks = "no_policy_plan_for_model".to_owned();
     let unbound = (StatusCode::NOT_IMPLEMENTED, lacks);
@@ -368,7 +371,7 @@ async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400(
 fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |decode: &str, named: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"first","decode":"{decode}"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}{named}"#)
+        format!(r#""plan":"epd","profile":{profiles}{named}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -386,7 +389,7 @@ fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
 fn items_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |encode: &str| {
         let profiles = format!(r#"{{"encode":"{encode}","prefill":"first","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -466,7 +469,7 @@ fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry
         let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
         let profiles = r#"{"encode":"items","prefill":"first","decode":"later"}"#;
-        format!(r#""plan":"epd","profiles":{profiles}{shadow}"#)
+        format!(r#""plan":"epd","profile":{profiles}{shadow}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -542,9 +545,9 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         let gold = BasicWorkerBuilder::carrying(&plain).label("tier", "gold");
         registry.register_or_replace(Arc::new(gold.build()));
     }
-    let sides = r#""plan":"epd","profiles":{"encode":"items","prefill":"first","decode":"later"}"#;
+    let sides = r#""plan":"epd","profile":{"encode":"items","prefill":"first","decode":"later"}"#;
     let bindings = format!(
-        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}","labels":["tier=gold"]}},{sides}}},
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},"labels":["tier=gold"],{sides}}},
            {{"match":{{"model":"*"}},{sides}}}"#
     );
     let view = r#""view":{"labels":["tier=gold"]},"#;
@@ -602,11 +605,9 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
 }
 
 /// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set, under a spec whose two `epd` bindings state a
-/// routing key each. A request of [`OWN_TENANT`] is keyed by the header
-/// `x-talk`, and every other request by `x-chat`. Both bindings state a
-/// sessions rule that names no header beside the key, so the rule pins the
-/// binding's key. Every profile takes turns.
+/// each fit for an EPD set. The sessions rule for requests of
+/// [`OWN_TENANT`] reads `x-talk`. The rule for other requests reads
+/// `x-chat`. Each rule pins its key. Every profile takes turns.
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = ec_registry(
         MODEL,
@@ -619,22 +620,23 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             (9185, WorkerType::Decode, "ECCPUConnector"),
         ],
     );
-    let sides = |header: &str| {
+    let sides = |rule: &str| {
         format!(
-            r#""plan":"epd","profiles":{{"encode":"items","prefill":"first","decode":"later"}},
-               "routing_key":{{"sources":[{{"header":"{header}"}}]}},
-               "sessions":{{"inflight_cap":65535}}"#
+            r#""plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}},
+               "sessions":"{rule}""#
         )
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
            {{"match":{{"model":"*"}},{rest}}}"#,
-        own = sides("x-talk"),
-        rest = sides("x-chat"),
+        own = sides("talk"),
+        rest = sides("chat"),
     );
-    let view = r#""view":{"headers":["x-talk","x-chat"]},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"]},
+        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
+                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
-    let (stage, registry, _) = stage_over(registry, view, &[], &turns, &bindings);
+    let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
 }
 
@@ -662,11 +664,11 @@ async fn placed_four(
     placed
 }
 
-/// A routing key that an `epd` binding states beside a match on the request
-/// is read off the request's own binding, through the stage. A tenant's
-/// four requests carry one value under `x-talk` and four under `x-chat`:
-/// the key is the first header's, so the rule's pins hold them to the pair
-/// their first one took. Another caller's four requests are keyed by
+/// The stage reads the key from the sessions rule of the binding that
+/// takes the encode request. A tenant's four requests carry one value
+/// under `x-talk` and four under `x-chat`. The key is the first header's,
+/// so the rule's pins hold them to the pair their first one took. Another
+/// caller's four requests are keyed by
 /// `x-chat` so, whatever they carry under `x-talk`. Four requests that
 /// carry four values under their own binding's header are four keys: their
 /// prefills and their decodes come in turn. The key places no item: the
@@ -736,7 +738,7 @@ fn estimating_stage() -> (
     );
     let sides = |prefill: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","uncached_tokens":{{"min":{BOUND}}}}},{cold}}},

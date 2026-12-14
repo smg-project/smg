@@ -19,7 +19,7 @@ use super::{
     admitted::load_limited,
     *,
 };
-use crate::document::spec::{BindingAdmission, Bounds, Override};
+use crate::document::spec::{Bounds, Override, ProfileNames};
 
 /// A prompt's uncached tokens at which the first binding takes a request.
 const BOUND: Bounds<u32> = Bounds {
@@ -40,9 +40,11 @@ fn cold_prompts_document() -> PolicySpec {
     document.profiles.insert("cold-decode".to_owned(), decode);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.matcher.labels = vec!["tier=gold".to_owned()];
-    cold.profiles
-        .insert("decode".to_owned(), "cold-decode".to_owned());
+    cold.labels = vec!["tier=gold".to_owned()];
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "cold-decode".to_owned());
     document.bindings.insert(0, cold);
     document
 }
@@ -58,20 +60,20 @@ fn cold_pairs_document() -> PolicySpec {
     document.profiles.insert("cold".to_owned(), prefill);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.profiles
-        .insert("prefill".to_owned(), "cold".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "cold".to_owned());
     document.bindings.insert(0, cold);
     document
 }
 
-/// The engine of `document` in a host of the placing calls that holds a
-/// binding's labels, states a request's priority band, hands a request's
-/// name and hands its index of cache events, and that index.
+/// The engine of `document` and its index of cache events. Its host uses
+/// the placing calls, holds a binding's labels and hands a request's name.
 fn over_an_index(document: &PolicySpec) -> (&'static InProcess, Arc<ChainIndex>) {
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()
         .holding_labels()
-        .stating_priorities()
         .naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     let engine = InProcess::new(spec.expect("the document validates"));
@@ -236,7 +238,7 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
     let mut next = document.profiles["decode"].clone();
     next.pick = "passthrough".into();
     document.profiles.insert("next-decode".to_owned(), next);
-    let canary = r#"{ "profiles": { "decode": "next-decode" }, "percent": 100 }"#;
+    let canary = r#"{ "profile": { "decode": "next-decode" }, "percent": 100 }"#;
     document.bindings[0].canary = serde_json::from_str(canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
     let (engine, index) = over_an_index(&document);
@@ -279,8 +281,8 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
 
 /// An encode request that names its worker takes no estimate: its pair is
 /// counted and decided under the binding that its whole prompt finds. Here
-/// the hash ring picks both sides of the pair, so both bindings name the
-/// ring's key with its target source. The first binding takes the requests
+/// the hash ring picks both sides of the pair. The view names the ring's
+/// key with its target source. The first binding takes the requests
 /// of 512 estimated uncached tokens or more, and names the decode profile
 /// `cold-decode`, a copy of `decode`. A prefill holds the prompt whole. A
 /// request that names no worker is estimated at nothing, and the stock
@@ -296,8 +298,10 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
     document.profiles.insert("cold-decode".to_owned(), decode);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.profiles
-        .insert("decode".to_owned(), "cold-decode".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "cold-decode".to_owned());
     document.bindings.insert(0, cold);
     let (engine, index) = over_an_index(&document);
     assert!(engine.spec().names_target());
@@ -331,13 +335,13 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
 /// that the lookup of its name's binding took. Here the first binding lets
 /// a request name its profile and the stock binding is locked. A prefill's
 /// events store the prompt between the lookup of the name's binding and
-/// the placing behind it, at the second read of the request's headers. The
-/// request is decided by `decode`, the profile it names, under the first
-/// binding. A placing that took an estimate of its own would read the
+/// the placing behind it, at the second read of `x-tier`. The request is
+/// decided by `decode`, the profile it names, under the first binding.
+/// A placing that took an estimate of its own would read the
 /// prompt as held and decide under the stock binding, which takes no name.
 /// The next call of the same prompt is the stock binding's. A request that
 /// states no item goes by its one estimate the same way. So it does where
-/// the stock binding's admission reads the encoders' pool: such a request
+/// the stock binding's admission reads the `encode` role: such a request
 /// has the encoders' list asked its word ahead of its pair.
 ///
 /// The prefill whose events store the prompt carries no label and holds
@@ -351,16 +355,16 @@ fn a_named_encode_request_goes_by_one_estimate() {
         document.bindings[0].profile_override = Override::Allowed;
         if gated {
             document.view.max_report_age_ms = Some(15_000);
-            // The prefills' counts sends against a capacity the case does
+            // The prefills' counts sends against a limit the case does
             // not reach, and the encoders' reads the requests that wait.
-            let limits = json!([
-                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-                { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-            ]);
+            let limits = json!({
+                "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+            });
             let admission = serde_json::from_value(load_limited(limits));
             let admission = admission.expect("a well-formed admission");
             document.admissions.insert("batch".to_owned(), admission);
-            document.bindings[1].admission = Some(BindingAdmission::Named("batch".to_owned()));
+            document.bindings[1].admission = Some("batch".to_owned());
         }
         let (engine, index) = over_an_index(&document);
         let three = named::gold_lists([&[true, false], &[true], &[true]]);
@@ -454,7 +458,7 @@ fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names(
     let admission = serde_json::from_value(json!({ "rate_limits": limits }));
     let admission = admission.expect("a well-formed admission");
     document.admissions.insert("cold".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("cold".to_owned()));
+    document.bindings[0].admission = Some("cold".to_owned());
     let (engine, index) = over_an_index(&document);
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN], &[1; 2]);

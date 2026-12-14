@@ -29,10 +29,11 @@
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc, OnceLock,
+    Arc,
 };
 
 use axum::http::{HeaderMap, HeaderName};
+use parking_lot::RwLock;
 pub(crate) use smg_grand_central::engine::wire_number;
 use smg_grand_central::{
     document::AppliedSpec,
@@ -42,33 +43,32 @@ use smg_grand_central::{
     },
 };
 use smg_worker::identity::basic::{Worker, WorkerType};
+use tracing::warn;
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
-    middleware::{
-        request_id,
-        scheduler::{Class, StaticTenantPolicyResolver, TenantPolicyResolver, PRIORITY_HEADER},
-    },
+    config::RouterConfig,
+    middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
     policies::{CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
     tenant::RouteRequestMeta,
 };
 
 /// What this gateway states of a request's caller where Grand Central
-/// decides: the caller's tenant, as the gateway's own check resolved it,
-/// and the priority band of the class the request is admitted under. The
-/// gateway's catalog says it states both
+/// decides: the caller's tenant, as the gateway's own check resolved it.
+/// The gateway's catalog says it states it
 /// ([`RouterConfig::stage_table`](crate::config::RouterConfig::stage_table)).
+/// It states no priority: the engine makes a request's priority itself,
+/// from the request's headers and its tenant, by the spec in force.
 ///
-/// It reads each of a request only where a binding of the spec in force
-/// matches by it, for the tenant where a canary names its requests by
-/// their tenants, or for the band where an admission of the spec is on
+/// It reads a request's tenant only where the spec in force reads it: a
+/// binding matches by it, a canary names its requests by their tenants, an
+/// admission counts or orders by it, or an entry of the spec's `tenants`
+/// writes a priority or a cap under a tenant's id
 /// ([`Engine::asks_of_callers`](smg_grand_central::engine::Engine::asks_of_callers)).
 /// A tenant is stated by the
-/// fingerprint of its key, hashed at that read. A band is the class of the
-/// request's priority header under its tenant's highest class, the two
-/// steps admission resolves it by ([`Class::admitted`]), by its number
-/// ([`Class::band`]). Under a spec that reads neither, a request pays
+/// fingerprint of its key, hashed at that read. Under a spec that reads
+/// none, a request pays
 /// one test of one word, in the engine's arm, and nothing of its caller is
 /// looked up: a classic placement never makes the call that asks
 /// ([`Stated`]).
@@ -81,69 +81,120 @@ use crate::{
 /// unread hands the request back to be read ([`Self::states_unread`]).
 #[derive(Default)]
 pub(crate) struct Callers {
-    /// What the spec in force asks: [`Self::TENANTS`], [`Self::BANDS`],
-    /// [`Self::SIZES`], any of them together, or zero for none.
+    /// What the spec in force asks: [`Self::TENANTS`], [`Self::SIZES`],
+    /// both, or zero for none.
     asked: AtomicU8,
-    /// Each tenant's highest class, by the priority scheduler's settings:
-    /// set once, at the start of a gateway whose engine decides, with the
-    /// scheduler on or off.
-    classes: OnceLock<StaticTenantPolicyResolver>,
+    tenants: ServingTenants,
+    /// The serving keys in force, which a reload swaps; until set, the
+    /// keys of the configuration.
+    serving_keys: RwLock<Option<AuthConfig>>,
 }
 
 impl Callers {
-    /// A binding of the spec in force matches by a tenant, or a canary
-    /// names its requests by their tenants.
+    /// The spec in force reads a request's tenant.
     const TENANTS: u8 = 1;
-    /// A binding of the spec in force matches by a priority band, or an
-    /// admission of it is on.
-    const BANDS: u8 = 2;
     /// An admission of the spec in force states a limit of tokens.
     const SIZES: u8 = 4;
 
-    /// Reads again what `spec`, the spec in force, asks of a caller and
-    /// whether it limits tokens: at the start, behind each spec a worker's
-    /// label puts in force, and behind each spec this gateway's controller
-    /// pushes. The three answers are stored as one word.
+    pub(crate) fn from_config(config: &RouterConfig) -> Self {
+        Self {
+            tenants: ServingTenants::from_config(config),
+            ..Self::default()
+        }
+    }
+
+    /// Refresh the caller and size flags and check the queues of the new spec.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
+        if self.set_flags(spec) {
+            self.warn_of_queue_out_of_reach(spec);
+        }
+    }
+
+    /// Store both flags together and report whether the spec reads priority.
+    /// A rejected push restores the flags without repeating any warning.
+    pub(crate) fn set_flags(&self, spec: &AppliedSpec) -> bool {
+        let (word, bands) = Self::word_of(spec);
+        self.asked.store(word, Ordering::Release);
+        bands
+    }
+
+    /// Adds what `spec` reads of a caller to the word, ahead of the put
+    /// that brings `spec` in force. [`Self::read_spec`] behind the put
+    /// leaves that spec's word alone. A request whose facts a route
+    /// builds between the two states each fact that either spec reads,
+    /// so it does not meet the new spec without the tenant that it
+    /// reads: it would take the cap of `"*"` where its own tenant's is
+    /// lower. A request whose facts were built ahead of this call, and
+    /// which is decided behind the put, states what the old spec read.
+    /// The rule: a new spec applies to requests built after it. Where the
+    /// new spec caps a tenant the old one did not read, such a request
+    /// states no tenant and counts against the `"*"` entry, never against
+    /// no cap.
+    pub(crate) fn read_spec_too(&self, spec: &AppliedSpec) {
+        let (word, _) = Self::word_of(spec);
+        self.asked.fetch_or(word, Ordering::AcqRel);
+    }
+
+    fn word_of(spec: &AppliedSpec) -> (u8, bool) {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
-        let bands = if bands { Self::BANDS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        self.asked.store(tenants | bands | sizes, Ordering::Release);
+        (tenants | sizes, bands)
     }
 
-    /// Takes the priority scheduler's word of each tenant's highest class,
-    /// once: a second one is not taken.
-    pub(crate) fn set_classes(&self, classes: StaticTenantPolicyResolver) {
-        let _ = self.classes.set(classes);
+    /// A reload can refile waiting tickets by their original band, so the warning covers new requests.
+    fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
+        let in_force = self
+            .serving_keys
+            .read()
+            .as_ref()
+            .map(|keys| self.tenants.served_by(keys));
+        let tenants = in_force.as_ref().unwrap_or(&self.tenants);
+        let (unlisted, keys) = tenants.candidates(None);
+        let (band, cut) = spec
+            .engine()
+            .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(None, key));
+        let cut: Vec<&str> = cut.collect();
+        if cut.is_empty() {
+            return;
+        }
+        let cut = cut.join("`, `");
+        warn!(
+            "Grand Central: with the serving identities in force, the admissions `{cut}` \
+             each have a priority queue that no new request reaches under this spec. \
+             No caller can reach a band above {band}. Check `view.priority` and the tenant's \
+             `priority` and `max_priority`, or lower the priority of the queue that takes band {band}."
+        );
     }
 
-    /// `stated` with the facts of the request's caller the spec in force
-    /// reads, read off the request's `headers` and off `caller`, its
-    /// route's meta: what a route's [`Stated`] call answers.
+    /// Checks each later spec against the tenants of `keys`, the serving
+    /// keys a reload swaps, in place of any keys followed before.
+    pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
+        *self.serving_keys.write() = Some(keys);
+    }
+
+    /// `stated` with the tenant of the request's caller where the spec in
+    /// force reads it, read off `caller`, its route's meta: what a route's
+    /// [`Stated`] call answers.
     #[inline]
-    pub(crate) fn states(
-        &self,
-        stated: Stated,
-        headers: Option<&HeaderMap>,
-        caller: Option<&RouteRequestMeta>,
-    ) -> Stated {
-        self.states_by(stated, headers, || caller)
+    pub(crate) fn states(&self, stated: Stated, caller: Option<&RouteRequestMeta>) -> Stated {
+        self.states_by(stated, || caller)
     }
 
     /// [`Self::states`] for a route that looks its request's meta up:
     /// `caller` is called only under a spec that reads a caller or
-    /// limits tokens, the specs whose word is not zero.
+    /// limits tokens, the specs whose word is not zero. A request that
+    /// skips the read and meets a later spec that caps tenants counts
+    /// against its `"*"` entry ([`Self::read_spec_too`]).
     #[inline]
     pub(crate) fn states_by<'m>(
         &self,
         stated: Stated,
-        headers: Option<&HeaderMap>,
         caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
     ) -> Stated {
         match self.asked.load(Ordering::Relaxed) {
             0 => stated,
-            asked => self.read(stated, asked, headers, caller()),
+            asked => Self::read(stated, asked, caller()),
         }
     }
 
@@ -157,14 +208,13 @@ impl Callers {
     pub(crate) fn states_sized(
         &self,
         stated: Stated,
-        headers: Option<&HeaderMap>,
         caller: Option<&RouteRequestMeta>,
         tokens: impl FnOnce() -> u32,
     ) -> Stated {
         match self.asked.load(Ordering::Relaxed) {
             0 => stated,
-            asked if asked & Self::SIZES == 0 => self.read(stated, asked, headers, caller),
-            asked => self.read(stated.sized(tokens()), asked, headers, caller),
+            asked if asked & Self::SIZES == 0 => Self::read(stated, asked, caller),
+            asked => Self::read(stated.sized(tokens()), asked, caller),
         }
     }
 
@@ -177,13 +227,12 @@ impl Callers {
     pub(crate) fn states_unread<'m>(
         &self,
         stated: Stated,
-        headers: Option<&HeaderMap>,
         caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
             0 => Some(stated),
             asked if asked & Self::SIZES != 0 => None,
-            asked => Some(self.read(stated, asked, headers, caller())),
+            asked => Some(Self::read(stated, asked, caller())),
         }
     }
 
@@ -195,57 +244,41 @@ impl Callers {
         self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
     }
 
-    /// [`Self::states`] under a spec that reads a tenant or a
-    /// band, `asked` saying which. A request whose route hands no meta
-    /// states no caller: it is of no tenant and in band zero. A class is
-    /// never read unclamped: where the scheduler's settings were not
-    /// handed, every request is in band zero. Under a spec that asks a
-    /// body's size alone the caller's two facts stay zero. Out of line: a
-    /// spec that asks nothing never comes here.
+    /// [`Self::states`] under a spec that reads a tenant or limits tokens,
+    /// `asked` saying which. A request whose route hands no meta states no
+    /// caller: it is of no tenant. The number the gateway states is 0,
+    /// which says that it states none: the engine makes the request's
+    /// priority. Under a spec that asks a body's size alone the tenant
+    /// stays zero too. Out of line: a spec that asks nothing never comes
+    /// here.
     #[cold]
     #[inline(never)]
-    fn read(
-        &self,
-        stated: Stated,
-        asked: u8,
-        headers: Option<&HeaderMap>,
-        caller: Option<&RouteRequestMeta>,
-    ) -> Stated {
-        let (tenants, bands) = (asked & Self::TENANTS != 0, asked & Self::BANDS != 0);
+    fn read(stated: Stated, asked: u8, caller: Option<&RouteRequestMeta>) -> Stated {
         let Some(key) = caller.map(RouteRequestMeta::tenant_key) else {
             return stated;
         };
-        let tenant = if tenants {
+        let tenant = if asked & Self::TENANTS != 0 {
             fingerprint(key.as_str().as_bytes())
         } else {
             0
         };
-        let band = match self.classes.get() {
-            Some(classes) if bands => {
-                let header = headers.and_then(|headers| headers.get(PRIORITY_HEADER));
-                let header = header.and_then(|value| value.to_str().ok());
-                Class::admitted(header, classes.policy(key).max_class).band()
-            }
-            _ => 0,
-        };
-        stated.of_caller(tenant, band)
+        stated.of_caller(tenant, 0)
     }
 }
 
 /// The call a route hands its placement ([`Stated`]) for a request whose
-/// caller it holds: `stated`, the route's own call, with the caller's facts
-/// the spec in force reads ([`Callers::states`]). They are read off
-/// the request's `headers` and off `caller`, the route's meta of the
-/// request, where the placement makes the call: in the engine's arm. A
-/// classic placement never makes it, and pays the references that ride
-/// with the call: `policies`, `headers` and `caller`.
+/// caller it holds: `stated`, the route's own call, with the caller's
+/// tenant where the spec in force reads it ([`Callers::states`]). It is
+/// read off `caller`, the route's meta of the request, where the placement
+/// makes the call: in the engine's arm. A classic placement never makes
+/// it, and pays the references that ride with the call: `policies` and
+/// `caller`.
 pub(crate) fn stating<'a>(
     policies: &'a PolicyRegistry,
-    headers: Option<&'a HeaderMap>,
     caller: Option<&'a RouteRequestMeta>,
     stated: impl FnOnce() -> Stated + 'a,
 ) -> impl FnOnce() -> Stated + 'a {
-    move || policies.callers().states(stated(), headers, caller)
+    move || policies.callers().states(stated(), caller)
 }
 
 /// The header by which a request names the profile that decides it
@@ -425,10 +458,11 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   engine holds the request to the workers that state the same number
 ///   ([`stated_facts`]), a pair's request a side at a time, and decides
 ///   among them. A request pinned to no wire states no demand here.
-/// - The caller's tenant, by its key's fingerprint, and its priority band,
-///   as the route states them for the engine alone ([`Stated::tenant`],
-///   [`Stated::priority`]): each where the spec in force reads it
-///   ([`Callers`]), and zero under every other spec, which states none.
+/// - The caller's tenant, by its key's fingerprint, as the route states it
+///   for the engine alone ([`Stated::tenant`]): where the spec in force
+///   reads it ([`Callers`]), and zero under every other spec. A route
+///   states no priority, so [`Stated::priority`] is 0 here: the engine
+///   makes a request's priority by the spec in force.
 /// - The size of the request's body, as the route states it for the engine
 ///   alone ([`Stated::body_tokens`]): under a spec with a limit of tokens,
 ///   where the gateway's own limiter charges the route, and zero everywhere
@@ -549,6 +583,7 @@ mod tests {
             tried: &engines,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(

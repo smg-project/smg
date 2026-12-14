@@ -416,7 +416,6 @@ fn the_affinity_stage_lifts_its_prefill_profile_in_every_engine() {
         vec![side("prefill", vec![weighted]), side("decode", vec![])],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -440,7 +439,11 @@ fn the_affinity_stage_lifts_its_prefill_profile_in_every_engine() {
     let built = |score: &str, view: &str| {
         let stages = r#""filter":["healthy","not-overloaded"]"#;
         let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"decode":{{{stages},"pick":"best"}},"prefill":{{{stages},"score":[{score}],"pick":"best"}}}},"bindings":[{{"match":{{"model":"*","phase":["prefill","decode"]}},"plan":"pd-pair","profiles":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{view},
+                "profiles":{{"decode":{{{stages},"pick":"best"}},
+                    "prefill":{{{stages},"score":[{score}],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
+                    "profile":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
