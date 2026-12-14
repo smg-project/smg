@@ -439,6 +439,20 @@ fn only_new_lives_need_counts_when_replacing_or_resizing_ranks() {
 }
 
 #[test]
+fn a_ranked_add_over_a_plain_row_stands_before_any_count_is_reserved() {
+    for hosted in [false, true] {
+        let (_, door) = with_counts_left(2);
+        door.register(&operator(), under(RESTORED), &ask(spec(URL), Mode::Add))
+            .expect("the plain row spends a count");
+        assert_eq!(
+            register_ranks(&door, hosted, Mode::Add, 2, true),
+            Err(Code::AlreadyExists),
+            "hosted {hosted}"
+        );
+    }
+}
+
+#[test]
 fn a_run_draws_its_base_below_the_bound_and_apart_from_another_runs() {
     let drawn: Vec<u64> = (0..64)
         .map(|_| {

@@ -842,15 +842,14 @@ impl MembershipCalls {
             ready.push((facts, laid));
             stood.push(standing);
         }
-        self.check_registration(admitted, &ready)
-            .map_err(|why| refused(&why))?;
         let turn = CallTurn {
             door: self,
             by,
             term: admitted,
             laid: RefCell::new(Vec::new()),
         };
-        let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready).map_err(|refusal| {
+        let fits = |ready: &[Ready]| self.check_registration(admitted, ready);
+        let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready, fits).map_err(|refusal| {
             // An add refused where a rank it states stands names that row,
             // as a call of one row does.
             match (&refusal, stood.iter().flatten().next()) {

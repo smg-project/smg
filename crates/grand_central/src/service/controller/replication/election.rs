@@ -1232,7 +1232,7 @@ fn report(
     match tick {
         // A take that started no term says no line of a lead: its lead
         // stays closed, and the loop leaves it in this step or keeps it.
-        TickOutcome::Acquired { .. } if followed.is_some() || clock_wait.is_some() => {}
+        TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {
                 let at = Instant::now();
@@ -1319,9 +1319,19 @@ fn holds_under(elector: &Elector, under: u64) -> bool {
 /// at every step, in place of a renewal. `Some(false)` when it left none: a
 /// replica that saw the lease released under a term below the highest its
 /// run saw writes that release again under that highest, and a write that
-/// failed is logged and not tried again. `None` when the elector refused
-/// the word, a term that leaves none to take: nothing was counted.
+/// failed is logged and not tried again. `None` when the word said a term
+/// that leaves none to take: nothing was counted.
 fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
+    // Judged by the word alone: a release can also fail on a stored term.
+    if let Err(error) = term_said(above) {
+        warn!(
+            identity = elector.identity(),
+            above,
+            %error,
+            "a word to leave said a term that leaves none to take; the word is refused"
+        );
+        return None;
+    }
     match elector.step_down(above, Instant::now()) {
         Ok(true) => {
             if elector.is_alone() {
@@ -1340,16 +1350,6 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
             Some(true)
         }
         Ok(false) => Some(false),
-        // The elector's own door: nothing was counted and nothing released.
-        Err(error @ ElectError::Term(_)) => {
-            warn!(
-                identity = elector.identity(),
-                above,
-                %error,
-                "a word to leave said a term that leaves none to take; the word is refused"
-            );
-            None
-        }
         Err(error) if elector.is_holder() => {
             warn!(
                 identity = elector.identity(),

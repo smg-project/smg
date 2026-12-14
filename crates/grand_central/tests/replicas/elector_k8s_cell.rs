@@ -16,8 +16,8 @@
 //! boundaries.
 //!
 //! With the `controller` feature, the stock binary uses the same stand-in.
-//! A holder renews a future term without serving. A leader refuses a future
-//! gateway floor and keeps serving. Two replicas elect over a Lease named
+//! A holder of a term ahead of its clock serves at once. A leader refuses a
+//! future gateway floor and keeps serving. Two replicas elect over a Lease named
 //! by flag. A stopping leader that still holds it waits for release before
 //! exiting, retries a refused release a renew period later and can release
 //! while its listeners still answer. An unanswered read fails at the renew deadline.
@@ -522,7 +522,7 @@ fn client_configuration(kubeconfig: &Path, url: &str) {
 
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_binary_renews_a_future_term_without_welcoming_a_gateway() {
+async fn a_binary_leads_a_term_ahead_of_its_clock_at_once() {
     use replicas::{Lease as Place, Replica};
     use smg_grand_central::service::elector::TERM_CEILING;
 
@@ -550,11 +550,8 @@ async fn a_binary_renews_a_future_term_without_welcoming_a_gateway() {
     );
     let leader = replica.leader().await.expect("Leader answered");
     assert_eq!(leader.term, term);
-    assert!(!leader.is_leader && leader.address.is_empty(), "{leader:?}");
-    assert_eq!(
-        replica.hello("gateway-a").await,
-        Err("NotLeader".to_owned())
-    );
+    assert!(leader.is_leader, "{leader:?}");
+    assert_eq!(replica.hello("gateway-a").await, Ok(term));
     replica.terminate().expect("SIGTERM");
     assert!(replica.exited().expect("the replica exits").success());
 }

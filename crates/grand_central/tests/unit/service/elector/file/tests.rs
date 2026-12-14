@@ -419,6 +419,52 @@ fn a_local_term_file_error_cannot_keep_a_standby_from_taking_over() -> Result<()
     Ok(())
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_restored_release_below_the_saved_term_grants_no_synced_priority() -> Result<(), ElectError> {
+    use parking_lot::Mutex;
+
+    let settings = ElectionSettings::default();
+    let now = Instant::now() + AHEAD;
+    let opens = now + settings.renew_deadline;
+    let later = opens + settings.renew_period;
+    let unsynced_wait = settings.renew_period * 2;
+    for restored in [false, true] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut leader = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
+        let mut standby = Elector::on_file(FileLease::new(&path), "b".to_owned(), settings)?;
+        let told = Arc::new(Mutex::new(None));
+        let tell = Arc::clone(&told);
+        standby.tells_take(move |lease| *tell.lock() = lease.map(|(_, term)| term));
+        standby.unsynced_at(move |_| *told.lock() != Some(1));
+        assert_eq!(leader.tick(now)?, TickOutcome::Acquired { term: 1 });
+        assert!(matches!(
+            standby.tick(now)?,
+            TickOutcome::Following { term: 1, .. }
+        ));
+        assert_eq!(leader.tick(opens)?, TickOutcome::Renewed { term: 1 });
+        assert!(leader.release()?);
+        let mut file = FileLease::new(&path);
+        let release = file.read()?;
+        if restored {
+            let mut missed = Elector::on_file(FileLease::new(&path), "c".to_owned(), settings)?;
+            assert_eq!(missed.tick(now)?, TickOutcome::Acquired { term: 2 });
+            let current = file.read()?;
+            let put_back = release.as_ref().expect("the release");
+            file.write(current.as_ref(), put_back)?;
+            assert_eq!(standby.tick(later)?, TickOutcome::Gone { term: 1 });
+            assert_eq!(
+                standby.tick(later + unsynced_wait)?,
+                TickOutcome::Acquired { term: 3 }
+            );
+        } else {
+            assert_eq!(standby.tick(later)?, TickOutcome::Acquired { term: 2 });
+        }
+    }
+    Ok(())
+}
+
 fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
     LeaseRecord {
         holder: holder.to_string(),

@@ -49,8 +49,8 @@
 //!   `Elector::named_under`, a call of the controller's build, has the
 //!   rule and its limits. A take exceeds every term the candidate saw,
 //!   including its own identity's earlier term, even if the record vanished.
-//!   A Kubernetes holder must confirm its Lease at or after the term's
-//!   second before serving. An empty replacement takes above that second.
+//!   A shared take reaches the clock's second, and passes it where the
+//!   record was lost. Only an elector alone waits for its clock.
 //! - **Renew.** The holder rewrites the record every renew period with a
 //!   later wall timestamp under its own term; a record that moved under it (a
 //!   candidate took the expired lease) refuses the renewal and the holder has
@@ -626,8 +626,8 @@ pub struct Elector {
     /// The take's instant, or one renew deadline after its write returned
     /// if a previous holder may still lead. None while this run holds no lease.
     opens: Option<Instant>,
-    /// A renewal through this deadline keeps the opening. A holder waiting
-    /// for the clock has no deadline until it confirms the term.
+    /// The end this run stamped its fence with last: one renew deadline
+    /// past its last write. A renewal no later than it keeps the opening.
     until: Option<Instant>,
     /// A previous holder may still lead. A take in doubt keeps this wait
     /// until a confirmed write can date the opening.
@@ -870,18 +870,20 @@ impl Elector {
         self.held_take = Some((take, alone, now));
     }
 
-    /// After a failed read only a held record can establish the take again.
     fn read_lease(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
         self.backend
             .lease()
             .read()
             .and_then(LeaseRecord::checked)
-            .inspect_err(|_| {
-                self.take_in_doubt = true;
-                if let Some(tell) = &self.tell {
-                    tell(None);
-                }
-            })
+            .inspect_err(|_| self.doubt_take())
+    }
+
+    /// Only a held record seen again can establish the take.
+    fn doubt_take(&mut self) {
+        self.take_in_doubt = true;
+        if let Some(tell) = &self.tell {
+            tell(None);
+        }
     }
 
     /// Whether this run's last take waited as out of sync.
@@ -1095,7 +1097,7 @@ impl Elector {
         Ok(Some(pace.clone()))
     }
 
-    /// The loop retries a take or renewal at the clock boundary.
+    /// The loop retries a lone take at the clock boundary.
     #[cfg(feature = "controller")]
     pub(crate) fn clock_wait(&self) -> Option<(u64, Duration)> {
         self.clock_wait
@@ -1372,12 +1374,6 @@ impl Elector {
             .max(next.renewed_at_micros);
         let refresh =
             self.held.is_some() || self.observed.as_ref().is_some_and(|seen| seen.pending);
-        // Sample before the conditional write. A Lease lost while the clock
-        // catches up must never open on a timer alone.
-        let wait = self
-            .single_record_clock()
-            .filter(|_| !next.is_released() && (self.held.is_none() || self.until.is_none()))
-            .and_then(|pace| pace.until(next.term));
         let outcome = match (&mut self.backend, previous) {
             (Backend::Files { lease, issued }, Some(last)) if refresh => {
                 lease.refresh(current, next, issued, last)?
@@ -1386,7 +1382,6 @@ impl Elector {
         };
         if outcome == ConditionalWriteOutcome::Done {
             self.highest_stored_term = self.highest_stored_term.max(next.term);
-            self.clock_wait = wait.map(|left| (next.term, left));
         }
         if let (Backend::Files { issued, .. }, Some(last)) = (&mut self.backend, previous) {
             if !refresh && outcome == ConditionalWriteOutcome::Done {
@@ -1605,9 +1600,9 @@ impl Elector {
         };
         self.opens = Some(opens);
         let until = later(now, self.settings.renew_deadline);
-        self.until = self.clock_wait.is_none().then_some(until);
-        let window = (self.until.is_some() && opens < until).then_some((opens, until));
-        self.fence.set(term, take, window);
+        self.until = Some(until);
+        self.fence
+            .set(term, take, (opens < until).then_some((opens, until)));
     }
 
     /// A holder may have renewed while the take was in flight, so any
@@ -1693,6 +1688,13 @@ impl Elector {
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.waits_out_of_sync = false;
+        // A record below the saved term was restored, and an unreadable
+        // saved term proves nothing: neither shows this run in sync.
+        let last = self.last_issued();
+        let saved = last.as_ref().map_or(0, |saved| saved.term);
+        if last.is_err() || current.as_ref().is_some_and(|record| record.term < saved) {
+            self.doubt_take();
+        }
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
             self.settings
@@ -1806,7 +1808,7 @@ impl Elector {
             }
             current = Some(empty);
         }
-        let last = self.last_issued()?;
+        let last = last?;
         let adopted = adopted.filter(|&(term, _)| {
             term > last.term.max(self.floor) && term >= self.highest_stored_term
         });

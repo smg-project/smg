@@ -546,15 +546,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   They keep leading and spend no terms.
   Each new high refused by the clock logs one warning with the first retry second.
 
-- A standby can follow a lower term and acquire the shared lease without waiting for its clock.
+- A standby can follow a lower term.
   Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
 
 - A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
   It still waits for any holder to expire.
 
-- A Kubernetes holder can serve only after a successful Lease write begun at or after its term's second.
-  A holder ahead of the clock keeps renewing while it waits.
-  An empty replacement therefore takes above every term that served while the clocks advance together.
+- Only a lone controller waits for its clock.
+  A standby whose clock trails the last term still leads within the failover bounds above.
+
+- Two takes in one second, or a successor behind a faster clock, can put a shared term ahead of the clock.
+  A Kubernetes Lease lost then can repeat that term, so replace a Lease only as described below.
 
 - An election never publishes a stored term outside the 31-bit range.
   A controller using a lease file checks both files and durably saves its term in `<lease-file>.term` before leading.

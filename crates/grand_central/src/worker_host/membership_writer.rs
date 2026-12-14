@@ -553,8 +553,7 @@ pub(crate) fn lay(
     for (row, standing) in rows.iter().zip(standing) {
         ready.push(ready_row(turn, maker, expect, row, standing)?);
     }
-    check(&ready)?;
-    lay_ready(turn, maker, expect == Precondition::Absent, ready)
+    lay_ready(turn, maker, expect == Precondition::Absent, ready, check)
 }
 
 /// The group's rule over the rows one registration states, then the rows
@@ -562,12 +561,14 @@ pub(crate) fn lay(
 /// own enters here, behind that rule: `adds` says the registration is an
 /// add, which meets the rows that stand by the add's rule ([`same_add`])
 /// and retires none. Such a door hands an add's standing row in with what
-/// laying it would make, and asks its maker of no row.
+/// laying it would make, and asks its maker of no row. `check` runs once
+/// those rules pass and before the first write.
 pub(crate) fn lay_ready(
     turn: &impl Turn,
     maker: &Registrant,
     adds: bool,
     ready: Vec<Ready>,
+    check: impl FnOnce(&[Ready]) -> Result<(), MembershipWriteRefused>,
 ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
     let Some((first, _)) = ready.first() else {
         return Err(MembershipWriteRefused::Past(FactPastBound {
@@ -618,6 +619,7 @@ pub(crate) fn lay_ready(
         }
         made_by(row, maker)?;
     }
+    check(&ready)?;
 
     // The term is asked ahead of each row's write and of each removal,
     // whatever the write makes of its row: a lead lost between two of them
