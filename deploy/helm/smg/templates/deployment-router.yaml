@@ -56,8 +56,8 @@ spec:
         {{- end }}
         {{- /* Under a controller the gateway watches no spec file, so an
              edited router.policySpec must roll the pods. */}}
-        {{- if include "smg.routerUnderController" . }}
         {{- with include "smg.routerPolicySpec" . }}
+        {{- if include "smg.routerUnderController" $ }}
         checksum/policy-spec: {{ . | sha256sum }}
         {{- end }}
         {{- end }}

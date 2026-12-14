@@ -1598,7 +1598,15 @@ def test_without_a_policy_spec_the_router_mounts_none_and_keeps_its_routing_flag
 
 @needs_helm
 def test_a_policy_spec_that_is_no_map_is_refused_by_the_schema():
-    assert "policySpec" in render_error("router.policySpec=random")
+    assert "router.policySpec: Invalid type" in render_error("router.policySpec=random")
+
+
+@needs_helm
+@pytest.mark.parametrize("value", ["queueTimeoutSecs", "port", "policy", "blockSize"])
+def test_a_null_router_value_with_no_policy_spec_renders_as_it_did_before(value):
+    """The router's arguments are read for a controller's address only beside a document."""
+    _, documents = render(f"router.{value}=null")
+    assert router_pod(documents)["spec"]["containers"][0]["args"]
 
 
 @needs_helm

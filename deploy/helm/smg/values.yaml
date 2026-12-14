@@ -50,7 +50,8 @@ router:
   #    the document's checksum and a changed document rolls the pods. Helm
   #    joins maps key by key, so a document given over reused values, or in
   #    a second values file, keeps every key the new one leaves out: give
-  #    the document whole, in one place.
+  #    the document whole, in one place. To take a document away from a
+  #    release that has one, set policySpec to null: {} joins the old map.
   policySpec: {}
 
   # -- The address of a Grand Central controller's gateway listener, as
