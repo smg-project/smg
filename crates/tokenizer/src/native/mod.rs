@@ -61,6 +61,8 @@
 //! [`merge`]), and a file whose ranks or pattern do not fit keeps its own
 //! encoder.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::{Borrow, Cow},
     cell::{RefCell, RefMut},
@@ -801,6 +803,97 @@ struct PieceCache {
     last_long: Option<(Instant, usize)>,
 }
 
+/// In test builds, which walk asks by the folded key read and compare: the
+/// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
+/// the units it took, the keys read by `ShortPieceKey::at_folded` and the
+/// compares `Entry::holds` made (in `ShortPieceTable::probe_folded`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct Walks {
+    walk: usize,
+    units: [usize; Walks::COUNT],
+    folded_reads: [usize; Walks::COUNT],
+    folded_compares: [usize; Walks::COUNT],
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
+}
+
+#[cfg(test)]
+impl Walks {
+    /// No walk tagged.
+    const NONE: usize = 0;
+    /// The block walks, the cased one next to the uncased one, and so the
+    /// walks that ask ahead.
+    const UNCASED_BLOCKS: usize = 1;
+    const CASED_BLOCKS: usize = 2;
+    const CHAIN: usize = 3;
+    const SINGLE_STAGE: usize = 4;
+    const UNCASED_ASKED_AHEAD: usize = 5;
+    const CASED_ASKED_AHEAD: usize = 6;
+    const COUNT: usize = 7;
+    const NONE_YET: Self = Self {
+        walk: Self::NONE,
+        units: [0; Self::COUNT],
+        folded_reads: [0; Self::COUNT],
+        folded_compares: [0; Self::COUNT],
+    };
+
+    fn update(change: impl FnOnce(&mut Self)) {
+        WALKS.with(|walks| {
+            let mut counted = walks.get();
+            change(&mut counted);
+            walks.set(counted);
+        });
+    }
+
+    /// This thread's counts.
+    fn counted() -> Self {
+        WALKS.get()
+    }
+
+    /// Clears this thread's counts.
+    fn reset() {
+        WALKS.set(Self::NONE_YET);
+    }
+
+    /// Tags `walk` as running on this thread until the tag drops, when the
+    /// walk that ran before is tagged again, and counts its unit.
+    fn enter(walk: usize) -> WalkTag {
+        let mut before = Self::NONE;
+        Self::update(|walks| {
+            before = walks.walk;
+            walks.walk = walk;
+            walks.units[walk] += 1;
+        });
+        WalkTag(before)
+    }
+
+    /// Counts a key read by `ShortPieceKey::at_folded` for the walk running.
+    fn count_folded_read() {
+        Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    /// Counts a compare by `Entry::holds` for the walk running.
+    fn count_folded_compare() {
+        Self::update(|walks| walks.folded_compares[walks.walk] += 1);
+    }
+}
+
+/// The walk [`Walks::enter`] tagged, until it drops; holds the walk before.
+#[cfg(test)]
+struct WalkTag(usize);
+
+#[cfg(test)]
+impl Drop for WalkTag {
+    fn drop(&mut self) {
+        let before = self.0;
+        Walks::update(|walks| walks.walk = before);
+    }
+}
+
 impl PieceCache {
     /// The empty cache of a thread whose share of the count-bounded tiers
     /// is `share`: the packed table with the fewest slots, the wide table
@@ -1091,24 +1184,27 @@ fn is_normalized(text: &str, form: Normalizer) -> bool {
 /// when it is in that form already: only a stretch that is not settled and
 /// not in the form goes through the crate's normalizer (its iterator
 /// reports a byte-offset shift with each character, which this path has no
-/// use for), the other stretches are copied. A stretch is read by the NFC
-/// quick check where the form is NFC and the caller has one (its tables
-/// place most characters; the library reads the windows they cannot), by
-/// the library's check for the form otherwise.
+/// use for), the other stretches are copied. Where the form is NFC and the
+/// caller has the quick check, [`NfcQuick::normalize`] does this by the
+/// quick check's walk (its tables place most characters; the library reads
+/// the stretches they cannot), and the text between the stretches it writes
+/// is copied whole; otherwise each stretch is read by the library's check
+/// for the form. NFKC keeps this stretch-wise path: the walk's tables are
+/// NFC's quick check, and NFKC's answers No for every compatibility
+/// character that NFC calls Yes, so the walk would need tables of its own.
 fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> Cow<'a, str> {
-    let in_form = |stretch: &str| match (form, quick) {
-        (Normalizer::Nfc, Some(quick)) => quick.is_nfc(stretch),
-        _ => form.holds(stretch),
-    };
+    if let (Normalizer::Nfc, Some(quick)) = (form, quick) {
+        return quick.normalize(text);
+    }
     let mut owned: Option<String> = None;
     for (start, stretch, settled) in stretches(text) {
-        if settled || in_form(stretch) {
+        if settled || form.holds(stretch) {
             if let Some(out) = &mut owned {
                 out.push_str(stretch);
             }
         } else {
             let out = owned.get_or_insert_with(|| {
-                let mut out = String::with_capacity(text.len() + 16);
+                let mut out = String::with_capacity(normalized_capacity(text));
                 out.push_str(&text[..start]);
                 out
             });
@@ -1116,6 +1212,12 @@ fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> C
         }
     }
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// What a buffer for `text` normalized is made with: its length and room
+/// for a few characters that grow.
+fn normalized_capacity(text: &str) -> usize {
+    text.len() + 16
 }
 
 /// GPT-2's `bytes_to_unicode`: the alphabet character for each byte.
@@ -4058,6 +4160,8 @@ impl NativeEncoder {
                 // as the references they are either way. `fallback` goes in
                 // as a `&mut` to the local: the option is `Copy`, and a moved
                 // copy would lose the result read behind the match.
+                #[cfg(test)]
+                let _walk = Walks::enter(Walks::CHAIN);
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
                 let fallback = &mut fallback;
                 chain.pieces(
@@ -4474,6 +4578,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::SINGLE_STAGE);
         if ASCII && !stage.pattern.has_lean_scan() {
             // No lean scan: the block pass where the pattern gives that
             // reader (the cased-letter template), else the walk as it was.
@@ -4505,7 +4611,7 @@ impl NativeEncoder {
                     }
                 }
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_folded(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4531,7 +4637,7 @@ impl NativeEncoder {
         }
         if gaps && cursor < text.len() {
             if let Err(declined) =
-                self.tokenize_piece_at(model, text, cursor..text.len(), mapped, ids, cache)
+                self.tokenize_piece_at_folded(model, text, cursor..text.len(), mapped, ids, cache)
             {
                 fallback = Some(declined);
             }
@@ -4560,6 +4666,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::UNCASED_BLOCKS + usize::from(CASED));
         let mut fallback = None;
         blocks.for_each_match(
             text,
@@ -4567,7 +4675,7 @@ impl NativeEncoder {
             #[inline(always)]
             |start, end| {
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_by::<CASED>(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4611,6 +4719,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::UNCASED_ASKED_AHEAD + usize::from(CASED));
         let mut fallback = None;
         let bytes = text.as_bytes();
         let mut held = [Asked {
@@ -4625,7 +4735,11 @@ impl NativeEncoder {
             words,
             #[inline(always)]
             |start, end| {
-                let key = ShortPieceKey::at(bytes, start, end);
+                let key = if CASED {
+                    ShortPieceKey::at(bytes, start, end)
+                } else {
+                    ShortPieceKey::at_folded(bytes, start, end)
+                };
                 // A piece without a key holds hash 0: its touch reads the
                 // table's first lines again, cheaper than a test a piece.
                 let hash = key.map_or(0, ShortPieceTable::hash_of);
@@ -4693,7 +4807,11 @@ impl NativeEncoder {
 
     /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the
     /// key is read from the text around the piece (`ShortPieceKey::at`), and
-    /// the piece is cut out of the text only off the hot path.
+    /// the piece is cut out of the text only off the hot path. The cased
+    /// block walk and the out-of-line paths ([`Self::tokenize_gap`], and
+    /// [`Self::tokenize_missed_piece`] for the chain's misses) call it;
+    /// [`Self::encode_single_stage`] and the uncased block walk call
+    /// [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
     fn tokenize_piece_at(
         &self,
@@ -4706,6 +4824,60 @@ impl NativeEncoder {
     ) -> Result<(), Fallback> {
         let vacancy = match ShortPieceKey::at(text.as_bytes(), piece.start, piece.end) {
             Some(key) => match cache.packed.lookup(key, ids) {
+                None => return Ok(()),
+                Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
+                vacancy => vacancy,
+            },
+            None => None,
+        };
+        self.tokenize_piece_slow(model, &text.as_bytes()[piece], vacancy, mapped, ids, cache)
+    }
+
+    /// The piece by [`Self::tokenize_piece_at_folded`] for the uncased
+    /// block walk and by [`Self::tokenize_piece_at`] for the cased one,
+    /// whose loop keeps the code it had.
+    #[inline(always)]
+    fn tokenize_piece_at_by<const CASED: bool>(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        if CASED {
+            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+        } else {
+            self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    /// [`Self::tokenize_piece_at`] by the folded key read and probe
+    /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
+    /// one range test, and the count shifted out of the stored key in place
+    /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
+    /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
+    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
+    /// cased block and sentencepiece walks keep the key read by
+    /// `ShortPieceKey::at` (in the loops of the chain and of a long
+    /// sentencepiece unit, `in_window`) and the masked compare, the forms
+    /// their loops were laid out around. It and
+    /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
+    /// forms: written as one, the uncased block walk ran more instructions
+    /// a token on short warm texts (counted).
+    #[inline(always)]
+    fn tokenize_piece_at_folded(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let vacancy = match ShortPieceKey::at_folded(text.as_bytes(), piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_folded(key, ids) {
                 None => return Ok(()),
                 Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
                 vacancy => vacancy,

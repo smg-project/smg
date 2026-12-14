@@ -315,13 +315,14 @@ impl PoolRecords {
         cx: &Constraints<'_>,
     ) -> ControlFlow<Decision, Option<Drawn>> {
         let asked = engine.asks_a_retry(self.len());
-        let rested = !asked && engine.every_retry_turns() && self.rests(workers, cx);
+        let fixed = || live.can_rest(|| self.rests(workers, cx));
+        let rested = !asked && engine.every_retry_turns() && fixed();
         if !asked && !rested {
             return ControlFlow::Continue(None);
         }
         match engine.drawn_retried(facts, unsaid, self.len()) {
             RetryDraw::Turns(drawn) => {
-                if rested || self.rests(workers, cx) {
+                if rested || fixed() {
                     let turned =
                         engine.decide_turned(drawn, facts, unsaid, &self.fixed, live.unread);
                     if let Some(decision) = turned {
@@ -482,12 +483,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             }
         } else if engine.asks_standing(pool.len())
             && !(facts.tried.is_empty()
-                && cx.excluded.is_empty()
-                && cx.places.is_none()
-                && cx.stalled.is_empty()
                 && facts.session_key.is_none()
-                && !pool.has_ranks()
-                && pool.stands(workers, published_word()))
+                && live.can_rest(|| pool.rests(workers, cx)))
         {
             None
         } else if ASKED {

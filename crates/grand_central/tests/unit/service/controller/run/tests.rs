@@ -55,6 +55,155 @@ fn config(args: &[&str]) -> Result<Config, ConfigError> {
     parse(args).config_with(|_| None)
 }
 
+#[test]
+fn replica_settings_compare_effective_poll_and_overload_flags() {
+    let flags = |args: &[&str]| config(args).expect("valid flags").replica_flags();
+    let stock = flags(&[]);
+    let wasm = format!("[{},", cfg!(feature = "wasm"));
+    assert!(
+        String::from_utf8_lossy(&stock).starts_with(&wasm),
+        "the build's wasm host"
+    );
+    for pair in [
+        ["--load-monitor-interval-ms", "500"],
+        ["--worker-overload-waiting-requests", "4"],
+        ["--worker-overload-token-usage", "0.625"],
+    ] {
+        assert_ne!(stock, flags(&pair), "{pair:?}");
+    }
+    assert_eq!(stock, flags(&["--load-monitor-interval-ms", "10000"]));
+    assert_eq!(stock, flags(&["--shutdown-settle-secs", "1"]));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_selectors_independent_of_order() {
+    let flags = |a, b| {
+        config(&["--service-discovery", "--selector", a, b])
+            .expect("Kubernetes discovery")
+            .replica_flags()
+    };
+    let selected = flags("app=chat", "env=dev");
+    assert_eq!(selected, flags("env=dev", "app=chat"));
+    assert_ne!(selected, flags("env=prod", "app=chat"));
+    assert_ne!(selected, config(&[]).expect("no discovery").replica_flags());
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_the_resolved_consul_catalog() {
+    use std::{env, process::Command};
+
+    const NAME: &str =
+        "service::controller::run::tests::replica_settings_compare_the_resolved_consul_catalog";
+    const ALONE: &str = "SMG_TEST_CONSUL_CATALOG";
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env(ALONE, "1")
+            .env("CONSUL_HTTP_ADDR", "catalog-a:8501")
+            .env("CONSUL_HTTP_SSL", "true")
+            .env("CONSUL_HTTP_TOKEN", "test-token")
+            .output()
+            .expect("an isolated Consul environment");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        return;
+    }
+
+    let flags = |service, extra: &[&str]| {
+        let mut args = vec![
+            "--discovery-provider",
+            "consul",
+            "--consul-service",
+            service,
+        ];
+        args.extend_from_slice(extra);
+        config(&args).expect("Consul discovery").replica_flags()
+    };
+    let resolved = flags("workers", &[]);
+    let address = |url| flags("workers", &["--consul-address", url]);
+    assert_eq!(resolved, address("https://catalog-a:8501/"));
+    assert_ne!(resolved, address("https://catalog-b:8501"));
+    assert_ne!(resolved, flags("others", &[]));
+    assert_ne!(resolved, flags("workers", &["--consul-datacenter", "east"]));
+    assert_ne!(
+        resolved,
+        flags("workers", &["--discovery-check-interval-secs", "7"])
+    );
+    assert!(!String::from_utf8_lossy(&resolved).contains("test-token"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_slurm_jobs_by_name() {
+    let flags = |a, b| {
+        config(&[
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            a,
+            "--slurm-job-name",
+            b,
+        ])
+        .expect("Slurm discovery")
+        .replica_flags()
+    };
+    let jobs = flags("one", "two");
+    assert_eq!(jobs, flags("two", "one"));
+    assert_ne!(jobs, flags("one", "three"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_values_as_the_providers_read_them() {
+    let pods = |source| {
+        let args = [
+            "--service-discovery",
+            "--selector",
+            "app=chat",
+            "--model-id-from",
+            source,
+        ];
+        config(&args).expect("Kubernetes discovery").replica_flags()
+    };
+    assert_eq!(pods("namespace"), pods("NAMESPACE"));
+    assert_ne!(pods("namespace"), pods("label:model"));
+
+    let account = |account| {
+        let args = [
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            "one",
+            "--slurm-account",
+            account,
+        ];
+        config(&args).expect("Slurm discovery").replica_flags()
+    };
+    assert_eq!(account("ML-Team"), account("ml-team"));
+    assert_ne!(account("ml-team"), account("other"));
+
+    let file = |path: &str| {
+        let args = ["--discovery-provider", "file", "--discovery-file", path];
+        config(&args).expect("file discovery").replica_flags()
+    };
+    let absolute = std::env::current_dir()
+        .expect("a working directory")
+        .join("workers.json");
+    let absolute = absolute.to_str().expect("a UTF-8 path");
+    assert_eq!(file("workers.json"), file(absolute));
+}
+
 #[cfg(feature = "discovery")]
 #[test]
 fn the_discovery_flags_reach_the_configuration() {
@@ -80,10 +229,14 @@ fn the_discovery_flags_reach_the_configuration() {
     assert!(settings.credential().is_some());
     assert_eq!(configured, config(&args).expect("the same settings"));
     assert_ne!(configured, config(&args[..6]).expect("without a key"));
+    let flags = |args: &[&str]| config(args).expect("valid arguments").replica_flags();
+    assert_eq!(flags(&args), flags(&args[..6]));
     let mut other_file = args;
     other_file[3] = "/run/other.json";
     assert_ne!(configured, config(&other_file).expect("another manifest"));
+    assert_ne!(flags(&args), flags(&other_file));
     let disaggregated = [&args[..], &["--prefill-selector", "role=prefill"]].concat();
+    assert_ne!(flags(&args), flags(&disaggregated));
     assert_ne!(
         configured,
         config(&disaggregated).expect("another set of roles")
@@ -97,6 +250,7 @@ fn the_discovery_flags_reach_the_configuration() {
     ] {
         let timed = [&args[..], &[flag, "7"]].concat();
         let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured.replica_flags(), other.replica_flags(), "{flag}");
         assert_ne!(configured, other, "{flag}");
         let stock = [&args[..], &[flag, default]].concat();
         let same = config(&stock).expect("the default, stated");
@@ -1128,6 +1282,34 @@ fn a_force_variable_set_to_zero_does_not_force_and_an_empty_one_is_unset() {
     assert!(!truthy(None));
 }
 
+#[test]
+fn the_listener_help_distinguishes_plaintext_replication_from_mutual_tls() {
+    let command = <Cli as clap::CommandFactory>::command();
+    let help = |id: &str| {
+        command
+            .get_arguments()
+            .find(|arg| arg.get_id() == id)
+            .and_then(|arg| arg.get_help())
+            .expect("the flag has help")
+            .to_string()
+    };
+    let listen = help("replication_listen");
+    assert!(
+        listen.contains("--identity-as-told replication"),
+        "{listen}"
+    );
+    assert!(listen.contains("--replication-client-ca"), "{listen}");
+    let identity = help("identity_as_told");
+    assert!(identity.contains("Replicate"), "{identity}");
+    assert!(identity.contains("client certificate"), "{identity}");
+    let ca = help("replication_client_ca");
+    assert!(
+        ca.contains("--tls-cert") && ca.contains("--tls-key"),
+        "{ca}"
+    );
+    assert!(ca.contains("without its controller ID"), "{ca}");
+}
+
 /// The flag's long help says how YAML reads: an operator meets the rule
 /// before a start refuses a number where a field takes text.
 #[test]
@@ -1139,6 +1321,22 @@ fn the_spec_files_help_says_how_yaml_reads() {
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("quoted where a field takes text"), "{help}");
     assert!(words.contains("a key with no value is null"), "{help}");
+}
+
+/// The store flag's long help states the start's rule: a newer file that
+/// does not run is passed over, as the bind passes it over.
+#[test]
+fn the_spec_stores_help_says_a_start_runs_the_newest_file_that_runs() {
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_long_help()
+        .to_string();
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rule = "The newest generation on file that runs is applied at the start";
+    assert!(words.contains(rule), "{help}");
+    assert!(
+        !words.contains("one that does not run refuses the start"),
+        "{help}"
+    );
 }
 
 #[test]

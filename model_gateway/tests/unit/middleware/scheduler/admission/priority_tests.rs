@@ -1,5 +1,5 @@
-//! The class admission resolves a request to, beside the class a placement
-//! states of the same request to Grand Central: one answer.
+//! The class admission resolves a request to, and the count of a request
+//! that the policy spec put out.
 use std::sync::Arc;
 
 use smg_external_router::metrics::BoundedLabels;
@@ -9,44 +9,39 @@ use crate::middleware::scheduler::{
     PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver,
 };
 
-/// [`Class::admitted`] answers the class admission resolves a request to,
-/// for each word a priority header carries and with none, under each of
-/// the four classes as the tenant's highest: the same two steps. A
-/// placement's band is read off the first, so a binding that matches by a
-/// band takes the requests admission runs in it.
+/// Admission resolves a request to the class its priority header names,
+/// to `default` where it carries none or a word that names no class, under
+/// the tenant's highest class: no header lifts a request over that clamp.
 #[test]
-fn the_class_a_placement_states_is_the_class_admission_resolves() {
+fn admission_resolves_the_headers_class_under_the_tenants_highest() {
     let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
-    let headers = [
-        None,
-        Some("system"),
-        Some("Interactive"),
-        Some(" default "),
-        Some("bulk"),
-        Some("urgent"),
-        Some(""),
-    ];
     let tenant = TenantKey::new("auth:acme");
-    for max_class in Class::ALL {
+    for (header, max_class, admitted) in [
+        (None, Class::System, Class::Default),
+        (None, Class::Bulk, Class::Bulk),
+        (Some("system"), Class::System, Class::System),
+        (Some("system"), Class::Default, Class::Default),
+        (Some(" Interactive "), Class::System, Class::Interactive),
+        (Some("bulk"), Class::Interactive, Class::Bulk),
+        (Some("urgent"), Class::System, Class::Default),
+        (Some(""), Class::System, Class::Default),
+    ] {
         let state = SchedulerState {
             scheduler: PriorityScheduler::new(&settings, 256).unwrap(),
             resolver: Arc::new(StaticTenantPolicyResolver::with_default(max_class)),
             rate_limiter: None,
             tenant_labels: BoundedLabels::new(4),
         };
-        for header in headers {
-            let mut request = Request::builder();
-            if let Some(word) = header {
-                request = request.header(PRIORITY_HEADER, word);
-            }
-            let request = request.body(Body::empty()).unwrap();
-            let resolved = resolve_priority(&request, &state, &tenant);
-            assert_eq!(
-                Class::admitted(header, max_class),
-                resolved.effective,
-                "{header:?} under {max_class:?}"
-            );
+        let mut request = Request::builder();
+        if let Some(word) = header {
+            request = request.header(PRIORITY_HEADER, word);
         }
+        let request = request.body(Body::empty()).unwrap();
+        let resolved = resolve_priority(&request, &state, &tenant);
+        assert_eq!(
+            resolved.effective, admitted,
+            "{header:?} under {max_class:?}"
+        );
     }
 }
 

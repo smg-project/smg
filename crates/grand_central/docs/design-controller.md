@@ -216,7 +216,7 @@ A limit of tokens charges that size where the controller counts the request, and
 A request that states none is charged one request and no token.
 So is one that a handle asks by itself: such an ask states no size.
 
-A frame that demands vision is held to the workers that take images.
+A frame can require vision on both workers or just on the prefill.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
 A shed keeps its demand's stage through the handle, and six names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override`, `admission` and `admission-limit`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
@@ -240,9 +240,9 @@ A handle its host asks by itself states its request's own word the same way (`De
 That refusal stands with the decode call.
 The crate's placing call makes it over a link (section 11), and such a handle makes it by its own call (`DecisionGuard::asked_decode`).
 
-- **The route's rule is not asked.**
-  It is the gateway's own code and no frame states it yet, so the number counts a worker that rule refuses.
-  It ends when the rule crosses as section 11 plans it, and the count passes over the workers it refuses **[planned]**.
+- **The count applies the demands in the frame.**
+  It skips workers that fail the stated media, window or cache requirements.
+  Only the gateway can check its local admission rules.
 
 - **The order is the controller's list.**
   The number counts in the order the workers registered with the controller (10.2), and a gateway's own process counts in the order of its own list.

@@ -8,6 +8,7 @@
 //! told by.
 
 use super::*;
+use crate::engine::decision::Overlap;
 
 /// A pair's first pick states what its prefill holds of the request
 /// ([`Pick::overlap`](crate::engine::Pick::overlap)), where the
@@ -18,8 +19,6 @@ use super::*;
 /// prefill side reads no holder, whatever its decode side reads.
 #[test]
 fn a_pairs_first_pick_states_what_its_prefill_holds() {
-    use crate::engine::decision::Overlap;
-
     let under = |prefill: &str, decode: &str| {
         let document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -49,22 +48,7 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     );
 }
 
-/// The word a pair's pass states by is the lookup's for every model that
-/// a binding names, under every document. The document's own word stands
-/// ahead of the lookup where every binding that can be a model's first
-/// binding of the prefill phase reads who holds a prompt by its own
-/// profile: the bindings up to the first that names every model. A
-/// document one of whose such bindings reads none says no such word: its
-/// pass asks the model's binding. The word is the model's, as the lookup
-/// is, and no request's own. A binding behind the first that names every
-/// model can decide a request only under a document that states a request
-/// field, and there this build's validator leaves no pair a side that
-/// reads holders: the last row pins it. For a model that no binding names
-/// the word answers yes where the lookup answers no, and no pass states
-/// by it: such a request has no pick. A road that asks its lists by the
-/// answer stands on a second word, said where the first is and one of
-/// those bindings names every model: it answers as the lookup for every
-/// model. Each document's row pins where the build says each word.
+/// The model can have holders even when a particular request reads none.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     // Whether the build says the passes' word, whether it says the word of
@@ -143,13 +127,6 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     assert!(!rules.profile_reads_affinity(unnamed, Phase::Prefill));
     assert!(rules.states_prefill(unnamed), "the passes' word");
     assert!(!rules.reads_holders_at_prefill(unnamed), "the lists' word");
-    // The document that would say the word beside a request field: the
-    // first binding names every model, asks a header and reads holders,
-    // and a drawn pair stands behind it for a request without the header.
-    // The build's walk ends at the first, and the lookup would answer by
-    // it too. This build's validator refuses the document: no pair's side
-    // reads who holds a prompt beside a request field. A build that admits
-    // it turns this row to each word's equality with the lookup.
     let asking = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
@@ -167,10 +144,11 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
           ]
         }"#;
     let asking: PolicySpec = serde_json::from_str(asking).expect("a document of this build");
-    let refused = AppliedSpec::validate(&asking).err();
-    let refused = refused.map(|refusal| format!("{refusal:?}"));
-    let named = |text: &str| text.contains("bindings[0].profile.prefill");
-    assert!(refused.as_deref().is_some_and(named), "{refused:?}");
+    assert_eq!(words(&asking, MODEL), (true, true, true));
+    let host = host_of(asking, 2, 2);
+    let plain = host.decide(&OPEN, 1, None);
+    assert_eq!(plain.pick().expect("a pair").overlap(), Overlap::NONE);
+    assert_eq!(column_lengths(), [0, 0], "the request has no x-tier header");
 }
 
 /// Under `cache_aware` on both sides, a prompt sent to a pair goes to
@@ -247,8 +225,7 @@ impl overlap::CacheIndexes for Indexes {
 }
 
 /// The host's index of cache events holds a block of another prompt for every decode.
-fn decodes_with_blocks() -> Host {
-    let host = host_under("round_robin", "cache_aware");
+pub(super) fn index_decodes(host: &Host) {
     let index = Arc::new(ChainIndex::new());
     for (at, decode) in host.decodes.iter().enumerate() {
         let number = index.intern_worker(decode.url()).expect("a number");
@@ -264,7 +241,6 @@ fn decodes_with_blocks() -> Host {
         stored.expect("the block is stored");
     }
     host.engine.affinity().set_indexes(Arc::new(Indexes(index)));
-    host
 }
 
 /// A document that turns a side's word of the record is read by the
@@ -282,7 +258,8 @@ fn decodes_with_blocks() -> Host {
 fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
 
-    let host = decodes_with_blocks();
+    let host = host_under("round_robin", "cache_aware");
+    index_decodes(&host);
     let sent = prompt(&host, 1_000);
     let now = Instant::now();
     let decode = |seed| {
@@ -1045,7 +1022,7 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
 
 /// How many entries each of the calling thread's two columns shows, the
 /// prefills' first, as its last decision of a pair left them.
-fn column_lengths() -> [usize; 2] {
+pub(super) fn column_lengths() -> [usize; 2] {
     BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
         columns.each_ref().map(|column| column.rows().len())

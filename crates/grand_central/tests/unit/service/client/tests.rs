@@ -728,6 +728,23 @@ async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
 }
 
 #[tokio::test]
+async fn the_reference_client_sends_no_digest_for_settings_it_does_not_know() {
+    let (address, _serving, mut kept) = keeping().await;
+    let mut stub = stub(address).await;
+    let (_session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let first = timeout(ROOM, kept.recv())
+        .await
+        .expect("the peer reads the hello")
+        .expect("the session stands");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert!(hello.settings_digest.is_empty());
+}
+
+#[tokio::test]
 async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minute() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;

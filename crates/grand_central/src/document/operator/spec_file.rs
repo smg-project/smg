@@ -22,10 +22,13 @@
 //! resolves the path and reads the file's identity: where the path leads
 //! once every link is followed, the file's size and times, and on Unix its
 //! inode. Two looks
-//! are never closer than a poll, however long one took. A file is read
-//! only when its identity moved from the one last read and then stood still
-//! for one poll: an update that swaps a link is a new identity at once, and
-//! an edit in place is not read half written. A leader's read applies the
+//! are never closer than a poll, however long one took. A look reads the
+//! file's bytes once, and a state is the identity with the digest of those
+//! bytes: an edit in place that keeps the size, within the timestamp grain,
+//! keeps the identity and not the digest. A state is taken only when it
+//! moved from the one last read and then stood still for one poll. An
+//! update that swaps a link is a new identity at once, and an edit in place
+//! is taken once it stood still. A leader's read applies the
 //! document, leaves it unchanged or rejects it. A rejected state (a
 //! document that does not run, a file over the bound, a path no look can
 //! reach) is counted once while it stands under a lead, and the running
@@ -76,12 +79,6 @@
 //! sent on it wakes a look, and so does a take the door counts while the
 //! channel shows a term. While the start's document waits for a lead that
 //! opens within a poll, the watch does not rest.
-//!
-//! Limit. An identity is the file system's word: an edit in place that keeps
-//! the file's size, made within the timestamp grain of the last look, is
-//! seen at the file's next change. A swapped link is always seen. The limit
-//! is the identity's, with notices or with none: a notice wakes a look and
-//! gives it no word of its own.
 
 #[cfg(feature = "fs-watch")]
 use std::{ffi::OsString, path::Component};
@@ -94,6 +91,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use sha2::{Digest as _, Sha256};
 #[cfg(feature = "fs-watch")]
 use smg_service_discovery::fs_watch::{directory_of, settle, DirectoryWatch};
 #[cfg(feature = "fs-watch")]
@@ -220,7 +218,8 @@ impl Seen {
     }
 }
 
-/// A file's identity: two looks that read the same one saw the same bytes.
+/// A file's identity. An edit in place that keeps the size, within the
+/// timestamp grain, keeps it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
     /// Where the path leads once every link is followed.
@@ -360,6 +359,11 @@ fn read_to_bound(file: &fs::File, bytes: &mut Vec<u8>) -> io::Result<usize> {
     file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(bytes)
 }
 
+/// The SHA-256 of a read's bytes.
+fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// What one look of the watch did.
 #[derive(Debug, Eq, PartialEq)]
 enum Look {
@@ -403,6 +407,9 @@ pub(crate) struct SpecFile {
     /// read that failed on another state leaves none
     /// ([`Seen::none_read`]).
     read: Seen,
+    /// The digest of the bytes that the read of `read` gave, where it gave
+    /// any.
+    read_digest: Option<[u8; 32]>,
     /// The door's count of takes at the last read by a leader's look, or
     /// by the start. A state that such a read handed to the door is read
     /// again behind a take alone, as a start reads it, though it never
@@ -413,9 +420,10 @@ pub(crate) struct SpecFile {
     /// that leads reads it again, behind a take or behind none. A lead
     /// that a renewal brings back runs what its file says as well.
     shown: bool,
-    /// A state other than the last read, seen once: read when the next look
-    /// finds it standing.
-    moved: Option<Seen>,
+    /// A state other than the last read, seen once, with the digest of the
+    /// bytes read at it where any were: read when the next look finds it
+    /// standing.
+    moved: Option<(Seen, Option<[u8; 32]>)>,
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
     /// The error of a leader's read that failed on the state in `moved`,
@@ -472,6 +480,7 @@ impl SpecFile {
             path,
             door,
             read: Seen::none_read(),
+            read_digest: None,
             took: 0,
             shown: false,
             moved: None,
@@ -504,13 +513,16 @@ impl SpecFile {
                 continue;
             };
             if look(&path) == found {
-                door.start_with(document?, format)?;
+                let document = document?;
+                let read_digest = Some(digest_of(&document));
+                door.start_with(document, format)?;
                 let took = door.takes();
                 return Ok(Self {
                     path,
                     format,
                     door,
                     read: found,
+                    read_digest,
                     took,
                     shown: false,
                     moved: None,
@@ -553,34 +565,54 @@ impl SpecFile {
         // showed it last.
         let again =
             lead.is_some() && (self.shown || takes != self.took) && !self.door.source_stood();
-        if now == self.read && !again {
+        // The look's one read. The file is as read where the identity and
+        // the digest of the bytes read both agree with the last read. Bytes
+        // stood where the look before read them at the same identity. A
+        // failed read stood where the look before saw that identity, and
+        // leaves the bytes pending there as they were. A read that gives
+        // nothing keeps pending only a state seen at its identity.
+        let document = match &now {
+            Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
+            Seen::File(identity) => match read(identity) {
+                Some(document) => document,
+                None => {
+                    if self.moved.as_ref().is_none_or(|(seen, _)| *seen != now) {
+                        self.moved = None;
+                        self.unread = None;
+                    }
+                    return self.settling(lead.is_some());
+                }
+            },
+        };
+        let failed = matches!(
+            (&now, &document),
+            (Seen::File(_), Err(SpecRejected::Unreadable(_)))
+        );
+        let digest = document.as_deref().ok().map(digest_of);
+        if !failed && now == self.read && digest == self.read_digest && !again {
             self.moved = None;
             self.unsettled = 0;
             self.unread = None;
             return Look::Same;
         }
-        if self.moved.as_ref() != Some(&now) {
-            self.moved = Some(now);
+        let stood = self.moved.as_ref().is_some_and(|(seen, pending)| {
+            *seen == now && (digest.is_none() || *pending == digest)
+        });
+        if !stood {
+            self.moved = Some((now, digest));
             self.unread = None;
             return self.settling(lead.is_some());
         }
-        let document = match &now {
-            Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
-            Seen::File(identity) => {
-                let Some(document) = read(identity) else {
-                    return self.settling(lead.is_some());
-                };
-                let after = look(&self.path);
-                if after != now {
-                    // It moved under the read: what the read gave, bytes or
-                    // an error, is no state of the file.
-                    self.moved = Some(after);
-                    self.unread = None;
-                    return self.settling(lead.is_some());
-                }
-                document
+        if matches!(now, Seen::File(_)) {
+            let after = look(&self.path);
+            if after != now {
+                // It moved under the read: what the read gave, bytes or
+                // an error, is no state of the file.
+                self.moved = None;
+                self.unread = None;
+                return self.settling(lead.is_some());
             }
-        };
+        }
         // A read that failed on a file that stands, as where the process
         // has no descriptor left to open it: an error of the read, and no
         // state of the file, whether the replica leads or follows. The
@@ -595,6 +627,7 @@ impl SpecFile {
             // turns back is read as any move is.
             if now != self.read {
                 self.read = Seen::none_read();
+                self.read_digest = None;
                 self.door.shown(None, self.format);
             }
             let failed = SpecRejected::Unreadable(error.clone());
@@ -623,6 +656,7 @@ impl SpecFile {
             }
             self.door.shown(document.as_deref().ok(), self.format);
             self.read = now;
+            self.read_digest = digest;
             self.shown = true;
             return Look::Shown;
         }
@@ -641,6 +675,7 @@ impl SpecFile {
             return Look::Waits(standing);
         }
         self.read = now;
+        self.read_digest = digest;
         self.took = takes;
         self.shown = false;
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
@@ -1350,7 +1385,7 @@ impl Door for HostDoor {
 /// host runs its own engine and read the file at its own start. From then
 /// on a state of the file that moved and then stood still for one look, a
 /// second, is read whole: an update that swaps a link, as a mounted volume
-/// does, is seen at once, and an edit in place is not read half written.
+/// does, is seen at once, and an edit in place is read once it stood still.
 ///
 /// Under the feature `fs-watch` the file's directory is watched, and a
 /// change notice of the file system wakes the look: an edit is in force

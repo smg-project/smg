@@ -1125,6 +1125,7 @@ fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
         };
         let ruled = PlaceRequest {
             admits: Some(&admits),
+            made: Default::default(),
             ..keyed
         };
         let mut placement = engine.place(&ruled).expect("a placement");
