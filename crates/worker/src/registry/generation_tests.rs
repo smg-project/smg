@@ -62,6 +62,127 @@ fn a_changed_card() -> Vec<ModelCard> {
 }
 
 #[test]
+fn the_first_global_read_after_a_write_builds_nothing() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let check = |expected| {
+        let before = BUILT.get();
+        let global = registry.global_generation();
+        assert_eq!(global.members().len(), expected);
+        assert_eq!(BUILT.get() - before, 0, "built on the first read");
+        assert!(Arc::ptr_eq(&global, &registry.generation(UNKNOWN_MODEL_ID)));
+    };
+    let first = ready_worker("http://a:8000", "m");
+    let id = registry.register(Arc::clone(&first)).expect("register");
+    check(1);
+    assert!(registry.refresh_models(&first, a_changed_card()));
+    check(1);
+    assert!(registry.replace(&id, ready_worker("http://a:8000", "n")));
+    check(1);
+    registry.publish_again();
+    check(1);
+    registry.remove(&id).expect("remove");
+    check(0);
+}
+
+#[test]
+fn a_batch_publishes_one_fleet_before_releasing_its_events() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let mut events = registry.subscribe_events();
+    let before = BUILT.get();
+    let (first, second) = registry.batch_membership(2, || {
+        let first = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("register first");
+        let second = registry
+            .register(ready_worker("http://b:8000", "n"))
+            .expect("register second");
+        assert!(events.is_empty());
+        assert!(registry.global_generation().members().is_empty());
+        (first, second)
+    });
+    assert_eq!(BUILT.get() - before, 3, "two models and one fleet");
+    assert_eq!(registry.global_generation().members().len(), 2);
+    for id in [&first, &second] {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if &worker_id == id
+        ));
+    }
+    let before = BUILT.get();
+    registry.batch_membership(2, || {
+        registry.remove(&first).expect("remove first");
+        registry.remove(&second).expect("remove second");
+        assert!(events.is_empty());
+    });
+    assert_eq!(BUILT.get() - before, 3);
+    assert!(registry.global_generation().members().is_empty());
+    assert_eq!(events.len(), 2);
+}
+
+#[test]
+fn a_batch_publishes_completed_writes_even_on_early_return() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let mut events = registry.subscribe_events();
+    let result = registry.batch_membership(2, || {
+        for _ in 0..2 {
+            registry.register(ready_worker("http://a:8000", "m"))?;
+        }
+        Some(())
+    });
+    assert_eq!(result, None);
+    assert_eq!(registry.global_generation().members().len(), 1);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Registered { .. })
+    ));
+    registry
+        .register(ready_worker("http://b:8000", "n"))
+        .expect("next registration");
+    assert_eq!(registry.global_generation().members().len(), 2);
+}
+
+#[test]
+fn a_writer_outside_a_batch_publishes_every_preceding_change() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let mut events = registry.subscribe_events();
+    registry.batch_membership(2, || {
+        let first = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("first");
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                registry
+                    .transition_status(&first, WorkerStatus::NotReady)
+                    .expect("change status");
+                assert_eq!(registry.global_generation().members().len(), 1);
+                registry.remove(&first).expect("remove first");
+                assert!(registry.global_generation().members().is_empty());
+            });
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::StatusChanged { .. })
+        ));
+        assert!(matches!(events.try_recv(), Ok(WorkerEvent::Removed { .. })));
+        registry
+            .register(ready_worker("http://b:8000", "m"))
+            .expect("second");
+    });
+    assert_eq!(
+        registry.global_generation().members()[0].url(),
+        "http://b:8000"
+    );
+}
+
+#[test]
 fn every_publish_builds_one_value() {
     let start = BUILT.get();
     let built = || BUILT.get() - start;
@@ -70,26 +191,26 @@ fn every_publish_builds_one_value() {
 
     let first = ready_worker("http://a:8000", "m");
     let first_id = registry.register(Arc::clone(&first)).unwrap();
-    assert_eq!(built(), 2, "a model's first member");
+    assert_eq!(built(), 3, "the model and the global generation");
     let second_id = registry
         .register(ready_worker("http://b:8000", "m"))
         .unwrap();
-    assert_eq!(built(), 3, "a member joins");
+    assert_eq!(built(), 5, "a member joins");
 
     registry.global_generation();
-    assert_eq!(built(), 4, "the global generation, at its first read");
+    assert_eq!(built(), 5, "the global generation is already built");
     registry.global_generation();
-    assert_eq!(built(), 4, "and at no later read while membership stands");
+    assert_eq!(built(), 5, "later reads also reuse it");
 
     assert!(registry.refresh_models(&first, a_changed_card()));
-    assert_eq!(built(), 5, "a refresh that changes a card");
+    assert_eq!(built(), 7, "a refresh that changes a card");
     assert!(registry.replace(&first_id, ready_worker("http://a:8000", "m")));
-    assert_eq!(built(), 6, "a property rebuild");
+    assert_eq!(built(), 9, "a property rebuild");
 
     registry.remove(&second_id).unwrap();
-    assert_eq!(built(), 7, "a member leaves");
+    assert_eq!(built(), 11, "a member leaves");
     registry.remove(&first_id).unwrap();
-    assert_eq!(built(), 8, "the last member leaves");
+    assert_eq!(built(), 13, "the last member leaves");
 }
 
 #[test]
@@ -132,16 +253,16 @@ fn a_replaced_value_falls_once_its_write_let_the_index_go() {
         .unwrap();
     assert_eq!(
         STANDING.get() - standing,
-        2,
-        "the empty one and the model's"
+        3,
+        "the empty, model and global generations"
     );
     assert!(registry.refresh_models(&first, a_changed_card()));
     registry.remove(&second_id).unwrap();
-    assert_eq!(STANDING.get() - standing, 2);
+    assert_eq!(STANDING.get() - standing, 3);
     registry.remove(&first_id).unwrap();
     assert_eq!(
         STANDING.get() - standing,
-        1,
+        2,
         "the model's went with its entry"
     );
 
@@ -188,61 +309,32 @@ fn the_model_less_generation_carries_a_value_like_any_other() {
 }
 
 #[test]
-fn the_global_epoch_wrap_keeps_the_live_generation() {
+fn publishing_all_models_again_builds_one_global_value_over_the_same_list() {
     let registry = WorkerRegistry::<Counted>::new();
-    registry
-        .register(ready_worker("http://a:8000", "m"))
-        .unwrap();
-    registry
-        .global_epoch
-        .store(usize::MAX - 2, Ordering::Relaxed);
-
-    registry
-        .register(ready_worker("http://b:8000", "m"))
-        .unwrap();
-    let before_wrap = registry.global_generation();
-    let mut before_urls: Vec<_> = before_wrap.members().iter().map(|w| w.url()).collect();
-    before_urls.sort_unstable();
-    assert_eq!(before_urls, ["http://a:8000", "http://b:8000"]);
-
-    registry
-        .register(ready_worker("http://c:8000", "m"))
-        .unwrap();
-    let after_wrap = registry.global_generation();
-    let mut after_urls: Vec<_> = after_wrap.members().iter().map(|w| w.url()).collect();
-    after_urls.sort_unstable();
-    assert_eq!(
-        after_urls,
-        ["http://a:8000", "http://b:8000", "http://c:8000"]
-    );
+    for model in ["m", "n", "o"] {
+        registry
+            .register(ready_worker(&format!("http://{model}:8000"), model))
+            .expect("registered");
+    }
+    let old = registry.global_generation();
+    let before = BUILT.get();
+    registry.publish_again();
+    assert_eq!(BUILT.get() - before, 4, "three models and one global value");
+    let new = registry.global_generation();
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(Arc::ptr_eq(old.members(), new.members()));
 }
 
 #[test]
 fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
-    let standing = STANDING.get();
     let registry = WorkerRegistry::<Counted>::new();
     registry
         .register(ready_worker("http://a:8000", "m"))
-        .unwrap();
-    assert_eq!(
-        STANDING.get() - standing,
-        2,
-        "the empty one and the model's"
-    );
-
-    drop(registry.global_generation());
-    assert_eq!(
-        STANDING.get() - standing,
-        3,
-        "the model-less one stands once it is read"
-    );
-
+        .expect("first");
+    let previous = Arc::downgrade(&registry.global_generation());
+    assert!(previous.upgrade().is_some());
     registry
         .register(ready_worker("http://b:8000", "m"))
-        .unwrap();
-    assert_eq!(
-        STANDING.get() - standing,
-        2,
-        "and falls at the change, with no read of it to come"
-    );
+        .expect("second");
+    assert!(previous.upgrade().is_none());
 }
