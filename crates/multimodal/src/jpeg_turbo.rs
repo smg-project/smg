@@ -1113,9 +1113,12 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                     buffer_pool::recycle(buf);
                     return None;
                 }
-                // The second call keeps the answer `main` gives for a real
-                // row that equals the sentinel; what it costs falls on a file
-                // that is refused either way.
+                // The second call decides a failed decode whose last row
+                // still reads as the sentinel: the `TJPF_RGB` frame tells a
+                // row the library never wrote from one whose real levels
+                // equal the sentinel, which the levels cannot. A file whose
+                // decode stopped early pays it and is refused; a file whose
+                // real last row equals the sentinel pays it and is kept.
                 AfterLevels::DecodeRgb => {}
             }
         }
