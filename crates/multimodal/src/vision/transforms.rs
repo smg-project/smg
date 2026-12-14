@@ -4964,7 +4964,8 @@ fn torch_aa_plain_until(count: usize) -> usize {
 /// values on the byte scale out, nothing rounded. The kernel is Keys cubic
 /// `a = -0.5` widened by the downscale factor, with torch's `f32` weights and
 /// its compiled loop's order of roundings (`torch_aa_passes`), so an output is
-/// the reference's bit for bit; the width pass runs first.
+/// the reference's bit for bit; the width pass runs first, and is left out
+/// where the width does not change ([`torch_aa_width_is_kept`]).
 pub(crate) fn resize_bicubic_torch_aa_f32(
     data: &[u8],
     width: u32,
@@ -5090,7 +5091,9 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// by the downscale factor, with torch's `f32` weights and its compiled
 /// loop's order of roundings (`torch_aa_passes`), so an output is the
 /// reference's bit for bit; the width pass runs first, and reads the table
-/// instead of a normalized copy of the image. The rows go through a strip of
+/// instead of a normalized copy of the image (where the width does not change
+/// the window reads the table instead, [`torch_aa_width_is_kept`]: the
+/// processor's table is CLIP's, whose entries hold its condition). The rows go through a strip of
 /// one row, copied into their three planes as each is done, so no buffer of
 /// the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
@@ -5178,7 +5181,49 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    torch_aa_passes(data, in_w, x, &mut y, sample)
+    #[cfg(target_arch = "x86_64")]
+    {
+        torch_aa_passes(data, in_w, x, &mut y, sample)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        torch_aa_passes_chosen(data, in_w, x, &mut y, sample)
+    }
+}
+
+/// Whether the width pass of the torch-style resize over rows of `in_w`
+/// pixels is left out for the weights `x`: where the width does not change.
+/// At a scale of 1 [`torch_aa_weights`] gives each output sample its own
+/// source sample at weight exactly 1 and its other taps weight exactly 0, for
+/// either filter and every width, so each sum is the value and zeros, taken
+/// exactly: the pass hands on every value that is finite and not `-0.0`
+/// unchanged. (A zero weight times an infinite neighbor is NaN, and `-0.0`
+/// plus the `+0.0` of a zero weight times a positive neighbor is `+0.0`.) Every
+/// `sample` of the callers holds that: a byte as a float, and the one table
+/// (step3_vl's, CLIP's mean and std), whose entries a test checks.
+fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
+    x.bounds.len() == in_w
+}
+
+/// [`torch_aa_passes`], or the passes that leave the width pass out where
+/// [`torch_aa_width_is_kept`]: the portable passes off x86-64. On x86-64 the
+/// fused multiply-add body chooses ([`torch_aa_passes_fma`]), and a processor
+/// without the instruction runs the width pass; this is built there for its
+/// test alone.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline(always)]
+fn torch_aa_passes_chosen<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
+    } else {
+        torch_aa_passes(data, in_w, x, y, sample)
+    }
 }
 
 /// One axis of the torch-style resize: per output sample the first source
@@ -5219,6 +5264,25 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes`], with the width pass left out where `WIDTH_KEPT`
+/// ([`torch_aa_width_is_kept`]): the window's rows are then the source's
+/// values. A constant, so the passes that run the width pass compile without
+/// the other's branch. Under test it records which body ran and checks that
+/// each band's fill writes its rows of the window and nothing else
+/// ([`torch_aa_test`]).
+#[inline(always)]
+fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    #[cfg(test)]
+    torch_aa_test::ran(WIDTH_KEPT);
     let &mut TorchAaRows {
         axis: ref y,
         strip,
@@ -5260,10 +5324,13 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         "an output row's taps end no earlier than those of the row above"
     );
     let mut rows = plain_f32(kept * out_w * 3);
-    let mut band = plain_f32(in_w * BAND * 4);
+    // A kept width reads the source into the window and takes neither the
+    // band nor its sums.
+    let band_pixels = if WIDTH_KEPT { 0 } else { BAND * 4 };
+    let mut band = plain_f32(in_w * band_pixels);
     let (band, _) = band.as_chunks_mut::<4>();
     let (band, _) = band.as_chunks_mut::<BAND>();
-    let mut sums = plain_f32(out_w * BAND * 4);
+    let mut sums = plain_f32(out_w * band_pixels);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
@@ -5274,78 +5341,103 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
-        let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
-        // A whole band is filled a pixel at a time, its eight rows together:
-        // the four values of a pixel in a row are four bytes in a row of the
-        // source, so each is one load and one conversion, the eight write the
-        // pixel's two cache lines whole, and the steps of the loop are paid
-        // once for the eight. Each row is cut to its `in_w` pixels, so a
-        // pixel and the next index it without a bounds check.
-        let (all, _) = src.as_chunks::<3>();
-        if all.len() == BAND * in_w {
-            let lines: [&[[u8; 3]]; BAND] = std::array::from_fn(|row| &all[row * in_w..][..in_w]);
-            for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
-                for (values, pixels) in values.iter_mut().zip(&lines) {
-                    let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
-                    *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-                }
+        let (at, len) = ((index * BAND % kept) * out_w * 3, src.len() / in_w * out_w);
+        #[cfg(test)]
+        let window = WIDTH_KEPT.then(|| torch_aa_test::poison(&mut rows, at..at + len));
+        let dst = &mut rows[at..][..len];
+        if WIDTH_KEPT {
+            // The window's rows are the source's values (`torch_aa_width_is_kept`),
+            // read four pixels at a time so that their conversions run side by
+            // side; the source is whole pixels, so a value's channel is its
+            // index modulo three.
+            let (quads, rest) = src.as_chunks::<12>();
+            let (outs, outs_rest) = dst.as_chunks_mut::<12>();
+            for (out, quad) in outs.iter_mut().zip(quads) {
+                *out = std::array::from_fn(|k| sample(k % 3, quad[k]));
+            }
+            for (out, (k, &byte)) in outs_rest.iter_mut().zip(rest.iter().enumerate()) {
+                *out = sample(k % 3, byte);
             }
         } else {
-            // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
-            // every row of them before the next pixels. The rows of a pixel lie
-            // side by side, so a row filled across the whole width writes one
-            // value a cache line, and on a wide image the band has left the first
-            // cache level before the next row comes back to the same lines.
-            for first in (0..in_w).step_by(BAND_TILE) {
-                let tile = first..(first + BAND_TILE).min(in_w);
-                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                    let (pixels, _) = src.as_chunks::<3>();
-                    let nexts = pixels.get(first + 1..).unwrap_or_default();
-                    for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                        .iter_mut()
-                        .zip(&pixels[tile.clone()])
-                        .zip(nexts)
-                    {
-                        values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+            // A whole band is filled a pixel at a time, its eight rows together:
+            // the four values of a pixel in a row are four bytes in a row of the
+            // source, so each is one load and one conversion, the eight write the
+            // pixel's two cache lines whole, and the steps of the loop are paid
+            // once for the eight. Each row is cut to its `in_w` pixels, so a
+            // pixel and the next index it without a bounds check.
+            let (all, _) = src.as_chunks::<3>();
+            if all.len() == BAND * in_w {
+                let lines: [&[[u8; 3]]; BAND] =
+                    std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+                for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                    for (values, pixels) in values.iter_mut().zip(&lines) {
+                        let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                        *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                    }
+                }
+            } else {
+                // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
+                // every row of them before the next pixels. The rows of a pixel lie
+                // side by side, so a row filled across the whole width writes one
+                // value a cache line, and on a wide image the band has left the first
+                // cache level before the next row comes back to the same lines.
+                for first in (0..in_w).step_by(BAND_TILE) {
+                    let tile = first..(first + BAND_TILE).min(in_w);
+                    for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                        let (pixels, _) = src.as_chunks::<3>();
+                        let nexts = pixels.get(first + 1..).unwrap_or_default();
+                        for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                            .iter_mut()
+                            .zip(&pixels[tile.clone()])
+                            .zip(nexts)
+                        {
+                            values[row] =
+                                [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                        }
                     }
                 }
             }
-        }
-        for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-            let (pixels, _) = src.as_chunks::<3>();
-            if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
-                values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
-            }
-        }
-        for (sum, (&(start, count), weights)) in sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
-        {
-            let mut taps = weights[..count].iter().zip(&band[start..start + count]);
-            let mut acc = [[0.0_f32; 4]; BAND];
-            if let Some((&weight, values)) = taps.next() {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight * v;
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
                 }
             }
-            for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a += weight * v;
+            for (sum, (&(start, count), weights)) in
+                sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
+            {
+                let mut taps = weights[..count].iter().zip(&band[start..start + count]);
+                let mut acc = [[0.0_f32; 4]; BAND];
+                if let Some((&weight, values)) = taps.next() {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight * v;
+                    }
                 }
-            }
-            for (&weight, values) in taps {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight.mul_add(v, *a);
+                for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a += weight * v;
+                    }
                 }
+                for (&weight, values) in taps {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight.mul_add(v, *a);
+                    }
+                }
+                *sum = acc;
             }
-            *sum = acc;
-        }
-        for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
-            let (outs, _) = dst.as_chunks_mut::<3>();
-            for (out, sum) in outs.iter_mut().zip(sums.iter()) {
-                let [r, g, b, _] = sum[row];
-                *out = [r, g, b];
+            for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
+                let (outs, _) = dst.as_chunks_mut::<3>();
+                for (out, sum) in outs.iter_mut().zip(sums.iter()) {
+                    let [r, g, b, _] = sum[row];
+                    *out = [r, g, b];
+                }
             }
         }
 
+        #[cfg(test)]
+        if let Some(before) = window {
+            torch_aa_test::check_fill(&rows, &before, at..at + len);
+        }
         // The output rows whose last tap this band holds are written now; a
         // row without taps waits for no source row.
         let row = out_w * 3;
@@ -5421,7 +5513,43 @@ fn torch_aa_passes_fma<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        return torch_aa_passes_fma_kept_width(data, in_w, x, y, sample);
+    }
+    torch_aa_passes_fma_width(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where the width changes: the passes that run the
+/// width pass, out of line as they were before the choice, so that they
+/// compile as before.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
     torch_aa_passes(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where [`torch_aa_width_is_kept`]: the passes that
+/// leave the width pass out, out of line. A caller cannot inline the body
+/// that chooses, so a caller of [`torch_aa_resize`] compiles as before, and a
+/// processor without the instruction runs the width pass as before.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_kept_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
 }
 
 /// [`torch_aa_passes_fma`] on a processor that reports the feature, `None`
@@ -5440,6 +5568,10 @@ fn torch_aa_passes_with_fma<F: FnMut(&[f32])>(
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Option<Vec<f32>> {
     if !std::arch::is_x86_feature_detected!("fma") {
+        return None;
+    }
+    #[cfg(test)]
+    if torch_aa_test::fma_hidden() {
         return None;
     }
     // SAFETY: `is_x86_feature_detected!("fma")` answered true just above, the
@@ -6531,6 +6663,68 @@ pub(crate) fn resize_bicubic_torch_f32(
         return unsafe { torch_cubic_passes_fma(tensor, &x_axis, &y_axis) };
     }
     torch_cubic_passes(tensor, &x_axis, &y_axis)
+}
+
+/// What the tests of the torch-style passes see of them: which body ran, a
+/// processor without fused multiply-add on one that has it, and the window
+/// around each band's fill of a kept width.
+#[cfg(test)]
+mod torch_aa_test {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RAN: Cell<Option<bool>> = const { Cell::new(None) };
+        static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The passes ran, leaving the width pass out or not.
+    pub(super) fn ran(width_kept: bool) {
+        RAN.set(Some(width_kept));
+    }
+
+    /// Whether the last passes on this thread left the width pass out, and
+    /// none recorded after.
+    pub(super) fn take() -> Option<bool> {
+        RAN.take()
+    }
+
+    pub(super) fn fma_hidden() -> bool {
+        FMA_HIDDEN.get()
+    }
+
+    /// `run` with the fused multiply-add body out of reach, as on a processor
+    /// without the instruction.
+    pub(super) fn without_fma<T>(run: impl FnOnce() -> T) -> T {
+        FMA_HIDDEN.set(true);
+        let out = run();
+        FMA_HIDDEN.set(false);
+        out
+    }
+
+    /// The window before a band's fill, with the rows the fill must write
+    /// set to NaN.
+    pub(super) fn poison(rows: &mut [f32], slot: std::ops::Range<usize>) -> Vec<f32> {
+        rows[slot].fill(f32::NAN);
+        rows.to_vec()
+    }
+
+    /// The fill wrote every value of its rows (no NaN is left; no test's
+    /// `sample` gives one) and no other value of the window.
+    pub(super) fn check_fill(rows: &[f32], before: &[f32], slot: std::ops::Range<usize>) {
+        if let Some(i) = rows[slot.clone()].iter().position(|v| v.is_nan()) {
+            panic!(
+                "the fill left value {} of its rows unwritten",
+                slot.start + i
+            );
+        }
+        let outside = |i: &usize| !slot.contains(i);
+        if let Some(i) = (0..rows.len())
+            .filter(outside)
+            .find(|&i| rows[i].to_bits() != before[i].to_bits())
+        {
+            panic!("the fill of {slot:?} wrote value {i} of the window");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9697,6 +9891,291 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The width pass is left out exactly where the width does not change:
+    /// at every width from 1 to 2048 a pixel more or less on the output takes
+    /// it, for either filter.
+    #[test]
+    fn the_torch_width_pass_is_left_out_only_at_a_kept_width() {
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for in_w in 1..=2048_usize {
+                for out_w in [in_w - 1, in_w, in_w + 1] {
+                    if out_w == 0 {
+                        continue;
+                    }
+                    let (bounds, weights) = torch_aa_weights(in_w, out_w, filter);
+                    let x = TorchAaAxis {
+                        bounds: &bounds,
+                        weights: &weights,
+                    };
+                    assert_eq!(
+                        torch_aa_width_is_kept(in_w, &x),
+                        out_w == in_w,
+                        "{in_w} -> {out_w}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Where the width is kept, the passes that leave the width pass out
+    /// write the bits of the passes that run it, through the dispatching
+    /// entry point and the generic body: both filters, a byte read as itself
+    /// and through a map of its own a channel (some values negative, one of
+    /// them zero), every byte value in every channel, every width from 1 to
+    /// 48 and every sixteenth up to 2048, heights kept, grown and shrunk over
+    /// whole and short bands, and strips of one row.
+    #[test]
+    fn a_kept_torch_width_reads_as_its_width_pass() {
+        let mapped = |channel: usize, byte: u8| match channel {
+            0 => f32::from(byte) * 0.75 - 3.0,
+            1 => 250.0 - f32::from(byte),
+            _ => f32::from(byte) * 1.5 + 0.125,
+        };
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let widths = (1..=48_usize).chain((64..=2048).step_by(16));
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for width in widths.clone() {
+                for (height, out_h, strip) in [(1, 1, 1), (9, 16, 16), (17, 17, 1), (8, 3, 3)] {
+                    let data: Vec<u8> = (0..width * height * 3)
+                        .map(|i| u8::try_from((i * 151 + i / 7) % 256).unwrap())
+                        .collect();
+                    let (x_bounds, x_weights) = torch_aa_weights(width, width, filter);
+                    let (y_bounds, y_weights) = torch_aa_weights(height, out_h, filter);
+                    let x = TorchAaAxis {
+                        bounds: &x_bounds,
+                        weights: &x_weights,
+                    };
+                    let rows = || TorchAaRows {
+                        axis: TorchAaAxis {
+                            bounds: &y_bounds,
+                            weights: &y_weights,
+                        },
+                        strip,
+                        full: |_: &[f32]| (),
+                        out: Vec::new(),
+                    };
+                    assert!(torch_aa_width_is_kept(width, &x));
+                    for (name, sample) in [
+                        (
+                            "bytes",
+                            &(|_: usize, byte: u8| f32::from(byte)) as &dyn Fn(usize, u8) -> f32,
+                        ),
+                        ("maps", &mapped as &dyn Fn(usize, u8) -> f32),
+                    ] {
+                        let want = bits(&torch_aa_passes(&data, width, &x, &mut rows(), sample));
+                        let kept = bits(&torch_aa_passes_of::<_, true>(
+                            &data,
+                            width,
+                            &x,
+                            &mut rows(),
+                            sample,
+                        ));
+                        let entry = bits(&torch_aa_resize(&data, width, &x, rows(), sample));
+                        for (body, got) in [("the generic body", kept), ("the entry point", entry)]
+                        {
+                            assert_eq!(got.len(), want.len());
+                            if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                                panic!(
+                                    "{width}x{height} -> {width}x{out_h}, {name}, through {body}: \
+                                     value {i} is {:#010x}, the width pass's {:#010x}",
+                                    got[i], want[i]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value in every channel, at a kept width of 256.
+        let data: Vec<u8> = (0..256 * 2 * 3)
+            .map(|i: usize| (i / 3 % 256) as u8)
+            .collect();
+        let weights = TorchAaBicubicWeights::new(256, 2, 256, 3).unwrap();
+        let x = TorchAaAxis {
+            bounds: &weights.x.0,
+            weights: &weights.x.1,
+        };
+        let mut rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &weights.y.0,
+                weights: &weights.y.1,
+            },
+            strip: 3,
+            full: |_: &[f32]| (),
+            out: Vec::new(),
+        };
+        let sample = |_: usize, byte: u8| f32::from(byte);
+        assert_eq!(
+            bits(&weights.resize(&data).unwrap()),
+            bits(&torch_aa_passes(&data, 256, &x, &mut rows, sample))
+        );
+    }
+
+    /// One resize of `width`x`height` bytes to `out_w`x`out_h` on bicubic
+    /// weights through `run`, and which body ran.
+    fn torch_aa_body_taken(
+        (width, height, out_w, out_h): (usize, usize, usize, usize),
+        run: impl FnOnce(&[u8], &TorchAaAxis<'_>, TorchAaRows<'_, fn(&[f32])>) -> Vec<f32>,
+    ) -> (Vec<f32>, Option<bool>) {
+        let data: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let (x_bounds, x_weights) = torch_aa_weights(width, out_w, TorchAaFilter::Bicubic);
+        let (y_bounds, y_weights) = torch_aa_weights(height, out_h, TorchAaFilter::Bicubic);
+        let x = TorchAaAxis {
+            bounds: &x_bounds,
+            weights: &x_weights,
+        };
+        let rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &y_bounds,
+                weights: &y_weights,
+            },
+            strip: out_h,
+            full: (|_: &[f32]| ()) as fn(&[f32]),
+            out: Vec::new(),
+        };
+        let _ = torch_aa_test::take();
+        let out = run(&data, &x, rows);
+        (out, torch_aa_test::take())
+    }
+
+    /// Each call site of the choice takes the passes that leave the width pass
+    /// out exactly where the width is kept: through `torch_aa_resize` on the
+    /// fused multiply-add body (this host's), and with the instruction hidden,
+    /// where off x86-64 the portable passes choose and on x86-64 the width
+    /// pass runs as before. A site that decides for itself fails here.
+    #[test]
+    fn torch_aa_resize_takes_the_kept_body_where_the_width_is_kept() {
+        #[cfg(target_arch = "x86_64")]
+        let fma = std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fma = false;
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        let resize = |shape| {
+            torch_aa_body_taken(shape, |data, x, rows| {
+                torch_aa_resize(data, shape.0, x, rows, bytes)
+            })
+        };
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            let kept = (width, height, width, height + 3);
+            let changed = (width, height, width + 1, height + 3);
+            if fma {
+                assert_eq!(resize(kept).1, Some(true), "{kept:?} on the FMA body");
+                assert_eq!(
+                    resize(changed).1,
+                    Some(false),
+                    "{changed:?} on the FMA body"
+                );
+            }
+            let without = !cfg!(target_arch = "x86_64");
+            assert_eq!(
+                torch_aa_test::without_fma(|| resize(kept)).1,
+                Some(without),
+                "{kept:?} without FMA"
+            );
+            assert_eq!(
+                torch_aa_test::without_fma(|| resize(changed)).1,
+                Some(false),
+                "{changed:?} without FMA"
+            );
+        }
+    }
+
+    /// The portable site (`torch_aa_passes_chosen`, the passes off x86-64)
+    /// takes the kept body exactly where the width is kept, with the width
+    /// pass's bits; on x86-64 it is built for this test, which CI runs there.
+    #[test]
+    fn the_portable_passes_take_the_kept_body_where_the_width_is_kept() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            for (out_w, kept) in [(width, true), (width + 1, false)] {
+                let shape = (width, height, out_w, height + 3);
+                let (got, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes_chosen(data, width, x, &mut rows, bytes)
+                });
+                assert_eq!(ran, Some(kept), "{shape:?}");
+                let (want, _) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes(data, width, x, &mut rows, bytes)
+                });
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{shape:?}");
+            }
+        }
+    }
+
+    /// A kept width's fill writes its band's rows of the window and nothing
+    /// else, checked under test at every band of every kept resize: here over
+    /// whole and short bands, a window of several bands, and the check itself
+    /// shown to refuse a fill one pixel long, one pixel short and one row
+    /// short.
+    #[test]
+    fn a_kept_width_fill_writes_its_rows_and_no_others() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+        ] {
+            let (_, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, shape.0, x, &mut rows, bytes)
+            });
+            assert_eq!(ran, Some(true));
+        }
+        let (width, rows_in_band) = (5, 2);
+        let len = width * 3 * rows_in_band;
+        let window = |fill: Range<usize>| {
+            let mut rows = vec![1.0_f32; 4 * len];
+            let slot = len..2 * len;
+            let before = torch_aa_test::poison(&mut rows, slot.clone());
+            rows[fill].fill(2.0);
+            std::panic::catch_unwind(|| torch_aa_test::check_fill(&rows, &before, slot)).is_ok()
+        };
+        assert!(window(len..2 * len));
+        assert!(!window(len..2 * len + 3), "one pixel long");
+        assert!(!window(len..2 * len - 3), "one pixel short");
+        assert!(!window(len..2 * len - width * 3), "one row short");
+    }
+
+    /// The width pass hands on a value unchanged where every value is finite
+    /// and none `-0.0`, and only there: `-0.0` beside a positive value comes
+    /// out `+0.0`, and the neighbor of an infinite value NaN (a zero weight
+    /// times infinity), where the kept body hands both on. That is why a kept
+    /// width is held to the callers' samples (`torch_aa_width_is_kept`).
+    #[test]
+    fn the_torch_width_pass_moves_a_negative_zero_and_the_neighbor_of_an_infinity() {
+        // One row: the height pass has one tap, of weight 1. Pixel 0's red is
+        // the odd value, every other value 1.
+        let data = [0, 9, 9, 7, 9, 9, 7, 9, 9];
+        for (value, at, width_pass, kept) in [
+            (-0.0_f32, 0, 0.0_f32, -0.0_f32),
+            (f32::INFINITY, 3, f32::NAN, 1.0),
+        ] {
+            let sample = move |channel: usize, byte: u8| {
+                if channel == 0 && byte == 0 {
+                    value
+                } else {
+                    1.0
+                }
+            };
+            let shape = (3, 1, 3, 1);
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes(&data, 3, x, &mut rows, sample)
+            });
+            assert!(
+                out[at].to_bits() == width_pass.to_bits()
+                    || (width_pass.is_nan() && out[at].is_nan()),
+                "{value}: the width pass gives {}",
+                out[at]
+            );
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
+            });
+            assert_eq!(out[at].to_bits(), kept.to_bits(), "{value}");
         }
     }
 
