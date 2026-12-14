@@ -1,0 +1,77 @@
+{
+  "now": "2026-12-13T16:00:00Z",
+  "pull": {
+    "number": 41,
+    "isDraft": false,
+    "state": "OPEN",
+    "headRefOid": "abc123",
+    "author": {"__typename": "User", "login": "contributor"},
+    "authorAssociation": "MEMBER",
+    "createdAt": "2026-12-03T16:00:00Z",
+    "updatedAt": "2026-12-13T15:00:00Z",
+    "title": "Keep A & B < C > D",
+    "additions": 17,
+    "deletions": 3,
+    "baseRefName": "main",
+    "baseRefOid": "main123",
+    "refUpdateRule": null,
+    "rules": [],
+    "labels": [{"name": "private-label"}],
+    "reviewRequests": [{"requestedReviewer": {"login": "private-request"}}],
+    "files": [{"path": "crates/worker/src/lib.rs", "changeType": "MODIFIED"}],
+    "reviews": [],
+    "contexts": [
+      {"name": "finish", "isRequired": true, "status": "COMPLETED", "conclusion": "SUCCESS"},
+      {"context": "DCO", "isRequired": true, "state": "SUCCESS"},
+      {"name": "optional", "isRequired": false, "status": "COMPLETED", "conclusion": "FAILURE"}
+    ]
+  },
+  "codeowners": {
+    "main123": [
+      "* @slin1237 @CatherineSue @key4ng @smg-project-bot",
+      "/crates/tokenizer @slin1237 @CatherineSue @hello-alexmcc",
+      "/crates/protocols @CatherineSue @key4ng",
+      "/crates/auth @slin1237",
+      "/crates/grpc_client @slin1237",
+      "/crates/grpc_client/proto/vllm_engine.proto @njhill",
+      "/e2e_test @slin1237",
+      "/examples/wasm @slin1237"
+    ],
+    "release123": ["* @slin1237", "/crates/tokenizer @slin1237 @CatherineSue"]
+  },
+  "rename": {"filename": "moved.rs", "previous_filename": "crates/protocols/src/chat.rs"},
+  "filenames": {
+    "title": "state four rules of turn.rs and membership.rs as assertions",
+    "files": [
+      {"path": "crates/grand_central/src/store/memory/turn.rs"},
+      {"path": "crates/grand_central/src/engine/in_process/membership.rs"}
+    ]
+  },
+  "markup": "*critical* _urgent_ ~ignore~ `code` @channel",
+  "review": {
+    "author": {"__typename": "User", "login": "slin1237"},
+    "submittedAt": "2026-12-13T12:00:00Z",
+    "commit": {"oid": "abc123"},
+    "state": "APPROVED"
+  },
+  "bot": {
+    "author": {"__typename": "Bot", "login": "smg-codex-review"},
+    "submittedAt": "2026-12-13T13:00:00Z",
+    "commit": {"oid": "abc123"},
+    "state": "CHANGES_REQUESTED"
+  },
+  "model": {
+    "items": [
+      {"number": 42, "clause": "Fix <@here> `users` | https://invalid.test/a www.bad.org foo.net/x & links"},
+      {"number": 41, "clause": "Keep the worker count"}
+    ]
+  },
+  "preview": [
+    {"number": 41, "authorAssociation": "FIRST_TIMER"},
+    {"number": 42, "title": "Test retry limits", "files": [{"path": "e2e_test/test_retry.py"}]},
+    {"number": 43, "title": "Validate scopes", "files": [{"path": "crates/auth/lib.rs"}]},
+    {"number": 44, "title": "Add examples", "files": [{"path": "examples/wasm/demo.rs"}]},
+    {"number": 45, "title": "Update the guide", "contexts": [], "updatedAt": "2026-12-04T16:00:00Z"},
+    {"number": 46, "title": "Unlisted", "contexts": []}
+  ]
+}
