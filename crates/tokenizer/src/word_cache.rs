@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -103,6 +103,28 @@ pub(crate) struct LateBoundModel {
     rescore: bool,
 }
 
+/// The merges of a read as ids, which the loader takes out of the read for
+/// the vocabulary seed while the read still holds them (the read goes with
+/// the file's model when that moves into the built tokenizer): behind a lock
+/// because the loading model is reached only by shared reference.
+pub(crate) struct Pairs(Mutex<Option<Box<[[u32; 3]]>>>);
+
+impl Pairs {
+    pub(crate) fn new(pairs: Option<Box<[[u32; 3]]>>) -> Self {
+        Self(Mutex::new(pairs))
+    }
+
+    /// The merges while the read holds them.
+    pub(crate) fn get(&self) -> MutexGuard<'_, Option<Box<[[u32; 3]]>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The merges, taken out of the read: a later [`Self::get`] finds none.
+    pub(crate) fn take(&self) -> Option<Box<[[u32; 3]]>> {
+        self.get().take()
+    }
+}
+
 /// What the one-pass read of a BPE section saw that the loader's own tables
 /// are built from, so none of it is read back from the built model: the
 /// merges as ids (left, right, product; the rank is the index), when every
@@ -113,7 +135,7 @@ pub(crate) struct LateBoundModel {
 /// place in the section's list.
 /// Dropped with the loading model when it moves into the built tokenizer.
 pub(crate) struct ReadBpe {
-    pub(crate) pairs: Option<Box<[[u32; 3]]>>,
+    pub(crate) pairs: Pairs,
     pub(crate) max_id: Option<u32>,
     /// The ids are `0..n` with no gap and no id twice: the tables may
     /// walk the entries by id and find every one of them.
@@ -231,7 +253,7 @@ impl ReadBpe {
         });
         let tokens = dense.then(|| Listing::of(vocab)).flatten().map(Arc::new);
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id,
             dense,
             tokens,
@@ -247,7 +269,7 @@ impl ReadBpe {
     /// load.
     fn of_pieces(unigram: &Unigram) -> Self {
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id: u32::try_from(unigram.get_vocab_size())
                 .ok()
                 .and_then(|pieces| pieces.checked_sub(1)),
@@ -276,7 +298,7 @@ impl ReadBpe {
                 _ => return read,
             }
         }
-        read.pairs = Some(pairs.into_boxed_slice());
+        read.pairs = Pairs::new(Some(pairs.into_boxed_slice()));
         read
     }
 }
@@ -914,7 +936,7 @@ fn listed_section<'de, A: MapAccess<'de>>(
                 model: ModelWrapper::BPE(model),
                 words: AtomicUsize::new(HuggingFaceTokenizer::BPE_WORDS_CACHED_PER_THREAD),
                 read: Some(ReadBpe {
-                    pairs: Some(pairs.into_boxed_slice()),
+                    pairs: Pairs::new(Some(pairs.into_boxed_slice())),
                     max_id: listing.len().checked_sub(1),
                     dense: true,
                     tokens: Some(listing),
@@ -2417,7 +2439,10 @@ mod tests {
         let late: LateBoundModel =
             serde_json::from_str(&section_of(&entries)).expect("a WordPiece section");
         let read = late.read().expect("a WordPiece section leaves a read");
-        assert!(read.pairs.is_none(), "a WordPiece section has no merges");
+        assert!(
+            read.pairs.get().is_none(),
+            "a WordPiece section has no merges"
+        );
         assert_eq!((read.max_id, read.dense), (Some(3), true));
         let tokens = read.tokens.as_deref().expect("dense ids are listed");
         assert_eq!(tokens.len(), 4);
@@ -2477,7 +2502,10 @@ mod tests {
                 assert_eq!((read.max_id, read.dense), (Some(3), true), "{text}");
                 // It carries the ids alone. The pieces stay with the
                 // model, which the tables ask by id.
-                assert!(read.pairs.is_none() && read.tokens.is_none(), "{text}");
+                assert!(
+                    read.pairs.get().is_none() && read.tokens.is_none(),
+                    "{text}"
+                );
                 let pieces: Vec<_> = (0..5).filter_map(|id| late.id_to_token(id)).collect();
                 assert_eq!(pieces, ["<unk>", "a", "ab", "a"], "{text}");
             }

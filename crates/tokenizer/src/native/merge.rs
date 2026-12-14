@@ -142,6 +142,18 @@ const HOT_SIDE: u32 = 1 << HOT_SIDE_BITS;
 /// The window base of a table without the grid: past every 32-bit id, so
 /// that no pair reaches the window (the base is 64 bits for it).
 const NO_HOT_BASE: u64 = 1 << 32;
+/// The first merges of a list that [`MergeTable::merges_build_up`] reads
+/// before the walk is asked for: a list of fewer is not walked.
+pub(super) const WHOLE_SAMPLE: usize = 32;
+/// The merges of the sample that must build on bytes and on each other
+/// for the walk to start: a list in learned order builds nearly all of its
+/// first merges so, a reversed or shuffled one next to none.
+pub(super) const WHOLE_SAMPLE_BUILT: usize = 24;
+/// The ranks of a window of the walk, which is judged on what it proves.
+pub(super) const WHOLE_STEP: usize = 4096;
+/// The walk stops after a window that proves fewer than one of its merges
+/// in this many: a vocabulary in learned order proves nearly every merge.
+pub(super) const WHOLE_SHARE: usize = 4;
 /// An empty entry of the pair table; no pair of ids has this key.
 const EMPTY_KEY: u64 = u64::MAX;
 /// No neighbour, in the linked list of a long piece.
@@ -297,6 +309,23 @@ pub(super) struct MergeTable {
     /// The calls of [`Self::read_through`], for the test of who reads.
     #[cfg(test)]
     pub(super) reads: super::AtomicUsize,
+    /// The ranks [`Self::tokens_merged_whole`] walked, for the tests of
+    /// where it stops.
+    #[cfg(test)]
+    pub(super) whole_ranks: super::AtomicUsize,
+}
+
+/// The tokens [`MergeTable::tokens_merged_whole`] proved, a bit per id.
+pub(super) struct WholeTokens(Box<[u64]>);
+
+impl WholeTokens {
+    /// Whether `id` merges whole from its own bytes.
+    #[inline]
+    pub(super) fn holds(&self, id: u32) -> bool {
+        self.0
+            .get(id as usize / 64)
+            .is_some_and(|word| word >> (id % 64) & 1 != 0)
+    }
 }
 
 /// The model's `merges` field read back: `[[a, b], ...]` in rank order.
@@ -359,7 +388,8 @@ impl MergeTable {
         // read back from the model (a model built in memory, a vocabulary and
         // merges pair, a merge the read could not resolve).
         let from_model;
-        let merges: &[[u32; 3]] = match read.and_then(|read| read.pairs.as_deref()) {
+        let read_pairs = read.map(|read| read.pairs.get());
+        let merges: &[[u32; 3]] = match read_pairs.as_deref().and_then(Option::as_deref) {
             Some(pairs) => pairs,
             None => {
                 from_model = Self::merges_of(model, bpe)?;
@@ -466,6 +496,15 @@ impl MergeTable {
             out.push([a, b, new_id]);
         }
         Ok(out)
+    }
+
+    /// [`Self::merges_of`] of a model, for the tests of the seed's proof.
+    #[cfg(test)]
+    pub(super) fn merges_of_model(model: &ModelWrapper) -> Vec<[u32; 3]> {
+        let ModelWrapper::BPE(bpe) = model else {
+            return Vec::new();
+        };
+        Self::merges_of(model, bpe).expect("the merges resolve")
     }
 
     /// The table of a tiktoken vocabulary's merges (see the module
@@ -688,6 +727,8 @@ impl MergeTable {
             ignore_merges,
             #[cfg(test)]
             reads: Default::default(),
+            #[cfg(test)]
+            whole_ranks: Default::default(),
         }
     }
 
@@ -852,6 +893,161 @@ impl MergeTable {
             .into_iter()
             .map(|(_, key)| [(key >> 32) as u32, key as u32])
             .collect()
+    }
+
+    /// The tokens of `0..tokens` whose own bytes merge to them whole under
+    /// the table, as far as a walk of `merges` (the merges the table was made
+    /// of, in rank order: the file's read of them) proves it: the
+    /// vocabulary seed takes a proven token's id as its ids without merging
+    /// its bytes (`NativeEncoder::vocabulary_seed`). A token the walk does
+    /// not prove is merged as before, so the set may miss tokens that merge
+    /// whole but holds none that does not.
+    ///
+    /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
+    /// rank `r` proves its product when each half is a byte's token or was
+    /// proven at a rank under `r`, and no pair across the cut merges first.
+    /// Within each half the merges run in rising rank (every merge of a
+    /// proven token ranks over the merges that formed its halves, so the
+    /// least pair the merge can take next ranks over the one it took), and
+    /// the pair across the cut changes only when the left half's last symbol
+    /// or the right half's first one forms: the walk undoes the side formed
+    /// last (the higher rank; of one token formed on both sides, the right
+    /// one, as the leftmost of a tie merges first) and checks that the pair
+    /// across the cut before that step did not merge first, down to the two
+    /// halves' bytes.
+    ///
+    /// The table keeps a pair listed twice at its later rank, so a merge
+    /// proves only at the rank the table holds its pair at.
+    ///
+    /// The walk is paid as it goes: nothing is built for ranks it has not
+    /// reached, and it judges each window of [`WHOLE_STEP`] ranks on its own,
+    /// stopping after the first that proves fewer than one merge in
+    /// [`WHOLE_SHARE`] of its own (the merges of a list past its learned
+    /// order prove next to nothing). A stop keeps what the walk proved
+    /// before it. Holds `tokens` ids of state while it runs; the answer is a
+    /// bit per token.
+    #[inline(never)]
+    pub(super) fn tokens_merged_whole(&self, merges: &[[u32; 3]], tokens: usize) -> WholeTokens {
+        // A token's state: unset, a byte's token, or two over the rank of
+        // the merge that proved it (zero for unset, so that the list is a
+        // zeroed allocation rather than a fill).
+        const UNSET: u32 = 0;
+        const BYTE: u32 = 1;
+        let mut formed = vec![UNSET; tokens];
+        for &id in &self.byte_ids {
+            if let Some(state) = formed.get_mut(id as usize) {
+                *state = BYTE;
+            }
+        }
+        let mut whole = WholeTokens(vec![0; tokens.div_ceil(64)].into_boxed_slice());
+        // Windows of `WHOLE_STEP` ranks, each judged on what it proves.
+        let mut first = 0;
+        while first < merges.len() {
+            let end = merges.len().min(first + WHOLE_STEP);
+            let mut proven = 0usize;
+            let mut at = first;
+            while at < end {
+                let [a, b, product] = merges[at];
+                // Ranks stay under `MAX_RANKS`: they fit a rank.
+                let rank = at as u32;
+                at += 1;
+                #[cfg(test)]
+                self.whole_ranks.fetch_add(1, super::Ordering::Relaxed);
+                // Each half formed (a byte, or proven at a lower rank: the
+                // walk runs in rank order), the product not formed yet, and
+                // the table holding the pair at this rank (a pair listed
+                // again it keeps at its later listing).
+                let (Some(&of_a), Some(&of_b), Some(&UNSET)) = (
+                    formed.get(a as usize),
+                    formed.get(b as usize),
+                    formed.get(product as usize),
+                ) else {
+                    continue;
+                };
+                if of_a == UNSET || of_b == UNSET || self.merge_of(a, b).rank() != rank {
+                    continue;
+                }
+                let (mut x, mut y, mut of_x, mut of_y) = (a, b, of_a, of_b);
+                let proven_here = loop {
+                    if of_x == BYTE && of_y == BYTE {
+                        break true;
+                    }
+                    if of_y == BYTE || (of_x != BYTE && of_x > of_y) {
+                        // The left half's last symbol formed last: before it,
+                        // its right half stood beside `y`, and that pair must
+                        // not merge first (an equal rank is the same pair, to
+                        // the right of the one that forms `x`).
+                        let step = of_x - 2;
+                        let half = merges[step as usize][1];
+                        if self.merge_of(half, y).rank() < step {
+                            break false;
+                        }
+                        x = half;
+                        of_x = formed[half as usize];
+                    } else {
+                        // The right half's first symbol formed last: the pair
+                        // before it is `x` beside its left half, which must
+                        // rank over it (an equal rank is the same pair, to the
+                        // left of the one that forms `y`, and merges first).
+                        let step = of_y - 2;
+                        let half = merges[step as usize][0];
+                        if self.merge_of(x, half).rank() <= step {
+                            break false;
+                        }
+                        y = half;
+                        of_y = formed[half as usize];
+                    }
+                };
+                if proven_here {
+                    formed[product as usize] = rank + 2;
+                    whole.0[product as usize / 64] |= 1 << (product % 64);
+                    proven += 1;
+                }
+            }
+            if proven * WHOLE_SHARE < end - first {
+                // A stop keeps what was proven: each proof read the table's
+                // own ranks only.
+                return whole;
+            }
+            first = end;
+        }
+        whole
+    }
+
+    /// Whether at least [`WHOLE_SAMPLE_BUILT`] of the first [`WHOLE_SAMPLE`]
+    /// merges take two halves that are each a byte's token in the grid's
+    /// window or the product of an earlier merge of the sample: what the
+    /// first merges of a list in learned order do (they join bytes, then
+    /// what those formed), and what a reversed or shuffled list does not
+    /// (its first merges join long tokens), so the load walks the merges
+    /// only where this holds (`NativeEncoder::walks_merges`, while the
+    /// file's read of the merges is at hand). A list of fewer merges is not
+    /// walked. Reads the byte ids and the sample; holds nothing.
+    pub(super) fn merges_build_up(&self, merges: &[[u32; 3]]) -> bool {
+        let Some(sample) = merges.get(..WHOLE_SAMPLE) else {
+            return false;
+        };
+        let mut bytes = [0u64; HOT_SIDE as usize / 64];
+        let window = |id: u32| {
+            let at = u64::from(id).wrapping_sub(self.hot_base);
+            (at < u64::from(HOT_SIDE)).then_some(at as usize)
+        };
+        for &id in &self.byte_ids {
+            if let Some(at) = window(id) {
+                bytes[at / 64] |= 1 << (at % 64);
+            }
+        }
+        let formed = |id: u32, before: &[[u32; 3]]| {
+            window(id).is_some_and(|at| bytes[at / 64] >> (at % 64) & 1 != 0)
+                || before.iter().any(|&[_, _, product]| product == id)
+        };
+        let built = (0..sample.len())
+            .filter(|&at| {
+                let [a, b, _] = sample[at];
+                formed(a, &sample[..at]) && formed(b, &sample[..at])
+            })
+            .count();
+        built >= WHOLE_SAMPLE_BUILT
     }
 
     /// Reads one word of every line of the table, the buckets first, then
