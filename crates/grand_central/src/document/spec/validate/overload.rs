@@ -204,7 +204,7 @@ impl PolicySpec {
             promoted
                 .profiles
                 .retain(|name, _| bound.contains(name.as_str()));
-            // An audit shadows every side whose standing name it redefines; no other reads a copy.
+            // An audit shadows every side it names or defines otherwise; no other reads a copy.
             for (name, profile) in &self.profiles {
                 if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
                     promoted

@@ -63,7 +63,8 @@ const TWIN: &str =
     "an audit's binding differs from the standing spec's binding at its place in its profiles alone";
 const OWN_SHADOW: &str =
     "the standing binding names a shadow of its own, and a binding takes one: an audit adds none beside it";
-const ENCODE: &str = "the encode side takes no shadow: an audit runs no other encode profile";
+const ENCODE: &str =
+    "the encode side takes no shadow: an audit runs the standing encode profile under its name";
 const PLUGIN: &str = "an audit names a plugin of the standing spec as the standing spec states it";
 const NOTHING: &str = "an audit whose profiles are the standing spec's shadows nothing";
 const BESIDE: &str =
@@ -319,8 +320,7 @@ fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
 /// A copied profile stands under the audit's prefix and its own name in
 /// the audited spec, once, however many bindings it shadows. A binding of
 /// one profile names it as its `shadow`. A pair names its shadows by side,
-/// for the sides that differ: in their profile, or in a standing name the
-/// audit gives another profile.
+/// for the sides that differ: in their profile, or in its name.
 ///
 /// # Errors
 ///
@@ -363,11 +363,8 @@ pub(super) fn composed(
                 retained.insert(name);
             }
             let stood = prior.and_then(|prior| composed.profiles.get(prior));
-            // Shadowed too, so this document promoted names each side as the audit does.
-            let renamed_over = prior
-                .and_then(|prior| audited.profiles.get(prior))
-                .is_some_and(|now| stood != Some(now));
-            if stood != audited.profiles.get(name) || renamed_over {
+            // A renamed side too, so this document promoted names each side as the audit does.
+            if prior != Some(name) || stood != audited.profiles.get(name) {
                 due.insert(side, name);
             }
         }
@@ -417,7 +414,7 @@ pub(super) fn composed(
                 return Err(refused(format!("profiles.{name}"), UNRUN));
             }
         }
-        // A rename alone needs no shadow, but its new name can be an override.
+        // A name no binding keeps in place can be an override.
         if overrides && !retained.contains(name.as_str()) && !aside.contains(name.as_str()) {
             composed
                 .profiles

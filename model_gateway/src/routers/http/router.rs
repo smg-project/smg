@@ -1000,14 +1000,9 @@ impl Router {
     /// request again.
     fn carried_answer<T>(&self, attempt: &TypedAttempt<'_, T>) -> Option<Response> {
         self.policy_registry.engine()?;
-        let named_by = (attempt.model_id == UNKNOWN_MODEL_ID)
-            .then(|| self.worker_of_the_served_model())
-            .flatten();
-        let served = named_by
-            .as_deref()
-            .map_or(attempt.model_id, |worker| worker.model_id());
-        let refusal = HandedBackRefusal::take(attempt.caller, served)?;
-        Some(self.answer_judged("Router::route_typed_request", served, refusal))
+        let named = (attempt.model_id != UNKNOWN_MODEL_ID).then_some(attempt.model_id);
+        let (decided_under, refusal) = HandedBackRefusal::take(attempt.caller, named)?;
+        Some(self.answer_judged("Router::route_typed_request", &decided_under, refusal))
     }
 
     /// The one dispatch of a request with retries disabled: the lease frees
@@ -1330,7 +1325,7 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
-        let judged = self.judged_miss(function, model_id, drew_from, scope, miss);
+        let judged = self.judged_miss(model_id, drew_from, scope, miss);
         self.answer_judged(function, model_id, judged)
     }
 
@@ -1338,7 +1333,6 @@ impl Router {
     /// ([`Self::answer_judged`]).
     fn judged_miss(
         &self,
-        function: &'static str,
         model_id: &str,
         drew_from: &str,
         scope: Option<&InferencePoolScope>,
@@ -1363,7 +1357,7 @@ impl Router {
                 let refusal = pool_unavailable(format!(
                     "No eligible workers in InferencePool {scope} for model '{model_id}'"
                 ));
-                return JudgedRefusal::Built(self.report_refusal(function, model_id, refusal));
+                return JudgedRefusal::Built(refusal);
             }
             Some(filtered)
         } else {
@@ -1397,7 +1391,7 @@ impl Router {
             | PlacementFailure::NoCompatiblePair { .. }
             | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(UNAVAILABLE),
         };
-        JudgedRefusal::Built(self.report_refusal(function, model_id, refusal))
+        JudgedRefusal::Built(refusal)
     }
 
     /// The answer to a refusal judged under `model_id`.
@@ -1407,13 +1401,11 @@ impl Router {
         model_id: &str,
         refusal: JudgedRefusal,
     ) -> Response {
-        match refusal {
+        let refusal = match refusal {
             JudgedRefusal::Built(refusal) => refusal,
-            JudgedRefusal::AllOverloaded => {
-                let refusal = overload::refuse_all_overloaded(model_id);
-                self.report_refusal(function, model_id, refusal)
-            }
-        }
+            JudgedRefusal::AllOverloaded => overload::refuse_all_overloaded(model_id),
+        };
+        self.report_refusal(function, model_id, refusal)
     }
 
     /// One attempt's inputs for the placement, lent to `place` with the
@@ -3198,8 +3190,8 @@ fn build_transcription_form(
 }
 
 /// A refusal judged where its request was decided, from the pool its placement
-/// drew from. The overload refusal is built where the request is answered:
-/// building it counts a shed.
+/// drew from. It is reported, and the overload refusal built, where the
+/// request is answered: building it counts a shed.
 enum JudgedRefusal {
     Built(Response),
     AllOverloaded,
@@ -3226,12 +3218,18 @@ impl HandedBackRefusal {
         }
     }
 
-    /// The carried refusal, once, where it was decided under `model`. A
-    /// refusal of another model is dropped.
-    fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<JudgedRefusal> {
+    /// The carried refusal, once, with the model it was decided under. A
+    /// refusal of a model other than the one the body `named` is dropped;
+    /// a body that names none was decided under the model the fleet served.
+    fn take(
+        caller: Option<&TenantRequestMeta>,
+        named: Option<&str>,
+    ) -> Option<(Arc<str>, JudgedRefusal)> {
         let handed = caller?.extension::<Self>()?;
-        let refusal = handed.refusal.lock().take();
-        refusal.filter(|_| *handed.model == *model)
+        let refusal = handed.refusal.lock().take()?;
+        let decided_under = &handed.model;
+        let matches = named.is_none_or(|named| **decided_under == *named);
+        matches.then(|| (decided_under.clone(), refusal))
     }
 }
 
@@ -3924,7 +3922,7 @@ impl Router {
                     }
                     // Buffering would start a second wait or charge a refused request again.
                     break selected
-                        .map_err(|miss| Some(self.judged_miss(site, served, served, scope, miss)));
+                        .map_err(|miss| Some(self.judged_miss(served, served, scope, miss)));
                 };
                 drop(selected);
                 hold = match turn.await {

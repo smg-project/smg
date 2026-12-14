@@ -647,8 +647,7 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
         request.extensions_mut().insert(caller);
         let answered = async {
             let miss = placement::SingleMiss::Unnamed(Some(Box::new(reason)));
-            let judged =
-                router.judged_miss("Router::route_streaming_request", "m", "m", None, miss);
+            let judged = router.judged_miss("m", "m", None, miss);
             HandedBackRefusal::carry(&mut request, "m", judged);
             if leaves {
                 let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
@@ -668,33 +667,50 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
     assert_eq!(taken.load(Ordering::SeqCst), 1, "the other model's worker");
 }
 
-/// A retryable miss handed back is the chat's answer: no retry places it again.
+/// Rows: the fleet's models and the model the chat names. A retryable refusal
+/// carried under `m` is the answer, once, where the chat names `m` or none.
 #[tokio::test(start_paused = true)]
 async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
-    let (url, taken, let_go) = holding_worker().await;
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
-    router.retry_config.max_retries = 1;
-    router
-        .worker_registry
-        .register_or_replace(Arc::new(worker_of(&url, "m")));
-    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
-    router.policy_registry.set_engine(engine);
-    tokio::task::yield_now().await;
-    let_go.notify_one();
-    let mut chat = asking("hello", false);
-    chat.model = "m".to_owned();
-    let mut request = streamed(&chat);
-    request
-        .extensions_mut()
-        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
-    let miss = placement::SingleMiss::Unnamed(None);
-    let judged = router.judged_miss("Router::route_streaming_request", "m", "m", None, miss);
-    HandedBackRefusal::carry(&mut request, "m", judged);
-    let caller = request.extensions().get::<TenantRequestMeta>().cloned();
-    let caller = caller.expect("the chat's caller");
-    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
-    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(taken.load(Ordering::SeqCst), 0, "no second placement");
+    for (fleet, names) in [(&["m"][..], "m"), (&["m", "other"][..], UNKNOWN_MODEL_ID)] {
+        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        router.retry_config.max_retries = 2;
+        let mut takers = Vec::new();
+        for model in fleet {
+            let (url, taken, let_go) = holding_worker().await;
+            let_go.notify_one();
+            takers.push(taken);
+            let worker = worker_of(&url, model);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+        let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+        router.policy_registry.set_engine(engine);
+        tokio::task::yield_now().await;
+        let mut request = streamed(&asking("hello", false));
+        request
+            .extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+        let judged = JudgedRefusal::Built(pool_unavailable("No eligible workers in InferencePool"));
+        HandedBackRefusal::carry(&mut request, "m", judged);
+        let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+        let caller = caller.expect("the chat's caller");
+        let mut chat = asking("hello", false);
+        chat.model = names.to_owned();
+        let answer = router
+            .route_chat(None, &caller, Arc::new(chat), names)
+            .await;
+        let code = extract_error_code_from_response(&answer).to_owned();
+        let answered = (answer.status(), code.as_str());
+        let carried = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
+        );
+        assert_eq!(answered, carried, "{names}");
+        let taken: usize = takers
+            .iter()
+            .map(|taken| taken.load(Ordering::SeqCst))
+            .sum();
+        assert_eq!(taken, 0, "{names}: no second placement");
+    }
 }
 
 /// A worker of `model` at `url`.

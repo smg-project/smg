@@ -215,7 +215,7 @@ Send it to the controller with the `ApplyPolicySpec` call, in the mode `AUDIT`.
 A *generation* is the number that a spec runs under.
 
 - A binding is audited where its profile in the new spec is defined differently from its running one: a changed profile, an added one, or another existing one.
-  The same definition under a new name is no difference, unless the new spec gives the old name another definition.
+  The same definition under a new name is audited too, so the combined spec names each side as the new spec does.
 - The controller copies that profile into the running spec under the name `audit/<name>`, as the binding's shadow, and runs the combined spec under the next generation.
 - The new spec may differ from the running one only in its `generation`, in its profiles, in the profile that a binding uses, and in its `plugins` entries.
 - It may add a `plugins` entry that a changed or added profile names, and leave out one that its profiles no longer name.
