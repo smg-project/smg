@@ -4078,14 +4078,24 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
         );
     }
     for special in [true, false] {
-        let (_, tokenizer) = n_spelled_as_a_byte(q_byte_fallback_fuse(), special);
-        for skip in [false, true] {
+        let (_, plain) = n_spelled_as_a_byte(q_byte_fallback_fuse(), special);
+        // Through the cache too, which forwards `finish_unseeded_decode`.
+        let cached: Arc<dyn crate::TokenizerTrait> = Arc::new(crate::cache::CachedTokenizer::new(
+            plain.clone(),
+            crate::cache::CacheConfig::default(),
+        ));
+        for (tokenizer, skip) in [
+            (&plain, false),
+            (&plain, true),
+            (&cached, false),
+            (&cached, true),
+        ] {
             let ids = [1, b(0xE2), 300];
-            let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip).map(|(_, all)| all);
+            let [stop, _] = steps_of_both_streams(tokenizer, &ids, skip).map(|(_, all)| all);
             assert_eq!(stop, "x", "special={special} skip={skip}");
-            assert_eq!(unseeded_text(&tokenizer, &ids, skip), "x");
+            assert_eq!(unseeded_text(tokenizer, &ids, skip), "x");
             assert_eq!(
-                decode_stream_text(&tokenizer, &[], &ids, skip),
+                decode_stream_text(tokenizer, &[], &ids, skip),
                 "x\u{FFFD}\u{FFFD}"
             );
         }
@@ -4099,7 +4109,8 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
 /// seeded sequence; an id with no token after, before or inside the held
 /// ids; a run that reaches the held ids' start behind an emitted byte; a
 /// stage behind `ByteFallback` other than `Fuse` and a trailing
-/// `Strip(" ", 1, 0)`; a stage ahead other than `Replace` and `Strip`.
+/// `Strip(" ", 1, 0)`; a stage ahead other than `Replace` and `Strip`
+/// (`Fuse`, `CTC`).
 #[test]
 fn an_end_reads_by_the_table_outside_the_safe_set() {
     let b = spelled_byte;
@@ -4121,6 +4132,9 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
                 "{ids:?}"
             );
         }
+        // A run with nothing emitted before it may go on in ids the window
+        // never held: `<0xE2>` alone is cut by the table and sends nothing.
+        assert_eq!(unseeded_text(&tokenizer, &[b(0xE2)], skip), "");
         let after_a_character = [b(0xC3), b(0xA9), b(0xE2), 300];
         assert_eq!(
             unseeded_text(&tokenizer, &after_a_character, skip),
@@ -4143,6 +4157,16 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
     assert_eq!(
         unseeded_text(&tokenizer, &[1, b(0xE2), 300], false),
         "x<0xE2><0xE2><0x82>"
+    );
+    let ctc_ahead = serde_json::json!({"type": "Sequence", "decoders": [
+        replace_q(),
+        {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": false},
+        {"type": "ByteFallback"}, {"type": "Fuse"}
+    ]});
+    let (_, tokenizer) = n_spelled_as_a_byte(ctc_ahead, true);
+    assert_eq!(
+        unseeded_text(&tokenizer, &[1, b(0xE2), b(0xE2), 300], false),
+        "x\u{FFFD}\u{FFFD}"
     );
 }
 
