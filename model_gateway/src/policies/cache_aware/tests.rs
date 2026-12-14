@@ -7331,9 +7331,8 @@ fn sampled_large_pool_spill_gate_respects_fresh_peer_reports() {
         backend_queue_load(0, 0, 0),
         &[(0, backend_queue_load(1, 2, 32_768))],
     );
-    assert_ne!(
-        fx.select(),
-        Some(0),
+    assert!(
+        fx.select().is_some_and(|idx| idx != 0),
         "sampled large pools must spill a queueing holder using backend load reports"
     );
 }
@@ -7417,9 +7416,8 @@ fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder(
         backend_queue_load(0, 0, 0),
         &[(0, backend_queue_load(5, 7, 3_584))],
     );
-    assert_ne!(
-        fx12.select(),
-        Some(0),
+    assert!(
+        fx12.select().is_some_and(|idx| idx != 0),
         "adding cached waiting requests to an overloaded holder must not shut off spilling"
     );
 
@@ -7430,9 +7428,8 @@ fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder(
         backend_queue_load(0, 0, 0),
         &[(0, backend_queue_load(2, 20, 10_240))],
     );
-    assert_ne!(
-        fx4.select(),
-        Some(0),
+    assert!(
+        fx4.select().is_some_and(|idx| idx != 0),
         "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
     );
 }

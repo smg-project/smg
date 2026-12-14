@@ -773,12 +773,9 @@ fn reconcile_local_at_sample(
 }
 
 /// Resolve `local_at_sample` across a same-incarnation DP republish:
-/// - refresh to `fresh` whenever any busy rank changed/appeared/departed or no
-///   prior rank kept its `Some(sampled_at)`;
-/// - preserve `old.local_at_sample` across idle-only updates with no dropped
-///   ranks;
-/// - when an idle rank disappeared while busy ranks kept old stamps, keep
-///   `Some(0)` and clear non-zero baselines to `None` to avoid double-counting.
+/// preserve `old.local_at_sample` when every busy rank stayed unchanged and at
+/// least one prior rank kept its `Some(sampled_at)` (including when only idle
+/// siblings updated or departed); otherwise refresh to `fresh`.
 fn resolve_local_at_sample(
     old: &LoadEntry,
     new: &WorkerLoadResponse,
@@ -791,14 +788,13 @@ fn resolve_local_at_sample(
     {
         return fresh;
     }
-    let mut dropped_idle = false;
-    for or in &old.load.loads {
-        if !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank) {
-            if row_is_busy(or) {
-                return fresh;
-            }
-            dropped_idle = true;
-        }
+    if old
+        .load
+        .loads
+        .iter()
+        .any(|or| row_is_busy(or) && !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
+    {
+        return fresh;
     }
     let mut kept_older = false;
     for nr in &new.loads {
@@ -811,12 +807,10 @@ fn resolve_local_at_sample(
             _ => {}
         }
     }
-    if !kept_older {
-        fresh
-    } else if dropped_idle {
-        (old.local_at_sample == Some(0)).then_some(0)
-    } else {
+    if kept_older {
         old.local_at_sample
+    } else {
+        fresh
     }
 }
 
@@ -1299,13 +1293,20 @@ mod tests {
             Some(Some(10))
         );
 
-        // Completions (10 -> 0): unchanged-membership idle heartbeat keeps 10; dropping idle rank clears to None.
+        // Completions (10 -> 0): idle heartbeat and dropping the idle sibling both preserve
+        // baseline 10 so 10 replacements add 0 growth (no double-count) and 15 add +5 growth.
         adjust_load(&worker, -10);
         assert_eq!(
             pub_bl(Some(ms(220)), &[(0, 20, Some(t2)), (2, 0, Some(ms(220)))]),
             Some(Some(10))
         );
-        assert_eq!(pub_bl(Some(t2), &[(0, 20, Some(t2))]), Some(None));
+        let baseline = pub_bl(Some(t2), &[(0, 20, Some(t2))]).flatten().unwrap();
+        assert_eq!(baseline, 10);
+        adjust_load(&worker, 10);
+        assert_eq!(worker.load().saturating_sub(baseline), 0);
+        adjust_load(&worker, 5);
+        assert_eq!(worker.load().saturating_sub(baseline), 5);
+        adjust_load(&worker, -15);
 
         // Retracting a busy rank refreshes baseline upward (5 -> 8).
         adjust_load(&worker, 5);
