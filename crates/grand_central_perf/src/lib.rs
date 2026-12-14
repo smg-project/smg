@@ -38,7 +38,9 @@
 //! repeat of the base. The gate reads what does not follow the machine's load, the
 //! instructions and the allocation calls, and the anonymous memory under a wide
 //! threshold. Exit codes: 0; 1 where a gated id regressed or is missing on the head, or
-//! a bar is missed; 2 where the run failed or a cell carries a warning.
+//! a bar is missed; 2 where the run failed or a cell carries a warning. A run that names
+//! the metrics it fails on (`--fail-on`) reports the verdicts of the other gates and
+//! gives no 1 by them; a metric it names that no gate compares with a base is an error.
 
 #![expect(
     clippy::print_stdout,

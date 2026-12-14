@@ -64,7 +64,6 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     worker_id,
                     old,
                     new,
-                    ..
                 }) => {
                     load_tokenizer_of_import(&context, &worker_id, &new).await;
                     ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());

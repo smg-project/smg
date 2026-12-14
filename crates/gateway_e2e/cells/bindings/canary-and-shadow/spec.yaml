@@ -1,0 +1,18 @@
+# Only the live profiles filter out the busy worker, so the shadow can still pick it.
+apiVersion: smg.policy/v1
+profiles:
+  stable:
+    filter: [not-overloaded]
+    pick: passthrough
+  next:
+    filter: [not-overloaded]
+    pick: passthrough
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 25
+    shadow: twin

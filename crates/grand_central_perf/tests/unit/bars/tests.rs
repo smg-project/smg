@@ -14,7 +14,7 @@ fn bar(cell: &str, metric: &str, under: f64) -> Bar {
 /// and one of the figures such a cell adds to its control's.
 #[test]
 fn the_harness_own_bars_name_cells_and_figures_of_its_table() {
-    let (bars, table) = (Bars::builtin().unwrap(), Table::builtin().unwrap());
+    let (bars, table) = (Bars::builtin().unwrap(), Table::current().unwrap());
     assert!(!bars.bars.is_empty());
     for bar in &bars.bars {
         let cell = table.cell(&bar.cell);
