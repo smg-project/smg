@@ -1,4 +1,5 @@
-//! Linux controller and gateway processes with HTTP mock workers. Run `cargo build -p smg`, then
+//! Linux controller and gateway processes with HTTP mock workers.
+//! Run `cargo build -p smg -p mock-worker`, then
 //! `cargo test -p smg-grand-central --features controller --test faults -- --include-ignored --test-threads=1`.
 #![cfg(target_os = "linux")]
 #![expect(
@@ -25,6 +26,7 @@ mod replicas;
 mod bed;
 mod leader_killed;
 mod load;
+mod worker_churn;
 
 // Tokio polls the reply first when both it and the timer are ready.
 async fn by_deadline<T>(deadline: Instant, reply: impl Future<Output = T>) -> Option<T> {
