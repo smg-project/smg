@@ -795,9 +795,6 @@ struct PieceCache {
     /// The entries the count-bounded tiers must hold before a thread that
     /// rests asks again; zero for a thread that does not rest.
     asks_from: usize,
-    /// The vocabulary's form of a waiting piece being merged on the
-    /// sentencepiece path: a scratch string of the thread.
-    mapped: String,
     /// When the thread's last long text started, and its bytes
     /// (`Self::reads_back`); none when it ran with a processor to spare.
     last_long: Option<(Instant, usize)>,
@@ -918,7 +915,6 @@ impl PieceCache {
             asked: 0,
             of_use: 0,
             asks_from: 0,
-            mapped: String::new(),
             last_long: None,
         }
     }
@@ -4396,7 +4392,7 @@ impl NativeEncoder {
             // An empty text gets no marker: `tokenizers` drops an empty
             // split before the pre-tokenizer runs.
             if !text.is_empty() {
-                self.encode_sentencepiece(chars, text, marker, mapped, ids, cache);
+                self.encode_sentencepiece(chars, text, marker, ids, cache);
             }
             return Ok(());
         }
@@ -5335,8 +5331,6 @@ impl NativeEncoder {
     fn answer_waiting(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
         let waiting = std::mem::take(&mut cache.waiting);
         let mut answer = std::mem::take(&mut cache.answer);
-        // A sentencepiece piece in the vocabulary's form, for its merge.
-        let mut mapped = std::mem::take(&mut cache.mapped);
         let mut touched = 0u8;
         for piece in &waiting {
             touched ^= self.seed.touch(piece.vacancy.key());
@@ -5424,11 +5418,7 @@ impl NativeEncoder {
                                     // A piece is cut between characters:
                                     // nothing of it is replaced here.
                                     let raw = String::from_utf8_lossy(piece);
-                                    chars.merge(
-                                        CharSymbols::normalized(&raw, &mut mapped),
-                                        &mut cache.symbols,
-                                        &mut answer,
-                                    );
+                                    chars.merge_raw(&raw, &mut cache.symbols, &mut answer);
                                 } else if let Some(table) = &self.merges {
                                     if piece.is_ascii()
                                         || !table.merge_preformed(piece, &mut answer)
@@ -5487,7 +5477,6 @@ impl NativeEncoder {
         cache.waiting.clear();
         cache.answered_clears = cache.clears;
         cache.answer = answer;
-        cache.mapped = mapped;
         if learned.is_some() {
             cache.judge_asks(asked, of_use);
         }
@@ -5760,18 +5749,18 @@ impl NativeEncoder {
     /// A unit of the sentencepiece path (see [`sentencepiece`]): the raw
     /// text cut into pieces by the character tables, each piece probed in
     /// the thread's cache by its raw bytes (the key read from the text
-    /// around it, as [`Self::tokenize_piece_at`] reads one), its spelling in
-    /// the vocabulary's form made for a merge alone. The word marker before
-    /// the text (`marker`) joins the first piece as a space, or stands alone
-    /// when no token bridges it to the first byte. Out of line, as
-    /// [`Self::encode_single_stage`]. Nothing on this path declines a piece.
+    /// around it, as [`Self::tokenize_piece_at`] reads one), a miss merged
+    /// from its raw text with a space read as the marker. The word marker
+    /// before the text (`marker`) joins the first piece as a space, or
+    /// stands alone when no token bridges it to the first byte. Out of line,
+    /// as [`Self::encode_single_stage`]. Nothing on this path declines a
+    /// piece.
     #[inline(never)]
     fn encode_sentencepiece(
         &self,
         chars: &CharSymbols,
         text: &str,
         marker: bool,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5782,7 +5771,7 @@ impl NativeEncoder {
         // its few pieces gain (counted on units between added tokens).
         const LONG_UNIT_BYTES: usize = 256;
         if text.len() >= LONG_UNIT_BYTES
-            && self.encode_long_sentencepiece_unit(chars, text, marker, mapped, ids, cache)
+            && self.encode_long_sentencepiece_unit(chars, text, marker, ids, cache)
         {
             return;
         }
@@ -5793,7 +5782,7 @@ impl NativeEncoder {
             && (chars.prepends_to_a_marked_text()
                 || !(text.starts_with(' ') || text.starts_with(WORD_MARKER)));
         if leading && chars.cuts_at(&[b' ', bytes[0]], 1) {
-            self.tokenize_leading_piece(chars, "", mapped, ids, cache);
+            self.tokenize_leading_piece(chars, "", ids, cache);
             leading = false;
         }
         chars.pieces(
@@ -5802,10 +5791,10 @@ impl NativeEncoder {
             |start, end| {
                 if leading {
                     leading = false;
-                    self.tokenize_leading_piece(chars, &text[start..end], mapped, ids, cache);
+                    self.tokenize_leading_piece(chars, &text[start..end], ids, cache);
                 } else {
                     let key = ShortPieceKey::at(bytes, start, end);
-                    self.tokenize_keyed_raw_piece(chars, key, text, start..end, mapped, ids, cache);
+                    self.tokenize_keyed_raw_piece(chars, key, text, start..end, ids, cache);
                 }
             },
         );
@@ -5824,7 +5813,6 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         marker: bool,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> bool {
@@ -5851,13 +5839,13 @@ impl NativeEncoder {
                     None => return false,
                 }
             };
-            self.tokenize_leading_piece(chars, &text[..first], mapped, ids, cache);
+            self.tokenize_leading_piece(chars, &text[..first], ids, cache);
             rest = &text[first..];
         }
         chars.pieces(
             rest.as_bytes(),
             #[inline(always)]
-            |start, end| self.tokenize_raw_piece(chars, rest, start..end, mapped, ids, cache),
+            |start, end| self.tokenize_raw_piece(chars, rest, start..end, ids, cache),
         );
         true
     }
@@ -5874,17 +5862,16 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
         let key = match ShortPieceKey::in_window(text.as_bytes(), piece.start, piece.end) {
             None if piece.len() <= SHORT_PIECE_MAX_BYTES => {
-                return self.tokenize_raw_piece_off_loop(chars, text, piece, mapped, ids, cache)
+                return self.tokenize_raw_piece_off_loop(chars, text, piece, ids, cache)
             }
             key => key,
         };
-        self.tokenize_keyed_raw_piece(chars, key, text, piece, mapped, ids, cache);
+        self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
     /// [`Self::tokenize_raw_piece`] for a short piece its loop's one read
@@ -5897,12 +5884,11 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
         let key = ShortPieceKey::of(&text.as_bytes()[piece.clone()]);
-        self.tokenize_keyed_raw_piece(chars, key, text, piece, mapped, ids, cache);
+        self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
     /// The piece `text[piece]` of a sentencepiece unit by its key, when it
@@ -5910,14 +5896,12 @@ impl NativeEncoder {
     /// The rest goes out of line, and the piece is cut out of the text only
     /// there: a hit of the packed table or of the seed never pays for it.
     #[inline(always)]
-    #[expect(clippy::too_many_arguments)]
     fn tokenize_keyed_raw_piece(
         &self,
         chars: &CharSymbols,
         key: Option<ShortPieceKey>,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5929,7 +5913,7 @@ impl NativeEncoder {
             },
             None => None,
         };
-        self.tokenize_raw_piece_slow(chars, &text[piece], vacancy, mapped, ids, cache);
+        self.tokenize_raw_piece_slow(chars, &text[piece], vacancy, ids, cache);
     }
 
     /// The first piece of a unit the word marker goes before: the marker,
@@ -5939,7 +5923,6 @@ impl NativeEncoder {
         &self,
         chars: &CharSymbols,
         piece: &str,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5954,20 +5937,20 @@ impl NativeEncoder {
             },
             None => None,
         };
-        self.tokenize_raw_piece_slow(chars, &spaced, vacancy, mapped, ids, cache);
+        self.tokenize_raw_piece_slow(chars, &spaced, vacancy, ids, cache);
     }
 
     /// The rest of [`Self::tokenize_raw_piece`], out of line, for a piece
     /// the thread's packed table and the seed do not hold: the longer
     /// pieces' cache (by the raw bytes), the merge from the piece's
-    /// character symbols in the vocabulary's form, and the cache insert.
+    /// character symbols, read from its raw text with a space as the marker
+    /// (`CharSymbols::merge_raw`), and the cache insert.
     #[inline(never)]
     fn tokenize_raw_piece_slow(
         &self,
         chars: &CharSymbols,
         raw: &str,
         vacancy: Option<Vacancy>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5983,11 +5966,7 @@ impl NativeEncoder {
             }
         }
         let start = ids.len();
-        chars.merge(
-            CharSymbols::normalized(raw, mapped),
-            &mut cache.symbols,
-            ids,
-        );
+        chars.merge_raw(raw, &mut cache.symbols, ids);
         self.remember_piece(bytes, vacancy, start, ids, cache);
     }
 

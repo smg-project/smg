@@ -7706,6 +7706,55 @@ fn the_sentencepiece_pieces_end_at_every_cut_under_each_alignment_to_a_block() {
     assert!(cuts_between_blocks > 0);
 }
 
+/// A piece the sentencepiece path merges is read from its raw text, a space
+/// as the word marker: its ids are those the model gives its text in the
+/// vocabulary's form, and those `CharSymbols::merge` gives that text, over
+/// fixed pieces (an empty one, spaces alone, a marker of its own, a tab and
+/// a newline beside a space) and random pieces with spaces, markers, other
+/// white space and characters that fall back to their bytes.
+#[test]
+fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
+    let mut state = 0x5EED_0FA5_FACE_0001u64;
+    let model = ModelWrapper::BPE(sentencepiece_model(&mut state));
+    let chars = CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
+    let (mut symbols, mut raw_ids, mut formed_ids) = (Vec::new(), Vec::new(), Vec::new());
+    let mut pieces: Vec<String> = [" the cat", "x", "", "  ", "\u{2581}y z", "a\tb c", " \n "]
+        .map(str::to_owned)
+        .to_vec();
+    for len in 1..400 {
+        let mut piece = random_text(&mut state, len % 40 + 1, &[]);
+        if len % 3 == 0 {
+            piece.insert(0, WORD_MARKER);
+        }
+        pieces.push(piece);
+    }
+    let (mut spaces, mut fallbacks) = (0, 0);
+    for piece in &pieces {
+        let formed = piece.replace(' ', &WORD_MARKER.to_string());
+        spaces += piece.matches(' ').count();
+        fallbacks += formed
+            .chars()
+            .filter(|c| model.token_to_id(&c.to_string()).is_none())
+            .count();
+        let expected: Vec<u32> = if formed.is_empty() {
+            Vec::new()
+        } else {
+            let tokens = model.tokenize(&formed).expect("the model tokenizes it");
+            tokens.iter().map(|token| token.id).collect()
+        };
+        raw_ids.clear();
+        formed_ids.clear();
+        chars.merge_raw(piece, &mut symbols, &mut raw_ids);
+        chars.merge(&formed, &mut symbols, &mut formed_ids);
+        assert_eq!(raw_ids, expected, "{piece:?}");
+        assert_eq!(formed_ids, expected, "{piece:?}");
+    }
+    assert!(
+        spaces > 0 && fallbacks > 0,
+        "{spaces} spaces, {fallbacks} fallbacks"
+    );
+}
+
 #[test]
 fn a_tiktoken_vocabulary_outside_the_path_declines() {
     let mut state = 0x1234_5678_9ABC_DEF1u64;
