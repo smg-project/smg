@@ -139,7 +139,7 @@ fn counted_out(engine: &InProcess) -> Option<u64> {
 /// `engine`'s admission and model. The list answers by taking the room, so
 /// one that was taken is owed again here. The cases put one request out:
 /// no second room is owed.
-fn room_is_owed(engine: &InProcess) -> bool {
+pub(super) fn room_is_owed(engine: &InProcess) -> bool {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted().expect("an admission");
     let room = admitted

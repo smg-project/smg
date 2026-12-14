@@ -1,20 +1,6 @@
-//! The policy spec's store source end to end (design 10.1): this package's
-//! binary started on a spec store, an empty directory, on ephemeral ports,
-//! and handed its document by the generated client on the control listener.
-//! Before any apply the start reads ready and a decision is shed, declined
-//! by the binding. An enforce is on file and runs as generation 1, the read
-//! call answers its bytes, and the next one runs as generation 2. The
-//! process is then killed and started again on the same directory: it runs
-//! generation 2 before any call, under the bytes its caller sent, rolls
-//! back to a generation the process before it wrote, and answers each
-//! generation on file by its number. A start beside a controller that
-//! holds the directory waits for that one to stop and runs its last apply,
-//! or exits at its wait's end. A start the store refuses exits, naming
-//! why, and so does a start that names no source of its spec.
-//!
-//! The cases wait on an answer, never on a clock: a wait that outlasts its
-//! room fails with the last answer it saw, or names the answer that never
-//! came.
+//! End-to-end tests of the controller binary with a directory-backed spec store.
+//! Even dry runs require a leader. On timeout, report the last answer if any
+//! and distinguish a missing reply from an unmet condition.
 #![cfg(unix)]
 #![expect(
     clippy::expect_used,
@@ -68,7 +54,6 @@ use tonic::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_smg-grand-central");
 
-/// The name of the lock file a store keeps in its directory.
 const LOCK: &str = ".lock";
 
 /// What a start writes once when it finds its directory held.
@@ -79,9 +64,7 @@ fn unweighed() -> String {
     LEAST_LOAD.replace("[least-load]", "[{ least-load: { weight: -1.0 } }]")
 }
 
-/// A replica that leads itself, its lease in its own process, its gateway
-/// and control listeners taking the name a call states, on the spec store
-/// at `dir`.
+/// The replica holds its own lease in process and trusts stated gateway and control identities.
 fn start(id: &str, dir: &Path) -> Replica {
     let flags = [
         OsStr::new("--identity-as-told"),
@@ -93,7 +76,6 @@ fn start(id: &str, dir: &Path) -> Replica {
         .expect("the replica starts")
 }
 
-/// `frames` as a stream `gateway-a` opens.
 fn as_gateway<T>(frames: mpsc::Receiver<T>) -> Request<ReceiverStream<T>> {
     let mut request = Request::new(ReceiverStream::new(frames));
     request.metadata_mut().insert(
@@ -103,9 +85,8 @@ fn as_gateway<T>(frames: mpsc::Receiver<T>) -> Request<ReceiverStream<T>> {
     request
 }
 
-/// What one `Decide` is answered on the gateway listener: asked as
-/// `gateway-a`, behind that gateway's `Hello` on a session held open. Each
-/// of its five waits on the controller ends inside the room.
+/// Keep the gateway's session open after `Welcome` while asking on its decide stream.
+/// Each wait on the controller has its own `ROOM` timeout.
 async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
     let dial = GrandCentralClient::connect(format!("http://{}", replica.gateway));
     let mut client = inside("the gateway listener's connection", dial)
@@ -168,7 +149,6 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .answer
 }
 
-/// One `RollbackPolicySpec` call on the control listener, as `operator-a`.
 async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Status> {
     let mut client = control(replica).await?;
     let call = client.rollback_policy_spec(as_operator({
@@ -181,8 +161,6 @@ async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Sta
         .map(Response::into_inner)
 }
 
-/// The spec slice of the operators' snapshot on the control listener, as
-/// `operator-a`.
 async fn status(replica: &Replica) -> Result<SpecStatus, Status> {
     let mut client = control(replica).await?;
     let mut request = SnapshotRequest::default();
@@ -192,7 +170,6 @@ async fn status(replica: &Replica) -> Result<SpecStatus, Status> {
     Ok(answer.into_inner().spec.expect("the spec slice"))
 }
 
-/// The names in the store's directory, the store's own lock file apart.
 fn on_file(dir: &Path) -> BTreeSet<String> {
     fs::read_dir(dir)
         .expect("the directory")
@@ -202,14 +179,11 @@ fn on_file(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// The name generation `number` is on file under, as YAML.
 fn name(number: u64) -> String {
     format!("{number:020}.yaml")
 }
 
-/// The binary started with `flags` on ephemeral ports, to its exit: its
-/// code and its log. A start still running at the room's end is stopped,
-/// and has no code.
+/// A start still running after `ROOM` is killed and has no exit code.
 fn refused(flags: &[&OsStr]) -> (Option<i32>, String) {
     let mut child = Command::new(BIN)
         .args(["--controller-id", "store-refused"])
@@ -238,32 +212,17 @@ fn refused(flags: &[&OsStr]) -> (Option<i32>, String) {
     (output.status.code(), log)
 }
 
-/// A replica on an empty spec store serves the spec calls with no
-/// generation standing, and a dry run there writes no file. An enforce is
-/// on file and runs as generation 1, with the feed it needs in its answer;
-/// the read call answers its bytes and the series follow. The guard admits
-/// the apply that read the standing digest and refuses the next one that
-/// names it. A document that does not run, and one whose line is not the
-/// next number, are refused by their field with the running generation
-/// kept and nothing more on file. Killed and started again on the same
-/// directory, the binary runs the newest generation on file before any
-/// call, and its next apply is the next number. A rollback there runs a
-/// generation the first process wrote as the next number, and the read call
-/// answers each generation on file by its number. The snapshot's spec slice
-/// names the standing generation and the ones a rollback can name.
+/// Restart must load the newest valid generation on disk before serving any call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     let dir = tempfile::tempdir().expect("a directory");
     let mut replica = start("store-0", dir.path());
-    // An empty store is a source: the start reads ready before any apply,
-    // and no generation stands.
+    // An empty directory is a valid spec source even before the first apply.
     let ready = page(&replica, "/readiness", None).await;
     assert!(ready.contains(r#""status":"ready""#), "{ready}");
     let nothing = read(&replica, 0).await.expect_err("nothing stands");
     assert_eq!(nothing.code(), Code::NotFound, "{nothing:?}");
-    // An empty store holds no spec, so the controller decides nothing
-    // there: `Busy` with no reason, which leaves the request to its
-    // gateway, never a pick or a shed by a document nobody wrote.
+    // Without a spec, an unspecified `Busy` leaves the decision to the gateway.
     match decide(&replica).await {
         Some(decide_answer::Answer::Busy(told)) => {
             assert_eq!(told.reason(), busy::Reason::Unspecified, "{told:?}");
@@ -271,7 +230,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
         other => panic!("`Busy` answers a decision before the first apply: {other:?}"),
     }
 
-    // A write is the leader's: the replica answers once it leads its lease.
     let led = until(
         || apply(&replica, ApplyMode::DryRun, LEAST_LOAD),
         Result::is_ok,
@@ -280,8 +238,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert!(would.accepted && !would.read_only, "{would:?}");
     assert_eq!(would.generation, 1);
     assert_eq!(on_file(dir.path()), BTreeSet::new());
-    // The snapshot's spec slice says the same of an empty store: no
-    // generation, no digest, nothing a rollback can name.
     let empty = status(&replica).await.expect("the leader's status");
     assert_eq!(
         (
@@ -316,8 +272,7 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(kept, LEAST_LOAD.as_bytes());
     page(&replica, "/metrics", Some("smg_policy_spec_generation 1")).await;
 
-    // The guard: the digest read as standing admits the apply, and refuses
-    // the next one that names it, by the generation that stands by then.
+    // When supplied, the expected digest must match the running spec at apply time.
     let second = apply_over(&replica, ApplyMode::Enforce, RANDOM, &first.digest)
         .await
         .expect("a verdict");
@@ -335,8 +290,7 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
         )
     );
 
-    // A document that does not run, and a line that is not the next number:
-    // each is refused by its field, and counted.
+    // An explicit generation on a store apply must be the next number.
     let numbered = format!("generation: 41\n{LEAST_LOAD}");
     for (document, field) in [
         (unweighed(), "profiles.default.score[0]"),
@@ -361,8 +315,6 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
         assert!(metrics.lines().any(|line| line == series), "{metrics}");
     }
 
-    // Killed, and started again on the same directory: the newest
-    // generation on file runs before any call, under its caller's bytes.
     replica.kill().expect("the replica is killed");
     replica.exited().expect("the replica is gone");
     drop(replica);
@@ -381,8 +333,7 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     let three = BTreeSet::from([name(1), name(2), name(3)]);
     assert_eq!(on_file(dir.path()), three);
 
-    // A rollback runs a generation on file again as the next number, and
-    // the read call answers each generation on file by its number.
+    // A successful rollback copies the chosen spec into the next generation.
     let back = rollback(&again, 2).await.expect("a verdict");
     assert!(back.accepted && !back.read_only, "{back:?}");
     assert_eq!((back.generation, &back.digest), (4, &second.digest));
@@ -399,9 +350,7 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(gone.code(), Code::NotFound, "{gone:?}");
     let four = BTreeSet::from([name(1), name(2), name(3), name(4)]);
     assert_eq!(on_file(dir.path()), four);
-    // The snapshot's spec slice names what stands and what a rollback can
-    // name: the list this start read from the directory, then its two
-    // writes.
+    // The snapshot must include generations from both runs and list the current one separately.
     let told = status(&again).await.expect("the leader's status");
     assert_eq!(
         (told.generation, &told.digest, told.source.as_str()),
@@ -410,10 +359,7 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(told.retained, [1, 2, 3]);
 }
 
-/// A start on a store whose newest generation does not validate runs the
-/// newest one that does. The refused one is counted and logged once, by
-/// its number, and stays on file. The next apply is numbered above it, and
-/// a rollback to it is refused by its field.
+/// A generation rejected at startup stays on disk. The next apply skips its number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_runs_the_newest_stored_generation_that_validates() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -457,12 +403,8 @@ async fn a_start_runs_the_newest_stored_generation_that_validates() {
     assert_eq!(on_file(dir.path()), kept);
 }
 
-/// A start on a directory another controller holds waits for that one to
-/// stop, as a pod replaced outside an upgrade starts beside the one it
-/// replaces. One still held at the end of its wait exits, naming why, and
-/// nothing on file moves. One whose holder stops inside the wait reads the
-/// directory only then: it runs what the holder applied while it waited,
-/// and its own apply is the next number.
+/// Replacement pods can overlap outside upgrades. The new controller must acquire the lock
+/// before reading the directory so it sees any apply made while it waited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_apply() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -475,7 +417,6 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
     assert_eq!(first.generation, 1, "{first:?}");
     assert!(dir.path().join(LOCK).is_file(), "the holder made its lock");
 
-    // A start whose wait is one second: held at its end, it exits.
     let mut short = vec![OsStr::new("--spec-store"), dir.path().as_os_str()];
     short.extend(["--shutdown-settle-secs", "0"].map(OsStr::new));
     short.extend(["--shutdown-grace-period-secs", "1"].map(OsStr::new));
@@ -488,8 +429,7 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
     );
     assert_eq!(on_file(dir.path()), BTreeSet::from([name(1)]));
 
-    // A start whose wait is thirty seconds, beside the holder: it says
-    // once that it waits, having read no name yet.
+    // The 15 s settle time gives this replica a 30 s wait for the lock.
     let flags = [
         OsStr::new("--identity-as-told"),
         OsStr::new("gateway,control"),
@@ -504,7 +444,6 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
         "{}",
         waiter.log()
     );
-    // The holder applies once more while the other waits, then stops.
     let second = apply(&holder, ApplyMode::Enforce, RANDOM)
         .await
         .expect("a verdict");
@@ -513,8 +452,6 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
     let status = holder.exited().expect("the holder exits");
     assert!(status.success(), "read {status}:\n{}", holder.log());
 
-    // The waiter holds the directory now. It runs the holder's last apply,
-    // and its own is the next number.
     let stands = answers(&waiter, 2).await;
     assert_eq!(stands.document, RANDOM.as_bytes());
     assert_eq!(stands.digest, second.digest);
@@ -528,7 +465,6 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
     assert_eq!(on_file(dir.path()), three);
 }
 
-/// A spec whose one binding names a canary by a share.
 const CANARY: &str = "apiVersion: smg.policy/v1
 profiles:
   live:
@@ -543,16 +479,11 @@ bindings:
       percent: 5
 ";
 
-/// The stock controller takes a canary on a binding of one profile: a dry
-/// run of its spec would run, by a share and by tenants. A controller
-/// says that it states each request's tenant, as its client's frame gives
-/// it. It takes a canary under a pair's plan too: it says that a later
-/// decode follows its pair's first decision, by its file of leases.
+/// Client frames supply tenants. Leases let a later decode follow the pair's first decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_pair() {
     let dir = tempfile::tempdir().expect("a directory");
     let replica = start("store-canary", dir.path());
-    // A write is the leader's: the replica answers once it leads its lease.
     let led = until(|| apply(&replica, ApplyMode::DryRun, CANARY), Result::is_ok);
     let would = led.await.expect("the leader answers").expect("a verdict");
     assert!(would.accepted && !would.read_only, "{would:?}");
@@ -571,9 +502,6 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_
     assert!(would.accepted, "{would:?}");
 }
 
-/// A start that names no source of the policy spec is refused by the
-/// command line, which names the two flags it takes one of. Nothing is
-/// served.
 #[test]
 fn a_start_that_names_no_spec_source_is_refused_naming_both_flags() {
     let (code, log) = refused(&[]);
@@ -585,11 +513,7 @@ fn a_start_that_names_no_spec_source_is_refused_naming_both_flags() {
     );
 }
 
-/// A start the store refuses exits with the refusal in its log: beside a
-/// spec file, by the two flags; beside a lease another replica can take; on
-/// a path that leads to no directory, to nothing or through a file; and on
-/// a newest generation that does not run, by its number and its field.
-/// Nothing is served.
+/// With no valid fallback, a stored generation that fails validation prevents startup.
 #[test]
 fn a_start_a_spec_store_refuses_exits_naming_why() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -639,9 +563,7 @@ fn a_start_a_spec_store_refuses_exits_naming_why() {
     );
 }
 
-/// A start on a spec store named through a link says the directory it
-/// holds: its line names the path as resolved, the one the line of a wait
-/// names.
+/// The holder and waiter must log the same resolved directory path.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_through_a_link_names_the_directory_it_holds() {

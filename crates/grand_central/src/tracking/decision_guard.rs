@@ -817,6 +817,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
+    /// Whether the dispatch of the lease's own side is still to say: the
+    /// handle owes it, and [`Self::dispatched`] would say it now.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn is_unsent(&self) -> bool {
+        matches!(self.owed, Owed::Dispatch { .. })
+    }
+
     /// The host sent the request to the target it took, at `now`: the lease is dispatched there,
     /// and no dispatch deadline ends it from here. Said once: a second call says nothing. For a
     /// pair this is the prefill's dispatch; a decode issued with it has the deadline's span from
