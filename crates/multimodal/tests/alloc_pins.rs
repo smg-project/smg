@@ -2082,8 +2082,9 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
 
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
-/// ahead of each call. A buffer added to the write, such as a sample's planes split
-/// out before they are converted, raises the count and fails here.
+/// ahead of each call, each call on a thread of its own so that no scratch an earlier
+/// call left on the thread serves it. A buffer added to the write, such as a sample's
+/// planes split out before they are converted, raises the count and fails here.
 #[test]
 fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     // Only this pin uses the processor: its import is kept inside it.
@@ -2105,13 +2106,21 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
         EncoderDtype::Float32,
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let (inputs, count) = counted(|| {
-            processor
-                .preprocess_wire(&[&image], dtype)
-                .expect("a float dtype is written in one pass")
-                .expect("the wire")
+        let (shape, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let (inputs, count) = counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("a float dtype is written in one pass")
+                            .expect("the wire")
+                    });
+                    (inputs.encoder_input.shape().to_vec(), count)
+                })
+                .join()
+                .expect("the call's thread")
         });
-        assert_eq!(inputs.encoder_input.shape(), [1, 5, 3, 336, 336], "{dtype}");
+        assert_eq!(shape, [1, 5, 3, 336, 336], "{dtype}");
         assert_eq!(count.large, LLAVA_NEXT_WIRE_LARGE, "{dtype}: {count:?}");
     }
 }
