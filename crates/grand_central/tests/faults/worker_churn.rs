@@ -7,7 +7,7 @@ use std::{
     future::Future,
     io::{self, Write},
     net::SocketAddr,
-    ops::Range,
+    ops::{AsyncFnOnce, Range},
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -31,8 +31,10 @@ use tokio::{
 
 use crate::{
     bed::{
-        decision_not_kept, gateway_for, now_micros, Controllers, CountedWorker, Explanations,
-        Gateway, History, LoadClient, Programs, Receipt, Replication, Retries,
+        churn::{
+            gateway_for, now_micros, CountedWorker, Explanations, History, LoadClient, Receipt,
+        },
+        decision_not_kept, Controllers, Gateway, Replication, Retries,
     },
     load::{Load, MODEL},
     net::loopback,
@@ -135,7 +137,6 @@ async fn a_worker_drained_and_restarted_under_load_loses_no_request() {
 
 async fn churned_under_load(churn: Churn) {
     let case = async {
-        let programs = Programs::find().expect("the programs");
         let dir = tempfile::tempdir().expect("a temp dir");
         let log = |name: &str| -> PathBuf { dir.path().join(format!("{name}.log")) };
         let spec = dir.path().join("policy.yaml");
@@ -146,7 +147,7 @@ async fn churned_under_load(churn: Churn) {
             .expect("the controllers start");
         let mut workers = Vec::with_capacity(WORKERS);
         for n in 0..WORKERS {
-            let worker = CountedWorker::start(&programs, HOLD, &log(&format!("worker-{n}")))
+            let worker = CountedWorker::start(HOLD, &log(&format!("worker-{n}")))
                 .await
                 .expect("a mock worker");
             workers.push(worker);
@@ -178,15 +179,9 @@ async fn churned_under_load(churn: Churn) {
         let mut gateways = Vec::with_capacity(GATEWAYS);
         for n in 0..GATEWAYS {
             let at = controllers.standby_address();
-            let gateway = Gateway::start(
-                &programs,
-                at,
-                first,
-                Retries::Off,
-                &log(&format!("gateway-{n}")),
-            )
-            .await
-            .expect("a gateway");
+            let gateway = Gateway::start(at, first, Retries::Off, &log(&format!("gateway-{n}")))
+                .await
+                .expect("a gateway");
             gateways.push(gateway);
         }
         let explanations = controllers
@@ -251,7 +246,7 @@ async fn churned_under_load(churn: Churn) {
                             .expect("the gateway drops the drained worker");
                     }
                     let (new, old) = changing
-                        .restart(&programs, &log("worker-restarted"), placements)
+                        .restart(&log("worker-restarted"), placements)
                         .await
                         .expect("the worker starts again");
                     changing = new;
@@ -470,7 +465,7 @@ async fn with_request_ids(
             .await
     };
     let exercise = async {
-        let answered = run(Load::start(vec![address], STEADY_RATE), &next, &placements).await;
+        let answered = run(Load::through(address, STEADY_RATE), &next, &placements).await;
         stop.send(()).expect("the load listener");
         answered
     };

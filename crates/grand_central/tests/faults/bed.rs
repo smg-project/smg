@@ -1,47 +1,42 @@
-//! The processes of a fault case, each ended when it is dropped.
+//! A fault case owns its controllers, gateways and HTTP workers until it drops them.
 
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::File,
-    future::Future,
+    future::{ready, Future},
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    ops::Range,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Bytes,
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode, Uri},
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
+use mock_worker::drain::{InFlight, WorkerInFlight};
 use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use prost_types::Timestamp;
 use rustix::process::Signal;
 use serde_json::{json, Value};
-use smg_grand_central::{
-    engine::fingerprint,
-    service::{
-        elector::ElectionSettings,
-        proto::{
-            self, explain_request::Key, grand_central_client::GrandCentralClient,
-            register_worker_request::Mode, snapshot_request::Slice,
-            worker_event::Event as WorkerEvent,
-        },
+use smg_grand_central::service::{
+    elector::ElectionSettings,
+    proto::{
+        self, grand_central_client::GrandCentralClient, register_worker_request::Mode,
+        worker_event::Event,
     },
 };
-use smg_worker::connection::client_factory::worker_client_builder;
-use tokio::{
-    net::TcpListener as Listener, sync::oneshot, task::JoinSet, time::Instant as TokioInstant,
-};
+use tokio::{net::TcpListener as Listener, task::JoinSet, time};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
 
 use crate::{
@@ -50,6 +45,8 @@ use crate::{
     pair,
     replicas::{lease_dir, Lease, Record, Replica, ROOM},
 };
+
+pub mod churn;
 
 /// The leader's address and the standby's: replicas of one lease listen on
 /// one replication port, each at an address of its own.
@@ -61,8 +58,8 @@ const OPERATOR: &str = "faults-operator";
 /// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
 
-/// A proxy, and the keys a gateway would ask its callers for.
-const NOT_HANDED: [&str; 10] = [
+/// The harness calls the gateway's data and control routes without credentials.
+const NOT_HANDED: [&str; 15] = [
     "http_proxy",
     "https_proxy",
     "all_proxy",
@@ -73,6 +70,11 @@ const NOT_HANDED: [&str; 10] = [
     "SMG_API_KEY_FILE",
     "SMG_TENANT_API_KEYS",
     "SMG_TENANT_API_KEYS_FILE",
+    "CONTROL_PLANE_API_KEYS",
+    "CONTROL_PLANE_API_KEYS_FILE",
+    "JWT_ISSUER",
+    "JWT_AUDIENCE",
+    "JWT_JWKS_URI",
 ];
 
 /// A program's port is picked free and bound by the program a moment later.
@@ -80,38 +82,6 @@ const NOT_HANDED: [&str; 10] = [
 /// bind with these words, and starts again on another port, this many times.
 const PORT_TAKEN: &str = "Address already in use";
 const START_TRIES: u32 = 3;
-
-/// The gateway and the mock worker: the programs `SMG_GATEWAY_BIN` and
-/// `SMG_MOCK_WORKER_BIN` name, or else `smg` and `mock-worker` beside this
-/// package's controller binary, where `cargo build -p smg -p mock-worker`
-/// puts them.
-pub struct Programs {
-    gateway: PathBuf,
-    mock_worker: PathBuf,
-}
-
-impl Programs {
-    pub fn find() -> Result<Self, String> {
-        let built = Path::new(env!("CARGO_BIN_EXE_smg-grand-central"))
-            .parent()
-            .ok_or("the controller binary stands in no folder")?;
-        let program = |variable: &str, name: &str| {
-            let path = std::env::var_os(variable).map_or_else(|| built.join(name), PathBuf::from);
-            if path.is_file() {
-                Ok(path)
-            } else {
-                Err(format!(
-                    "no {name} at {}: build it (cargo build -p smg -p mock-worker) or name it in {variable}",
-                    path.display()
-                ))
-            }
-        };
-        Ok(Self {
-            gateway: program("SMG_GATEWAY_BIN", "smg")?,
-            mock_worker: program("SMG_MOCK_WORKER_BIN", "mock-worker")?,
-        })
-    }
-}
 
 struct Process {
     child: Child,
@@ -169,7 +139,7 @@ impl Process {
                     self.tail()
                 ));
             }
-            tokio::time::sleep(PACE).await;
+            time::sleep(PACE).await;
         }
     }
 }
@@ -181,11 +151,10 @@ impl Drop for Process {
     }
 }
 
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|error| format!("a free port: {error}"))
+fn gateway_ports() -> io::Result<(SocketAddr, SocketAddr, [TcpListener; 2])> {
+    let http = TcpListener::bind(loopback())?;
+    let metrics = TcpListener::bind(loopback())?;
+    Ok((http.local_addr()?, metrics.local_addr()?, [http, metrics]))
 }
 
 /// `start` once, and again where its program found its port taken.
@@ -202,666 +171,271 @@ where
     }
 }
 
-/// An HTTP worker that holds each request for a fixed time.
-pub struct MockWorker {
-    addr: SocketAddr,
-    url: String,
-    admin: SocketAddr,
-    name_on_admin: String,
+pub struct Fleet {
+    urls: Vec<String>,
+    requests: Arc<Mutex<Vec<Receipt>>>,
+    servers: JoinSet<io::Result<()>>,
+}
+
+struct Worker {
+    number: usize,
     hold: Duration,
-    _process: Process,
+    running: WorkerInFlight,
+    requests: Arc<Mutex<Vec<Receipt>>>,
+    log: File,
 }
 
-impl MockWorker {
-    /// Returns once the worker's own admin API names its port, which it does
-    /// only once bound: a process on a taken port is not taken for it.
-    pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
-        on_free_ports(|| async {
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
-            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
-            Self::start_at(programs, hold, addr, admin, log).await
-        })
-        .await
+struct Receipt {
+    worker: usize,
+    id: usize,
+    entered: Instant,
+    left: Option<Instant>,
+}
+
+impl Worker {
+    fn loads(&self) -> Json<Value> {
+        let running = self.running.get();
+        Json(json!({"dp_rank_count": 1, "loads": [{
+            "dp_rank": 0, "num_running_reqs": running, "num_total_reqs": running
+        }]}))
     }
 
-    async fn start_at(
-        programs: &Programs,
-        hold: Duration,
-        addr: SocketAddr,
-        admin: SocketAddr,
-        log: &Path,
-    ) -> Result<Self, String> {
-        let mut command = Command::new(&programs.mock_worker);
-        command
-            .args(["--host", "127.0.0.1"])
-            .args([
-                "--http-base-port",
-                &addr.port().to_string(),
-                "--http-count",
-                "1",
-            ])
-            .args(["--admin-port", &admin.port().to_string()])
-            .args(["--gen-ms", &hold.as_millis().to_string()]);
-        let mut process = Process::spawn(command, log)?;
-        let name_on_admin = format!("http:{}", addr.port());
-        let named = format!("\"{name_on_admin}\"");
-        process
-            .until(admin, "/admin/fleet", |status, body| {
-                status == 200 && body.contains(&named)
-            })
-            .await?;
-        process
-            .until(addr, "/health", |status, _| status == 200)
-            .await?;
-        Ok(Self {
-            addr,
-            url: format!("http://{addr}"),
-            admin,
-            name_on_admin,
-            hold,
-            _process: process,
-        })
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    async fn records(&self) -> Result<Vec<Value>, String> {
-        let path = format!("/admin/received/{}", self.name_on_admin);
-        let (status, body) = http_get(self.admin, &path).await?;
-        if status != 200 {
-            return Err(format!("{path} answered {status}: {body}"));
-        }
-        #[derive(serde::Deserialize)]
-        struct Page {
-            records: Vec<Value>,
-        }
-        serde_json::from_str::<Page>(&body)
-            .map(|page| page.records)
-            .map_err(|error| format!("{path}: {error}"))
-    }
-
-    async fn receipts(&self, started_micros: Option<i64>) -> Result<Vec<(usize, i64)>, String> {
-        let started = started_micros.ok_or("worker has no registration")?;
-        dated_receipts(&self.records().await?, started)
-    }
-
-    /// When each request reached the worker, by its receipts.
-    pub async fn arrivals(&self) -> Result<Arrivals, String> {
-        let records = self.records().await?;
-        let at = records
-            .iter()
-            .map(|receipt| {
-                receipt["arrived_unix_ns"]
-                    .as_u64()
-                    .map(|nanos| UNIX_EPOCH + Duration::from_nanos(nanos))
-                    .ok_or_else(|| format!("a receipt with no arrival: {receipt}"))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Arrivals {
-            at,
-            hold: self.hold,
-        })
+    async fn chat(State(worker): State<Arc<Self>>, headers: HeaderMap, _: Bytes) -> Response {
+        let Some(id) = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        // Guard changes and timestamps must have the same order across the fleet.
+        let (slot, guard) = {
+            let mut requests = worker.requests.lock();
+            let guard = InFlight::enter_on(&worker.running);
+            let slot = requests.len();
+            requests.push(Receipt {
+                worker: worker.number,
+                id,
+                entered: time::Instant::now().into_std(),
+                left: None,
+            });
+            (slot, guard)
+        };
+        time::sleep(worker.hold).await;
+        let response = Json(json!({
+            "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
+            "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "mock"}}]
+        }))
+        .into_response();
+        let (entered, left) = {
+            let mut requests = worker.requests.lock();
+            drop(guard);
+            let left = time::Instant::now().into_std();
+            requests[slot].left = Some(left);
+            (requests[slot].entered, left)
+        };
+        writeln!(&worker.log, "{id} {entered:?} {left:?}").expect("worker log");
+        response
     }
 }
 
-fn dated_receipts(records: &[Value], started_micros: i64) -> Result<Vec<(usize, i64)>, String> {
-    records
-        .iter()
-        .map(|receipt| {
-            let arrived = receipt["arrived_unix_ns"]
-                .as_i64()
-                .ok_or_else(|| format!("an undated request: {receipt}"))?
-                / 1_000;
-            if arrived < started_micros {
+impl Fleet {
+    pub async fn start(count: usize, hold: Duration, dir: &Path) -> io::Result<Self> {
+        let mut fleet = Self {
+            urls: Vec::with_capacity(count),
+            requests: Arc::default(),
+            servers: JoinSet::new(),
+        };
+        for number in 0..count {
+            let listener = Listener::bind(loopback()).await?;
+            fleet
+                .urls
+                .push(format!("http://{}", listener.local_addr()?));
+            let info = || async { Json(json!({"model_path": MODEL, "is_generation": true})) };
+            let models = || async { Json(json!({"data": [{"id": MODEL, "owned_by": "sglang"}]})) };
+            let loads = |State(worker): State<Arc<Worker>>| ready(worker.loads());
+            let routes = Router::new()
+                .route("/health", get(|| async { "OK" }))
+                .route("/v1/models", get(models))
+                .route("/model_info", get(info))
+                .route("/server_info", get(info))
+                .route("/v1/loads", get(loads))
+                .route("/v1/chat/completions", post(Worker::chat))
+                .with_state(Arc::new(Worker {
+                    number,
+                    hold,
+                    running: WorkerInFlight::default(),
+                    requests: Arc::clone(&fleet.requests),
+                    log: File::create(dir.join(format!("worker-{number}.log")))?,
+                }));
+            fleet
+                .servers
+                .spawn(async move { axum::serve(listener, routes).await });
+        }
+        Ok(fleet)
+    }
+
+    pub fn urls(&self) -> Vec<&str> {
+        self.urls.iter().map(String::as_str).collect()
+    }
+
+    pub async fn usage(
+        self,
+        mut routes: HashMap<usize, (SocketAddr, &str, Instant)>,
+        killed: Instant,
+        killed_wall: SystemTime,
+        after_exit: Range<Instant>,
+        mut local_sends: HashMap<SocketAddr, u64>,
+    ) -> Result<Usage, String> {
+        let leaderless = killed_wall..killed_wall + (after_exit.end - killed);
+        let requests = std::mem::take(&mut *self.requests.lock());
+        let mut intervals = Vec::with_capacity(requests.len());
+        for Receipt {
+            worker,
+            id,
+            entered,
+            left,
+        } in requests
+        {
+            let (gateway, named, sent) = routes
+                .remove(&id)
+                .ok_or_else(|| format!("unexpected or repeated request {id}"))?;
+            // Only requests already sent when the leader exited can carry an old pick.
+            if sent >= after_exit.start && entered < after_exit.end {
                 return Err(format!(
-                    "request before registration at {started_micros}: {receipt}"
+                    "request {id} to {gateway} started at {sent:?} after leader exit and \
+                     reached worker {worker} at {entered:?} before promotion at {:?}",
+                    after_exit.end
                 ));
             }
-            let id = receipt["x_request_id"]
-                .as_str()
-                .and_then(|id| id.parse().ok())
-                .ok_or_else(|| format!("an unnumbered request: {receipt}"))?;
-            Ok((id, arrived))
-        })
-        .collect()
-}
-
-/// The requests that reached one worker, each held there for `hold`.
-pub struct Arrivals {
-    at: Vec<SystemTime>,
-    hold: Duration,
-}
-
-impl Arrivals {
-    /// The requests of workers that hold each for one time, as one worker's.
-    pub fn of_fleet(workers: Vec<Self>) -> Self {
-        let hold = workers.first().map_or(Duration::ZERO, |worker| worker.hold);
-        let at = workers.into_iter().flat_map(|worker| worker.at).collect();
-        Self { at, hold }
-    }
-
-    /// The most requests held at once between `from` and `to`: those that
-    /// arrived within one hold, less any still writing its answer past it.
-    pub fn peak(&self, from: SystemTime, to: SystemTime) -> usize {
-        let held_at = |instant: SystemTime| {
-            self.at
-                .iter()
-                .filter(|arrived| **arrived <= instant && instant < **arrived + self.hold)
-                .count()
-        };
-        self.at
-            .iter()
-            .copied()
-            .filter(|arrived| (from..to).contains(arrived))
-            .chain([from])
-            .map(held_at)
-            .max()
-            .unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Event {
-    Arrive(usize),
-    Answer(usize),
-    Overload,
-    Change,
-    Listed(usize),
-    Left(usize),
-}
-
-#[derive(Clone, Copy)]
-pub enum Receipt {
-    FirstSince(usize),
-    Held(usize),
-}
-
-pub trait LoadClient {
-    fn gateway(&self, request: usize) -> &str;
-    fn received(&self, request: usize, worker: &str) -> bool;
-}
-
-#[derive(Default)]
-pub struct History {
-    events: Vec<Event>,
-    receipts: Vec<(usize, i64)>,
-    running: usize,
-    failure: Option<String>,
-    paused: Option<HashMap<usize, oneshot::Sender<()>>>,
-}
-
-impl History {
-    fn start_registration(&self, now: impl FnOnce() -> i64) -> Result<i64, String> {
-        if let Some(id) = self.request_ids().next() {
-            return Err(format!("request {id} arrived before registration started"));
-        }
-        Ok(now())
-    }
-
-    pub fn receipts(&self) -> &[(usize, i64)] {
-        &self.receipts
-    }
-
-    fn request_ids(&self) -> impl Iterator<Item = usize> + '_ {
-        self.events.iter().filter_map(|event| match event {
-            Event::Arrive(id) => Some(*id),
-            _ => None,
-        })
-    }
-
-    fn running(&self) -> usize {
-        self.running
-    }
-
-    fn pending(&self) -> Result<usize, String> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        Ok(self.running())
-    }
-
-    // Returning a body frees the worker slot. Only the client can confirm delivery.
-    fn settled(
-        &self,
-        held: Option<usize>,
-        received: impl Fn(usize) -> bool,
-    ) -> Result<bool, String> {
-        let missing = self.request_ids().filter(|&id| !received(id));
-        Ok(self.pending()? == usize::from(held.is_some()) && missing.eq(held))
-    }
-
-    fn arrive(&mut self, id: usize) -> Option<oneshot::Receiver<()>> {
-        self.running += 1;
-        self.events.push(Event::Arrive(id));
-        let paused = self.paused.as_mut()?;
-        let (release, wait) = oneshot::channel();
-        paused.insert(id, release);
-        Some(wait)
-    }
-
-    fn finish(&mut self, id: usize, failure: Option<String>) {
-        self.running -= 1;
-        if let Some(paused) = &mut self.paused {
-            paused.remove(&id);
-        }
-        if let Some(cause) = failure {
-            self.failure
-                .get_or_insert_with(|| format!("request {id} failed: {cause}"));
-        } else {
-            self.events.push(Event::Answer(id));
-        }
-    }
-
-    fn pause(&mut self) {
-        self.paused = Some(HashMap::new());
-    }
-
-    fn accepts(&self, id: usize, receipt: Receipt) -> bool {
-        match receipt {
-            Receipt::FirstSince(first) => id >= first,
-            Receipt::Held(_) => self
-                .paused
-                .as_ref()
-                .is_some_and(|held| held.contains_key(&id)),
-        }
-    }
-
-    fn take_held(&mut self, id: usize) -> Result<oneshot::Sender<()>, String> {
-        self.pending()?;
-        self.paused
-            .as_mut()
-            .and_then(|held| held.remove(&id))
-            .ok_or_else(|| format!("no answer held for request {id}"))
-    }
-
-    fn release(&mut self, id: usize) -> Result<(), String> {
-        self.take_held(id)?
-            .send(())
-            .map_err(|()| format!("request {id} ended while its answer was held"))
-    }
-
-    fn release_except(&mut self, last: usize) -> Result<oneshot::Sender<()>, String> {
-        let last = self.take_held(last)?;
-        for (id, release) in self.paused.take().expect("answers held across departure") {
-            release
-                .send(())
-                .map_err(|()| format!("request {id} ended while its answer was held"))?;
-        }
-        Ok(last)
-    }
-
-    // The controller limit holds from the first request to the last answer.
-    // Only the overload before we pause replies can prove the load filled a worker.
-    pub fn peaks(&self, local: &HashSet<usize>) -> Result<(usize, usize), String> {
-        self.pending()?;
-        let mut held = HashSet::new();
-        let mut controller_running = 0;
-        let mut departed = false;
-        let mut needs_pick = None;
-        let mut measuring = false;
-        let mut peaks = (0, 0);
-        for event in &self.events {
-            match *event {
-                Event::Overload => {
-                    measuring = true;
-                    peaks.0 = controller_running;
-                }
-                Event::Change => measuring = false,
-                Event::Listed(next) => needs_pick = Some(next),
-                Event::Left(request) => {
-                    if !held.contains(&request) || local.contains(&request) {
-                        return Err(format!(
-                            "controller request {request} did not span deregistration"
-                        ));
-                    }
-                    departed = true;
-                }
-                Event::Arrive(id) => {
-                    let controller = !local.contains(&id);
-                    if departed && held.is_empty() {
-                        return Err(format!("request {id} arrived after the worker emptied"));
-                    }
-                    if departed && controller {
-                        return Err(format!(
-                            "controller request {id} arrived after deregistration"
-                        ));
-                    }
-                    if controller && needs_pick.is_some_and(|next| id >= next) {
-                        needs_pick = None;
-                    }
-                    held.insert(id);
-                    controller_running += usize::from(controller);
-                    if measuring {
-                        peaks.0 = peaks.0.max(controller_running);
-                    }
-                    peaks.1 = peaks.1.max(controller_running);
-                }
-                Event::Answer(id) => {
-                    if !held.remove(&id) {
-                        return Err(format!("answer for an absent request {id}"));
-                    }
-                    controller_running -= usize::from(!local.contains(&id));
+            if named != self.urls[worker] {
+                return Err(format!(
+                    "request {id} reached {} but named {named}",
+                    self.urls[worker]
+                ));
+            }
+            let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
+            let mut local = false;
+            if let Some(remaining) = local_sends.get_mut(&gateway) {
+                local = entered >= killed && local_pick(gateway, id, named, &leaderless).await?;
+                if local {
+                    *remaining = remaining
+                        .checked_sub(1)
+                        .ok_or_else(|| format!("{gateway} did not count local request {id}"))?;
                 }
             }
+            intervals.push(Interval {
+                worker,
+                entered,
+                left,
+                local,
+            });
         }
-        if let Some(next) = needs_pick {
+        if !routes.is_empty() || local_sends.values().any(|count| *count > 0) {
             return Err(format!(
-                "no controller request since registration at {next}"
+                "unmatched answers {routes:?}, unexplained local sends {local_sends:?}"
             ));
         }
-        if !held.is_empty() {
-            return Err(format!("requests without answers: {held:?}"));
-        }
-        Ok(peaks)
+        Ok(Usage {
+            workers: self.urls.len(),
+            intervals,
+        })
     }
 }
 
-// A cancelled handler leaves through Drop too. Its receipt must stop counting
-// toward /v1/loads even if no gateway is left to read the error.
-struct Forward<'a> {
-    history: &'a Mutex<History>,
+// Only local decisions enter the gateway's ring. A pre-kill pick can arrive after SIGKILL.
+async fn local_pick(
+    gateway: SocketAddr,
     id: usize,
-    failure: Option<String>,
-}
-
-impl<'a> Forward<'a> {
-    fn start(history: &'a Mutex<History>, id: usize) -> (Self, Option<oneshot::Receiver<()>>) {
-        let release = history.lock().arrive(id);
-        let forward = Self {
-            history,
-            id,
-            failure: Some("cancelled".to_owned()),
-        };
-        (forward, release)
-    }
-
-    fn failed(&mut self, cause: String) -> StatusCode {
-        self.failure = Some(cause);
-        StatusCode::BAD_GATEWAY
-    }
-
-    fn answered(mut self) {
-        self.failure = None;
-    }
-}
-
-impl Drop for Forward<'_> {
-    fn drop(&mut self) {
-        self.history.lock().finish(self.id, self.failure.take());
-    }
-}
-
-/// The mock records arrivals only. Its registered endpoint counts a request
-/// until it releases the mock's answer to the gateway.
-pub struct CountedWorker {
-    worker: MockWorker,
-    address: SocketAddr,
-    url: String,
-    registration_started: Option<i64>,
-    history: Arc<Mutex<History>>,
-    stop: oneshot::Sender<()>,
-    serving: JoinSet<std::io::Result<()>>,
-}
-
-fn counted_routes(addr: SocketAddr, history: &Arc<Mutex<History>>) -> Result<Router, String> {
-    let client = worker_client_builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let requests = Arc::clone(history);
-    let chat = move |headers: HeaderMap, body: Bytes| {
-        let client = client.clone();
-        let requests = Arc::clone(&requests);
-        async move {
-            let id = headers
-                .get("x-request-id")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|id| id.parse::<usize>().ok())
-                .ok_or(StatusCode::BAD_REQUEST)?;
-            let (mut forward, release) = Forward::start(&requests, id);
-            let answer = client
-                .post(format!("http://{addr}/v1/chat/completions"))
-                .header("x-request-id", id.to_string())
-                .header(CONTENT_TYPE, "application/json")
-                .body(body)
-                .send()
-                .await
-                .map_err(|error| forward.failed(format!("send: {error}")))?;
-            let status = answer.status();
-            let body = answer
-                .bytes()
-                .await
-                .map_err(|error| forward.failed(format!("body: {error}")))?;
-            if let Some(wait) = release {
-                wait.await
-                    .map_err(|error| forward.failed(format!("held answer: {error}")))?;
+    worker: &str,
+    leaderless: &Range<SystemTime>,
+) -> Result<bool, String> {
+    let (status, body) = http_get(gateway, &format!("/policy/explain/{id}")).await?;
+    let record: Value =
+        serde_json::from_str(&body).map_err(|error| format!("request {id}: {error}"))?;
+    let target = record["decision"]["pick"]["targets"][0]["url"]
+        .as_str()
+        .map(|url| url.trim_end_matches('/'));
+    match status {
+        200 if target == Some(worker) => {
+            let micros = record["at_unix_micros"]
+                .as_str()
+                .and_then(|stamp| stamp.parse().ok())
+                .ok_or_else(|| format!("no decision time for request {id}: {body}"))?;
+            let at = UNIX_EPOCH + Duration::from_micros(micros);
+            if leaderless.contains(&at) {
+                return Err(format!(
+                    "{gateway} placed request {id} locally at {at:?} without a leader"
+                ));
             }
-            forward.answered();
-            Ok::<_, StatusCode>((status, [(CONTENT_TYPE, "application/json")], body))
+            Ok(at >= leaderless.end)
         }
-    };
-    let reports = Arc::clone(history);
-    let report = move |uri: Uri| {
-        let reports = Arc::clone(&reports);
-        async move {
-            let (code, mut body) = http_get(addr, &uri.to_string())
-                .await
-                .map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let status = StatusCode::from_u16(code).map_err(|_| StatusCode::BAD_GATEWAY)?;
-            if uri.path() == "/v1/loads" && status == StatusCode::OK {
-                let mut page: Value =
-                    serde_json::from_str(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let held = reports.lock().running();
-                page["loads"][0]["num_running_reqs"] = json!(held);
-                page["loads"][0]["num_total_reqs"] = json!(held);
-                body = page.to_string();
-            }
-            Ok::<_, StatusCode>((status, [(CONTENT_TYPE, "application/json")], body))
-        }
-    };
-    Ok(Router::new()
-        .route("/v1/chat/completions", post(chat))
-        .fallback_service(get(report)))
+        404 if record["code"] == "DECISION_NOT_KEPT" => Ok(false),
+        _ => Err(format!(
+            "unexpected explanation for {id} at {worker}: {status} {body}"
+        )),
+    }
 }
 
-impl CountedWorker {
-    pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
-        let worker = MockWorker::start(programs, hold, log).await?;
-        Self::listen(worker, loopback()).await
-    }
+struct Interval {
+    worker: usize,
+    entered: Instant,
+    left: Instant,
+    local: bool,
+}
 
-    async fn listen(worker: MockWorker, address: SocketAddr) -> Result<Self, String> {
-        let listener = Listener::bind(address).await.map_err(|e| e.to_string())?;
-        let address = listener.local_addr().map_err(|e| e.to_string())?;
-        let history = Arc::new(Mutex::new(History::default()));
-        let app = counted_routes(worker.addr, &history)?;
-        let (stop, stopped) = oneshot::channel();
-        let mut serving = JoinSet::new();
-        serving.spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stopped.await;
-                })
-                .await
-        });
-        Ok(Self {
-            worker,
-            address,
-            url: format!("http://{address}"),
-            registration_started: None,
-            history,
-            stop,
-            serving,
-        })
-    }
+pub struct Usage {
+    workers: usize,
+    intervals: Vec<Interval>,
+}
 
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub fn begin_overload(&self) {
-        self.history.lock().events.push(Event::Overload);
-    }
-
-    pub fn begin_change(&self) {
-        self.history.lock().events.push(Event::Change);
-    }
-
-    pub fn listed(&self, next: &AtomicUsize) -> usize {
-        let mut history = self.history.lock();
-        let first = next.load(Ordering::SeqCst);
-        history.events.push(Event::Listed(first));
-        first
-    }
-
-    fn settled(&self, client: &impl LoadClient, held: Option<usize>) -> Result<bool, String> {
-        self.history
-            .lock()
-            .settled(held, |id| client.received(id, self.url()))
-    }
-
-    pub async fn restart(
-        self,
-        programs: &Programs,
-        log: &Path,
-        client: &impl LoadClient,
-    ) -> Result<(Self, History), String> {
-        let (addr, admin, hold) = (self.worker.addr, self.worker.admin, self.worker.hold);
-        let address = self.address;
-        let old = self.finish(client).await?;
-        let new = MockWorker::start_at(programs, hold, addr, admin, log).await?;
-        Ok((Self::listen(new, address).await?, old))
-    }
-
-    pub async fn finish(mut self, client: &impl LoadClient) -> Result<History, String> {
-        // Stopping the listener drains open connections. It must never do the drain's job.
-        if !self.settled(client, None)? {
-            return Err(format!(
-                "{} still had outstanding replies at shutdown",
-                self.url
-            ));
-        }
-        let _ = self.stop.send(());
-        self.serving
-            .join_next()
-            .await
-            .expect("a worker listener")
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let mut history = std::mem::take(&mut *self.history.lock());
-        let mut ids: Vec<_> = history.request_ids().collect();
-        let mut receipts = self.worker.receipts(self.registration_started).await?;
-        receipts.sort_unstable();
-        ids.sort_unstable();
-        if ids.iter().ne(receipts.iter().map(|(id, _)| id)) {
-            return Err(format!(
-                "{} receipts {receipts:?} differ from requests {ids:?}",
-                self.url
-            ));
-        }
-        history.receipts = receipts;
-        let path = format!("/admin/ops/{}", self.worker.name_on_admin);
-        let (status, body) = http_get(self.worker.admin, &path).await?;
-        let page: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        if status != 200 || page["aborts"]["count"] != 0 {
-            return Err(format!("expected zero aborts at {path}: {status} {body}"));
-        }
-        Ok(history)
-    }
-
-    pub async fn until_placed(
-        &self,
-        receipt: Receipt,
-        by_controller: impl AsyncFn(usize, i64) -> Result<bool, String>,
-    ) -> Result<usize, String> {
-        let mut needed = match receipt {
-            Receipt::FirstSince(_) => 1,
-            Receipt::Held(limit) => {
-                self.history.lock().pause();
-                limit
+impl Usage {
+    /// Count each guard from entry until release. Only a local send still active
+    /// on that worker can account for an excess, and only after the kill.
+    pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
+        let mut edges = Vec::with_capacity(self.intervals.len() * 2);
+        for request in &self.intervals {
+            let start = request.entered.max(window.start);
+            let end = request.left.min(window.end);
+            if start < end {
+                edges.push((start, true, request.worker, request.local));
+                edges.push((end, false, request.worker, request.local));
             }
-        };
-        let mut checked = 0;
-        let what = format!("a matching controller receipt on {}", self.url);
-        wait_for(&what, async || {
-            self.history.lock().pending()?;
-            let receipts = self.worker.receipts(self.registration_started).await?;
-            for &(id, arrived) in receipts[checked..].iter().rev() {
-                if !self.history.lock().accepts(id, receipt) {
-                    continue;
+        }
+        // A departure frees its place before an arrival at the same instant.
+        edges.sort_unstable();
+        let mut active = vec![(0, 0); self.workers];
+        let (mut fleet, mut controlled) = (0, 0);
+        let (mut peak, mut fleet_peak) = (0, 0);
+        for (at, entering, worker, local) in edges {
+            let (total, by_controller) = &mut active[worker];
+            let charged = usize::from(!local);
+            if entering {
+                *total += 1;
+                *by_controller += charged;
+                fleet += 1;
+                controlled += charged;
+                peak = peak.max(*total);
+                fleet_peak = fleet_peak.max(fleet);
+                if *by_controller > limit || controlled > self.workers * limit {
+                    return Err(format!(
+                        "at {at:?}, worker {worker} held {by_controller} controller requests \
+                         out of {total} (limit {limit}), fleet held {controlled} out of {fleet}"
+                    ));
                 }
-                if !by_controller(id, arrived).await? {
-                    if let Receipt::Held(_) = receipt {
-                        self.history.lock().release(id)?;
-                    }
-                    continue;
-                }
-                needed -= 1;
-                if needed == 0 {
-                    return Ok(Some(id));
-                }
+            } else {
+                *total -= 1;
+                *by_controller -= charged;
+                fleet -= 1;
+                controlled -= charged;
             }
-            checked = receipts.len();
-            Ok(None)
-        })
-        .await
-    }
-}
-
-pub fn gateway_for(id: usize, count: usize) -> usize {
-    id % count
-}
-
-pub struct Explanations {
-    controller: GrandCentralClient<Channel>,
-    gateways: Vec<(SocketAddr, String)>,
-}
-
-impl Explanations {
-    pub fn gateway(&self, id: usize) -> &str {
-        &self.gateways[gateway_for(id, self.gateways.len())].1
-    }
-
-    pub async fn local(&self, id: usize) -> Result<(u16, Value), String> {
-        let (address, _) = self.gateways[gateway_for(id, self.gateways.len())];
-        let path = format!("/policy/explain/{id}");
-        let (status, body) = http_get(address, &path).await?;
-        let page = serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?;
-        Ok((status, page))
-    }
-
-    pub async fn controller(&self, id: usize) -> Result<Option<proto::DecisionRecord>, String> {
-        let name = self.gateway(id);
-        let mut ask = proto::ExplainRequest::default();
-        name.clone_into(&mut ask.gateway_id);
-        ask.key = Some(Key::RequestId(id.to_string().into_bytes()));
-        match self.controller.clone().explain(stating(ask)).await {
-            Ok(answer) => Ok(Some(answer.into_inner())),
-            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
-            Err(status) => Err(format!("Explain {name} request {id}: {status}")),
         }
+        Ok((peak, fleet_peak))
     }
 }
 
-async fn wait_for<T>(
-    state: &str,
-    mut read: impl AsyncFnMut() -> Result<Option<T>, String>,
-) -> Result<T, String> {
-    tokio::time::timeout(ROOM, async {
-        loop {
-            if let Some(value) = read().await? {
-                return Ok(value);
-            }
-            tokio::time::sleep(PACE).await;
-        }
-    })
-    .await
-    .map_err(|_| format!("waited {ROOM:?} for {state}"))?
-}
-
-/// A local send's reason explains a selection already counted in the worker allowance.
+/// A local send's reason explains a selection already counted by the gateway.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decisions {
     by_controller: u64,
@@ -870,7 +444,7 @@ pub struct Decisions {
 }
 
 impl Decisions {
-    fn from_metrics(page: &str) -> Result<Self, String> {
+    pub fn from_metrics(page: &str) -> Result<Self, String> {
         let mut decisions = Self::default();
         for line in page.lines() {
             let counter = match line.split_once('{') {
@@ -903,15 +477,12 @@ impl Decisions {
         Ok(decisions)
     }
 
-    /// Without a copied list a pick can name a worker the gateway has yet to see.
-    /// A retryable failure gives no pick, so the gateway must keep the request queued.
-    pub fn held_until(self, promoted: Self, answer: Self, replication: Replication) -> bool {
-        let end = if replication == Replication::Copying {
-            answer
-        } else {
-            promoted
-        };
-        end.alone == self.alone && answer.sent_instead_of_retrying == self.sent_instead_of_retrying
+    /// Without a copied list, a pick can precede the gateway's new worker list.
+    /// The send records its reason after selection. The queue covers the client
+    /// timeout, so retryable sends must stay flat through the final drain.
+    pub fn held_until(self, first: Self, drained: Self, replication: Replication) -> bool {
+        drained.sent_instead_of_retrying == self.sent_instead_of_retrying
+            && (replication != Replication::Copying || first.alone == self.alone)
     }
 
     pub fn by_controller(self) -> u64 {
@@ -971,20 +542,22 @@ impl Gateway {
     /// `controller`, and returns once it is ready and lists every one of
     /// `workers`: a process that answers on a taken port lists none of them.
     pub async fn start(
-        programs: &Programs,
         controller: SocketAddr,
         workers: &[&str],
         retries: Retries,
         log: &Path,
     ) -> Result<Self, String> {
+        let built = Path::new(env!("CARGO_BIN_EXE_smg-grand-central")).with_file_name("smg");
+        let program = std::env::var_os("SMG_GATEWAY_BIN").map_or(built, PathBuf::from);
         on_free_ports(|| async {
-            let (port, metrics_port) = (free_port()?, free_port()?);
-            let mut command = Command::new(&programs.gateway);
+            let (address, metrics, listeners) =
+                gateway_ports().map_err(|error| format!("gateway ports: {error}"))?;
+            let mut command = Command::new(&program);
             command
                 .arg("launch")
-                .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+                .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
                 .args(["--prometheus-host", "127.0.0.1"])
-                .args(["--prometheus-port", &metrics_port.to_string()])
+                .args(["--prometheus-port", &metrics.port().to_string()])
                 .args(["--grand-central", "on"])
                 .args(["--grand-central-address", &controller.to_string()])
                 .arg("--debug-headers")
@@ -992,14 +565,14 @@ impl Gateway {
             if let Retries::Off = retries {
                 command.arg("--disable-retries");
             }
+            drop(listeners);
             let mut process = Process::spawn(command, log)?;
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             process
                 .until(address, "/readiness", |status, _| status == 200)
                 .await?;
             let mut gateway = Self {
                 address,
-                metrics: SocketAddr::from((Ipv4Addr::LOCALHOST, metrics_port)),
+                metrics,
                 process,
             };
             gateway.until_workers(workers, None).await?;
@@ -1068,104 +641,6 @@ pub struct Controllers {
     _lease: tempfile::TempDir,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Departure {
-    Drain,
-    Remove,
-    RemoveDrained,
-}
-
-impl Departure {
-    fn request(self, row: &proto::WorkerRow) -> Result<proto::DeregisterWorkerRequest, String> {
-        let expected = match self {
-            Self::RemoveDrained => proto::WorkerStatus::Draining,
-            Self::Drain | Self::Remove => proto::WorkerStatus::Ready,
-        };
-        if row.status() != expected {
-            return Err(format!(
-                "{self:?} expected worker {} to be {expected:?}, found {:?}",
-                row.id,
-                row.status()
-            ));
-        }
-        let mut ask = proto::DeregisterWorkerRequest::default();
-        ask.worker_id = row.id;
-        ask.revision = row.revision;
-        ask.drain = self == Self::Drain;
-        Ok(ask)
-    }
-
-    fn confirm(self, id: u64, event: Option<&WorkerEvent>) -> Result<(), String> {
-        match (self, event) {
-            (Self::Drain, Some(WorkerEvent::Status(change)))
-                if change.worker_id == id
-                    && change.old == i32::from(proto::WorkerStatus::Ready)
-                    && change.new == i32::from(proto::WorkerStatus::Draining) =>
-            {
-                Ok(())
-            }
-            (Self::Remove | Self::RemoveDrained, Some(WorkerEvent::Removed(row)))
-                if row.worker_id == id && row.draining == (self == Self::RemoveDrained) =>
-            {
-                Ok(())
-            }
-            _ => Err(format!("{self:?} of worker {id} answered {event:?}")),
-        }
-    }
-}
-
-// The controller and gateways date Explain records on this host's wall clock.
-pub fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("a time since the epoch")
-        .as_micros()
-        .try_into()
-        .expect("a timestamp in microseconds")
-}
-
-fn departure_micros(log: &str, term: u64, seq: u64, worker: u64) -> Result<Option<i64>, String> {
-    let worker = format!("{worker:016x}");
-    for line in log.lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let fields = &entry["fields"];
-        if fields["message"] == "membership write"
-            && fields["call"] == "DeregisterWorker"
-            && fields["worker"] == worker
-            && fields["term"] == term
-            && fields["seq"] == seq
-        {
-            let time = entry["timestamp"]
-                .as_str()
-                .ok_or_else(|| format!("undated departure: {line}"))?
-                .parse::<Timestamp>()
-                .map_err(|error| format!("departure time: {error}"))?;
-            return Ok(Some(
-                time.seconds * 1_000_000 + i64::from(time.nanos) / 1_000,
-            ));
-        }
-    }
-    Ok(None)
-}
-
-// A full row could be skipped for its load alone, even if the drain had no effect.
-fn draining_with_room(view: &proto::Snapshot, worker: u64, held: usize, gateway: &str) -> bool {
-    let mut leases = view.leases.iter().filter(|lease| lease.worker_id == worker);
-    !view.truncated
-        && view
-            .workers
-            .iter()
-            .any(|row| row.id == worker && row.status() == proto::WorkerStatus::Draining)
-        && leases.next().is_some_and(|lease| {
-            lease.dispatched
-                && lease.gateway_id == gateway
-                && lease.request_id == fingerprint(held.to_string().as_bytes()).to_be_bytes()
-        })
-        && leases.next().is_none()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Replication {
     Copying,
@@ -1197,7 +672,7 @@ const LEASE_LOOK: Duration = Duration::from_millis(1);
 const KILL_TOLERANCE: Duration = Duration::from_millis(20);
 
 struct LeaseRead {
-    started: TokioInstant,
+    started: time::Instant,
     bytes: Vec<u8>,
 }
 
@@ -1207,19 +682,19 @@ impl LeaseRead {
     async fn try_kill(
         &mut self,
         delay: Duration,
-        deadline: TokioInstant,
+        deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
         kill: impl Future<Output = Result<(), String>>,
     ) -> Result<Option<(Instant, SystemTime, Duration)>, String> {
         // Keep rejected reads so a retry must see a fresh renewal.
         let previous = std::mem::replace(self, read()?);
-        let due = TokioInstant::now() + delay;
+        let due = time::Instant::now() + delay;
         let latest = deadline.min(previous.started + delay + KILL_TOLERANCE);
         if self.bytes == previous.bytes || due > latest {
             return Ok(None);
         }
         if !delay.is_zero() {
-            tokio::time::sleep_until(due).await;
+            time::sleep_until(due).await;
         }
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
@@ -1227,14 +702,14 @@ impl LeaseRead {
         if renewed.bytes != self.bytes {
             return Ok(None);
         }
-        // The controller log and worker receipts share this host's wall clock.
+        // The controller log uses this host's wall clock.
         let wall = SystemTime::now();
-        let killed = TokioInstant::now();
+        let killed = time::Instant::now();
         if killed > latest {
             return Ok(None);
         }
         kill.await?;
-        let sent = TokioInstant::now();
+        let sent = time::Instant::now();
         if sent > latest {
             return Err(format!(
                 "SIGKILL returned {:?} past the deadline",
@@ -1259,6 +734,24 @@ fn check_exit(status: ExitStatus, renewed: &[u8], after: &[u8]) -> Result<(), St
 /// How many of the pairs' own numbers a leader's start tries.
 const NUMBERS: usize = 16;
 
+fn start_leader<T>(
+    mut start: impl FnMut(u16) -> Result<T, String>,
+    mut standby_free: impl FnMut(u16) -> io::Result<bool>,
+) -> Result<(T, u16), String> {
+    for port in pair::ports(LEADER).take(NUMBERS) {
+        let conflict = format!("listener replication on {LEADER}:{port}: {PORT_TAKEN}");
+        let leader = match start(port) {
+            Err(error) if error.contains(&conflict) => continue,
+            started => started?,
+        };
+        // Hold the leader's port while checking for a surviving standby.
+        if standby_free(port).map_err(|error| format!("{STANDBY}:{port}: {error}"))? {
+            return Ok((leader, port));
+        }
+    }
+    Err(format!("no free replication port in {NUMBERS} attempts"))
+}
+
 /// The controllers' load polls: a load limit reads each worker's report.
 const LOAD_POLL_MS: &str = "100";
 
@@ -1275,32 +768,25 @@ impl Controllers {
             Replication::Refused => ("control", with_replication),
         };
         let leader_flags = flags(spec, leader_told);
-        let mut started = Err("no number was tried".to_owned());
-        for port in pair::ports(LEADER).take(NUMBERS) {
-            started = Replica::start_on(
-                "faults-leader",
-                (LEADER, port),
-                Lease::File(&file),
-                election,
-                &leader_flags,
-            )
-            .and_then(|leader| match pair::free(STANDBY, port) {
-                Ok(true) => Ok((leader, port)),
-                Ok(false) => Err(format!("{port} is held on the standby's address")),
-                Err(error) => Err(format!("the look at {port}: {error}")),
-            });
-            if started.is_ok() {
-                break;
-            }
-        }
-        let (mut leader, port) = started?;
+        let (mut leader, port) = start_leader(
+            |port| {
+                Replica::start_on(
+                    "faults-leader",
+                    (LEADER, port),
+                    Lease::File(&file),
+                    election,
+                    &leader_flags,
+                )
+            },
+            |port| pair::free(STANDBY, port),
+        )?;
         // Started beside an empty lease, the standby could take it first.
         let asked = Instant::now();
         while !leader.leader().await.is_some_and(|info| info.is_leader) {
             if asked.elapsed() > ROOM {
                 return Err(format!("the leader did not lead in {ROOM:?}"));
             }
-            tokio::time::sleep(PACE).await;
+            time::sleep(PACE).await;
         }
         let standby = Replica::start_on(
             "faults-standby",
@@ -1334,17 +820,6 @@ impl Controllers {
     /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
         self.replicas[1].gateway
-    }
-
-    pub async fn explanations(&self, gateways: &mut [Gateway]) -> Result<Explanations, String> {
-        let mut sources = Vec::new();
-        for gateway in gateways {
-            sources.push((gateway.address(), gateway.sampling_name().await?));
-        }
-        Ok(Explanations {
-            controller: self.door().await?,
-            gateways: sources,
-        })
     }
 
     /// Registers each of `urls` at the replica that leads as a worker of
@@ -1382,133 +857,18 @@ impl Controllers {
             .map_err(|status| format!("the door took no registration of {url}: {status}"))?
             .into_inner();
         match answer.event {
-            Some(WorkerEvent::Registered(row)) if row.url == url => Ok(row.id),
+            Some(Event::Registered(row)) if row.url == url => Ok(row.id),
             other => Err(format!("a registration of {url} answered {other:?}")),
         }
     }
 
-    pub async fn register_counted(&self, worker: &mut CountedWorker) -> Result<(u64, i64), String> {
-        let mut door = self.door().await?;
-        let started = worker.history.lock().start_registration(now_micros)?;
-        let id = Self::register_on(&mut door, worker.url()).await?;
-        worker.registration_started = Some(started);
-        Ok((id, started))
-    }
-
-    pub async fn leave_under_load(
-        &self,
-        worker: &CountedWorker,
-        id: u64,
-        drain: bool,
-        active: usize,
-        client: &impl LoadClient,
-        while_leaving: impl AsyncFnOnce(i64) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let door = self.door().await?;
-        let deregister = async |step: Departure, ask: proto::DeregisterWorkerRequest| {
-            let answer = door
-                .clone()
-                .deregister_worker(stating(ask))
-                .await
-                .map_err(|status| format!("the door took no deregistration: {status}"))?
-                .into_inner();
-            step.confirm(id, answer.event.as_ref())?;
-            Ok::<_, String>((answer.term, answer.seq))
-        };
-        let step = if drain {
-            Departure::Drain
-        } else {
-            Departure::Remove
-        };
-        let request = self.deregistration(id, step).await?;
-        let (term, seq) = deregister(step, request).await?;
-        let last = {
-            let mut history = worker.history.lock();
-            history.events.push(Event::Left(active));
-            history.release_except(active)?
-        };
-        let leader = &self.replicas[self.leads];
-        let what = format!("DeregisterWorker of {id} at ({term}, {seq})");
-        let at = wait_for(&what, async || {
-            departure_micros(&leader.log(), term, seq, id)
-        })
-        .await?;
-        let gateway = client.gateway(active);
-        let until_settled = async |held: Option<usize>| {
-            let what = format!(
-                "{} replies read after {step:?}, held {held:?} on {gateway}",
-                worker.url()
-            );
-            wait_for(&what, async || {
-                if !worker.settled(client, held)? {
-                    return Ok(None);
-                }
-                if drain && held.is_some() {
-                    let mut ask = proto::SnapshotRequest::default();
-                    ask.slices = vec![Slice::Workers.into(), Slice::Leases.into()];
-                    let view = door
-                        .clone()
-                        .get_snapshot(stating(ask))
-                        .await
-                        .map_err(|e| format!("reading the drain: {e}"))?
-                        .into_inner();
-                    if !draining_with_room(&view, id, active, gateway) {
-                        return Ok(None);
-                    }
-                }
-                Ok(Some(()))
-            })
-            .await
-        };
-        until_settled(Some(active)).await?;
-        while_leaving(at).await?;
-        until_settled(Some(active)).await?;
-        if last.send(()).is_err() {
-            worker.history.lock().pending()?;
-            return Err(format!("request {active} cancelled during departure"));
-        }
-        until_settled(None).await?;
-        if drain {
-            // A drain needs a later removal (`docs/service.md`).
-            let request = self.deregistration(id, Departure::RemoveDrained).await?;
-            deregister(Departure::RemoveDrained, request).await?;
-        }
-        self.gone(id).await
-    }
-
-    async fn deregistration(
-        &self,
-        worker: u64,
-        step: Departure,
-    ) -> Result<proto::DeregisterWorkerRequest, String> {
-        let leader = &self.replicas[self.leads];
-        let row = rows_at(leader)
-            .await?
-            .into_iter()
-            .find(|row| row.id == worker)
-            .ok_or_else(|| format!("the leader holds no worker {worker:016x}"))?;
-        step.request(&row)
-    }
-
-    /// Waits until the replica that leads no longer holds `worker`.
-    async fn gone(&self, worker: u64) -> Result<(), String> {
-        let started = Instant::now();
-        while rows_at(&self.replicas[self.leads])
-            .await?
-            .iter()
-            .any(|row| row.id == worker)
-        {
-            if started.elapsed() > ROOM {
-                return Err(format!("worker {worker:016x} still held after {ROOM:?}"));
-            }
-            tokio::time::sleep(PACE).await;
-        }
-        Ok(())
+    fn leader(&self) -> &Replica {
+        &self.replicas[self.leads]
     }
 
     /// A client of the control listener of the replica that leads.
     async fn door(&self) -> Result<GrandCentralClient<Channel>, String> {
-        let control = self.replicas[self.leads].control;
+        let control = self.leader().control;
         let channel = Channel::from_shared(format!("http://{control}"))
             .map_err(|error| error.to_string())?
             .connect()
@@ -1523,19 +883,16 @@ impl Controllers {
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            match rows_at(&self.replicas[1]).await {
-                Ok(held)
-                    if workers
-                        .iter()
-                        .all(|id| held.iter().any(|row| row.id == *id)) =>
-                {
-                    return Ok(())
-                }
-                Ok(_) | Err(_) if started.elapsed() < ROOM => tokio::time::sleep(PACE).await,
+            let snapshot = rows_at(&self.replicas[1])
+                .await
+                .map(|rows| rows.into_iter().map(|row| row.id).collect::<HashSet<_>>());
+            match snapshot {
+                Ok(held) if workers.iter().all(|id| held.contains(id)) => return Ok(()),
+                Ok(_) | Err(_) if started.elapsed() < ROOM => time::sleep(PACE).await,
                 other => {
                     return Err(format!(
                         "the standby did not catch up in {ROOM:?}: {other:?}"
-                    ))
+                    ));
                 }
             }
         }
@@ -1550,7 +907,7 @@ impl Controllers {
         let delay = at.delay(self.election);
         let file = &self.lease_file;
         let read = || {
-            let started = TokioInstant::now();
+            let started = time::Instant::now();
             let bytes =
                 std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
             Ok(LeaseRead { started, bytes })
@@ -1558,8 +915,8 @@ impl Controllers {
         let mut last = read()?;
         let deadline = last.started + ROOM;
         let leader = &mut self.replicas[0];
-        while TokioInstant::now() < deadline {
-            tokio::time::sleep(LEASE_LOOK).await;
+        while time::Instant::now() < deadline {
+            time::sleep(LEASE_LOOK).await;
             if let Some(sample) = last
                 .try_kill(delay, deadline, read, async { leader.kill() })
                 .await?
@@ -1642,20 +999,307 @@ async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
         .await
         .map_err(|status| status.to_string())?
         .into_inner();
-    let first = tokio::time::timeout(ROOM, events.message())
+    let first = time::timeout(ROOM, events.message())
         .await
         .map_err(|_| "no event".to_owned())?
         .map_err(|status| status.to_string())?;
     match first.and_then(|event| event.event) {
-        Some(WorkerEvent::Snapshot(rows)) => Ok(rows.workers),
+        Some(Event::Snapshot(rows)) => Ok(rows.workers),
         other => Err(format!("a watch opened with {other:?}")),
     }
 }
 
 fn lease_read(value: u8) -> LeaseRead {
     LeaseRead {
-        started: TokioInstant::now(),
+        started: time::Instant::now(),
         bytes: vec![value],
+    }
+}
+
+#[test]
+fn a_gateway_inherits_neither_proxies_nor_caller_authentication() {
+    let dir = tempfile::tempdir().expect("gateway log");
+    let mut command = Command::new("env");
+    command.env_clear().env("TOKIO_WORKER_THREADS", "4");
+    for setting in [
+        "HTTP_PROXY",
+        "SMG_API_KEY",
+        "SMG_TENANT_API_KEYS_FILE",
+        "CONTROL_PLANE_API_KEYS",
+        "CONTROL_PLANE_API_KEYS_FILE",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "JWT_JWKS_URI",
+    ] {
+        command.env(setting, "test");
+    }
+    let mut process = Process::spawn(command, &dir.path().join("env.log")).expect("env");
+    assert!(process.child.wait().expect("env exits").success());
+    assert_eq!(process.tail(), "TOKIO_WORKER_THREADS=4");
+}
+
+#[test]
+fn both_gateway_ports_stay_reserved_until_the_pair_is_chosen() {
+    let (http, metrics, _listeners) = gateway_ports().expect("gateway ports");
+    assert_ne!(http, metrics);
+    for address in [http, metrics] {
+        let result = TcpListener::bind(address);
+        assert_eq!(
+            result.expect_err("reserved").kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+}
+
+#[test]
+fn only_a_conflict_on_the_pairs_port_retries_controller_startup() {
+    let taken = "listener replication on 127.0.0.1:PORT: Address already in use (os error 98)";
+    let other = "listener gateway on 127.0.0.1:PORT: Address already in use (os error 98)";
+    for (mut failures, mut probe, attempts, succeeds) in [
+        (vec![taken], Ok(true), 2, true),
+        (vec![], Ok(false), 2, true),
+        (vec![taken; NUMBERS], Ok(true), NUMBERS, false),
+        (vec![], Err(io::ErrorKind::PermissionDenied), 1, false),
+        (vec!["controller exited at its start"], Ok(true), 1, false),
+        (vec!["controller bound nothing in 30s"], Ok(true), 1, false),
+        (vec![other], Ok(true), 1, false),
+    ] {
+        let mut starts = 0;
+        let result = start_leader(
+            |port| {
+                starts += 1;
+                match failures.pop() {
+                    Some(error) => Err(error.replace("PORT", &port.to_string())),
+                    None => Ok(()),
+                }
+            },
+            |_| std::mem::replace(&mut probe, Ok(true)).map_err(io::Error::from),
+        );
+        assert_eq!((starts, result.is_ok()), (attempts, succeeds), "{result:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_wakeup_counts_in_both_the_worker_report_and_the_receipt() {
+    use std::{
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let worker = Arc::new(Worker {
+        number: 0,
+        hold: Duration::from_millis(400),
+        running: WorkerInFlight::default(),
+        requests: Arc::default(),
+        log: tempfile::tempfile().expect("worker log"),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "17".parse().expect("an id"));
+    let mut request = pin!(Worker::chat(
+        State(Arc::clone(&worker)),
+        headers,
+        Bytes::new()
+    ));
+    assert!(request
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    let elapsed = Duration::from_millis(410);
+    time::advance(elapsed).await;
+    assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 1);
+    assert_eq!(request.await.status(), StatusCode::OK);
+    assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 0);
+    let recorded = worker.requests.lock();
+    let request = &recorded[0];
+    assert_eq!(request.id, 17);
+    assert_eq!(request.left, Some(request.entered + elapsed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_requests_sent_before_exit_can_reach_a_worker_before_promotion() {
+    let url = "http://127.0.0.1:9010";
+    let killed = time::Instant::now().into_std();
+    let ms = Duration::from_millis;
+    let exited = killed + ms(5);
+    let promoted = killed + ms(3_000);
+    for (issued, arrival, allowed) in [
+        (4, 1_000, true),
+        (5, 1_000, false),
+        (6, 2_999, false),
+        (6, 3_000, true),
+        (6, 3_001, true),
+    ] {
+        let receipt = |id, entered| Receipt {
+            worker: 0,
+            id,
+            entered,
+            left: Some(entered + ms(400)),
+        };
+        let fleet = Fleet {
+            urls: vec![url.to_owned()],
+            requests: Arc::new(Mutex::new(vec![
+                receipt(7, killed + ms(arrival)),
+                receipt(8, promoted + ms(10)),
+            ])),
+            servers: JoinSet::new(),
+        };
+        let routes = HashMap::from([
+            (7, (loopback(), url, killed + ms(issued))),
+            (8, (loopback(), url, promoted)),
+        ]);
+        let result = fleet
+            .usage(routes, killed, UNIX_EPOCH, exited..promoted, HashMap::new())
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "request 7 issued at +{issued} ms, exit {exited:?}, arrived at +{arrival} ms"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
+    let url = "http://127.0.0.1:9010";
+    let pick = |target: &str, at: &str| {
+        json!({
+            "at_unix_micros": at, "decision": {"pick": {"targets": [{"url": target}]}}
+        })
+    };
+    let missing = json!({"code": "DECISION_NOT_KEPT"});
+    let sent = time::Instant::now().into_std();
+    // Request 8 can use the last counted send before the earlier pick for 7 arrives.
+    let signal = sent + Duration::from_secs(1);
+    let killed = UNIX_EPOCH + Duration::from_secs(1);
+    let promoted = signal + Duration::from_secs(3);
+    let arrival = promoted + Duration::from_millis(1);
+    for (named, status, record, count, expected) in [
+        (url, StatusCode::OK, pick(url, "999999"), 1, Some(false)),
+        (url, StatusCode::OK, pick(url, "1000000"), 1, None),
+        (url, StatusCode::OK, pick(url, "3999999"), 2, None),
+        (url, StatusCode::OK, pick(url, "4000000"), 2, Some(true)),
+        (url, StatusCode::OK, pick(url, "4000000"), 1, None),
+        (url, StatusCode::OK, pick(url, "bad"), 2, None),
+        (url, StatusCode::NOT_FOUND, missing.clone(), 1, Some(false)),
+        (url, StatusCode::NOT_FOUND, missing, 2, None),
+        (
+            url,
+            StatusCode::NOT_FOUND,
+            json!({"code": "EXPLAIN_SAMPLE_OFF"}),
+            1,
+            None,
+        ),
+        ("other", StatusCode::OK, pick(url, "4000001"), 2, None),
+        (url, StatusCode::OK, pick("other", "4000001"), 2, None),
+        (
+            url,
+            StatusCode::OK,
+            json!({"decision": {"shed": {}}}),
+            2,
+            None,
+        ),
+    ] {
+        let listener = Listener::bind(loopback()).await.expect("the gateway port");
+        let gateway = listener.local_addr().expect("the gateway");
+        let explain = get(move || async move { (status, Json(record)) });
+        let router = Router::new().route("/policy/explain/7", explain).route(
+            "/policy/explain/8",
+            get(move || async move { Json(pick(url, "4000002")) }),
+        );
+        let mut servers = JoinSet::new();
+        servers.spawn(async move { axum::serve(listener, router).await });
+        let receipt = |id| Receipt {
+            worker: 0,
+            id,
+            entered: arrival,
+            left: Some(arrival + Duration::from_secs(1)),
+        };
+        let fleet = Fleet {
+            urls: vec![url.to_owned()],
+            requests: Arc::new(Mutex::new(vec![receipt(8), receipt(7)])),
+            servers,
+        };
+        let routes = HashMap::from([(7, (gateway, named, sent)), (8, (gateway, url, sent))]);
+        let local = HashMap::from([(gateway, count)]);
+        let result = fleet
+            .usage(routes, signal, killed, signal..promoted, local)
+            .await
+            .map(|usage| {
+                assert!(usage.intervals[0].local);
+                usage.intervals[1].local
+            });
+        assert_eq!(result.ok(), expected, "request 7 named {named}, {status}");
+    }
+}
+
+fn measured(
+    requests: &[(usize, u64, u64, bool)],
+    window: Range<u64>,
+    limit: usize,
+) -> Result<(usize, usize), String> {
+    let origin = time::Instant::now().into_std();
+    let at = |ms| origin + Duration::from_millis(ms);
+    let intervals = requests
+        .iter()
+        .map(|&(worker, start, end, local)| Interval {
+            worker,
+            entered: at(start),
+            left: at(end),
+            local,
+        })
+        .collect();
+    Usage {
+        workers: 2,
+        intervals,
+    }
+    .peaks(at(window.start)..at(window.end), limit)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_counts_until_its_worker_finishes_it() {
+    for (end, fifth, peak) in [(410, 401, 5), (401, 401, 4), (400, 401, 4)] {
+        let requests = [
+            (0, 0, end, false),
+            (0, 10, 420, false),
+            (0, 20, 430, false),
+            (0, 30, 440, false),
+            (0, fifth, 810, false),
+            (1, 350, 760, false),
+        ];
+        assert_eq!(
+            measured(&requests, 400..500, 5),
+            Ok((peak, peak + 1)),
+            "first ends at {end}, fifth starts at {fifth}"
+        );
+        assert_eq!(measured(&requests, 400..500, 4).is_ok(), peak <= 4);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_local_request_still_on_that_worker_can_explain_an_excess() {
+    for (worker, start, end, fifth_by_controller, allowed) in [
+        (1, 200, 610, true, false),
+        (0, 0, 400, true, false),
+        (0, 0, 401, true, false),
+        (0, 810, 1_210, true, false),
+        (0, 200, 610, true, false),
+        (0, 200, 610, false, true),
+    ] {
+        let mut requests = vec![
+            (0, 300, 700, false),
+            (0, 320, 720, false),
+            (0, 340, 740, false),
+            (0, 360, 760, false),
+            (worker, start, end, true),
+        ];
+        if fifth_by_controller {
+            requests.push((0, 401, 801, false));
+        }
+        assert_eq!(
+            measured(&requests, 100..1_300, 4).is_ok(),
+            allowed,
+            "local request on {worker} from {start} to {end}"
+        );
     }
 }
 
@@ -1670,31 +1314,37 @@ smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
         .expect("a metrics page")
     };
     for replication in [Replication::Copying, Replication::Off, Replication::Refused] {
-        let without_copy = replication != Replication::Copying;
-        for (reason, at_promotion, at_answer, held) in [
-            ("busy", 0, 1, false),
-            ("no-session", 0, 1, false),
-            ("late", 0, 1, false),
-            ("no-credit", 0, 1, false),
-            ("in-flight", 0, 1, false),
-            ("busy", 1, 1, false),
-            ("no-target-held", 1, 1, false),
-            ("no-target-held", 0, 1, without_copy),
-            ("past-deadline", 0, 1, without_copy),
-            ("not-asked", 0, 1, without_copy),
-            ("unsent", 0, 1, without_copy),
-            ("no-session", 0, 0, true),
+        for (reason, retry) in [
+            ("busy", true),
+            ("no-session", true),
+            ("late", true),
+            ("no-credit", true),
+            ("in-flight", true),
+            ("no-target-held", false),
+            ("past-deadline", false),
+            ("not-asked", false),
+            ("unsent", false),
         ] {
             let before = sample(10, 5, reason, 2);
-            let promoted = sample(12, 5 + at_promotion, reason, 2 + at_promotion);
-            let answer = sample(13, 5 + at_answer, reason, 2 + at_answer);
-            assert_eq!(
-                before.held_until(promoted, answer, replication),
-                held,
-                "{replication:?}, {reason}, at promotion {at_promotion}, at answer {at_answer}"
-            );
-            assert_eq!(answer.since(before).alone(), at_answer);
-            assert_eq!(answer.since(promoted).by_controller(), 1);
+            let allowed = !retry && replication != Replication::Copying;
+            for (selected, sent, final_selections, final_sends, expected) in [
+                (0, 0, 0, 0, true),
+                (1, 1, 1, 1, allowed),
+                (1, 0, 1, 1, allowed),
+                (0, 1, 0, 1, !retry),
+                (0, 0, 1, 1, !retry),
+            ] {
+                let answer = sample(11, 5 + selected, reason, 2 + sent);
+                let total = sample(12, 5 + final_selections, reason, 2 + final_sends);
+                let during = answer.since(before);
+                assert_eq!(
+                    before.held_until(answer, total, replication),
+                    expected,
+                    "{replication:?}, {reason}, first {answer:?}, drained {total:?}"
+                );
+                assert_eq!(during.alone(), selected);
+                assert_eq!(during.by_controller(), 1);
+            }
         }
     }
 }
@@ -1758,9 +1408,9 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
             (1, 0, 6, 6, false),
             (2, 1, 7, 7, true),
         ] {
-            tokio::time::advance(ms(gap)).await;
+            time::advance(ms(gap)).await;
             let mut next = Some(lease_read(value));
-            tokio::time::advance(ms(reading)).await;
+            time::advance(ms(reading)).await;
             let mut sent = false;
             let read = || Ok(next.take().unwrap_or_else(|| lease_read(confirmed)));
             let sample = last
@@ -1800,16 +1450,16 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
             }
             let mut last = lease_read(0);
             let deadline = last.started + ms(remaining);
-            tokio::time::advance(ms(gap)).await;
+            time::advance(ms(gap)).await;
             let mut sent = false;
             let kill = async {
                 sent = true;
-                tokio::time::advance(ms(signal)).await;
+                time::advance(ms(signal)).await;
                 Ok(())
             };
             let (result, ()) = tokio::join!(biased;
                 last.try_kill(delay, deadline, || Ok(lease_read(1)), kill),
-                tokio::time::advance(delay + ms(late))
+                time::advance(delay + ms(late))
             );
             assert_eq!(sent, expected != Ok(None));
             assert_eq!(
@@ -1822,5 +1472,3 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
         }
     }
 }
-
-mod tests;

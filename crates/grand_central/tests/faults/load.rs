@@ -1,6 +1,7 @@
 //! A load on the gateways, and what its client saw.
 
 use std::{
+    collections::HashMap,
     future::{ready, Future},
     net::SocketAddr,
     sync::{
@@ -24,22 +25,21 @@ use crate::{bed::PACE, net::loopback, replicas::ROOM};
 pub(crate) const MODEL: &str = "mock-model";
 
 /// A request unanswered this long has failed: one may wait out a takeover.
-const REQUEST_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(60);
 
 /// One request, as its client saw it.
 #[derive(Clone, Debug)]
 pub struct Outcome {
     /// The answer's status, or why there was none.
     status: Result<u16, String>,
-    /// The worker the gateway named in its answer.
-    worker: Option<String>,
+    route: Option<(usize, SocketAddr, String, Instant)>,
 }
 
 fn record_join_failure(outcomes: &Mutex<Vec<Outcome>>, result: Result<(), JoinError>) {
     if let Err(error) = result {
         outcomes.lock().push(Outcome {
             status: Err(format!("request task failed: {error}")),
-            worker: None,
+            route: None,
         });
     }
 }
@@ -56,16 +56,20 @@ pub struct Load {
 
 impl Load {
     pub fn start(gateways: Vec<SocketAddr>, rate: u32) -> Self {
-        Self::drive(gateways, rate, chat)
+        Self::drive(gateways, rate, |gateway, id| chat(gateway, Some(id)))
+    }
+
+    pub fn through(proxy: SocketAddr, rate: u32) -> Self {
+        Self::drive(vec![proxy], rate, |gateway, _| chat(gateway, None))
     }
 
     fn drive<F>(
         gateways: Vec<SocketAddr>,
         rate: u32,
-        send: impl Fn(SocketAddr) -> F + Send + 'static,
+        send: impl Fn(SocketAddr, usize) -> F + Send + 'static,
     ) -> Self
     where
-        F: Future<Output = Result<(u16, Option<String>), String>> + Send + 'static,
+        F: Future<Output = Result<(u16, Option<String>, Instant), String>> + Send + 'static,
     {
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -75,24 +79,26 @@ impl Load {
         driver.spawn(async move {
             let mut sends = JoinSet::new();
             let mut next = Instant::now();
-            for &gateway in gateways.iter().cycle() {
+            for (id, &gateway) in gateways.iter().cycle().enumerate() {
                 next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
                 time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                let request = send(gateway);
+                let request = send(gateway, id);
                 let replies = Arc::clone(&kept);
                 sends.spawn(async move {
                     let answer = time::timeout(REQUEST_WAIT, request)
                         .await
                         .unwrap_or_else(|_| Err(format!("no answer in {REQUEST_WAIT:?}")));
-                    let (status, worker) = match answer {
-                        Ok((status, worker)) => (Ok(status), worker),
+                    let (status, route) = match answer {
+                        Ok((status, worker, sent)) => {
+                            (Ok(status), worker.map(|worker| (id, gateway, worker, sent)))
+                        }
                         Err(error) => (Err(error), None),
                     };
                     // A phase can start before the driver dispatches again.
-                    replies.lock().push(Outcome { status, worker });
+                    replies.lock().push(Outcome { status, route });
                 });
                 while let Some(sent) = sends.try_join_next() {
                     record_join_failure(&kept, sent);
@@ -166,24 +172,44 @@ impl Outcomes {
         self.0
             .iter()
             .filter(|outcome| outcome.status == Ok(200))
-            .filter(|outcome| !fleet.contains(&outcome.worker.as_deref().unwrap_or_default()))
+            .filter(|outcome| {
+                outcome
+                    .route
+                    .as_ref()
+                    .is_none_or(|(_, _, worker, _)| !fleet.contains(&worker.as_str()))
+            })
+            .collect()
+    }
+
+    pub fn routes(&self) -> HashMap<usize, (SocketAddr, &str, std::time::Instant)> {
+        self.0
+            .iter()
+            .map(|outcome| {
+                let (id, gateway, worker, sent) = outcome.route.as_ref().expect("a named worker");
+                (*id, (*gateway, worker.as_str(), sent.into_std()))
+            })
             .collect()
     }
 }
 
-/// One chat request to `gateway` over a connection of its own: the
-/// answer's status and the worker its debug header names.
-async fn chat(gateway: SocketAddr) -> Result<(u16, Option<String>), String> {
+/// A connection can predate the leader's death even when the request does not.
+async fn chat(
+    gateway: SocketAddr,
+    request_id: Option<usize>,
+) -> Result<(u16, Option<String>, Instant), String> {
     let body = format!(
         r#"{{"model":"{MODEL}","max_tokens":4,"messages":[{{"role":"user","content":"hello"}}]}}"#
     );
     let mut stream = TcpStream::connect(gateway)
         .await
         .map_err(|error| format!("connect {gateway}: {error}"))?;
+    let request_header =
+        request_id.map_or_else(String::new, |id| format!("X-Request-Id: {id}\r\n"));
     let request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\n{request_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    let sent = Instant::now();
     stream
         .write_all(request.as_bytes())
         .await
@@ -193,13 +219,12 @@ async fn chat(gateway: SocketAddr) -> Result<(u16, Option<String>), String> {
         .read_to_end(&mut response)
         .await
         .map_err(|error| error.to_string())?;
-    answer_of(&response)
+    let (status, worker) = answer_of(&response, request_id)?;
+    Ok((status, worker, sent))
 }
 
-/// The status and the named worker of a whole answer. A 200 counts only
-/// with its whole body, as its head frames it, holding a chat completion
-/// whose every choice is an assistant message.
-fn answer_of(response: &[u8]) -> Result<(u16, Option<String>), String> {
+/// A 200 needs the whole framed assistant reply and must match a supplied request ID.
+fn answer_of(response: &[u8], request_id: Option<usize>) -> Result<(u16, Option<String>), String> {
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -216,13 +241,20 @@ fn answer_of(response: &[u8]) -> Result<(u16, Option<String>), String> {
         let body = framed_body(&head, &response[split + 4..])?;
         let chat: ChatCompletionResponse = serde_json::from_slice(&body)
             .map_err(|error| format!("a 200 with no chat completion: {error}"))?;
+        if let Some(id) = request_id {
+            if chat.id != format!("chatcmpl-{id}") {
+                return Err(format!("request {id} got completion {}", chat.id));
+            }
+        }
         let answered = chat.object == "chat.completion"
             && !chat.choices.is_empty()
             && chat.choices.iter().all(|choice| {
-                choice.message.role == "assistant" && choice.message.content.is_some()
+                choice.finish_reason.as_deref() == Some("stop")
+                    && choice.message.role == "assistant"
+                    && choice.message.content.is_some()
             });
         if !answered {
-            return Err(format!("a 200 with no assistant message: {chat:?}"));
+            return Err(format!("a 200 with no complete assistant reply: {chat:?}"));
         }
     }
     Ok((status, worker))
@@ -290,16 +322,26 @@ fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
 }
 
 #[test]
-fn only_a_whole_chat_answer_is_a_success() {
+fn only_a_whole_chat_answer_for_the_request_is_a_success() {
     const HEAD: &str = "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: http://127.0.0.1:9/\r\n";
-    const CHAT: &str = r#"{"id":"c","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
-    const TEXT: &str = r#"{"id":"c","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
+    const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    const TEXT: &str = r#"{"id":"chatcmpl-7","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
+    let another_id = CHAT.replace("chatcmpl-7", "chatcmpl-8");
+    let another_reply = format!(
+        "{HEAD}content-length: {}\r\n\r\n{another_id}",
+        another_id.len()
+    );
+    assert_eq!(
+        answer_of(another_reply.as_bytes(), None),
+        Ok((200, Some("http://127.0.0.1:9".to_owned())))
+    );
     let rows = [
         (
             format!("{HEAD}content-length: {}\r\n\r\n{CHAT}", CHAT.len()),
             Some(200),
         ),
+        (another_reply, None),
         (
             format!(
                 "{HEAD}content-length: {}\r\n\r\n{}",
@@ -349,11 +391,16 @@ fn only_a_whole_chat_answer_is_a_success() {
         ),
     ];
     assert_eq!(
-        answer_of(rows[0].0.as_bytes()).map(|(_, worker)| worker),
+        answer_of(rows[0].0.as_bytes(), Some(7)).map(|(_, worker)| worker),
         Ok(Some("http://127.0.0.1:9".to_owned()))
     );
+    for finish in [r#""error""#, r#""abort""#, r#""failed""#, "null"] {
+        let body = CHAT.replace(r#""stop""#, finish);
+        let response = format!("{HEAD}content-length: {}\r\n\r\n{body}", body.len());
+        assert!(answer_of(response.as_bytes(), Some(7)).is_err(), "{finish}");
+    }
     for (response, expected) in rows {
-        let counted = answer_of(response.as_bytes())
+        let counted = answer_of(response.as_bytes(), Some(7))
             .ok()
             .map(|(status, _)| status);
         assert_eq!(counted, expected, "{response:?}");
@@ -361,13 +408,44 @@ fn only_a_whole_chat_answer_is_a_success() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_worker_receives_the_chat_id_and_returns_a_complete_reply() {
+    use std::time::UNIX_EPOCH;
+
+    use crate::bed::Fleet;
+
+    let dir = tempfile::tempdir().expect("worker logs");
+    let fleet = Fleet::start(1, Duration::from_millis(400), dir.path())
+        .await
+        .expect("an HTTP worker");
+    let url = fleet.urls()[0].to_owned();
+    let addr = url
+        .strip_prefix("http://")
+        .expect("an HTTP URL")
+        .parse()
+        .expect("the worker address");
+    let started = Instant::now().into_std();
+    let (status, worker, sent) = chat(addr, Some(42)).await.expect("a complete reply");
+    assert_eq!((status, worker), (200, None));
+    let ended = Instant::now().into_std();
+    assert!((started..ended).contains(&sent.into_std()));
+    let routes = HashMap::from([(42, (addr, url.as_str(), sent.into_std()))]);
+    let usage = fleet
+        .usage(routes, ended, UNIX_EPOCH, ended..ended, HashMap::new())
+        .await
+        .expect("the worker received request 42");
+    assert_eq!(usage.peaks(started..ended, 1), Ok((1, 1)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
+    let sent = Instant::now();
     for (reply, failed) in [
-        (Ok((200, Some("worker".to_owned()))), 0),
-        (Ok((503, None)), 2),
+        (Ok((200, Some("worker".to_owned()), sent)), 0),
+        (Ok((503, None, sent)), 2),
         (Err("connection closed".to_owned()), 2),
     ] {
-        let load = Load::drive(vec![loopback()], 1, move |_| ready(reply.clone()));
+        let gateway = loopback();
+        let load = Load::drive(vec![gateway], 1, move |_, _| ready(reply.clone()));
         for phase in 1..=2 {
             time::timeout(Duration::from_millis(1_500), load.until_answered(1))
                 .await
@@ -378,6 +456,10 @@ async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
         let outcomes = load.stop().await;
         assert_eq!(outcomes.len(), 2);
         assert_eq!(outcomes.failed().len(), failed);
+        if failed == 0 {
+            let route = (gateway, "worker", sent.into_std());
+            assert_eq!(outcomes.routes(), HashMap::from([(0, route), (1, route)]));
+        }
     }
 }
 

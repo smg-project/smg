@@ -1,6 +1,6 @@
-//! Fault tests of controllers, gateways and mock workers run as processes on
-//! Linux: `cargo build -p smg -p mock-worker`, then
-//! `cargo test -p smg-grand-central --features controller --test faults -- --ignored`.
+//! Linux controller and gateway processes with HTTP mock workers.
+//! Run `cargo build -p smg -p mock-worker`, then
+//! `cargo test -p smg-grand-central --features controller --test faults -- --include-ignored --test-threads=1`.
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,

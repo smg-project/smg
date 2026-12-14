@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::lists_workers, *};
 
 #[test]
 fn worker_churn_waits_for_the_exact_fleet_on_each_gateway() {
