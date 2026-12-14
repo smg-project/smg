@@ -34,16 +34,13 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             let Some(context) = app_context.upgrade() else {
                 break;
             };
-            // The removal workflow's step drops the encode connections pooled
-            // to its worker's URL; a worker a peer's tombstone took ran none.
-            // A URL a worker stands under again by the time this event is read
-            // keeps its pool, the connections dialled before the removal
-            // included. A removal lost in a lag keeps its pool: the walk below
-            // cannot name the URLs that left.
+            // A peer's tombstone skips the removal workflow. Use its cleanup
+            // check here too, since the dial URL may have been registered again.
+            // The walk after a lag cannot name removed URLs to close their pools.
             if let Some(WorkerEvent::Removed { worker, .. }) = &event {
                 RemoveFromPolicyRegistryStep::forget_encode_pool_if_unserved(
                     &context.worker_registry,
-                    worker.url(),
+                    worker.base_url(),
                 );
             }
             match event {

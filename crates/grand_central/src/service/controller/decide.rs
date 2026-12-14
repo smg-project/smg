@@ -534,7 +534,7 @@ impl<S> Answers<S> {
             // The controller stops for a decider that ended; until it
             // has, the model's requests are the gateway's to decide.
             Some((Refused::Gone, job)) => {
-                deciders.counts().gone.fetch_add(1, Ordering::Relaxed);
+                deciders.counts().record_decider_gone();
                 let busy = deciders.busy(job.request.into_id(), Reason::Unspecified);
                 self.own = Some((busy, true));
             }
@@ -574,8 +574,7 @@ impl<S> Drop for Answers<S> {
             }
         }
         if dropped != 0 {
-            let counts = self.shared.deciders.counts();
-            counts.dropped_gone.fetch_add(dropped, Ordering::Relaxed);
+            self.shared.deciders.counts().record_stream_drops(dropped);
         }
         self.hand.back();
     }

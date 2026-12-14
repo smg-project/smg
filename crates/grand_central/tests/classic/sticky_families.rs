@@ -1,41 +1,14 @@
-//! The classic rows of one key that comes as a single request, as a token
-//! count and as a pair under the sticky routing-key override: a pool of
-//! single workers, a prefill pool and a decode pool of two models, the main
-//! policy, the policy each side runs under, the sticky map's assignment,
-//! and a list of steps. A step is a single request, a token count, a pair,
-//! a worker of a pool that stops or starts being routable, the requests a
-//! pool's workers hold, or the requests of one key in flight on them. A
-//! request states the key its header carries, the key of its own id and
-//! its model. Each request is answered by the worker or the pair it was
-//! placed on, and a drawn row counts how often each single worker took its
-//! last request.
+//! In a gateway with multiple routers, all three pools share one registry and sticky map.
+//! For each model the override keeps separate single, prefill and decode pins for a key.
+//! The cap reads the worker's in-flight count for the raw key across roles, just as
+//! the host's guard records it.
 //!
-//! A gateway of many routers holds the three pools under one registry and
-//! one sticky map (`create_igw_routers` in
-//! `model_gateway/src/routers/factory.rs`). The map tags a key by its
-//! model and its role, single, prefill or decode (`select_sticky` in
-//! `model_gateway/src/policies/registry.rs`), so one key holds three pins
-//! apart. A token count is a single request placed among the prefill
-//! workers (`route_messages_count_tokens` in
-//! `model_gateway/src/routers/http/pd_router.rs`): it reads the pin a
-//! single request reads, over another pool. The count a cap reads is the
-//! worker's own count of the key's text, whatever the role of the requests
-//! that hold it.
+//! The replay lends whole lists. The gateway filters by named model, so every worker
+//! in each list used by a request must serve that model. The replay rejects
+//! `UNKNOWN_MODEL_ID` because it omits the gateway's lookup rules for unnamed models.
 //!
-//! The replay places each request through the one call of a host in
-//! process ([`InProcess::place`]), under the engine of the document a
-//! gateway's routing settings give for the row
-//! ([`RoutingSettings::policy_document`]): a gateway of many routers with
-//! the row's main policy and its two side policies, and the override on
-//! with the row's assignment. That document binds the pair and, behind
-//! it, every other request, each under the override's rule. A single
-//! request is placed over the list of single workers, a token count over
-//! the prefill list lent as one list, and a pair over the two lists. A
-//! row's workers are worker objects, and a step writes the object itself:
-//! its status, its requests, and its requests of one key under the key's
-//! text, which is the count a host's own guard keeps. A placement is told
-//! sent and then ended, as its host tells it: a decision claims a pin for
-//! a key that has none, and its dispatch writes it.
+//! A decision claims a missing pin and dispatch writes it. Report each placement as
+//! sent before ending it. For a pair, report both sends before ending either side.
 
 use std::sync::Arc;
 
@@ -60,35 +33,22 @@ use smg_worker::{
 
 use crate::{same_shares, shares};
 
-/// What a sheet's head names these rows.
 pub const POLICY: &str = "sticky-families";
 
-/// The model every worker of a row serves. A request names its own.
+/// Every worker serves both recorded models. Requests select their own model.
 const MODEL: &str = "m";
 
-/// The second model a row's workers serve, as the recorder's do.
 const OTHER: &str = "n";
 
-/// The header a request's routing key travels in.
 const HEADER: &str = "x-smg-routing-key";
 
-/// What a request answers where a worker of its list does not serve its
-/// model. The gateway's own lookup gives a named model the workers that
-/// serve it alone, and the replay lends a row's lists whole. A request
-/// that names no model is none of the replay's: the gateway looks its
-/// workers up by rules of its own, and no row of the sheet asks for it.
 const UNSERVED: &str = "a request of a model that a worker of its list does not serve";
 
-/// The draws a replay makes of a drawn row: not the sheet's `draws`, which
-/// counts the recording's and is a hundred times this ([`replayed`]).
 const REPLAY_DRAWS: u32 = 6_000;
 
-/// The policy that takes the fewest requests in flight, with no draw and no
-/// state, in the gateway's spelling.
+/// The gateway's stateless choice by fewest in-flight requests, without a draw.
 const FEWEST: &str = "power_of_two:least_requests";
 
-/// What the router holds of a worker besides its requests, at a row's
-/// start.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -98,7 +58,6 @@ enum State {
     Down,
 }
 
-/// One worker of a row.
 #[derive(Clone, Debug, Deserialize)]
 struct Member {
     in_flight: u32,
@@ -106,7 +65,6 @@ struct Member {
     transport: Option<String>,
 }
 
-/// A pool of the row.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Pool {
@@ -118,18 +76,16 @@ enum Pool {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One single request, placed among the single workers: the routing
-    /// key its header carries, the key of its own id, and its model.
+    /// `key` comes from the header and `id` from the request ID, as for a pair.
     Single {
         key: Option<String>,
         #[serde(default)]
         id: Option<String>,
         model: String,
     },
-    /// One token count, a single request placed among the prefill
-    /// workers: the routing key its header carries, and its model.
+    /// A token count uses the single request's pin and main policy on the prefill pool.
+    /// Only the header can supply its key.
     Count { key: Option<String>, model: String },
-    /// One pair: its key, the key of its own id, and its model.
     Pair {
         key: Option<String>,
         #[serde(default)]
@@ -140,11 +96,9 @@ enum Step {
     Down(Pool, usize),
     /// The worker is routable again.
     Up(Pool, usize),
-    /// The requests the router holds on each worker of a pool, from here
-    /// on.
+    /// In-flight requests per worker until the next `Loads` for this pool.
     Loads(Pool, Vec<u32>),
-    /// The requests of one routing key in flight on each worker of a pool,
-    /// from here on: the count the rule's cap reads.
+    /// In-flight counts per worker until the next `Held` for this key and pool.
     Held {
         key: String,
         pool: Pool,
@@ -152,9 +106,7 @@ enum Step {
     },
 }
 
-/// Where one request went: a single request or a token count to a worker,
-/// by its place in the pool it was placed among, and a pair to the
-/// prefill's place and the decode's.
+/// Indices within each pool. Pairs give the prefill index first.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Went {
@@ -162,8 +114,7 @@ enum Went {
     Pair(usize, usize),
 }
 
-/// What a row recorded: where each request went, in order, or how often
-/// each single worker took a drawn row's last request.
+/// A drawn row counts how often each single worker took the last request.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -171,7 +122,6 @@ enum Outcome {
     Counts { draws: u32, workers: Vec<u32> },
 }
 
-/// What this crate answers a row, in the form its outcome was recorded in.
 #[derive(Debug)]
 enum Replayed {
     Sequence(Vec<Went>),
@@ -181,12 +131,10 @@ enum Replayed {
 #[derive(Debug, Deserialize)]
 struct Row {
     name: String,
-    /// The main policy: it places a single request and a token count.
     policy: String,
     prefill_policy: String,
     decode_policy: String,
-    /// The sticky map's assignment, in the spelling the gateway's
-    /// configuration and this crate's document share.
+    /// The gateway and the policy spec use the same assignment names.
     assignment: Assignment,
     singles: Vec<Member>,
     prefills: Vec<Member>,
@@ -200,10 +148,7 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The document a gateway's routing settings give for the row: a gateway
-/// of many routers with the row's main policy, each side's policy, the
-/// override on under the row's assignment, and every other setting at its
-/// default. Or the settings' refusal, in its own words.
+/// This spec binds pairs first, then other requests. Both use the override.
 fn spec(row: &Row) -> Result<PolicySpec, String> {
     let named = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -231,8 +176,6 @@ fn spec(row: &Row) -> Result<PolicySpec, String> {
     settings.policy_document().map_err(|err| err.to_string())
 }
 
-/// A host with no admission of its own: every prefill has capacity and
-/// every decode a room.
 #[derive(Debug)]
 struct Open;
 
@@ -246,26 +189,17 @@ impl PairAdmission for Open {
     }
 }
 
-/// A row's three lists of worker objects in the row's starting state, with
-/// the pair classes of the two sides' transports, under the row's engine.
 struct Bed<'r> {
     engine: &'static InProcess,
     singles: Arc<[Arc<dyn Worker>]>,
     prefills: Arc<[Arc<dyn Worker>]>,
     decodes: Arc<[Arc<dyn Worker>]>,
     classes: PartnerClasses,
-    /// The cell its host keeps beside each list: the single workers', the
-    /// prefills' and the decodes'.
+    /// Keep one cell per list in single, prefill, decode order.
     cells: [ListCell; 3],
-    /// What separates this run's keys from another run's under the one
-    /// engine: nothing for a sequence row, the draw's number for a drawn
-    /// one.
     run: &'r str,
 }
 
-/// One worker object of a row's list, in the row's state, with the requests
-/// the router holds on it as its object's own count. It serves the sheet's
-/// two models, as the recorder's workers do.
 fn object(pool: &str, at: usize, role: WorkerType, member: &Member) -> Arc<dyn Worker> {
     let object = <BasicWorkerBuilder>::new(format!("http://{pool}-{at}:8000"))
         .worker_type(role)
@@ -325,12 +259,10 @@ impl<'r> Bed<'r> {
         }
     }
 
-    /// A key of the row as this run states it.
     fn key(&self, key: &str) -> String {
         format!("{key}{}", self.run)
     }
 
-    /// The list of a pool with the cell its host keeps beside it.
     fn list(&self, pool: Pool) -> (&Arc<[Arc<dyn Worker>]>, &ListCell) {
         let [single, prefill, decode] = &self.cells;
         match pool {
@@ -340,9 +272,6 @@ impl<'r> Bed<'r> {
         }
     }
 
-    /// One single request placed over the list of `among` through the one
-    /// call, sent and ended, as a host commits it: the worker's place in
-    /// that list.
     fn alone(
         &self,
         among: Pool,
@@ -377,8 +306,6 @@ impl<'r> Bed<'r> {
         Ok(Went::Worker(at))
     }
 
-    /// One pair placed through the one call and sent on both sides, as a
-    /// host commits it: the pair it was placed on.
     fn pair(&self, key: Option<&str>, id: Option<&str>, model: &str) -> Result<Went, &'static str> {
         let (prefills, prefill_cell) = self.list(Pool::Prefill);
         let (decodes, decode_cell) = self.list(Pool::Decode);
@@ -422,14 +349,12 @@ impl<'r> Bed<'r> {
         Ok(went)
     }
 
-    /// One step of the row; a request answers where it was placed.
     fn step(&self, step: &Step) -> Result<Option<Went>, &'static str> {
         match step {
             Step::Single { key, id, model } => {
                 let (key, id) = (key.as_deref(), id.as_deref());
                 return self.alone(Pool::Single, key, id, model).map(Some);
             }
-            // A token count's key travels in its header alone.
             Step::Count { key, model } => {
                 return self
                     .alone(Pool::Prefill, key.as_deref(), None, model)
@@ -466,8 +391,6 @@ impl<'r> Bed<'r> {
     }
 }
 
-/// The row's steps run once over fresh lists: where each request went, in
-/// order. `run` separates the keys of a drawn row's runs.
 fn run(row: &Row, engine: &'static InProcess, run: &str) -> Result<Vec<Went>, &'static str> {
     let bed = Bed::new(row, engine, run);
     let mut answers = Vec::new();
@@ -477,17 +400,11 @@ fn run(row: &Row, engine: &'static InProcess, run: &str) -> Result<Vec<Went>, &'
     Ok(answers)
 }
 
-/// The row replayed in the form its outcome was recorded in, under the
-/// engine of `spec` as a host holds it: for the life of the process.
-///
-/// The gateway records each draw from a fresh sticky map. The engine keeps
-/// its session table for its life, so every draw runs under the row's one
-/// engine with keys of its own, the row's with the draw's number behind
-/// them: no draw meets a pin of another.
-///
-/// A drawn row is recorded over a hundred times the draws its replay
-/// makes, so one deviation of the recording is a tenth of a replay's. A
-/// row recorded over fewer is refused.
+/// The gateway records each draw with a fresh map. Replay draws use fresh lists but
+/// share the row's engine, whose session table lasts for the life of the process.
+/// Append the draw number to isolate pins. Sequence rows keep their original keys.
+/// Require at least 100 recorded draws per replay draw. At that ratio the recording's
+/// standard deviation in each share is a tenth of the replay's.
 fn replayed(row: &Row, spec: &PolicySpec) -> Result<Replayed, String> {
     let applied = AppliedSpec::validate(spec).map_err(|err| err.to_string())?;
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
@@ -511,10 +428,7 @@ fn replayed(row: &Row, spec: &PolicySpec) -> Result<Replayed, String> {
     Ok(Replayed::Counts(counts))
 }
 
-/// What separates this crate's answers from the recorded ones: a sequence
-/// answer for answer, a drawn row share for share. Each side's shares are
-/// of its own draws: the sheet's `draws` counts the recording's, and a
-/// replay's are the sum of its counts.
+/// Compare sequences exactly. For shares, divide each side's counts by its own draw total.
 fn differences(recorded: &Outcome, here: &Replayed) -> Vec<String> {
     match (recorded, here) {
         (Outcome::Sequence(recorded), Replayed::Sequence(here)) if recorded.len() == here.len() => {
@@ -526,8 +440,7 @@ fn differences(recorded: &Outcome, here: &Replayed) -> Vec<String> {
                 .collect()
         }
         (Outcome::Counts { draws, workers }, Replayed::Counts(here)) => {
-            // Each recorded draw answered once. The sum is four times as
-            // wide as a count: no list of counts a process holds wraps it.
+            // A narrow sum could wrap to the stated draw count and hide extra answers.
             let answered: u128 = workers.iter().copied().map(u128::from).sum();
             if answered != u128::from(*draws) {
                 return vec![format!(
@@ -547,9 +460,6 @@ fn differences(recorded: &Outcome, here: &Replayed) -> Vec<String> {
     }
 }
 
-/// What of one row's outcome this crate does not replay: nothing when its
-/// answers are the recorded ones. A row the settings write no document for
-/// is a defect, in the refusal's own words.
 fn replay(row: &Row) -> Vec<String> {
     let spec = match spec(row) {
         Ok(spec) => spec,
@@ -561,7 +471,6 @@ fn replay(row: &Row) -> Vec<String> {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -585,12 +494,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The inline rows replay by themselves, so a run that reads no sheet
-/// still replays a row of each form: a key's worker and its pair kept past
-/// the loads, a key from a single request's id, a token count beside the
-/// key's single request and apart from its pair's prefill, a prefill's one
-/// count of the key, a prefill down, the map's own assignments, and a
-/// drawn row.
+/// The inline rows cover each request form and assignment even without a sheet.
 #[test]
 fn the_sticky_families_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -598,9 +502,6 @@ fn the_sticky_families_rows_replay_answer_for_answer() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// A drawn row's replay makes [`REPLAY_DRAWS`] draws, whatever the sheet
-/// recorded, and a row recorded over fewer than a hundred times as many is
-/// a defect.
 #[test]
 fn a_drawn_families_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
     let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");
@@ -616,21 +517,16 @@ fn a_drawn_families_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
         _ => None,
     };
     assert_eq!(made, Some(REPLAY_DRAWS));
-    // The same row under a recording one draw short of a hundred replays.
     let stated = format!("\"draws\": {recorded}");
     let thin = INLINE.replace(&stated, &format!("\"draws\": {}", recorded - 1));
     assert_ne!(thin, INLINE);
     let (_, found) = replay_rows(&thin, "inline");
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("recorded over 599999 draws"), "{found:?}");
-    // A recording that states one draw more than its counts answer is one
-    // too.
     let more = INLINE.replace(&stated, &format!("\"draws\": {}", recorded + 1));
     let (_, found) = replay_rows(&more, "inline");
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("answers of 600001 draws"), "{found:?}");
-    // So is one whose counts answer a draw more than it states, and one
-    // whose counts a sum of their own width would wrap back to its draws.
     let counts = match &row.outcome {
         Outcome::Counts { workers, .. } => workers.clone(),
         Outcome::Sequence(_) => Vec::new(),
@@ -651,14 +547,7 @@ fn a_drawn_families_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
     }
 }
 
-/// A row's lists are lent whole, so every worker of a request's list
-/// serves its model: the gateway's own lookup gives a named model the
-/// workers that serve it alone. A row that asks for a model its workers
-/// do not serve is a defect, whatever the request: a single one, a token
-/// count or a pair. So is a row that asks for the word the gateway gives a
-/// request that names no model: the replay holds none of the gateway's
-/// rules for it. The one row that holds the request is replayed, a row of
-/// a sequence: no draw is made.
+/// Change one sequence row per case to check the refusal without sampling draws.
 #[test]
 fn a_families_row_that_asks_for_a_model_its_workers_do_not_serve_is_a_defect() {
     for asked in ["z", UNKNOWN_MODEL_ID] {
@@ -688,7 +577,6 @@ fn a_families_row_that_asks_for_a_model_its_workers_do_not_serve_is_a_defect() {
     }
 }
 
-/// Rows copied from the recorded sheet, whole.
 pub const INLINE: &str = r#"{
   "recorded_from": "670e901da5fa6592a748534ef9c52c40753ff733",
   "policy": "sticky-families",

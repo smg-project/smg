@@ -193,8 +193,8 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
 #[test]
 fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
     const KEY: &str = "found-key";
-    const FOUND: &str = "http://found:8000";
-    const CALLED: &str = "http://called:8000";
+    const FOUND: &str = "grpc://found:8000";
+    const CALLED: &str = "grpc://called:8000";
     let (leader, led) = replica();
     leader.set_term(1);
     let leading = WorkerObjects::new(Arc::clone(&leader)).holder();

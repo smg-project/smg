@@ -8,6 +8,8 @@
     reason = "the store's table of worker records leaves the crate, and its types with it"
 )]
 
+#[cfg(any(test, feature = "controller"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
@@ -16,6 +18,7 @@ pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
 use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
+use crate::tracking::LeaseId;
 
 /// A write of a row by a caller that did not register it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,37 +370,58 @@ pub(crate) fn blank(name: &str) -> bool {
     name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The low bits of a life's number hold the store's epoch, counted from the
-/// door's base; the leader's term stands above them.
-pub(crate) const EPOCH_BITS: u32 = 40;
+/// The leader's term stands above the registration count.
+const COUNT_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
-/// The bound of a base and of an epoch, each: their sum and one stay inside
-/// the low bits.
-pub const HALF: u64 = 1 << (EPOCH_BITS - 1);
+/// Bases in the lower half leave at least half the counts for writes.
+pub const HALF: u64 = 1 << (COUNT_BITS - 1);
+const LAST_COUNT: u64 = (1 << COUNT_BITS) - 1;
 
-/// The number of the life a registration makes under `term` in a store that
-/// stands at `epoch`, at a door whose count starts at `base`.
-///
-/// Every life the store held was numbered at an earlier epoch of this term
-/// or under an earlier term, and a registration moves the epoch, so no two
-/// lives share a number, the later of two lives of one run under one term
-/// has the higher one, and the id of a URL's next life is one no life of it
-/// had. Another run under the same term counts from another base. A term
-/// past 2^24, or a base or an epoch past 2^39, would carry into the other's
-/// bits, and a number that wraps repeats: a debug build asserts the three
-/// bounds (a term a second for half a year, a thousand writes a second for
-/// seventeen years).
-pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
-    debug_assert!(
-        term >> (u64::BITS - EPOCH_BITS) == 0,
-        "a term past its 24 bits: {term}"
-    );
-    debug_assert!(base < HALF, "a base past its 39 bits: {base}");
-    debug_assert!(epoch < HALF, "an epoch past its 39 bits: {epoch}");
-    (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
+/// Runs draw their own bases in case a term recurs. Zero means a part did
+/// not fit and must not be registered.
+pub fn life(term: u64, base: u64, used: u64) -> u64 {
+    if term >= 1 << LeaseId::TERM_BITS || base >= HALF || used >= LAST_COUNT - base {
+        return 0;
+    }
+    (term << COUNT_BITS) | (base + used + 1)
 }
 
-/// A draw of where a run's count starts, below [`HALF`]: 39 bits of a hash
+/// Only new lives spend counts. The registration lock covers the capacity
+/// check and every rank, so status writes and restores cannot spend a reservation.
+#[cfg(any(test, feature = "controller"))]
+pub(crate) struct Incarnations {
+    last: AtomicU64,
+}
+
+#[cfg(any(test, feature = "controller"))]
+impl Incarnations {
+    pub(crate) fn after(last: u64) -> Self {
+        Self {
+            last: AtomicU64::new(last),
+        }
+    }
+
+    fn first(&self, term: u64, base: u64) -> Option<u64> {
+        let start = life(term, base, 0);
+        let next = self.last.load(Ordering::Relaxed).checked_add(1)?.max(start);
+        (start != 0 && next >> COUNT_BITS == term).then_some(next)
+    }
+
+    pub(crate) fn fits(&self, term: u64, base: u64, count: u64) -> bool {
+        count == 0
+            || self
+                .first(term, base)
+                .is_some_and(|first| count <= LAST_COUNT - (first & LAST_COUNT) + 1)
+    }
+
+    pub(crate) fn next(&self, term: u64, base: u64) -> Option<u64> {
+        let next = self.first(term, base)?;
+        self.last.store(next, Ordering::Relaxed);
+        Some(next)
+    }
+}
+
+/// A draw of where a run's count starts, below [`HALF`]: 32 bits of a hash
 /// under the keys the standard library draws for a process's maps, so the
 /// crate gains no generator for one number. Each call draws anew. A run
 /// calls it once for its count of lives, and hands that value to every
