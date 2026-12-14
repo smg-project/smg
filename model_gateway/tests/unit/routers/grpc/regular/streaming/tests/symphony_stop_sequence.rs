@@ -1576,6 +1576,9 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         // Rows before one no token of the chunk takes scored earlier chunks.
         ("cdef", "cbd", &[2]),
         ("cdef", "cbe", &[]),
+        // A last row no token of the chunk takes scored a stop the worker trimmed.
+        ("cdef", "dg", &[0]),
+        ("cdef", "bdg", &[1]),
     ] {
         let ids = marked_ids(scored);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
