@@ -6,6 +6,7 @@
 //! differs per wire (the fields it adds, how it names its version) stays in
 //! the wire's module.
 
+use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 
 use crate::servicer::Shared;
@@ -53,6 +54,30 @@ impl Capacity {
             max_total_num_tokens: shared.kv_capacity_tokens(),
         }
     }
+}
+
+/// SGLang scales each handshake to the flag's units. Split either source
+/// across attention ranks as in Python's `sglang.warmup.warmup_inputs`.
+pub(crate) fn rank_windows(engines: &[ConnectedEngine], launcher: i32, width: u64) -> Vec<i32> {
+    let share = |total: u64| match total {
+        0 => 0,
+        _ => i32::try_from((total / width).max(1)).unwrap_or(i32::MAX),
+    };
+    if launcher > 0 {
+        return vec![share(launcher as u64); engines.len()];
+    }
+    let mut windows = vec![0; engines.len()];
+    for engine in engines {
+        let ready = &engine.ready_response;
+        let rank = engine
+            .engine_id
+            .engine_index()
+            .unwrap_or(ready.data_parallel_rank);
+        if let Some(window) = windows.get_mut(rank as usize) {
+            *window = share(ready.max_num_seqs);
+        }
+    }
+    windows
 }
 
 /// The proto's rank numbers of the `count` ranks a servicer serves: `0..count`.
