@@ -254,7 +254,7 @@ fn a_row_names_the_cells_that_use_it_and_a_kind_no_cell_writes_names_none() {
 }
 
 #[test]
-fn each_cell_counts_once_for_each_kind_of_step_and_expectation() -> Result<()> {
+fn every_kind_has_a_row_that_counts_each_cell_once() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells/scorers");
     let cells = [
         cell_with("basic", "{}"),
@@ -264,17 +264,32 @@ fn each_cell_counts_once_for_each_kind_of_step_and_expectation() -> Result<()> {
     let coverage = Coverage::read(&cells)?;
     let all = &["basic", "fewest-sessions", "least-cost"];
     let scorers = &["fewest-sessions", "least-cost"];
-    let rows: [(&str, &[&str]); 7] = [
+    let rows: &[(&str, &[&str])] = &[
         ("script[].send", all),
         ("script[].wait", &["basic"]),
         ("script[].until", &["least-cost"]),
         ("script[].state_load", &["least-cost"]),
+        ("script[].mark", &[]),
+        ("script[].join", &[]),
+        ("script[].leave", &[]),
+        ("script[].restart", &[]),
+        ("script[].pause", &[]),
+        ("script[].resume", &[]),
+        ("script[].kill", &[]),
+        ("script[].health", &[]),
+        ("script[].reports", &[]),
+        ("script[].spec", &[]),
+        ("script[].load", &[]),
+        ("script[].load_rate", &[]),
+        ("script[].end_load", &[]),
+        ("script[].together", &[]),
         ("expect[].answers", all),
         ("expect[].received", scorers),
+        ("expect[].peak", &[]),
         ("expect[].metric", scorers),
     ];
     assert_eq!(coverage.cells_by_kind.len(), rows.len());
-    for (kind, names) in rows {
+    for &(kind, names) in rows {
         assert_eq!(coverage.cells_by_kind[kind].as_slice(), names, "{kind}");
     }
     Ok(())

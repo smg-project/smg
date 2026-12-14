@@ -1,0 +1,1 @@
+PR #11724 PRRT_kwDOQarUxs7C-kMO remains open. In resident-work and least-cost, /workers can show the monitor snapshot (model_gateway/src/server.rs:985) before placement uses it (crates/grand_central/src/engine/in_process/task.rs:91-95,395-399). A shared worker snapshot needs changes beyond this PR's scope, and the worker rules forbid adding a load wait.

@@ -24,15 +24,6 @@ const KNOWN_GAPS: &str = "coverage-gaps.txt";
 /// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
 const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
 const CELLS_NAMED: usize = 3;
-const CELL_FILE_KINDS: [&str; 7] = [
-    "script[].send",
-    "script[].wait",
-    "script[].until",
-    "script[].state_load",
-    "expect[].answers",
-    "expect[].received",
-    "expect[].metric",
-];
 
 /// The cells that use each path and choice of the spec's schema and each
 /// kind of the cell file, beside the lines of the known gaps file.
@@ -255,8 +246,27 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
     }
 }
 
-fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
-    let steps = cell.script.iter().map(|step| match step {
+macro_rules! cell_file_kinds {
+    (
+        script { $($step:pat => $step_kind:literal,)+ }
+        expect { $($expectation:pat => $expect_kind:literal,)+ }
+    ) => {
+        const CELL_FILE_KINDS: &[&str] = &[$($step_kind,)+ $($expect_kind,)+];
+
+        fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
+            let steps = cell.script.iter().map(|step| match step {
+                $($step => $step_kind,)+
+            });
+            let expectations = cell.expect.iter().map(|entry| match &entry.expectation {
+                $($expectation => $expect_kind,)+
+            });
+            steps.chain(expectations).collect()
+        }
+    };
+}
+
+cell_file_kinds! {
+    script {
         Step::Send(_) => "script[].send",
         Step::Wait(_) => "script[].wait",
         Step::Until(_) => "script[].until",
@@ -275,14 +285,13 @@ fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
         Step::LoadRate(_) => "script[].load_rate",
         Step::EndLoad(_) => "script[].end_load",
         Step::Together(_) => "script[].together",
-    });
-    let expectations = cell.expect.iter().map(|entry| match &entry.expectation {
+    }
+    expect {
         Expectation::Answers(_) => "expect[].answers",
         Expectation::Received(_) => "expect[].received",
         Expectation::Peak(_) => "expect[].peak",
         Expectation::Metric(_) => "expect[].metric",
-    });
-    steps.chain(expectations).collect()
+    }
 }
 
 fn table<'a>(heading: &str, rows: impl Iterator<Item = (&'a str, &'a [String])> + Clone) -> String {
