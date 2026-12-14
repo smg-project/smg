@@ -1041,8 +1041,10 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
 /// Floats written as `dtype`: their own bytes for `Float32`, rounded to
 /// nearest even for the half widths, the rounded and clamped value for
 /// `Uint8`. The dtype is matched once outside the loop, so the conversion
-/// inlines into it. A processor that writes its floats straight into a wire
-/// calls this too, so a value's word is the one the two-pass write gives it.
+/// inlines into it, except for `BFloat16`, whose loop is the out-of-line
+/// [`write_bf16_words`]. A processor that writes its floats straight into a
+/// wire calls this too, so a value's word is the one the two-pass write
+/// gives it.
 pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
@@ -1057,7 +1059,9 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 /// words of `dst`. The rounding is integer steps on each value alone, which
 /// the compiler runs on eight values at once where the target has 256-bit
 /// integer vectors: `multiversion` compiles the function with AVX2 and
-/// without and selects the clone at the first call.
+/// without and selects the clone at the first call. Every call goes through
+/// the pointer that choice sets, which a run of a few values does not repay;
+/// the callers hand it whole tile rows, patches and bands of rows.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
@@ -1737,12 +1741,13 @@ mod tests {
 
     use super::*;
 
-    /// Floats on the `bfloat16` wire take, in every lane of the vector loop
-    /// and in its tail, the word `f32_to_bf16_bits` gives each one alone:
-    /// every exponent of both signs with the mantissas around the rounding
-    /// point (ties to even either way, a carry into the exponent, the
-    /// infinities and NaN payloads), then pseudo-random bit patterns, written
-    /// at every length from 0 to 40 and at every start within a vector.
+    /// Floats on the `bfloat16` wire take the word `f32_to_bf16_bits` gives
+    /// each one alone, from whichever clone the dispatch selects: every
+    /// exponent of both signs with the mantissas around the rounding point
+    /// (ties to even either way, a carry into the exponent, the infinities
+    /// and NaN payloads), then pseudo-random bit patterns, written at every
+    /// length from 0 to 40 and at every start from 0 to 7, which on the AVX2
+    /// clone puts a value in every lane of an eight-value step and its tail.
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
