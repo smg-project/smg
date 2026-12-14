@@ -1,0 +1,1 @@
+fix(release): read a lockfile's diff as text, and a version move needs a version on both sides (#12121)

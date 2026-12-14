@@ -1,0 +1,1 @@
+fix(release): track smg-gateway-api and every lockfile that names a workspace crate (#12107)
