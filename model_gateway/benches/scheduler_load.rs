@@ -47,7 +47,7 @@ fn settings() -> SchedulerSettings {
     SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, Some(&yaml)).unwrap()
 }
 
-/// Enter the runtime for `spawn_dispatcher` and drop the guard before `block_on`.
+/// Call from a Tokio runtime context so `spawn_dispatcher` can use `tokio::spawn`.
 /// Keep the sender alive to keep the dispatcher's capacity watch open.
 fn build_running(capacity: u16) -> (Arc<PriorityScheduler>, watch::Sender<u16>) {
     let scheduler = PriorityScheduler::new(&settings(), capacity).expect("valid settings");

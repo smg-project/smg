@@ -4,8 +4,8 @@
 //! Criterion counts 300 single-token chunks plus completion for per-chunk timing (ns).
 //! Each row prints allocation calls and bytes per stream or per reader assignment.
 //!
-//! This target shares the harness with `stream_state_machines` but keeps its gated rows separate
-//! (`.github/bench-gates/stream-state-machines.toml`).
+//! We share `StreamBench` but build separately to avoid changing inlining in the gated
+//! `stream_state_machines` rows (`.github/bench-gates/stream-state-machines.toml`).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
