@@ -1736,13 +1736,15 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), or a signal the document
     /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` role takes one name more,
-    /// `sent.uncached_tokens`: a send counts there at the prompt left to
-    /// prefill, and a request at its estimate of that. A load limit of the
-    /// `prefill` or `decode` role takes it too in a host's own process,
-    /// where `pd-pair` and `epd` bindings alone name its admission: the
-    /// standalone service refuses it there. A decode worker prefills
-    /// nothing, so the name reads whole tokens in that role.
+    /// A load limit of the `single` role takes two names more:
+    /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
+    /// and a request at its estimate of that) and `sent.in_flight` (every
+    /// worker load guard the host holds on that worker, under a host that
+    /// says `counting_worker_load`). A load limit of the `prefill` or
+    /// `decode` role takes `sent.uncached_tokens` too in a host's own
+    /// process, where `pd-pair` and `epd` bindings alone name its admission:
+    /// the standalone service refuses it there. A decode worker prefills
+    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -1894,6 +1896,14 @@ impl AdmissionLoadLimit {
     /// request of a held band is sized by the same rule, against the
     /// deepest holding its decision is named.
     pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
+
+    /// The requests in flight on a worker, as the host counts them on the
+    /// worker object (`Worker::load`): one of a load limit's own metrics,
+    /// read in the `single` role alone under a host that says it counts
+    /// worker load (`StageRegistry::counting_worker_load`). Unlike
+    /// `sent.requests`, a load report does not clear it: each request
+    /// counts from its guard's creation until that guard drops.
+    pub(crate) const IN_FLIGHT: &'static str = "sent.in_flight";
 
     /// The worker's own running window, as a load limit's `limit`.
     pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
