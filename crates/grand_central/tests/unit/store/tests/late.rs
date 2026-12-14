@@ -365,7 +365,7 @@ fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
     }
     let says = |id: LeaseId| {
         let held = store.held_pair(GATEWAY, id);
-        held.map(|(.., canary, row)| (canary, row))
+        held.map(|held| (held.canary, held.prefill_row))
     };
     assert_eq!([says(taken), says(left)], [Ok((true, 7)), Ok((false, 0))]);
 }
