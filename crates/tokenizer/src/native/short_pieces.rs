@@ -913,9 +913,11 @@ impl ShortVocab {
     /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes. The
     /// vocabulary is walked twice, once to count its short pieces and once
     /// to store them, so no list of them is made on the way.
-    /// The pieces the table does not take (longer than that, or empty) are
+    /// The pieces that have no short key (longer than that, or empty) are
     /// measured on the second walk, for [`Self::id_of_kind`]: the longest
-    /// of all, and the longest that starts with `prefix`.
+    /// of all, and the longest that starts with `prefix`. A short piece the
+    /// table refuses is not measured: each bound starts at
+    /// [`SHORT_PIECE_MAX_BYTES`], so the map is still asked for it.
     pub(crate) fn of<'a>(
         vocab: impl Iterator<Item = (&'a str, u32)> + Clone,
         prefix: &str,
@@ -941,8 +943,9 @@ impl ShortVocab {
 
     /// [`Self::id`] for a text of one kind: one that starts with the prefix
     /// the seed was given (`prefixed`), or any text. The map is not asked
-    /// for a text longer than the longest piece of that kind: it is no
-    /// piece, whatever the map would be asked.
+    /// for a text longer than the longest piece of that kind: no piece is
+    /// that long. `prefixed` is set only for a text that starts with the
+    /// prefix; the longest prefixed piece does not bound any other text.
     #[inline]
     pub(crate) fn id_of_kind(
         &self,
@@ -954,8 +957,10 @@ impl ShortVocab {
     }
 
     /// `map` asked for `text` where a piece of its kind can be that long.
-    /// Out of line: the probe of the table around it keeps its registers
-    /// as without the bound (inlined, the bound's reads spilled them).
+    /// Out of line, so that the probe of the table around it spills less:
+    /// inlined, the bound's reads spilled registers around the probe;
+    /// out of line, the probe reloads one address from the stack at each
+    /// slot it steps over.
     #[inline(never)]
     fn map_within(
         &self,

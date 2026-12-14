@@ -883,8 +883,8 @@ impl WordPieceEncoder {
     /// the whole word the unknown token. Each lookup goes through `short`;
     /// the model's map is asked only for a text no longer than the longest
     /// piece of its kind (a continuation is a text that starts with the
-    /// prefix): a longer one is no piece, so a long word costs a map ask
-    /// only at the lengths a piece has.
+    /// prefix): a longer one is no piece, so a long word costs map asks
+    /// only at lengths up to the longest piece of its kind.
     fn pieces(&self, run: &mut Run<'_>) {
         let Run {
             model,
@@ -904,6 +904,10 @@ impl WordPieceEncoder {
                 probe.push_str(rest);
                 (probe.as_str(), self.marker.len())
             };
+            debug_assert!(
+                lead == 0 || text.starts_with(&*self.marker),
+                "a continuation is bounded by the longest prefixed piece only if it starts with the prefix"
+            );
             let mut len = rest.len();
             let found = loop {
                 if let Some(id) = self
