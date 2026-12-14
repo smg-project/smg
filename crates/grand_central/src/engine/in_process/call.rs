@@ -37,8 +37,8 @@ pub(super) const ASKS: usize = 3;
 pub(super) const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
 
 /// Pair holds set before the first ask, including the pair of an encode request.
-/// Every spec must book a named decode with the prefill, even when only the decode
-/// is named. A separate decode decision would lose the target number.
+/// The engine books a named decode with its prefill, even when only the decode is named.
+/// This overrides `AfterPrefill` because a separate decision would lose the target number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Named {
     /// No pair hold here. This includes single requests and a decode named alone
