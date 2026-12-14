@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use crate::cell::{Cell, Expectation, Loaded, Step, SPEC_FILE};
+use crate::cell::{Cell, Loaded, SPEC_FILE};
 
 const SCHEMA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -39,7 +39,7 @@ const CELL_FILE_KINDS: [&str; 7] = [
 #[derive(Debug)]
 pub struct Coverage {
     cells_by_path: BTreeMap<String, Vec<String>>,
-    cells_by_kind: BTreeMap<&'static str, Vec<String>>,
+    cells_by_kind: BTreeMap<String, Vec<String>>,
     known_gaps: Vec<String>,
 }
 
@@ -63,9 +63,9 @@ impl Coverage {
             .into_iter()
             .map(|path| (path, Vec::new()))
             .collect();
-        let mut cells_by_kind: BTreeMap<&'static str, Vec<String>> = CELL_FILE_KINDS
-            .iter()
-            .map(|kind| (*kind, Vec::new()))
+        let mut cells_by_kind: BTreeMap<String, Vec<String>> = CELL_FILE_KINDS
+            .into_iter()
+            .map(|kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
             let spec = read_spec(cell)
@@ -101,7 +101,7 @@ impl Coverage {
         let kinds = self
             .cells_by_kind
             .iter()
-            .map(|(kind, cells)| (*kind, cells.as_slice()));
+            .map(|(kind, cells)| (kind.as_str(), cells.as_slice()));
         format!(
             "{}\n{}",
             table("spec path or choice", paths),
@@ -255,23 +255,15 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
     }
 }
 
-fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
-    let steps = cell.script.iter().filter_map(|step| match step {
-        Step::Send(_) => Some("script[].send"),
-        Step::Wait(_) => Some("script[].wait"),
-        Step::Until(_) => Some("script[].until"),
-        Step::StateLoad(_) => Some("script[].state_load"),
-        _ => None,
-    });
+fn kinds_of(cell: &Cell) -> BTreeSet<String> {
+    let steps = cell
+        .script
+        .iter()
+        .map(|step| format!("script[].{}", step.word()));
     let expectations = cell
         .expect
         .iter()
-        .filter_map(|entry| match &entry.expectation {
-            Expectation::Answers(_) => Some("expect[].answers"),
-            Expectation::Received(_) => Some("expect[].received"),
-            Expectation::Metric(_) => Some("expect[].metric"),
-            Expectation::Peak(_) => None,
-        });
+        .map(|entry| format!("expect[].{}", entry.word()));
     steps.chain(expectations).collect()
 }
 
