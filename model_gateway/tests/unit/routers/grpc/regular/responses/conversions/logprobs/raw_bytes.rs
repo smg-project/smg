@@ -57,7 +57,7 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             4,
             "Helloé",
             Some(vec![
-                (-1.0, b"Hello".as_slice(), "�".as_bytes()),
+                (-1.0, b"Hello".as_slice(), b"\xa8".as_slice()),
                 (-2.0, b"\xc3", b"\xa8"),
                 (-3.0, b"\xa9", b"\xa8"),
             ]),
@@ -142,6 +142,26 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             0,
             "h ",
             None,
+        ),
+        (
+            "a length cut through a replacement's first character",
+            byte_level_then(replace(" x", "X")),
+            json!({"h": 0, "Ġà": 1, "[UNK]": 2}),
+            vec![0, 1],
+            0,
+            "h ",
+            None,
+        ),
+        (
+            "a held release a later replacement rewrites",
+            sequence(json!([
+                {"type": "ByteFallback"}, replace("a", ""), replace("b", "ab"), {"type": "Fuse"}
+            ])),
+            json!({"a": 0, "b": 1, "[UNK]": 2}),
+            vec![0, 1],
+            1,
+            "ab",
+            Some(vec![(-2.0, b"ab".as_slice(), b"ab".as_slice())]),
         ),
     ] {
         let tokenizer = hf_tokenizer(decoder, vocab);

@@ -1300,10 +1300,12 @@ async fn a_panic_while_preparing_decoder_windows_reaches_the_choice_boundary() {
 
 #[tokio::test]
 async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_words() {
-    let wordpiece = hf_tokenizer(
-        json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
-        json!({"there": 0, "Hello": 1, "world": 2, "[UNK]": 3, "�": 4, "x�": 5}),
-    );
+    let wordpiece = |cleanup: bool| {
+        hf_tokenizer(
+            json!({"type": "WordPiece", "prefix": "##", "cleanup": cleanup}),
+            json!({"there": 0, "Hello": 1, "world": 2, "[UNK]": 3, "�": 4, "x�": 5}),
+        )
+    };
     let fallback = hf_tokenizer(
         json!({"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}),
         json!({" there": 0, "Hello": 1, " world": 2, "[UNK]": 3, " �": 4, " x�": 5}),
@@ -1323,7 +1325,7 @@ async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_word
             panic_outside: None,
         })
     };
-    let tokenizers = [wordpiece, fallback, sentencepiece].map(counted);
+    let tokenizers = [wordpiece(false), wordpiece(true), fallback, sentencepiece].map(counted);
     let rewriting = counted(hf_tokenizer(
         json!({"type": "Sequence", "decoders": [
             {"type": "ByteFallback"}, {"type": "Fuse"},

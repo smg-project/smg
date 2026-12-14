@@ -1401,10 +1401,19 @@ fn pending_at(text: &str, at: usize) -> &[u8] {
     &text.as_bytes()[start..at]
 }
 
+/// Whether `raw` runs past `rest`, its release, by an unfinished character
+/// alone: the end of the stream dropped it.
+fn cut_short(raw: &[u8], rest: &[u8]) -> bool {
+    raw.strip_prefix(rest).is_some_and(|tail| {
+        std::str::from_utf8(tail)
+            .is_err_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
+    })
+}
+
 /// Raw bytes, from the vocabulary or the byte stage, score a token where the
 /// decoder writes them as they are, and split a release held by earlier
-/// tokens where they spell it whole. Elsewhere a token gets the text the
-/// decoder writes for it at its position.
+/// tokens where they spell it whole and no later replacement matches in it.
+/// Elsewhere a token gets the text the decoder writes for it at its position.
 struct ScoreDecoder<'a> {
     windows: DecoderWindows,
     tokenizer: &'a dyn TokenizerTrait,
@@ -1434,34 +1443,37 @@ impl ScoreDecoder<'_> {
         let mut bytes = chain.raw_bytes(id)?;
         if *strip && !bytes.is_empty() {
             *strip = false;
-            if let Some(strip) = chain.leading_strip() {
-                let mut buffer = [0; 4];
-                let strip = strip.encode_utf8(&mut buffer).as_bytes();
-                if bytes.starts_with(strip) {
-                    bytes.drain(..strip.len());
-                }
-            }
+            chain.strip_start(&mut bytes);
         }
         Some((bytes, false))
     }
 
     /// The length each of `ids` takes of `release`, the text the stream
-    /// wrote when the last of them arrived, where their raw bytes spell it.
-    fn raw_split(&self, ids: &[u32], release: &[u8], mut strip: bool) -> Option<Vec<usize>> {
-        let mut rest = release;
+    /// wrote when the last of them arrived, where their raw bytes spell it
+    /// and later stages leave it as it is.
+    fn raw_split(&self, ids: &[u32], release: &str, mut strip: bool) -> Option<Vec<usize>> {
+        let mut rest = release.as_bytes();
+        let mut exact = true;
         let mut lengths = Vec::with_capacity(ids.len());
         for &id in ids {
-            let (bytes, _) = self.sampled_raw(id, &mut strip)?;
+            let (bytes, own) = self.sampled_raw(id, &mut strip)?;
+            exact &= own;
             rest = rest.strip_prefix(bytes.as_slice())?;
             lengths.push(bytes.len());
         }
-        rest.is_empty().then_some(lengths)
+        let kept = exact
+            || self
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.keeps(release));
+        (rest.is_empty() && kept).then_some(lengths)
     }
 
     /// What the sampled token at `index` writes of `rest`, its release after
     /// `pending`, when raw bytes do not spell the release: raw bytes the
-    /// decoder writes as they are, all of `rest` for the token that `ends`
-    /// the release, else the decoder's text at its position.
+    /// decoder writes as they are or the end of the stream cut short, all of
+    /// `rest` for the token that `ends` the release, else the decoder's text
+    /// at its position.
     fn held_bytes(
         &self,
         index: usize,
@@ -1477,7 +1489,7 @@ impl ScoreDecoder<'_> {
                 .is_some_and(|chain| chain.writes_unchanged(pending, raw))
         };
         let bytes = match self.sampled_raw(id, strip) {
-            Some((raw, exact)) if exact || unchanged(&raw) => raw,
+            Some((raw, exact)) if exact || unchanged(&raw) || cut_short(&raw, rest) => raw,
             _ if ends => rest.to_vec(),
             _ => decode_at(
                 self.tokenizer,
@@ -1504,21 +1516,24 @@ impl ScoreDecoder<'_> {
         if let Some(bytes) = self.tokenizer.token_bytes(id) {
             return Ok(bytes);
         }
-        // At the start of the output a leading strip can take the
-        // alternative's first character.
-        let unchanged = self
-            .chain
-            .as_ref()
-            .filter(|chain| at > 0 || chain.leading_strip().is_none())
-            .and_then(|chain| {
-                chain
-                    .raw_bytes(id)
-                    .filter(|raw| chain.writes_unchanged(pending_at(text, at), raw))
-            });
+        let window = self.window(index);
+        let unchanged = self.chain.as_ref().and_then(|chain| {
+            let mut raw = chain.raw_bytes(id)?;
+            // A leading strip takes the first character of the first piece
+            // of the output; a piece held before this one may have been it.
+            if at == 0 && chain.strips_start() {
+                if !window.is_empty() {
+                    return None;
+                }
+                chain.strip_start(&mut raw);
+            }
+            chain
+                .writes_unchanged(pending_at(text, at), &raw)
+                .then_some(raw)
+        });
         if let Some(bytes) = unchanged {
             return Ok(bytes);
         }
-        let window = self.window(index);
         let decode = |skip| {
             decode_at(self.tokenizer, window, id, skip)
                 .map_err(|error| format!("Failed to decode alternative token {id}: {error}"))
@@ -1731,10 +1746,10 @@ async fn visible_positions(
                             .get(start..byte_end)
                             .is_some_and(|part| part.contains(char::REPLACEMENT_CHARACTER)));
                 strip = start == 0;
-                let release = &text.as_bytes()[start..byte_end];
                 raw_lengths = split
-                    .then(|| decoder.raw_split(&ids[index..group_end], release, strip))
+                    .then(|| text.get(start..byte_end))
                     .flatten()
+                    .and_then(|release| decoder.raw_split(&ids[index..group_end], release, strip))
                     .map(Vec::into_iter);
             }
             if split {

@@ -113,10 +113,22 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
 }
 
 #[test]
-fn shape_top_logprobs_keeps_the_sample_then_every_requested_rank() {
-    for (count, sample_rank) in [(0, 1), (1, 1), (1, 5), (5, 3), (5, 5), (5, 6), (20, 21)] {
+fn shape_top_logprobs_keeps_the_sample_then_each_rank_and_repeats_it_only_in_a_full_row() {
+    // (requested ranks, the sample's rank, ranks the engine filled)
+    for (count, sample_rank, filled) in [
+        (0, 1, 0),
+        (1, 1, 1),
+        (1, 5, 1),
+        (5, 3, 5),
+        (5, 5, 5),
+        (5, 6, 5),
+        (20, 21, 20),
+        (2, 1, 1),
+        (5, 2, 3),
+        (3, 4, 2),
+    ] {
         let entries: Vec<_> = std::iter::once(sample_rank)
-            .chain(1..=count)
+            .chain(1..=filled)
             .map(|rank| TokenLogprob {
                 token_id: rank * 10,
                 logprob: -(rank as f32),
@@ -124,16 +136,16 @@ fn shape_top_logprobs_keeps_the_sample_then_every_requested_rank() {
             })
             .collect();
         let row = shape_top_logprobs(&entries, count as usize);
-        let ranked = sample_rank <= count;
+        let full = sample_rank <= filled && filled == count;
         let ranks: Vec<_> = std::iter::once(sample_rank)
             .filter(|_| count > 0)
-            .chain((1..=count).filter(|&rank| rank != sample_rank))
-            .chain(std::iter::once(sample_rank).filter(|_| ranked))
+            .chain((1..=filled).filter(|&rank| rank != sample_rank))
+            .chain(std::iter::once(sample_rank).filter(|_| full))
             .collect();
         assert_eq!(
             row.token_ids,
             ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
-            "count={count}, sample={sample_rank}"
+            "count={count}, sample={sample_rank}, filled={filled}"
         );
         assert_eq!(
             row.values,

@@ -278,6 +278,9 @@ pub struct DecoderChain<'a> {
     /// The characters of the literal patterns after the byte stage; `None`
     /// when a later stage can join pieces in any other way.
     pattern_chars: Option<String>,
+    /// The patterns of the replacements after the byte stage; `None` when
+    /// one is not literal.
+    replacements: Option<Vec<String>>,
 }
 
 impl<'a> DecoderChain<'a> {
@@ -312,28 +315,37 @@ impl<'a> DecoderChain<'a> {
             .first()
             .is_some_and(|step| is_bytes(step))
             .then(|| after.remove(0));
+        let pattern = |step: &DecoderWrapper| {
+            let rule = serde_json::to_value(step).ok()?;
+            rule["pattern"]["String"].as_str().map(str::to_owned)
+        };
         let mut strip = None;
+        // Each of these rewrites a piece on its own, cleanup included.
         let pattern_chars = match after.as_slice() {
-            [DecoderWrapper::WordPiece(words)] if bytes.is_none() && !words.cleanup => {
+            [DecoderWrapper::WordPiece(_)
+            | DecoderWrapper::CTC(_)
+            | DecoderWrapper::Metaspace(_)]
+                if bytes.is_none() =>
+            {
                 Some(String::new())
             }
-            [DecoderWrapper::CTC(ctc)] if bytes.is_none() && !ctc.cleanup => Some(String::new()),
-            [DecoderWrapper::Metaspace(_)] if bytes.is_none() => Some(String::new()),
             _ => after.iter().try_fold(String::new(), |mut patterns, step| {
                 match step {
                     DecoderWrapper::Fuse(_) => {}
                     DecoderWrapper::Strip(rule) if rule.start == 1 && rule.stop == 0 => {
                         strip = Some(rule.content);
                     }
-                    DecoderWrapper::Replace(_) => {
-                        let rule = serde_json::to_value(step).ok()?;
-                        patterns.push_str(rule["pattern"]["String"].as_str()?);
-                    }
+                    DecoderWrapper::Replace(_) => patterns.push_str(&pattern(step)?),
                     _ => return None,
                 }
                 Some(patterns)
             }),
         };
+        let replacements = after
+            .iter()
+            .filter(|step| replaces(step))
+            .map(|step| pattern(step))
+            .collect();
         Some(Self {
             tokenizer,
             position_free: before.iter().all(|step| replaces(step)),
@@ -341,6 +353,7 @@ impl<'a> DecoderChain<'a> {
             bytes,
             strip,
             pattern_chars,
+            replacements,
         })
     }
 
@@ -371,9 +384,33 @@ impl<'a> DecoderChain<'a> {
         })
     }
 
-    /// The character a leading strip removes at the start of the output.
-    pub fn leading_strip(&self) -> Option<char> {
-        self.strip
+    /// Whether a leading strip can remove a character at the start of the
+    /// output.
+    pub fn strips_start(&self) -> bool {
+        self.strip.is_some()
+    }
+
+    /// Removes from `bytes`, written at the start of the output, the
+    /// character a leading strip takes.
+    pub fn strip_start(&self, bytes: &mut Vec<u8>) {
+        let Some(strip) = self.strip else {
+            return;
+        };
+        let mut buffer = [0; 4];
+        let strip = strip.encode_utf8(&mut buffer).as_bytes();
+        if bytes.starts_with(strip) {
+            bytes.drain(..strip.len());
+        }
+    }
+
+    /// Whether later stages write `release`, the text of several pieces, as
+    /// it is: no replacement after the byte stage matches in it.
+    pub fn keeps(&self, release: &str) -> bool {
+        self.replacements.as_ref().is_some_and(|patterns| {
+            !patterns
+                .iter()
+                .any(|pattern| release.contains(pattern.as_str()))
+        })
     }
 
     /// Whether the decoder writes `raw`, a piece's bytes past the start of
@@ -1000,7 +1037,14 @@ mod tests {
         let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
         let metaspace =
             json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"});
+        let wordpiece = json!({"type": "WordPiece", "prefix": "##", "cleanup": true});
+        let ctc = json!({
+            "type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": true
+        });
+        let each_piece = vec![Some(0), Some(1), Some(2)];
         for (decoders, ids, expected) in [
+            (json!([wordpiece]), vec![3, 4, 5], each_piece.clone()),
+            (json!([ctc]), vec![3, 4, 5], each_piece),
             (
                 json!([byte_level, replace("t", "�")]),
                 vec![0, 1, 1, 1, 2],
