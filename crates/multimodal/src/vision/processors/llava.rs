@@ -2410,15 +2410,17 @@ mod tests {
         imagenet.image_mean = Some(vec![0.485, 0.456, 0.406]);
         imagenet.image_std = Some(vec![0.229, 0.224, 0.225]);
         let other = LlavaNextProcessor::new().with_preprocessor_config(&imagenet);
-        let other_formula = other
+        assert!(
+            other.base.transforms.patch_formula.is_some(),
+            "the formula reproduces ImageNet's table"
+        );
+        let own = LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
+        let mut swapped = own.clone();
+        swapped
             .base
             .transforms
             .patch_formula
-            .clone()
-            .expect("the formula reproduces ImageNet's table");
-        let own = LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
-        let mut swapped = own.clone();
-        swapped.base.transforms.patch_formula = Some(other_formula);
+            .clone_from(&other.base.transforms.patch_formula);
         let wide = lcg_rgb_image(97, 31, 31);
         let square = lcg_rgb_image(64, 64, 32);
         for batch in [vec![&square, &wide], vec![&wide, &square], vec![&square]] {
