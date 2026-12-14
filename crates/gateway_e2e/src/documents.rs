@@ -17,7 +17,7 @@ use tokio::{process::Command, task::JoinSet, time::timeout};
 
 use crate::{
     files,
-    suite::{self, Outcome},
+    suite::{self, Outcome, RunFolder},
 };
 
 const DOCUMENTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/documents");
@@ -135,20 +135,20 @@ fn load(names: &[String]) -> Result<BTreeMap<String, Case>> {
     Ok(cases)
 }
 
-/// Runs the named cases, or every case, and returns the private run folder and its outcomes.
+/// Runs the named cases, or all cases, and returns the run path, cleanup handle and outcomes.
 pub async fn run(
     gateway: &Path,
     names: &[String],
     jobs: Option<usize>,
-) -> Result<(PathBuf, Vec<Outcome>)> {
+) -> Result<(PathBuf, RunFolder, Vec<Outcome>)> {
     let cases = load(names)?;
     let jobs = jobs.unwrap_or_else(|| {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         (cores / 2).clamp(1, 8)
     });
-    let out = suite::new_run_folder()?;
+    let (out, folder) = suite::new_run_folder()?;
     let outcomes = run_cases(cases, gateway, &out, jobs).await?;
-    Ok((out, outcomes))
+    Ok((out, folder, outcomes))
 }
 
 async fn run_cases(
