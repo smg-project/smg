@@ -39,16 +39,19 @@ while [ $# -gt 0 ]; do
     *) targets+=("$1"); shift ;;
   esac
 done
-# A run is bounded: libFuzzer reads a total time of zero as no bound at all.
+# A run is bounded: libFuzzer reads a total time of zero as no bound at all, and so one too long
+# for the 32 bits it keeps the seconds in.
 for number in "$minutes" "$jobs" "$max_len"; do
   case $number in
-    ''|*[!0-9]*|0*) echo "run.sh: not a positive number: $number" >&2; exit 2 ;;
+    ''|*[!0-9]*|0*|???????*) echo "run.sh: not a number from 1 to 999999: $number" >&2; exit 2 ;;
   esac
 done
 
 cd "$here"
+# Listed in an assignment, so that a `cargo fuzz` that cannot list stops the script here.
+listed=$(cargo +nightly fuzz list)
 if [ ${#targets[@]} -eq 0 ]; then
-  mapfile -t targets < <(cargo +nightly fuzz list)
+  mapfile -t targets <<< "$listed"
 fi
 # A target dir of its own when the caller names one, so that the instrumented build never mixes
 # with the workspace's artifacts.
@@ -66,7 +69,7 @@ mkdir -p "$logs" "$artifacts" corpus
 
 if [ -z "$summary_only" ]; then
   # `cargo fuzz build` takes one target or all of them.
-  if [ "${#targets[@]}" -eq "$(cargo +nightly fuzz list | wc -l)" ]; then
+  if [ "${#targets[@]}" -eq "$(wc -l <<< "$listed")" ]; then
     cargo +nightly fuzz build --sanitizer "$sanitizer" "${target_dir[@]}"
   else
     for target in "${targets[@]}"; do
@@ -77,6 +80,9 @@ fi
 
 run_one() {
   local target=$1
+  # An earlier run's log and exit code go first: a run that stops before its target starts then
+  # reads as one that never ran, not as the earlier run.
+  rm -f "$logs/$target.log" "$logs/$target.exit"
   mkdir -p "corpus/$target" "$artifacts/$target"
   # The spec fixtures seed spec_bytes, each named by its folder too. spec_shaped reads structured
   # bytes, and empty bytes already give it a whole document, so it starts with no seed.
@@ -89,7 +95,6 @@ run_one() {
   # A run that ends with an error leaves its exit code beside its log: with a crash there is an
   # artifact too, and without one (a target the host killed, an artifact that could not be
   # written) the code is all that says so.
-  rm -f "$logs/$target.exit"
   cargo +nightly fuzz run --sanitizer "$sanitizer" "${target_dir[@]}" "$target" "corpus/$target" -- \
     -max_total_time=$((minutes * 60)) -max_len="$max_len" -timeout=10 -print_final_stats=1 \
     -artifact_prefix="$artifacts/$target/" > "$logs/$target.log" 2>&1 || echo $? > "$logs/$target.exit"
@@ -120,8 +125,11 @@ document_of() {
 }
 
 if [ -z "$summary_only" ]; then
+  # What this run finds is newer than this file.
+  touch "$logs/started"
   # The runs are waited for by pid; a run that ended leaves the list, so a later `wait -n` never
-  # names a job already reaped.
+  # names a job already reaped. A run that failed says so in the summary, by its missing log or
+  # its exit code.
   runs=()
   running=0
   for target in "${targets[@]}"; do
@@ -136,13 +144,14 @@ if [ -z "$summary_only" ]; then
       running=$((running - 1))
     fi
   done
-  [ ${#runs[@]} -eq 0 ] || wait "${runs[@]}"
+  [ ${#runs[@]} -eq 0 ] || wait "${runs[@]}" || true
   # A spec_shaped artifact's bytes mean a document only beside the bases they were made with, so
   # its document is kept as YAML, outside artifacts/, where every file counts as a crash. A
-  # document fmt does not give leaves the crash, and the exit code, as they are. A document
-  # already there was written beside the bases its artifact was found with, and stays.
+  # document fmt does not give leaves the crash, and the exit code, as they are. Only this
+  # run's artifacts are read: an earlier one was found beside other bases, and a document
+  # already there was written beside its own, and stays.
   if [ -d "$artifacts/spec_shaped" ]; then
-    mapfile -t shaped < <(find "$artifacts/spec_shaped" -type f | sort)
+    mapfile -t shaped < <(find "$artifacts/spec_shaped" -type f -newer "$logs/started" | sort)
     for artifact in "${shaped[@]}"; do
       mkdir -p "$documents/spec_shaped"
       document="$documents/spec_shaped/$(basename "$artifact").yaml"
@@ -169,9 +178,9 @@ for target in "${targets[@]}"; do
   # binary): that fails the run as a crash does, and so does an exit code with no artifact. A
   # crash while the corpus loads comes before the first status line, so the crashes are read
   # first.
-  executions=$(grep -oE '^#[0-9]+' "$log" | tail -1 | tr -d '#' || true)
-  per_second=$(grep -oE 'exec/s:? *[0-9]+' "$log" | tail -1 | grep -oE '[0-9]+$' || true)
-  edges=$(grep -o 'cov: [0-9]*' "$log" | tail -1 | awk '{print $2}' || true)
+  executions=$(grep -oE '^#[0-9]+' "$log" 2>/dev/null | tail -1 | tr -d '#' || true)
+  per_second=$(grep -oE 'exec/s:? *[0-9]+' "$log" 2>/dev/null | tail -1 | grep -oE '[0-9]+$' || true)
+  edges=$(grep -o 'cov: [0-9]*' "$log" 2>/dev/null | tail -1 | awk '{print $2}' || true)
   # A target the label never ran has no directories yet: zero units, zero crashes, and the
   # table goes on (set -e would otherwise stop at the first missing one under --summary-only).
   units=0

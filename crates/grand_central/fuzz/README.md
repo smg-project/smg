@@ -55,17 +55,17 @@ It then runs each target for the bounded time and prints a Markdown table, one r
 ```
 
 It exits 1 when any target has a crash, never ran, or ended with an error and no artifact.
-It exits 2 for an unknown option or a number that is not positive.
+It exits 2 for an unknown option or a number outside 1 to 999999.
 Logs go to `logs/<label>/<target>.log` and crash inputs to `artifacts/<label>/<target>/`.
 The growing corpus is under `corpus/<target>/`, shared by every label.
 For each `spec_shaped` crash, `run.sh` also writes the document its bytes meant to `documents/<label>/spec_shaped/<artifact-name>.yaml`.
-A document already there is kept, so a later run under the same label does not write it again from other bases.
+It writes one only for a crash of that run, and keeps a document already there, so a later run does not write one from other bases.
 With `CARGO_TARGET_DIR` set, the instrumented build goes to `$CARGO_TARGET_DIR/grand-central-fuzz`.
 
 One target by hand, with libFuzzer's own options after `--`:
 
 ```sh
-cargo +nightly fuzz run --sanitizer none spec_bytes corpus/spec_bytes -- -max_total_time=600
+cargo +nightly fuzz run --sanitizer none spec_bytes -- -max_total_time=600
 ```
 
 The sanitizer is off by default, because the fuzz crate forbids `unsafe` code and Grand Central denies it.
