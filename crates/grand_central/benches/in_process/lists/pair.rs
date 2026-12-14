@@ -15,9 +15,9 @@
 //!   another model, so no prompt match is needed.
 //!
 //! Every worker has a report. Prefills use positive generation rates as measured input rates,
-//! the only drain their records read. If the spec declares the `signal_cost` signal, each
-//! decode reports it. `--overloaded 1` targets only decodes for steering. See [`DEFAULT`]
-//! for overloaded prefills.
+//! the only drain their records read. If the spec declares `kv_tokens_held`, as in the
+//! `pair_signal_cost` cell, each decode reports it. `--overloaded 1` targets only decodes
+//! for steering. See [`DEFAULT`] for overloaded prefills.
 //!
 //! `--refused-set 1` adds refusal tracking to [`Gates`]. With that set and one caller making
 //! individual decisions, `--flips 1` refuses and reopens the first prefill before each decision.
