@@ -49,6 +49,10 @@ enum Cmd {
         /// Gateway binary (defaults to `smg` beside this program)
         #[arg(long)]
         gateway_bin: Option<PathBuf>,
+        /// Run folder, new or empty, kept after the run (defaults to a private
+        /// temporary folder, removed when every case passed)
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Cases to run at once (defaults to half the cores, at most 8)
         #[arg(long)]
         jobs: Option<usize>,
@@ -128,15 +132,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Coverage(args) => coverage(args),
         Cmd::Documents {
             gateway_bin,
+            out,
             jobs,
             names,
         } => {
             let gateway = program(gateway_bin, "smg")?;
             let runtime = Builder::new_current_thread().enable_all().build()?;
-            let (out, folder, outcomes) =
-                runtime.block_on(documents::run(&gateway, &names, jobs))?;
+            let (out, made, outcomes) =
+                runtime.block_on(documents::run(&gateway, &names, out.as_deref(), jobs))?;
             let code = report(&outcomes);
-            match suite::close_run_folder(&out, Some(folder), &outcomes) {
+            match suite::close_run_folder(&out, made, &outcomes) {
                 Ok(Some(line)) => println!("{line}"),
                 Ok(None) => {}
                 Err(error) => eprintln!("gateway-e2e: {error:#}"),

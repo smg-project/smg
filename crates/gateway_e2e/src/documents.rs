@@ -16,7 +16,7 @@ use serde_yaml::Value;
 use tokio::{process::Command, task::JoinSet, time::timeout};
 
 use crate::{
-    files,
+    bed, files,
     suite::{self, Outcome, RunFolder},
 };
 
@@ -135,20 +135,47 @@ fn load(names: &[String]) -> Result<BTreeMap<String, Case>> {
     Ok(cases)
 }
 
-/// Runs the named cases, or all cases, and returns the run path, cleanup handle and outcomes.
+/// Runs the named cases, or all, in `out` or else a new private folder, whose handle
+/// it returns. Each case creates its files anew, so `out` must be new or empty.
 pub async fn run(
     gateway: &Path,
     names: &[String],
+    out: Option<&Path>,
     jobs: Option<usize>,
-) -> Result<(PathBuf, RunFolder, Vec<Outcome>)> {
+) -> Result<(PathBuf, Option<RunFolder>, Vec<Outcome>)> {
     let cases = load(names)?;
+    // Each check starts in its case's folder, where a relative path leads elsewhere.
+    let gateway = bed::program(gateway)?;
     let jobs = jobs.unwrap_or_else(|| {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         (cores / 2).clamp(1, 8)
     });
-    let (out, folder) = suite::new_run_folder()?;
-    let outcomes = run_cases(cases, gateway, &out, jobs).await?;
-    Ok((out, folder, outcomes))
+    let (out, made) = match out {
+        Some(out) => {
+            new_or_empty(out)?;
+            (out.to_path_buf(), None)
+        }
+        None => {
+            let (out, folder) = suite::new_run_folder()?;
+            (out, Some(folder))
+        }
+    };
+    let outcomes = run_cases(cases, &gateway, &out, jobs).await?;
+    Ok((out, made, outcomes))
+}
+
+fn new_or_empty(out: &Path) -> Result<()> {
+    files::own_folders()
+        .recursive(true)
+        .create(out)
+        .with_context(|| format!("creating {}", out.display()))?;
+    let mut entries = fs::read_dir(out).with_context(|| format!("reading {}", out.display()))?;
+    ensure!(
+        entries.next().is_none(),
+        "the run folder {} is not empty: name a new or empty folder",
+        out.display()
+    );
+    Ok(())
 }
 
 async fn run_cases(

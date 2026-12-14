@@ -1,4 +1,4 @@
-use std::{env, os::unix::fs::PermissionsExt};
+use std::{env, os::unix::fs::PermissionsExt, path::Component};
 
 use super::*;
 
@@ -11,6 +11,18 @@ fn built_gateway() -> Result<Option<PathBuf>> {
         .context("finding the build folder")?;
     let gateway = profile.join("smg");
     Ok(gateway.try_exists()?.then_some(gateway))
+}
+
+/// `path` written from the current folder.
+fn relative(path: &Path) -> Result<PathBuf> {
+    let here = env::current_dir()?;
+    let shared = here
+        .components()
+        .zip(path.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = here.components().skip(shared).map(|_| Component::ParentDir);
+    Ok(up.chain(path.components().skip(shared)).collect())
 }
 
 fn stand_in(dir: &Path, script: &str) -> Result<PathBuf> {
@@ -114,6 +126,42 @@ async fn changing_one_expected_text_fails_each_of_five_refusals() -> Result<()> 
             "{outcome:?}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relative_gateway_path_reaches_each_case_folder_whole() -> Result<()> {
+    let (programs, out) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let gateway = stand_in(programs.path(), "echo \"$0\"\nexit 1")?;
+    let names = ["syntax/unknown-key".to_owned()];
+    let (_, _, outcomes) = run(&relative(&gateway)?, &names, Some(out.path()), Some(1)).await?;
+    let [outcome] = outcomes.as_slice() else {
+        bail!("expected one result, got {outcomes:?}");
+    };
+    let started = files::read_document(&outcome.dir.join("check.stdout"))?;
+    let whole = format!("{}\n", gateway.canonicalize()?.display());
+    assert_eq!(String::from_utf8(started)?, whole, "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_named_run_folder_is_made_kept_and_refused_once_it_holds_files() -> Result<()> {
+    let (programs, root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let gateway = stand_in(programs.path(), "exit 1")?;
+    let out = root.path().join("runs").join("documents");
+    let names = ["syntax/unknown-key".to_owned()];
+    let (dir, made, outcomes) = run(&gateway, &names, Some(&out), Some(1)).await?;
+    assert_eq!(dir, out);
+    assert!(made.is_none(), "a named folder has no cleanup handle");
+    let [outcome] = outcomes.as_slice() else {
+        bail!("expected one result, got {outcomes:?}");
+    };
+    assert!(outcome.dir.join("check.stderr").is_file(), "{outcome:?}");
+
+    let Err(error) = run(&gateway, &names, Some(&out), Some(1)).await else {
+        bail!("a run folder that holds files was accepted");
+    };
+    assert!(error.to_string().contains("is not empty"), "{error:#}");
     Ok(())
 }
 

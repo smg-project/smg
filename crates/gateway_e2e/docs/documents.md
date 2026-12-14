@@ -3,7 +3,8 @@
 `gateway-e2e documents` checks policy files and the policies that routing
 flags produce. Each case runs `smg` once or twice. It needs no worker,
 listener, controller or traffic. Run this command separately from
-`gateway-e2e run`, which runs the behaviour cells.
+`gateway-e2e run`, which runs the behaviour cells. The `gateway-cells` CI
+job runs both against the `smg` it builds, and a failed case fails it.
 
 From the repository root on Unix, build the two binaries and run all cases
 or name the ones to run.
@@ -114,7 +115,10 @@ passed, 1 means a case failed, and 2 means the run could not start, for
 example because a name was unknown.
 
 A passing run removes its private temporary directory. A failed run prints
-its location. Look under `<group>/<case>/` for `input.yaml` or `input.json`
+its location. `--out DIR` names the run directory instead. The run keeps it,
+and it must be new or empty.
+
+Look under `<group>/<case>/` for `input.yaml` or `input.json`
 on a refusal, or for `printed.yaml` and `print.stderr` on a print.
 Each check writes `check.stdout` and `check.stderr`.
 If the YAML values differ, the harness also saves the parsed expectation as
