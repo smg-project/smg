@@ -5,7 +5,6 @@ admissions.{}.load_limits.{}[].headroom_percent
 admissions.{}.load_limits.{}[].limit = load.max_running
 admissions.{}.load_limits.{}[].reopen_at_percent
 admissions.{}.rate_limits[].mode = count-only
-admissions.{}.scheduler.mode = count-only
 admissions.{}.scheduler.queues[].can_preempt
 admissions.{}.scheduler.queues[].order = best-fit
 admissions.{}.scheduler.queues[].order = fifo
@@ -108,7 +107,6 @@ profiles.{}.score[].least-cost.terms.{load.active_kv_permille}
 profiles.{}.score[].least-cost.terms.{load.resident_tokens}
 profiles.{}.score[].least-cost.terms.{load.running}
 profiles.{}.score[].least-cost.terms.{load.waiting_uncached_tokens}
-profiles.{}.score[].least-cost.terms.{sent.requests}
 profiles.{}.score[].least-cost.terms.{sent.tokens}
 profiles.{}.score[].least-cost.unreported.over-least
 profiles.{}.score[].least-cost.unreported.over-least.request_cost
@@ -142,7 +140,6 @@ profiles.{}.score[].warmup-slice.miss_share
 profiles.{}.score[].warmup-slice.secs
 profiles.{}.score[].warmup-slice.share
 profiles.{}.score[].warmup-slice.thin_ratio
-profiles.{}.sent_report_delay_ms
 profiles.{}.sent_ttl_ms
 sessions.{}.assignment = delegate
 sessions.{}.assignment = min_load

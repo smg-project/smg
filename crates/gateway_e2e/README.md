@@ -141,6 +141,8 @@ The engine enters a worker in a load limit's pool at a request's first ask, from
 The load report the gateway shows can reach the engine later, so a wait on `report_read` does not tell that the limit counts the worker.
 After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
 Once #11676 is fixed, the cells drop that first request.
+`admissions/queue-depth` starts without it: a worker that joins counts as idle until its first load report.
+Its first request still goes in that band: the idle record can reach the engine after the cell sees the worker healthy.
 
 ## What is not here yet
 
