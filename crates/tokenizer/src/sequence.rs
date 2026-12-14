@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait};
+use crate::{
+    byte_fallback::byte_token,
+    byte_level::cut_start,
+    traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
+};
 
 /// Maintains state for an ongoing sequence of tokens and their decoded text.
 ///
@@ -44,6 +48,147 @@ pub struct Sequence {
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
+}
+
+/// Complete bytes a stream would release if it ended at this token.
+#[derive(Default)]
+pub(crate) struct HeldText {
+    decoder: Option<Box<dyn IncrementalDecoder>>,
+    text: String,
+    recent: [TokenIdType; 1 + char::MAX.len_utf8()],
+    window_len: usize,
+    window_bytes: usize,
+    complete_bytes: usize,
+    fallback: FallbackRun,
+}
+
+// ByteFallback replaces each pending byte of an invalid run. Already
+// emitted text stays as sent, and EOF drops an unfinished character.
+#[derive(Default)]
+struct FallbackRun {
+    bytes: usize,
+    tail: [u8; char::MAX.len_utf8()],
+    tail_len: usize,
+    invalid: bool,
+    stripped: bool,
+}
+
+impl FallbackRun {
+    fn push(&mut self, byte: u8) {
+        self.bytes += 1;
+        self.tail[self.tail_len] = byte;
+        self.tail_len += 1;
+        let end = cut_start(&self.tail[..self.tail_len]);
+        self.invalid |= std::str::from_utf8(&self.tail[..end]).is_err();
+        self.tail.copy_within(end..self.tail_len, 0);
+        self.tail_len -= end;
+    }
+
+    fn text_len(&self, closed: bool) -> usize {
+        let complete = if closed {
+            self.bytes
+        } else {
+            self.bytes - self.tail_len
+        };
+        if self.invalid || (closed && self.tail_len != 0) {
+            complete * char::REPLACEMENT_CHARACTER.len_utf8()
+        } else {
+            complete - usize::from(self.stripped)
+        }
+    }
+}
+
+impl HeldText {
+    pub(crate) fn clear(&mut self) {
+        self.window_len = 0;
+        self.window_bytes = 0;
+        self.complete_bytes = 0;
+        self.fallback = FallbackRun::default();
+    }
+
+    pub(crate) fn through(&mut self, seq: &Sequence, id: TokenIdType) -> Result<usize> {
+        if seq.tokenizer.uses_byte_fallback() {
+            return self.through_fallback(seq, id);
+        }
+        if seq.incremental.is_some() && self.decoder.is_none() {
+            self.decoder = seq.tokenizer.incremental_decoder(seq.skip_special_tokens);
+        }
+        let mut finished = |ids: &[TokenIdType]| -> Result<usize> {
+            if let Some(decoder) = &mut self.decoder {
+                decoder.reset();
+                self.text.clear();
+                for &token in ids {
+                    decoder.step_into(token, &mut self.text)?;
+                }
+                decoder.finish_into(&mut self.text)?;
+                return Ok(self.text.len());
+            }
+            let step = seq.tokenizer.finish_decode(
+                &mut ids.to_vec(),
+                &mut String::new(),
+                &mut 0,
+                seq.skip_special_tokens,
+            )?;
+            Ok(step.into_text().len())
+        };
+
+        // Keep one token for spacing and at most one unfinished character.
+        if self.window_len == 0 && seq.prefix_index > 0 {
+            self.recent[0] = seq.token_ids[seq.prefix_index - 1];
+            self.window_len = 1;
+            self.window_bytes = finished(&self.recent[..1])?;
+        }
+        self.recent[self.window_len] = id;
+        let end = finished(&self.recent[..=self.window_len])?;
+        // Two copies of a UTF-8 lead cannot both be incomplete. Skipped
+        // IDs must not displace the lead.
+        if end == self.window_bytes && finished(&[id, id])? == 0 {
+            return Ok(self.complete_bytes);
+        }
+        self.window_len += 1;
+        if end != self.window_bytes || self.window_len == self.recent.len() {
+            self.complete_bytes += end.saturating_sub(self.window_bytes);
+            self.recent[0] = id;
+            self.window_len = 1;
+            self.window_bytes = finished(&[id])?;
+        }
+        Ok(self.complete_bytes)
+    }
+
+    fn through_fallback(&mut self, seq: &Sequence, id: TokenIdType) -> Result<usize> {
+        let length = |ids: &[TokenIdType]| {
+            seq.tokenizer
+                .decode(ids, seq.skip_special_tokens)
+                .map(|text| text.len())
+        };
+        let pair = length(&[id, id])?;
+        if pair != 0 {
+            let first =
+                seq.prefix_index == 0 && self.complete_bytes == 0 && self.fallback.bytes == 0;
+            if let Some(byte) = seq
+                .tokenizer
+                .id_to_token(id)
+                .as_deref()
+                .and_then(byte_token)
+            {
+                if first && byte == b' ' {
+                    self.fallback.stripped = length(&[id])? == 0;
+                }
+                self.fallback.push(byte);
+            } else {
+                self.complete_bytes += self.fallback.text_len(true);
+                self.fallback = FallbackRun::default();
+                // A decoder can strip one leading space from the entire window.
+                let single = length(&[id])?;
+                self.complete_bytes += if first {
+                    single
+                } else {
+                    pair.saturating_sub(single)
+                };
+            }
+        }
+        Ok(self.complete_bytes + self.fallback.text_len(false))
+    }
 }
 
 impl std::fmt::Debug for Sequence {

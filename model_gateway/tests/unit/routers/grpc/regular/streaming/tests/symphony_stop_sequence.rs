@@ -19,6 +19,7 @@ use openai_protocol::{
 };
 use serde_json::{json, Value};
 use smg_grpc_client::{
+    sglang_proto::{self as sglang, generate_response::Response as SchedulerEvent},
     tokenspeed_proto::{self, generate_complete::MatchedStop as TokenSpeedMatchedStop},
     trtllm_proto,
     vllm_engine::proto::{self, generate_complete::MatchedStop},
@@ -34,7 +35,10 @@ use super::{
         chat_spec, chat_text, chunk, chunk_of_ids, chunk_with_logprobs, collect_events, complete,
         dispatch, processor, scripted_stream, CharacterTokenizer,
     },
-    symphony_chat::{assigned, assigned_message, message_blocks, message_events},
+    symphony_chat::{
+        assigned, assigned_message, message_blocks, message_events, scraped, series_line,
+    },
+    usage::scheduler_stream,
 };
 use crate::routers::grpc::{
     proto_wrapper::ProtoGenerateComplete,
@@ -974,6 +978,75 @@ async fn each_choices_string_stops_count_only_after_min_tokens() {
     }
 }
 
+fn scored_tokens(events: &[Value]) -> String {
+    events
+        .iter()
+        .filter_map(|event| event["choices"][0]["logprobs"]["content"].as_array())
+        .flatten()
+        .filter_map(|row| row["token"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn sparse_scores_follow_generated_positions_across_a_local_stop() {
+    use proto::generate_response::Response::Chunk;
+
+    for (stop, chunks, expected, matched) in [
+        (STOP, &[("aa<t", "a<t"), ("x", "")][..], "a<t", false),
+        (STOP, &[("t<t", "t"), ("x", "x")], "tx", false),
+        (STOP, &[("t<t", "t")], "t", false),
+        ("!", &[("a!x", "!x")], "!", true),
+        ("!", &[("a!x", "x")], "", true),
+        ("!", &[("ab!x", "b!x")], "b!", true),
+        ("!", &[("a!a", "a")], "", true),
+        ("!", &[("a!a", "a!")], "a!", true),
+        ("!", &[("a!a", "!a")], "!", true),
+        ("!", &[("aa!x", "a!x")], "a!", true),
+        ("!", &[("a!x", "yx")], "", true),
+        ("<", &[("a<t", "<t"), ("x", "")], "<", true),
+        ("<", &[("a<t", "t")], "", true),
+        ("<", &[("t<t", "t"), ("x", "")], "", true),
+        ("<", &[("t<t", "t"), ("hink>b</think><x", "")], "t", true),
+        (
+            "<",
+            &[("a<t", "<t"), ("hink>b</think>answer <x", "")],
+            "<t",
+            true,
+        ),
+        (
+            "<",
+            &[("a<t", "<t"), ("hink>bb</think>", "b"), ("<x", "")],
+            "<tb",
+            true,
+        ),
+    ] {
+        let mut spec = streaming_spec("<|im_start|>assistant\n", stop, 0, 1);
+        spec.logprobs = true;
+        let mut frames = Vec::new();
+        for &(generated, scored) in chunks {
+            if scored.is_empty() {
+                frames.push(chunk(0, generated));
+                continue;
+            }
+            let mut response = chunk_with_logprobs(0, scored);
+            let Some(Chunk(frame)) = &mut response.response else {
+                panic!("expected a chunk");
+            };
+            frame.token_ids = marked_ids(generated);
+            frame.completion_tokens = frame.token_ids.len() as u32;
+            frames.push(response);
+        }
+        frames.push(complete(0, "length"));
+        let events = marked_events(spec, frames, "0").await;
+        assert_eq!(
+            streamed_call(&events).3.as_str(),
+            matched.then_some(stop),
+            "{events:?}"
+        );
+        assert_eq!(scored_tokens(&events), expected, "{chunks:?}");
+    }
+}
+
 #[tokio::test]
 async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
     for (stop, chunks, expected) in [
@@ -1000,28 +1073,47 @@ async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
         frames.extend(chunks.iter().map(|text| chunk_with_logprobs(0, text)));
         frames.push(complete(0, "length"));
         let events = marked_events(spec, frames, "0").await;
-        let scored: String = events
-            .iter()
-            .filter_map(|event| event["choices"][0]["logprobs"]["content"].as_array())
-            .flatten()
-            .filter_map(|row| row["token"].as_str())
-            .collect();
         let answer = if stop == "th" { "answer <" } else { "answer " };
         assert_eq!(chat_text(&events, 0, "content"), answer, "{chunks:?}");
         assert_eq!(streamed_call(&events).3, stop);
-        assert_eq!(scored, expected, "{chunks:?}");
+        assert_eq!(scored_tokens(&events), expected, "{chunks:?}");
     }
+}
+
+fn tail_count(scrape: &str) -> Option<u64> {
+    series_line(scrape, "smg_router_local_stop_tail_tokens_total", &[]).map(|line| {
+        line.split_whitespace()
+            .next_back()
+            .expect("counter value")
+            .parse()
+            .expect("token count")
+    })
+}
+
+fn continuous_spec(prompt: &str, stop: &str, min_tokens: u32, choices: u32) -> ChatResponseSpec {
+    let mut spec = streaming_spec(prompt, stop, min_tokens, choices);
+    let options = spec.stream_options.get_or_insert_default();
+    options.include_usage = Some(true);
+    options.continuous_usage_stats = Some(true);
+    spec
 }
 
 #[tokio::test]
 async fn usage_counts_through_the_chunk_that_completed_the_local_stop() {
-    for (stop, chunks, counted, completes) in [
-        (STOP, &["answer ST", "OP extra", "more"][..], 2, true),
-        ("<", &["answer <", "t", "x", "more"], 1, true),
-        ("<", &["answer <", "xyz"], 1, true),
-        ("th", &["answer <t", "h", "ix"], 2, true),
-        ("<", &["answer <", "t"], 1, true),
-        ("<", &["answer <", "t"], 1, false),
+    for (stop, chunks, counted, completes, tail) in [
+        (
+            STOP,
+            &["answer ST", "OP extra", "more"][..],
+            2,
+            true,
+            Some(0),
+        ),
+        ("<", &["answer <", "t", "x", "more"], 1, true, Some(2)),
+        ("<", &["answer <", "", "t", "", "x"], 1, true, Some(2)),
+        ("<", &["answer <", "xyz"], 1, true, Some(3)),
+        ("th", &["answer <t", "h", "ix"], 2, true, Some(2)),
+        ("<", &["answer <", "t"], 1, true, None),
+        ("<", &["answer <", "t"], 1, false, None),
     ] {
         let head = marked_ids("plan</think>");
         let tokens = head.len()
@@ -1035,11 +1127,9 @@ async fn usage_counts_through_the_chunk_that_completed_the_local_stop() {
             frames.push(complete(0, "length"));
         }
 
-        let mut spec = streaming_spec(OPENED, stop, 0, 1);
-        let options = spec.stream_options.get_or_insert_default();
-        options.include_usage = Some(true);
-        options.continuous_usage_stats = Some(true);
-        let events = marked_events(spec, frames.clone(), "0").await;
+        let spec = continuous_spec(OPENED, stop, 0, 1);
+        let (events, scrape) = scraped(marked_events(spec, frames.clone(), "0")).await;
+        assert_eq!(tail_count(&scrape), tail, "chat {chunks:?}");
         let usage = &events.last().expect("usage chunk")["usage"];
         assert_eq!(
             usage["completion_tokens"], tokens,
@@ -1052,7 +1142,8 @@ async fn usage_counts_through_the_chunk_that_completed_the_local_stop() {
         let finish_usage = &finish["usage"]["completion_tokens"];
         assert_eq!(finish_usage, tokens, "{chunks:?} {completes}");
 
-        let events = marked_message(stop, true, frames, "0").await;
+        let (events, scrape) = scraped(marked_message(stop, true, frames, "0")).await;
+        assert_eq!(tail_count(&scrape), tail, "message {chunks:?}");
         let delta = events
             .iter()
             .find(|event| event["type"] == "message_delta")
@@ -1061,6 +1152,153 @@ async fn usage_counts_through_the_chunk_that_completed_the_local_stop() {
             delta["usage"]["output_tokens"], tokens,
             "message {chunks:?} {completes}"
         );
+    }
+}
+
+#[tokio::test]
+async fn continuous_usage_never_bills_another_choices_lookahead() {
+    for (next, floor, total) in [("x", 0, 2), ("hink>a", 0, 9), ("x", 1, 4), ("", 1, 3)] {
+        let spec = continuous_spec("<|im_start|>assistant\n", "<", floor, 2);
+        let mut frames = vec![chunk(0, "<"), chunk(0, "t"), chunk(1, "b")];
+        if !next.is_empty() {
+            frames.push(chunk(0, next));
+        }
+        frames.extend([complete(0, "stop"), complete(1, "stop")]);
+        let events = marked_events(spec, frames, "0").await;
+        let counts: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["usage"]["completion_tokens"].as_u64())
+            .collect();
+        assert!(counts.is_sorted(), "{next:?} at {floor}: {counts:?}");
+        assert_eq!(counts.last(), Some(&total), "{events:?}");
+        let sibling = events
+            .iter()
+            .find(|event| event["choices"][0]["delta"]["content"] == "b")
+            .expect("second choice");
+        assert_eq!(sibling["usage"]["completion_tokens"], 2, "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_complete_after_a_delayed_stop_does_not_count_the_tail_twice() {
+    for (later, expected) in [(None, 2), (Some("more"), 6)] {
+        let spec = streaming_spec("<|im_start|>assistant\n", "<", 0, 2);
+        let mut frames = vec![chunk(0, "<"), chunk(0, "t"), chunk(0, "x")];
+        if let Some(text) = later {
+            frames.push(chunk(0, text));
+        }
+        frames.extend([complete(0, "length"), chunk(1, "b<x")]);
+        let (_, scrape) = scraped(marked_events(spec, frames, "0")).await;
+        assert_eq!(tail_count(&scrape), Some(expected), "{scrape}");
+    }
+}
+
+#[tokio::test]
+async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
+    use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
+
+    let frame = |text, completion_tokens, reasoning_tokens| sglang::GenerateResponse {
+        response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
+            token_ids: marked_ids(text),
+            prompt_tokens: 8,
+            completion_tokens,
+            cached_tokens: 2,
+            reasoning_tokens,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    for (next, count, reasoning, complete) in [
+        ("x<think>abcd</think>", 10, 5, false),
+        ("t", 4, 2, true),
+        ("t", 4, 2, false),
+    ] {
+        let mut frames = vec![frame("a</think><", 3, 1), frame(next, count, reasoning)];
+        if complete {
+            frames.push(sglang::GenerateResponse {
+                response: Some(SchedulerEvent::Complete(sglang::GenerateComplete {
+                    finish_reason: "length".into(),
+                    prompt_tokens: 8,
+                    completion_tokens: count,
+                    cached_tokens: 2,
+                    reasoning_tokens: reasoning,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+        for chat in [true, false] {
+            let (stream, server) = scheduler_stream(frames.clone()).await;
+            let (tx, rx) = sse_channel();
+            let (handle, backend) = RecordingBackend::reservation();
+            let tokenizer = Arc::new(Marked::default());
+            let stop = Some(StringOrArray::String("<".into()));
+            let stops = (stop, None, false, false, false);
+            let result = if chat {
+                let spec = continuous_spec(OPENED, "<", 0, 1);
+                processor()
+                    .process_streaming_chunks(
+                        stream,
+                        dispatch(),
+                        tokenizer,
+                        stops,
+                        spec,
+                        &tx,
+                        Some(handle),
+                    )
+                    .await
+            } else {
+                let mut spec = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
+                spec.stop_rest = Some(span_for(&spec.symphony, "<"));
+                processor()
+                    .process_messages_streaming_chunks(
+                        stream,
+                        dispatch(),
+                        tokenizer,
+                        stops,
+                        spec,
+                        &tx,
+                        Some(handle),
+                    )
+                    .await
+            };
+            drop(tx);
+            let events = collect_events(rx).await;
+            server.abort();
+            result.expect("stream");
+            let expected = UsageSettlement {
+                actual_input_tokens: 8,
+                completion_tokens: 3,
+                cached_input_tokens: 2,
+                reasoning_tokens: 1,
+            };
+            assert_eq!(
+                backend.settlements(),
+                [expected],
+                "chat={chat} {next} {complete}"
+            );
+            if chat {
+                assert!(!events.is_empty());
+                for event in &events {
+                    let usage = &event["usage"];
+                    assert_eq!(usage["completion_tokens"], 3, "{event}");
+                    assert_eq!(
+                        usage["completion_tokens_details"]["reasoning_tokens"], 1,
+                        "{event}"
+                    );
+                }
+            } else {
+                let delta = events
+                    .iter()
+                    .find(|event| event["type"] == "message_delta")
+                    .expect("usage");
+                assert_eq!(delta["usage"]["output_tokens"], 3, "{delta}");
+                assert_eq!(
+                    delta["usage"]["output_tokens_details"]["thinking_tokens"], 1,
+                    "{delta}"
+                );
+            }
+        }
     }
 }
 
@@ -1091,38 +1329,44 @@ fn a_local_stop_limits_chunk_and_cumulative_logprob_rows() {
         .process_tokens(&marked_ids("abcdef"))
         .expect("tokens");
     assert_eq!(decoder.matched_stop(), Some("d"));
-    let check = |chunk: ProtoGenerateStreamChunk| {
+    let check = |chunk: ProtoGenerateStreamChunk, expected: &[&str]| {
         let scores = PendingLogprobs::default()
             .read(&chunk, 2, &decoder, &tokenizer, Some(1))
             .expect("rows")
             .into_chat(&tokenizer, Some(1));
         let rows = serde_json::to_value(scores).expect("scores");
         let rows = rows["content"].as_array().expect("positions");
-        assert_eq!(rows.len(), 2);
-        for (row, expected) in rows.iter().zip(["c", "d"]) {
+        assert_eq!(rows.len(), expected.len());
+        for (row, &expected) in rows.iter().zip(expected) {
             assert_eq!(row["token"], expected);
             assert_eq!(row["top_logprobs"][0]["token"], expected);
         }
     };
-    for (chunk, scored) in [("cdef", "cdef"), ("cdef", "abcdef"), ("cd", "abcd")] {
+    let both = &["c", "d"][..];
+    for (chunk, scored, expected) in [
+        ("cdef", "cdef", both),
+        ("cdef", "abcdef", both),
+        ("cd", "abcd", both),
+        ("cdef", "def", &["d"]),
+        ("cdef", "abdef", &["d"]),
+    ] {
         let ids = marked_ids(scored);
-        check(ProtoGenerateStreamChunk::TokenSpeed(
-            tokenspeed_proto::GenerateStreamChunk {
-                token_ids: marked_ids(chunk),
-                output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
-                    token_logprobs: vec![-0.5; ids.len()],
-                    top_logprobs: ids
-                        .iter()
-                        .map(|&id| tokenspeed_proto::TopLogProbs {
-                            values: vec![-0.5],
-                            token_ids: vec![id],
-                        })
-                        .collect(),
-                    token_ids: ids,
-                }),
-                ..Default::default()
-            },
-        ));
+        let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
+            token_ids: marked_ids(chunk),
+            output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
+                token_logprobs: vec![-0.5; ids.len()],
+                top_logprobs: ids
+                    .iter()
+                    .map(|&id| tokenspeed_proto::TopLogProbs {
+                        values: vec![-0.5],
+                        token_ids: vec![id],
+                    })
+                    .collect(),
+                token_ids: ids,
+            }),
+            ..Default::default()
+        });
+        check(frame, expected);
     }
     let token_ids = marked_ids("cdef");
     let logprobs = token_ids
@@ -1136,13 +1380,12 @@ fn a_local_stop_limits_chunk_and_cumulative_logprob_rows() {
             ..Default::default()
         })
         .collect();
-    check(ProtoGenerateStreamChunk::Trtllm(
-        trtllm_proto::GenerateStreamChunk {
-            token_ids,
-            logprobs,
-            ..Default::default()
-        },
-    ));
+    let frame = ProtoGenerateStreamChunk::Trtllm(trtllm_proto::GenerateStreamChunk {
+        token_ids,
+        logprobs,
+        ..Default::default()
+    });
+    check(frame, both);
 }
 
 #[tokio::test]

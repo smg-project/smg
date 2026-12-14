@@ -4,7 +4,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, Input};
 use anyhow::Result;
 
 use crate::{
-    sequence::Sequence,
+    sequence::{HeldText, Sequence},
     traits::{self, TokenIdType},
 };
 
@@ -251,12 +251,11 @@ struct Rest {
     inside: bool,
     context: Option<Box<dyn StopContext>>,
     pending: String,
-    // Byte ends and token counts while decoding or an opener delays matching.
+    // For min_tokens and scores, delayed bytes count at the token that completed them.
     token_ends: Vec<(usize, usize)>,
-    delayed: Vec<(usize, String)>,
+    held: HeldText,
     matched_at: Option<usize>,
     min_tokens: usize,
-    // A possible marker can delay matching bytes until after the token floor.
     bytes_before_min: usize,
 }
 
@@ -269,61 +268,16 @@ fn partial_marker(text: &str, marker: &str) -> usize {
 }
 
 impl Rest {
-    // Only complete spellings before the current token belong to earlier
-    // tokens. A lone byte token spells U+FFFD yet may complete nothing, so
-    // credit from the end: no character goes to a token before its last byte.
-    // A spelling not found whole is sought by the characters it holds whole.
-    fn note_delayed(&mut self, seq: &Sequence, id: Option<u32>, before: usize, decoded: usize) {
-        let text = &self.pending[before..];
-        let spelling = |id| seq.decode_token(id).ok();
-        if text.is_empty() && id.is_some() {
-            if let Some(held) = id.and_then(spelling).filter(|held| !held.is_empty()) {
-                self.delayed.push((seq.len(), held));
-            }
-            return;
+    fn note_held(&mut self, seq: &Sequence, id: TokenIdType, decoded: usize) -> Result<()> {
+        let end = decoded + self.held.through(seq, id)?;
+        if end > decoded && self.token_ends.last().is_none_or(|&(byte, _)| byte < end) {
+            self.token_ends.push((end, seq.len()));
         }
-        if self.delayed.is_empty() {
-            return;
+        if seq.len() <= self.min_tokens {
+            self.bytes_before_min = end;
         }
-        let mut prefix = match id {
-            Some(id) => spelling(id)
-                .and_then(|own| held_before(text, &own))
-                .unwrap_or_default(),
-            None => text,
-        };
-        let start = decoded - text.len();
-        let at = self.token_ends.len();
-        for (token, held) in self.delayed.drain(..).rev() {
-            let whole = held.trim_matches(char::REPLACEMENT_CHARACTER);
-            let found = [held.as_str(), whole]
-                .into_iter()
-                .filter(|spelled| !spelled.is_empty())
-                .find_map(|spelled| Some((prefix.rsplit_once(spelled)?.0, spelled.len())));
-            if let Some((head, len)) = found {
-                let byte = start + head.len() + len;
-                self.token_ends.push((byte, token));
-                if token <= self.min_tokens {
-                    self.bytes_before_min = self.bytes_before_min.max(byte);
-                }
-                prefix = head;
-            }
-        }
-        self.token_ends[at..].reverse();
+        Ok(())
     }
-}
-
-/// The text held tokens released before the current token's own. Leading
-/// bytes that spell U+FFFD alone complete the one character before its own.
-fn held_before<'a>(text: &'a str, own: &str) -> Option<&'a str> {
-    if let Some(held) = text.strip_suffix(own) {
-        return Some(held);
-    }
-    let complete = own.trim_start_matches(char::REPLACEMENT_CHARACTER);
-    if complete.len() == own.len() {
-        return None;
-    }
-    let head = text.strip_suffix(complete)?;
-    head.char_indices().next_back().map(|(at, _)| &head[..at])
 }
 
 impl StopSequenceDecoder {
@@ -445,7 +399,7 @@ impl StopSequenceDecoder {
                 context,
                 pending: String::new(),
                 token_ends: Vec::new(),
-                delayed: Vec::new(),
+                held: HeldText::default(),
                 matched_at: None,
                 min_tokens: min_tokens as usize,
                 bytes_before_min: 0,
@@ -471,7 +425,6 @@ impl StopSequenceDecoder {
             .and_then(|rest| {
                 rest.matched_at
                     .or_else(|| rest.token_ends.first().map(|&(_, token)| token))
-                    .or_else(|| rest.delayed.first().map(|(token, _)| *token))
             })
             .unwrap_or_else(|| self.tokens_read())
     }
@@ -619,11 +572,15 @@ impl StopSequenceDecoder {
 
         if let Some(rest) = &mut self.rest {
             let before = rest.pending.len();
-            self.sequence
-                .append_token_into(token_id, &mut rest.pending)?;
+            if !self
+                .sequence
+                .append_token_into(token_id, &mut rest.pending)?
+            {
+                rest.note_held(&self.sequence, token_id, self.decoded_bytes)?;
+                return Ok((SequenceDecoderStep::Held, None));
+            }
             let text = &rest.pending[before..];
             let origin = observe_atom(&mut self.decoded_bytes, text, atom);
-            rest.note_delayed(&self.sequence, Some(token_id), before, self.decoded_bytes);
             return Ok((self.release_scoped(out, false, before)?, origin));
         }
 
@@ -701,6 +658,7 @@ impl StopSequenceDecoder {
         finish: bool,
         previous: usize,
     ) -> Result<()> {
+        rest.held.clear();
         if self.sequence.len() <= rest.min_tokens {
             rest.bytes_before_min = self.decoded_bytes;
         }
@@ -851,7 +809,8 @@ impl StopSequenceDecoder {
         if let Some(rest) = self.rest.as_mut().filter(|rest| !rest.inside) {
             out.push_str(&rest.pending);
             rest.pending.clear();
-            rest.token_ends.clear();
+            rest.token_ends
+                .retain(|&(byte, _)| byte > self.decoded_bytes);
         }
         SequenceDecoderStep::from_output(false, out.len() > before)
     }
@@ -872,7 +831,6 @@ impl StopSequenceDecoder {
         let previous = if let Some(rest) = &mut self.rest {
             let previous = rest.pending.len();
             rest.pending.push_str(&pending);
-            rest.note_delayed(&self.sequence, None, previous, self.decoded_bytes);
             previous
         } else {
             self.jail_buffer.push_str(&pending);
@@ -904,7 +862,7 @@ impl StopSequenceDecoder {
             rest.pending.clear();
             rest.token_ends.clear();
             rest.matched_at = None;
-            rest.delayed.clear();
+            rest.held.clear();
             rest.bytes_before_min = 0;
             if let Some(context) = &mut rest.context {
                 context.reset();

@@ -100,9 +100,11 @@ impl PendingLogprobs {
         let Some(view) = chunk.output_logprobs() else {
             return self.release(decoder);
         };
-        let count = chunk.token_ids().len();
+        let ids = chunk.token_ids();
+        let count = ids.len();
         let through = decoder.tokens_resolved();
-        if self.0.is_empty() && view.len() <= count && through >= prior + view.len() {
+        let whole_chunk = through >= prior + count;
+        if self.0.is_empty() && view.len() <= count && whole_chunk {
             return Some(StreamLogprobs::View(view));
         }
         let keep = if decoder.is_stopped() {
@@ -124,8 +126,18 @@ impl PendingLogprobs {
             ..
         } = convert_proto_to_openai_logprobs(view, tokenizer, top)
         {
-            self.0
-                .extend((prior + 1..).zip(rows.into_iter().skip(skip).take(keep)));
+            let rows = rows.into_iter().skip(skip);
+            if whole_chunk || rows.len() == count {
+                self.0.extend((prior + 1..).zip(rows.take(keep)));
+            } else if let Some(positions) = latest_score_positions(ids, view, skip) {
+                self.0.extend(
+                    positions
+                        .into_iter()
+                        .take_while(|&at| at < keep)
+                        .zip(rows)
+                        .map(|(at, row)| (prior + at + 1, row)),
+                );
+            }
         }
         self.release(decoder)
     }
@@ -148,52 +160,109 @@ impl PendingLogprobs {
     }
 }
 
-/// A choice's tokens and completion count at the end of each chunk that may
-/// still hold the end of a string stop the worker never saw, so usage counts
-/// through the stop's own chunk, not the chunks read to rule out an opener.
+// A worker may omit any sampled score. Match backwards so a repeated ID
+// is safe to publish as soon as its last possible position is resolved.
+fn latest_score_positions(
+    ids: &[u32],
+    scores: ProtoOutputLogProbs<'_>,
+    skip: usize,
+) -> Option<Vec<usize>> {
+    let mut positions = vec![0; scores.len().saturating_sub(skip)];
+    let mut backward = ids.iter().copied().enumerate().rev();
+    for (index, at) in positions.iter_mut().enumerate().rev() {
+        let score = scores.position(skip + index)?;
+        *at = backward.find(|&(_, id)| id == score.token_id)?.0;
+    }
+    Some(positions)
+}
+
+/// Like the engine, bill the whole chunk containing the stop. Publish only
+/// through the earliest possible match and count later chunks as tail once.
 #[derive(Default)]
 pub(crate) struct ChunkEnds {
-    latest: (usize, u32),
-    unresolved: VecDeque<(usize, u32)>,
-    settled: Option<u32>,
+    latest: ChunkEnd,
+    unresolved: VecDeque<ChunkEnd>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ChunkEnd {
+    // Decoder positions and the abort tail count actual IDs, even on cumulative streams.
+    tokens: usize,
+    prompt: u32,
+    cached: u32,
+    completion: u32,
+    reasoning: u32,
+}
+
+impl ChunkEnd {
+    pub(crate) fn input(self) -> (u32, u32) {
+        (self.prompt, self.cached)
+    }
+
+    pub(crate) fn output(self) -> (u32, u32) {
+        (self.completion, self.reasoning)
+    }
 }
 
 impl ChunkEnds {
-    /// After each chunk, with the choice's completion count through it.
     pub(crate) fn read(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
-        count: u32,
+        completion: u32,
         decoder: &StopSequenceDecoder,
-    ) -> Option<u32> {
-        let end = self.latest.0 + chunk.token_ids().len();
-        let previous = std::mem::replace(&mut self.latest, (end, count));
-        let resolved = decoder.tokens_resolved();
-        if previous.0 >= resolved && decoder.rests_string_stops() {
-            self.unresolved.push_back(previous);
+        tail: &mut u64,
+    ) -> Option<ChunkEnd> {
+        if !decoder.rests_string_stops() && !decoder.is_stopped() {
+            return None;
         }
-        // Both the chunk ends and the resolved count only rise.
+        let current = ChunkEnd {
+            tokens: self.latest.tokens + chunk.token_ids().len(),
+            prompt: chunk.prompt_tokens(),
+            cached: chunk.cached_tokens(),
+            completion,
+            reasoning: chunk.reasoning_tokens(),
+        };
+        if !decoder.rests_string_stops() {
+            return Some(current);
+        }
+        let resolved = decoder.tokens_resolved();
+        // An empty chunk cannot introduce a second end at the same token.
+        if self.latest.tokens >= resolved
+            && self.latest.tokens > self.unresolved.back().map_or(0, |end| end.tokens)
+        {
+            self.unresolved.push_back(self.latest);
+        }
+        self.latest = current;
+        Some(self.through(resolved, decoder.matched_stop().is_some(), tail))
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        decoder: &StopSequenceDecoder,
+        tail: &mut u64,
+    ) -> Option<ChunkEnd> {
+        let matched = decoder.matched_stop().is_some();
+        if !decoder.rests_string_stops() || (!matched && self.unresolved.is_empty()) {
+            return None;
+        }
+        Some(self.through(decoder.tokens_resolved(), matched, tail))
+    }
+
+    fn through(&mut self, resolved: usize, matched: bool, tail: &mut u64) -> ChunkEnd {
         while self
             .unresolved
             .front()
-            .is_some_and(|&(end, _)| end < resolved)
+            .is_some_and(|end| end.tokens < resolved)
         {
             self.unresolved.pop_front();
         }
-        self.settle(decoder)
-    }
-
-    /// The count through the chunk that completed the decoder's string stop,
-    /// once one matched where the worker had no string stops.
-    pub(crate) fn settle(&mut self, decoder: &StopSequenceDecoder) -> Option<u32> {
-        let string_stop = decoder.matched_stop().is_some() && decoder.rests_string_stops();
-        if self.settled.is_none() && decoder.is_stopped() && string_stop {
-            let resolved = decoder.tokens_resolved();
-            self.settled = (self.unresolved.iter().chain([&self.latest]))
-                .find(|&&(end, _)| end >= resolved)
-                .map(|&(_, count)| count);
+        let through = self.unresolved.front().copied().unwrap_or(self.latest);
+        if matched {
+            *tail += (self.latest.tokens - through.tokens) as u64;
+            self.latest = through;
+            self.unresolved.clear();
         }
-        self.settled
+        through
     }
 }
 
