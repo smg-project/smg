@@ -144,13 +144,17 @@ pub(crate) fn control_character_refusal<'a>(
 }
 
 /// Whether a worker added without a key is told to register it with one:
-/// the gateway holds a key, and the worker's transport takes one. A gRPC
-/// worker takes none ([`check_worker_key`] refuses it with one), so the
+/// the gateway holds a key, and the worker would be taken with one
+/// ([`WorkerSpec::check_key`]). A worker dialled under TLS is refused with
+/// a key, and so is a gRPC worker with no explicit `grpc://` URL: the
 /// advice would send its owner into that refusal.
 fn advised_a_key(gateway_has_key: bool, spec: &WorkerSpec) -> bool {
-    gateway_has_key
-        && spec.api_key.is_none()
-        && check_worker_key(&spec.url, Some(spec.connection_mode), true).is_ok()
+    if !gateway_has_key || spec.api_key.is_some() {
+        return false;
+    }
+    let mut keyed = spec.clone();
+    keyed.api_key = Some("key".to_owned());
+    keyed.check_key().is_ok()
 }
 
 /// The bounds a registration body must satisfy before any job is queued:
