@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 pub use abort_on_drop::{AbortOnDropClient, AbortOnDropStream};
 pub use channel::{
-    connect_channel, connect_channel_with_timeout, dial_failure_without_peer,
+    connect_channel, connect_channel_with, connect_channel_with_timeout, dial_failure_without_peer,
     is_keep_alive_timeout, is_transport_failure, keep_alive_timeout_status,
     normalize_grpc_endpoint, Channel, DEFAULT_CONNECT_TIMEOUT,
 };
@@ -410,7 +410,27 @@ macro_rules! impl_engine_client_basics {
             endpoint: &str,
             trace_injector: $crate::BoxedTraceInjector,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-            let channel = $crate::channel::connect_channel(endpoint).await?;
+            Self::connect_with(
+                endpoint,
+                trace_injector,
+                &smg_worker::worker::EngineDial::default(),
+            )
+            .await
+        }
+
+        /// Create a new client with a custom trace injector, over a channel
+        /// that sends the worker's API key of `dial` on every call.
+        pub async fn connect_with(
+            endpoint: &str,
+            trace_injector: $crate::BoxedTraceInjector,
+            dial: &smg_worker::worker::EngineDial,
+        ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let channel = $crate::channel::connect_channel_with(
+                endpoint,
+                $crate::channel::DEFAULT_CONNECT_TIMEOUT,
+                dial,
+            )
+            .await?;
             // After the dial, so the line names the peer as the channel does
             // (host and port): the endpoint as given may carry userinfo.
             tracing::debug!(
