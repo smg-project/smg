@@ -21,7 +21,7 @@ use grand_central_perf::{
     programs::{build_base, build_head, Side},
     report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
-    table::Table,
+    table::{CellSet, Table},
 };
 
 /// The folder the harness keeps its builds and its runs under, in a checkout.
@@ -95,9 +95,12 @@ struct RunCmd {
     /// The run's folder [target/grand-central-perf/<stamp>]
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Comma-separated cells [every cell of the head's table]
+    /// Comma-separated cells [every pull-request cell of the head's table]
     #[arg(long, value_delimiter = ',')]
     cells: Vec<String>,
+    /// The cells of one set of the head's table, in the place of `--cells` [pull-request]
+    #[arg(long, value_enum, conflicts_with = "cells")]
+    set: Option<CellSet>,
     /// Comma-separated pool sizes [the head's table's]
     #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
     sizes: Vec<u32>,
@@ -195,11 +198,13 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
+    let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
+    let cells = head.table.asked(cmd.set, &cmd.cells)?;
     Ok(Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
-        head: Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?,
-        cells: cmd.cells.clone(),
+        head,
+        cells,
         sizes: cmd.sizes.clone(),
         repeats,
         counters,
@@ -243,7 +248,7 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
 fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
     let table = match &cmd.dir {
         Some(dir) => Side::open("pr", dir)?.table,
-        None => Table::builtin()?,
+        None => Table::current()?,
     };
     println!("sizes {:?}, run lengths {:?}", table.sizes, table.counts);
     for (name, program) in &table.programs {
@@ -257,8 +262,13 @@ fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
         let own = cell
             .counts
             .map_or_else(String::new, |counts| format!(" [run lengths {counts:?}]"));
+        let nightly = if cell.set == CellSet::Nightly {
+            " [nightly]"
+        } else {
+            ""
+        };
         println!(
-            "{}{beside}{own}: {}\n    {} {}",
+            "{}{beside}{own}{nightly}: {}\n    {} {}",
             cell.name, cell.part, cell.program, cell.args
         );
     }
