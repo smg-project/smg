@@ -1,61 +1,22 @@
-//! Render parity with the bellwether reference fixtures, through the gateway's
-//! chat request path.
+//! Compare the gateway's chat prompt text and token IDs byte for byte with fixtures from
+//! `smg-project/bellwether`, recorded with the checkpoint's template at a pinned Hugging Face
+//! revision. `process_chat_messages` returns the prompt text without the deferred encoding.
+//! Encoding the text flat matches the gateway's tokenize step for text renderers, but may
+//! give different IDs for a segment-aware renderer.
 //!
-//! bellwether (smg-project/bellwether) records, for each model at a pinned
-//! Hugging Face revision, what the checkpoint's own chat template renders for
-//! a corpus of chat requests: the prompt text and its token ids. This test
-//! turns each recorded request into the `ChatCompletionRequest` the HTTP layer
-//! would hand on (deserialized, normalized and validated as `ValidatedJson`
-//! does, tools narrowed by `tool_choice` as the chat preparation stage does),
-//! renders it with `process_chat_messages`, the entry point the gateway and the
-//! bindings share (content format, typed tools, tool-call arguments parsed for
-//! renderers that do not take them raw, template kwargs, the thinking toggle,
-//! `continue_final_message`), encodes the text as the gateway's tokenize step
-//! does, and compares text and ids with the reference byte for byte.
+//! Point `BELLWETHER_FIXTURES` at the output of `bellwether unpack` (default `fixtures-plain/`).
+//! If unset, the parity test prints a skip notice and passes. Use plain JSON Lines under
+//! each model's directory alongside `manifest.toml` and `sets.toml`. Compressed sets and Git
+//! LFS pointers fail the run. Render files and case counts must agree with `sets.toml`.
 //!
-//! The run is opt-in: `BELLWETHER_FIXTURES` points at the tree `bellwether
-//! unpack` writes (`fixtures-plain/` unless `--out` names another), where
-//! every fixture set is plain JSON Lines beside each model's `manifest.toml`
-//! and `sets.toml`; without it the test prints a skip notice and passes.
-//! bellwether's own `fixtures/` directory keeps a benchmark set as
-//! `<set>.jsonl.zst` in Git LFS, so a compressed set or a Git LFS pointer under
-//! the root fails the run and says to unpack first. Each case is compared as
-//! its line is read, and the cases read from each render set must number what
-//! the model's `sets.toml` lists for it; a render set the table lists that the
-//! tree lacks, or a render set file the table does not list, fails the run
-//! too, so it cannot pass on part of the fixtures.
+//! Unlisted differences and stale entries in [`KNOWN_DIFFERENCES`] fail the run.
+//! Tokenizer load failures do not stop comparisons of other models. See [`KNOWN_UNLOADED`].
 //!
-//! The run prints one line per model: the cases compared, matching and
-//! differing, how many of the differing are listed and unlisted, and the
-//! model's stale entries of the list; under it the first unlisted
-//! differences of the model, up to [`SHOWN`]; then one count of the models
-//! without render sets, and the totals. The per-case report, each set read
-//! with its count and each difference with its description and its reason
-//! when it is listed, followed by the summary and the failures, goes to a
-//! file: `bellwether_render_parity.txt` under `BELLWETHER_REPORT_DIR`, or
-//! under the build's `target/tmp` when the variable is not set, and the run
-//! says where. `BELLWETHER_VERBOSE=1` prints the per-case report on stdout
-//! too, as the run did before it went to a file.
-//!
-//! Tokenizer files come from the Hugging Face cache snapshot at the
-//! manifest's revision when it is there, else from a one-time download into
-//! `.tokenizer_cache/bellwether/<slug>/<revision>/`. A model whose tokenizer
-//! does not load is listed when the run fails at the end, after every other
-//! model has been compared.
-//!
-//! A difference is a finding, not something to hide: every known one is listed
-//! in [`KNOWN_DIFFERENCES`] with its reason and where it is tracked, by id or
-//! by a prefix when a cause covers a model or a set wholesale; the run fails
-//! on any other, on a listed case that starts matching, and on a listed case
-//! that the loaded fixtures no longer contain, so the list cannot rot. A model
-//! whose tokenizer does not load for a known reason is listed in
-//! [`KNOWN_UNLOADED`] the same way.
-//!
-//! What the test cannot see: the public entry point returns the rendered text
-//! and not the deferred encode a segment-aware renderer prepares, so for such
-//! a renderer the ids compared here are a flat encode of the text, which the
-//! gateway itself warns may not reproduce its own ids. The two models recorded
-//! so far render to text that is encoded flat.
+//! The test prints the path to `bellwether_render_parity.txt` under `BELLWETHER_REPORT_DIR`
+//! (default `target/tmp`). The report includes set counts, differences with any listed reasons,
+//! the summary and failures. Stdout normally shows model summaries, the first unlisted
+//! differences per model, a count of models without render sets and totals.
+//! Set `BELLWETHER_VERBOSE` to a nonempty value other than `0` to echo the comparisons and summary.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -84,48 +45,18 @@ use validator::Validate;
 
 const FIXTURES_ENV: &str = "BELLWETHER_FIXTURES";
 const CACHE_DIR: &str = ".tokenizer_cache/bellwether";
-/// Set to anything but empty or `0`, the per-case report is printed on stdout
-/// as well.
 const VERBOSE_ENV: &str = "BELLWETHER_VERBOSE";
-/// The directory the per-case report is written to; the build's `target/tmp`
-/// when it is not set.
 const REPORT_DIR_ENV: &str = "BELLWETHER_REPORT_DIR";
-/// The per-case report's file name under that directory.
 const REPORT_FILE: &str = "bellwether_render_parity.txt";
-/// How many unlisted differences of one model stdout shows, and how many
-/// lines of a failure; the rest are in the per-case report.
+/// In nonverbose mode, limit unlisted differences per model and lines per failure after its header.
 const SHOWN: usize = 20;
-/// The fixture kinds this test reads, each a directory of sets beside a
-/// model's manifest.
 const KINDS: [&str; 1] = ["render"];
-/// The set bellwether records by hand for every model, whose cases carry
-/// names of their own (`no-generation-prompt`) where a benchmark set's are
-/// numbered (`gsm8k-17`): the tree holds it for every model, so a case name's
-/// entry is stale when it is not among the cases.
+/// Bellwether includes this hand-written set for every model, even when sampling benchmarks.
 const HAND_WRITTEN_SET: &str = "common";
-/// How a file Git LFS has not fetched begins: the pointer stands where the
-/// content would be.
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 
-/// Cases known to differ from the reference, each with the reason and where
-/// it is tracked: a fixture id, `<slug>/render/<name>`; a prefix ending in
-/// `*`, which stands for every case whose id begins with what is before it
-/// (`<slug>/render/*` for a model's whole render side,
-/// `<slug>/render/bfcl-multi-turn-*` for a family of its sets); or a suffix
-/// beginning with `*`, which stands for the case of that name of every model
-/// (`*/render/no-generation-prompt`); or a set by its file,
-/// `<slug>/render/<set>.jsonl`, for a benchmark set whole (its case ids need
-/// not begin with its name). A prefix
-/// is for a cause that covers a model or a family of sets wholesale, a suffix
-/// for one that covers a hand-written case across the models, and each is held
-/// to the rule an id is: the run fails
-/// when no loaded case under it differs any more (a differing case counts for
-/// the entry of its own id, else for the one entry that covers it and for
-/// none when several do, so an entry does not outlive its cause on the cases
-/// another entry names), and when the tree holds its
-/// set and no loaded case is under it; the entries of a benchmark set the
-/// tree omits (`bellwether unpack --sample-sets` writes one set in N, picked
-/// by its id) are left alone, an id of one of its cases among them.
+/// Give the cause and tracking reference for each known difference. See [`Listed`] for key
+/// formats and [`Report::healed`] and [`Report::gone`] for when to remove an entry.
 const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
     (
         "deepseek-v3.1/render/bfcl-*",
@@ -493,10 +424,8 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          so it renders the user turn closed, where the reference leaves it open",
     ),
 ];
-/// Models whose tokenizer is known not to load, with the reason and where it
-/// is tracked, so the run compares the others: an unlisted model that does
-/// not load fails the run, and so does a listed one whose tokenizer loads
-/// now, so the list cannot rot.
+/// List tokenizer load failures with their cause and tracking reference. An unlisted failure
+/// or a listed model whose tokenizer loads fails the run.
 const KNOWN_UNLOADED: &[(&str, &str)] = &[
     (
         "c4ai-command-a-03-2025",
@@ -632,9 +561,7 @@ const KNOWN_UNLOADED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The reason `known` lists for the case `id` of the set `set`: the entry
-/// that is the id itself, else the first entry that covers it; none when the
-/// case is not listed.
+/// For display, prefer the exact ID, then the first covering entry in key order.
 fn known_reason<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> Option<&'a str> {
     known.get(id).copied().or_else(|| {
         known
@@ -644,14 +571,9 @@ fn known_reason<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> 
     })
 }
 
-/// The entry of `known` a differing case `id` of the set `set` counts for
-/// when the list is held to its rule: the entry that is the id itself, else
-/// the one entry that covers it; none when the case is not listed, and none
-/// when two or more entries cover it, since such a case differs for either
-/// entry's cause and must keep neither alive (a model whose whole render side
-/// is listed has its `no-generation-prompt` case under the case-name entry as
-/// well: the header the gateway appends and the model's own cause both stand
-/// in it, so it says nothing about which of the two causes is gone).
+/// A difference counts for its exact ID if listed, otherwise for the sole covering entry.
+/// If several entries overlap without an exact ID, the difference keeps none of them live.
+/// [`known_reason`] can pick a reason to display, but the case cannot tell which cause remains.
 fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> Option<&'a str> {
     if let Some((entry, _)) = known.get_key_value(id) {
         return Some(*entry);
@@ -664,12 +586,11 @@ fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -
     covering.next().is_none().then_some(first)
 }
 
-/// What an entry of the list stands for: one fixture id; a prefix, the part
-/// before its trailing `*`, for a cause that covers a model or a family of
-/// sets wholesale; a set, named by its file `<slug>/<kind>/<set>.jsonl`, for a
-/// cause that covers a benchmark set, whose case ids need not begin with its
-/// name; or a suffix, the part after its leading `*`, for a cause that covers
-/// one case of every model (`*/render/no-generation-prompt`).
+/// Choose a key that matches the scope of one cause.
+/// - `<slug>/render/<name>` names one case.
+/// - A trailing `*` covers a model or family of sets by ID prefix.
+/// - A leading `*` covers a hand-written case across models, e.g. `*/render/no-generation-prompt`.
+/// - `<slug>/render/<set>.jsonl` covers a benchmark set whose IDs need not start with its name.
 #[derive(Clone, Copy)]
 enum Listed<'e> {
     Id(&'e str),
@@ -691,8 +612,7 @@ impl<'e> Listed<'e> {
         }
     }
 
-    /// Whether the entry lists the case `id` of the set `set`
-    /// (`<slug>/<kind>/<set>`).
+    /// Pass `set` as `<slug>/<kind>/<set>`, without the file extension.
     fn covers(self, id: &str, set: &str) -> bool {
         match self {
             Self::Id(entry) => id == entry,
@@ -703,16 +623,14 @@ impl<'e> Listed<'e> {
     }
 }
 
-/// `fixtures/<slug>/manifest.toml`: the model and the revision its fixtures
-/// were recorded at.
+/// `<slug>/manifest.toml` pins the model and revision for its fixtures.
 #[derive(Deserialize)]
 struct Manifest {
     model: String,
     revision: String,
 }
 
-/// One line of `fixtures/<slug>/render/<set>.jsonl`, bellwether's
-/// `case.schema.json`.
+/// One line of `<slug>/render/<set>.jsonl` per bellwether's `case.schema.json`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fixture {
@@ -734,10 +652,7 @@ struct Reference {
     provenance: Value,
 }
 
-/// One `[<kind>.<set>]` table of `<slug>/sets.toml`, which `bellwether record`
-/// writes beside the sets and `bellwether unpack` copies along: how many cases
-/// the set holds. Its other fields (`form`, `rejected`, `plain_bytes`,
-/// `plain_sha256`) are not read here.
+/// Only the case count matters here in each `[<kind>.<set>]` table of `sets.toml`.
 #[derive(Deserialize)]
 struct SetTable {
     cases: usize,
@@ -748,15 +663,12 @@ struct Rendered {
     ids: Vec<u32>,
 }
 
-/// What one model compared.
 #[derive(Default)]
 struct Tally {
     cases: usize,
     differ: usize,
-    /// How many of the differing cases [`KNOWN_DIFFERENCES`] lists.
     listed: usize,
-    /// How many entries of [`KNOWN_DIFFERENCES`] for the model are stale:
-    /// matching now, or no longer among its fixtures.
+    /// Model-specific entries flagged by `Report::healed` or `Report::gone`.
     stale: usize,
     witnessed: usize,
 }
@@ -778,7 +690,6 @@ impl fmt::Display for Tally {
     }
 }
 
-/// The first unlisted differences of a model, as stdout shows them.
 #[derive(Default)]
 struct Shown {
     lines: String,
@@ -786,8 +697,6 @@ struct Shown {
 }
 
 impl Shown {
-    /// Count one unlisted difference, and keep its line while fewer than
-    /// [`SHOWN`] are kept.
     fn unlisted(&mut self, line: &str) {
         self.unlisted += 1;
         if self.unlisted <= SHOWN {
@@ -795,7 +704,6 @@ impl Shown {
         }
     }
 
-    /// The lines kept, and how many more the per-case report has.
     fn text(mut self, slug: &str) -> String {
         if self.unlisted > SHOWN {
             self.lines.push_str(&format!(
@@ -808,8 +716,7 @@ impl Shown {
     }
 }
 
-/// The run's stdout, through `print!`, which the test harness captures as it
-/// does every test's output unless it runs with `--nocapture`.
+/// Use `print!` so the test harness captures output unless run with `--nocapture`.
 struct Stdout;
 
 impl Write for Stdout {
@@ -827,9 +734,6 @@ impl Write for Stdout {
     }
 }
 
-/// Where a run writes: the per-case report to `report`, and to `stdout` as
-/// well when the run is verbose; else `stdout` gets one line per model, the
-/// first unlisted differences of each, and the totals.
 struct Output<'a> {
     stdout: &'a mut dyn Write,
     report: &'a mut dyn Write,
@@ -837,7 +741,6 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    /// Write what comparing one model gave.
     fn model(&mut self, compared: &Compared) -> io::Result<()> {
         self.report.write_all(compared.lines.as_bytes())?;
         if self.verbose {
@@ -850,7 +753,6 @@ impl Output<'_> {
         Ok(())
     }
 
-    /// Write the summary, with the line of every model, and the totals.
     fn finish(
         &mut self,
         summaries: &[String],
@@ -874,37 +776,26 @@ impl Output<'_> {
     }
 }
 
-/// What a run compared, and what it could not.
 #[derive(Default)]
 struct Report {
     /// Each model whose render sets were read.
     loaded_slugs: BTreeSet<String>,
     /// `<slug>/render/<set>` of each set read.
     sets_read: BTreeSet<String>,
-    /// The set of each case that differs, by id.
     set_of_difference: BTreeMap<String, String>,
     /// The id of every case compared.
     seen: BTreeSet<String>,
-    /// Why each case that differs from the reference differs, by id.
     differences: BTreeMap<String, String>,
-    /// How many of the cases compared carry engine witnesses.
     witnessed: usize,
-    /// Each model whose tokenizer did not load, and why.
     unloaded: Vec<(String, String)>,
-    /// Each render set whose cases read differ from what its model's
-    /// `sets.toml` lists: `<slug>/render/<set>`, the cases read (none when the
-    /// tree has no file for the set) and the cases listed (none when the table
-    /// does not list it).
+    /// Each mismatch is (`<slug>/render/<set>`, count read, count listed).
+    /// `None` means a missing file or a missing `sets.toml` entry, respectively.
     mismatches: Vec<(String, Option<usize>, Option<usize>)>,
-    /// The first unlisted differences, as stdout shows them; of one model's
-    /// report, not merged.
+    /// Keep each model's first unlisted differences separate when merging reports.
     shown: Shown,
 }
 
 impl Report {
-    /// Count one compared case into `tally`, and keep its difference if it
-    /// has one, written to `lines` as it is found, with its reason when it is
-    /// listed; an unlisted one is counted into the shown ones too.
     fn record(
         &mut self,
         fixture: &Fixture,
@@ -940,12 +831,10 @@ impl Report {
         }
     }
 
-    /// The set of a differing case, `<slug>/<kind>/<set>`.
     fn set_of(&self, id: &str) -> &str {
         self.set_of_difference.get(id).map_or("", String::as_str)
     }
 
-    /// Take in what one model's comparison reported.
     fn merge(&mut self, other: Report) {
         self.loaded_slugs.extend(other.loaded_slugs);
         self.sets_read.extend(other.sets_read);
@@ -957,7 +846,6 @@ impl Report {
         self.mismatches.extend(other.mismatches);
     }
 
-    /// What fails the run; empty when it passes.
     fn failures(
         &self,
         root: &Path,
@@ -1051,8 +939,7 @@ impl Report {
         failures
     }
 
-    /// Whether a compared case is one `listed` covers: the id itself, one
-    /// under its prefix, one of its set, or one that ends with its suffix.
+    /// A set entry counts as seen even for an empty file. Other entries need a compared case.
     fn seen_listed(&self, listed: Listed<'_>) -> bool {
         match listed {
             Listed::Id(id) => self.seen.contains(id),
@@ -1066,14 +953,8 @@ impl Report {
         }
     }
 
-    /// The entries of `known` whose compared cases all match the reference
-    /// now: the entries no differing case counts for ([`counting_entry`]: a
-    /// case with an entry of its own id counts for that entry, otherwise for
-    /// the one entry that covers it and for none when several do), so that a
-    /// prefix heals once every case under it that no other entry names
-    /// matches, and a case-name entry heals once its case matches on every
-    /// model that has no whole-side entry, whatever the whole-side models'
-    /// cases do; an entry is live while one differing case counts for it.
+    /// A seen entry heals when no difference counts for it under [`counting_entry`],
+    /// even if some cases it covers still differ.
     fn healed<'k>(&self, known: &BTreeMap<&'k str, &'k str>) -> Vec<&'k str> {
         let live: BTreeSet<&str> = self
             .differences
@@ -1087,8 +968,7 @@ impl Report {
             .collect()
     }
 
-    /// The entries of `known` whose set the tree holds that are no longer
-    /// among its cases.
+    /// An unseen entry is stale only if [`Self::holds`] puts it in scope for this run.
     fn gone<'k>(&self, known: &BTreeMap<&'k str, &'k str>) -> Vec<&'k str> {
         known
             .keys()
@@ -1100,25 +980,17 @@ impl Report {
             .collect()
     }
 
-    /// Whether the tree read holds what `listed` stands for, so that an entry
-    /// with no case under it is stale: for a case name, any loaded model; for
-    /// a set, the set read; for an id or a prefix, its model loaded and its
-    /// set read: the set whose name the id or the prefix begins with, any set
-    /// under a prefix of set names, and the hand-written set for an id of a
-    /// hand-written case's shape. A benchmark case is `<set>-<n>` and a
-    /// hand-written case a name, so an id that no read set prefixes is a
-    /// hand-written case unless it ends in `-<n>`: a benchmark set the tree
-    /// omits, the sample being one set in N picked by its id, leaves its entries alone,
-    /// an id of one of its cases among them, while an id of a hand-written
-    /// case the tree no longer has (renamed, dropped, or a typo in the entry)
-    /// is held to the hand-written set and read as gone.
+    /// Sampling (`bellwether unpack --sample-sets`) keeps one benchmark set in N by ID.
+    /// An unseen entry may belong to an omitted set. Check suffixes if any model loaded and
+    /// set entries if the file was read. Within the same model and kind, check a prefix if it
+    /// starts with a read set name or vice versa. Check an ID if its case name starts with a
+    /// read set name or if it looks hand-written and we read `common`.
     fn holds(&self, listed: Listed<'_>) -> bool {
         let entry = match listed {
             Listed::Suffix(_) => return !self.loaded_slugs.is_empty(),
             Listed::Set(set) => return self.sets_read.contains(set),
             Listed::Id(entry) | Listed::Prefix(entry) => entry,
         };
-        // `<slug>/<kind>/` and what follows it.
         let (dir, rest) = entry
             .match_indices('/')
             .nth(1)
@@ -1138,9 +1010,8 @@ impl Report {
     }
 }
 
-/// Whether `name`, the part of a case id after `<slug>/<kind>/`, is of a
-/// benchmark case's shape, `<set>-<n>`; a hand-written case's name does not
-/// end in a number.
+/// Treat a case name ending in `-<n>` as a benchmark case. Hand-written names lack this
+/// suffix, so a missing name can still be checked against [`HAND_WRITTEN_SET`].
 fn is_benchmark_case(name: &str) -> bool {
     name.rsplit_once('-')
         .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1214,14 +1085,10 @@ fn render_fixtures_match_the_reference_byte_for_byte() {
     assert!(failures.is_empty(), "{message}");
 }
 
-/// Whether [`VERBOSE_ENV`] asks for the per-case report on stdout: set to
-/// anything but empty or `0`.
 fn verbose() -> bool {
     std::env::var(VERBOSE_ENV).is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-/// The per-case report's file, [`REPORT_FILE`] under [`REPORT_DIR_ENV`] or
-/// the build's `target/tmp`, created with its directory.
 fn report_file() -> Result<(PathBuf, BufWriter<fs::File>), String> {
     let dir = std::env::var_os(REPORT_DIR_ENV)
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
@@ -1232,8 +1099,6 @@ fn report_file() -> Result<(PathBuf, BufWriter<fs::File>), String> {
     Ok((path, BufWriter::new(file)))
 }
 
-/// `failure` with at most `shown` lines after its first; the rest are
-/// counted, and the reader sent to the per-case report at `report`.
 fn capped(failure: &str, shown: usize, report: &Path) -> String {
     let lines: Vec<&str> = failure.lines().collect();
     if lines.len() <= shown + 1 {
@@ -1247,14 +1112,7 @@ fn capped(failure: &str, shown: usize, report: &Path) -> String {
     )
 }
 
-/// Render each model's render sets under `root` through the chat request path
-/// with the tokenizer `load` gives for the model, each case as its line is
-/// read, and compare the cases read from each set with the model's
-/// `sets.toml`. The models are compared on as many threads as the run has
-/// CPUs; what each gave is written to `out` in the manifests' order, each
-/// model as soon as it and the ones before it are done, so the report reads
-/// as a serial run's. A model whose tokenizer does not load is kept in the
-/// report and the run goes on.
+/// Write results in manifest order via [`in_order`] so parallel comparisons read like a serial run.
 fn compare(
     root: &Path,
     manifests: &[(String, Manifest)],
@@ -1294,10 +1152,6 @@ fn compare(
     Ok(report)
 }
 
-/// What comparing one model gave: the per-case lines a serial run would have
-/// printed for it, its line of the summary, the first unlisted differences
-/// stdout shows, whether it had render sets to compare, and its part of the
-/// report.
 struct Compared {
     lines: String,
     summary: String,
@@ -1306,7 +1160,6 @@ struct Compared {
     report: Report,
 }
 
-/// Compare one model's render sets, as [`compare`] describes.
 fn compare_model<F>(
     root: &Path,
     slug: &str,
@@ -1323,7 +1176,6 @@ where
     let sets = set_files(&model_dir)?;
     let listed = read_set_table(&model_dir)?;
     if sets.is_empty() {
-        // Nothing to compare; a set the table lists is missing.
         let listed = listed.unwrap_or_default();
         let mismatches = set_mismatches(slug, &BTreeMap::new(), &listed);
         report.mismatches.extend(mismatches);
@@ -1396,9 +1248,8 @@ where
     report
         .mismatches
         .extend(set_mismatches(slug, &read, &listed));
-    // The model's own stale entries, judged with the whole list so that a case
-    // counts as it does on the merged report; the entries that span models
-    // (`*/...`) are judged once, there.
+    // Keep the full list when checking overlaps so counts agree with the merged report.
+    // Count cross-model entries as stale only in the merged report.
     let own_prefix = format!("{slug}/");
     tally.stale = report
         .healed(known)
@@ -1415,11 +1266,9 @@ where
     })
 }
 
-/// Run `each` on every model, on as many threads as the run has CPUs, and
-/// hand what it gives to `then` in the models' order, each as soon as it and
-/// the ones before it are done. An error from `each` ends the run once the
-/// models in flight are done: the thread that met it raises a flag, as does
-/// one that unwinds from a panic, and no thread takes a model once it is up.
+/// Deliver results to `then` in manifest order as soon as each and its predecessors finish.
+/// An `each` error or worker panic signals the others to stop taking work. The scope waits
+/// for work in flight before returning an error or propagating a panic.
 fn in_order<T: Send>(
     manifests: &[(String, Manifest)],
     each: impl Fn(&str, &Manifest) -> Result<T, String> + Sync,
@@ -1437,7 +1286,6 @@ fn in_order<T: Send>(
     )
 }
 
-/// [`in_order`] on `threads` threads, over any items.
 fn in_order_on<I: Sync, T: Send>(
     threads: usize,
     items: &[I],
@@ -1482,8 +1330,6 @@ fn in_order_on<I: Sync, T: Send>(
     })
 }
 
-/// Raises the flag it holds when its thread unwinds from a panic, so that the
-/// other threads of [`in_order_on`] take no further item.
 struct StopOnPanic<'a>(&'a AtomicBool);
 
 impl Drop for StopOnPanic<'_> {
@@ -1494,19 +1340,10 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
-/// Hand a corpus request to the gateway's own request processing. The request
-/// becomes the `ChatCompletionRequest` the HTTP layer would hand on: the
-/// manifest's model added, keys SMG does not know ignored the way the gateway
-/// ignores them, then normalized and validated as `ValidatedJson` does with
-/// every chat request (the provider profile's rewrites, deprecated-field
-/// migration, the `tool_choice` default; a request the gateway would answer
-/// with 400 is a difference, not a rendering), then the tools narrowed by
-/// `tool_choice` as the chat preparation stage does before rendering (every
-/// tool for a named choice, the subset for `allowed_tools`, every tool under
-/// `none`), through the stage's own rule.
-/// `process_chat_messages` then renders it exactly as the gateway does before
-/// tokenizing, and the ids are the flat encode of that text, which is the
-/// gateway's tokenize step for a renderer that returns text to encode.
+/// Match `ValidatedJson` for the manifest model. Ignore unknown keys and normalize before
+/// validation for provider rewrites, deprecated fields and the `tool_choice` default.
+/// Count a request the gateway would reject with HTTP 400 as a difference.
+/// `process_chat_messages` handles argument parsing for renderers that do not take raw arguments.
 fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered, String> {
     let mut body = request.clone();
     let object = body.as_object_mut().ok_or("the request is not an object")?;
@@ -1517,10 +1354,8 @@ fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered,
     request
         .validate()
         .map_err(|e| format!("the gateway rejects this request with 400: {e}"))?;
-    // The preparation stage's own rule: a named `tool_choice` renders every
-    // tool (the engine's own server renders them all and forces the call with
-    // its grammar); an `allowed_tools` choice renders its subset; `none`
-    // renders every tool, as the engine's own server does.
+    // Chat preparation keeps all tools for a named choice or `none`, as the engine's server
+    // does. The engine's grammar forces a named call. An `allowed_tools` choice renders its subset.
     let request = request_as_rendered(&request);
     let processed = process_chat_messages(&request, tok, None)?;
     let ids = tok
@@ -1534,8 +1369,6 @@ fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered,
     })
 }
 
-/// Where the rendering and the reference part: the first differing token and
-/// the text around the first differing byte.
 fn describe(got: &Rendered, want: &Reference) -> String {
     let id_at = got
         .ids
@@ -1558,7 +1391,7 @@ fn describe(got: &Rendered, want: &Reference) -> String {
     )
 }
 
-/// Up to 40 bytes before `at` and 60 after, cut on character boundaries.
+/// Allow up to 40 bytes before `at` and 60 after, then round outward to UTF-8 boundaries.
 fn window(text: &str, at: usize) -> &str {
     let mut start = at.saturating_sub(40);
     while !text.is_char_boundary(start) {
@@ -1590,11 +1423,8 @@ fn read_manifests(root: &Path) -> Result<Vec<(String, Manifest)>, String> {
     Ok(manifests)
 }
 
-/// The set files under `root` that are not plain JSON Lines: a
-/// `<set>.jsonl.zst`, the form bellwether keeps a benchmark set in, and a set
-/// file holding the pointer a clone has until Git LFS fetches the set.
-/// bellwether's `fixtures/` directory has them; the tree `bellwether unpack`
-/// writes has none.
+/// Bellwether stores compressed benchmark sets in Git LFS. Check all fixture kinds for
+/// packed sets and unfetched pointers, even those outside [`KINDS`].
 fn packed_sets(root: &Path, manifests: &[(String, Manifest)]) -> Result<Vec<PathBuf>, String> {
     let mut packed = Vec::new();
     for (slug, _) in manifests {
@@ -1615,7 +1445,6 @@ fn packed_sets(root: &Path, manifests: &[(String, Manifest)]) -> Result<Vec<Path
     Ok(packed)
 }
 
-/// Whether the file begins with a Git LFS pointer.
 fn starts_with_lfs_pointer(path: &Path) -> Result<bool, String> {
     let mut start = Vec::with_capacity(LFS_POINTER.len());
     fs::File::open(path)
@@ -1624,8 +1453,7 @@ fn starts_with_lfs_pointer(path: &Path) -> Result<bool, String> {
     Ok(start == LFS_POINTER)
 }
 
-/// The model's sets of the kinds this test reads, kind by kind and in name
-/// order: the kind, `<kind>/<set>`, and the set's file.
+/// Return (kind, `<kind>/<set>`, file) in `KINDS` order, sorted by filename within each kind.
 fn set_files(model_dir: &Path) -> Result<Vec<(&'static str, String, PathBuf)>, String> {
     let mut sets = Vec::new();
     for kind in KINDS {
@@ -1644,8 +1472,7 @@ fn set_files(model_dir: &Path) -> Result<Vec<(&'static str, String, PathBuf)>, S
     Ok(sets)
 }
 
-/// The cases `<slug>/sets.toml` lists for each set of the kinds this test
-/// reads, by `<kind>/<set>`; none when the model has no `sets.toml`.
+/// Use the same `<kind>/<set>` keys as [`set_files`]. A missing table file gives `None`.
 fn read_set_table(model_dir: &Path) -> Result<Option<BTreeMap<String, usize>>, String> {
     let path = model_dir.join("sets.toml");
     if !path.is_file() {
@@ -1666,10 +1493,7 @@ fn read_set_table(model_dir: &Path) -> Result<Option<BTreeMap<String, usize>>, S
     Ok(Some(listed))
 }
 
-/// Each of the model's sets whose cases read differ from the cases its
-/// `sets.toml` lists: `<slug>/<kind>/<set>`, the cases read (none when the
-/// tree has no file for the set) and the cases listed (none when the table
-/// does not list it).
+/// Check both directions so a missing file or an unlisted set fails even at zero cases.
 fn set_mismatches(
     slug: &str,
     read: &BTreeMap<String, usize>,
@@ -1683,8 +1507,6 @@ fn set_mismatches(
         .collect()
 }
 
-/// A set's cases read and the cases its `sets.toml` lists, as the report
-/// gives them.
 fn counts(read: Option<usize>, listed: Option<usize>) -> String {
     let read = read.map_or_else(|| "no file".to_string(), |n| format!("{n} read"));
     let listed = listed.map_or_else(
@@ -1694,7 +1516,6 @@ fn counts(read: Option<usize>, listed: Option<usize>) -> String {
     format!("{read}, {listed}")
 }
 
-/// The paths in `dir`, sorted.
 fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = fs::read_dir(dir)
         .and_then(|entries| {
@@ -1707,8 +1528,6 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// Read a set a line at a time, handing each case to `each` as its line is
-/// read; the number of cases read.
 fn for_each_case<T: DeserializeOwned>(
     path: &Path,
     mut each: impl FnMut(T),
@@ -1728,8 +1547,6 @@ fn for_each_case<T: DeserializeOwned>(
     Ok(cases)
 }
 
-/// The model's tokenizer, from the files [`tokenizer_dir`] finds, and where
-/// they are.
 fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>, String), String> {
     let dir = tokenizer_dir(&manifest.model, &manifest.revision, slug)?;
     let dir = dir
@@ -1741,8 +1558,7 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
     Ok((tok, dir))
 }
 
-/// The transformers version a fixture set was recorded with, from the
-/// provenance of its first line.
+/// Use the first case's provenance for the set's transformers version, if recorded.
 fn recorded_with(provenance: &Value) -> String {
     provenance
         .get("transformers")
@@ -1751,26 +1567,17 @@ fn recorded_with(provenance: &Value) -> String {
         .to_string()
 }
 
-/// The vocabulary files a checkpoint may ship, in the order they are tried:
-/// a `tokenizers` file; a tiktoken file for the models that have no
-/// `tokenizer.json` (Kimi); the `vocab.json` + `merges.txt` pair of the
-/// models that ship neither (Qwen3-Omni), which counts only whole. The same
-/// list, in the same order, as the tokenizer harness's: the two harnesses
-/// share one cache directory, so each asks for what the other would.
+/// Keep this list and order identical to the tokenizer harness's because both share the cache.
+/// Use the first complete vocabulary, including both files for the paired format.
 const VOCABULARIES: [&[&str]; 3] = [
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
 ];
 
-/// The checkpoint's tokenizer files at the manifest's revision: the Hugging
-/// Face cache snapshot when it is there, else a one-time download of the files
-/// the tokenizer and the renderer read: `tokenizer_config.json`, the separate
-/// chat template files a checkpoint may ship instead of a template inside the
-/// config, `config.json` for renderer detection, and the first of
-/// [`VOCABULARIES`] the checkpoint serves whole. A download is written beside
-/// its name and renamed into place, so an interrupted write never leaves a
-/// short file the next run would trust.
+/// Prefer a Hugging Face snapshot at the pinned revision. Otherwise cache downloads under
+/// `.tokenizer_cache/bellwether/<slug>/<revision>/`. A checkpoint may ship a chat template
+/// separately from `tokenizer_config.json`. Renderer detection uses `config.json` when present.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
     if let Some(snapshot) = hf_cache_snapshot(model, revision) {
         return Ok(snapshot);
@@ -1810,7 +1617,6 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     Ok(dir)
 }
 
-/// [`VOCABULARIES`] for a message: `tokenizer.json, tiktoken.model, vocab.json + merges.txt`.
 fn vocabularies() -> String {
     VOCABULARIES
         .iter()
@@ -1819,13 +1625,11 @@ fn vocabularies() -> String {
         .join(", ")
 }
 
-/// The hub the checkpoints' files are fetched from, at the manifest's revision.
 const HUB: &str = "https://huggingface.co";
 
-/// Fetches `file` from `hub` into `dir` unless it is there already; `Ok(None)` when the
-/// checkpoint does not serve it (HTTP 404, remembered beside the name as
-/// `<file>.absent`, since the revision is a commit and the answer final), an
-/// error for any other failure or a file shorter than `min_bytes`.
+/// Trust existing files without a size check. A pinned commit makes a 404 final, so cache
+/// it as `<file>.absent` and return `Ok(None)` for that marker. Other failures and newly
+/// downloaded bodies shorter than `min_bytes` are errors.
 fn download(
     client: &reqwest::blocking::Client,
     hub: &str,
@@ -1859,9 +1663,8 @@ fn download(
             bytes.len()
         ));
     }
-    // Named for this process: two test binaries may fetch the same file into one
-    // shared directory at the same moment, and each renames its own whole file
-    // into place.
+    // Two test binaries may fetch the same file concurrently. Rename each process's complete
+    // file into place so an interrupted write cannot leave a short cache entry.
     let part = dir.join(format!("{file}.{}.part", std::process::id()));
     fs::write(&part, &bytes).map_err(|e| format!("cannot write {}: {e}", part.display()))?;
     fs::rename(&part, &path)
@@ -1869,10 +1672,8 @@ fn download(
     Ok(Some(path))
 }
 
-/// `<hub cache>/models--<org>--<name>/snapshots/<revision>`, the layout
-/// `huggingface_hub` keeps, under `HF_HUB_CACHE`, `HF_HOME/hub` or the default
-/// `~/.cache/huggingface/hub`. A snapshot holds every file the checkpoint
-/// ships, so a separate chat template file is there when one exists.
+/// Use the `huggingface_hub` cache layout (default `~/.cache/huggingface/hub`).
+/// Assume the snapshot includes any separate chat template the checkpoint ships.
 fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
     let hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
@@ -1883,8 +1684,7 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
     snapshot_under(&hub, model, revision)
 }
 
-/// The snapshot of `model` at `revision` under the hub cache `hub`, when it
-/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole.
+/// A usable snapshot needs `tokenizer_config.json` and one complete vocabulary.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
@@ -1899,8 +1699,6 @@ fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
 
 // The run's own checks, on fixture trees the tests below write.
 
-/// A fixture tree in a temporary directory: each file's path under the root
-/// and its contents.
 fn tree(files: &[(&str, &str)]) -> io::Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     for (path, contents) in files {
@@ -1917,8 +1715,6 @@ fn manifest(model: &str) -> String {
     format!("model = \"{model}\"\nrevision = \"0123456789abcdef0123456789abcdef01234567\"\n")
 }
 
-/// A `sets.toml` as `bellwether record` writes it, listing each
-/// `<kind>/<set>` with its number of cases.
 fn sets_toml(sets: &[(&str, usize)]) -> String {
     let mut text = String::new();
     for (set, cases) in sets {
@@ -1932,8 +1728,7 @@ fn sets_toml(sets: &[(&str, usize)]) -> String {
     text
 }
 
-/// One render line whose request the mock tokenizer renders and encodes to
-/// its reference.
+/// The reference text and IDs must match `MockTokenizer` for this request.
 fn render_line(id: &str, model: &str) -> String {
     format!(
         "{{\"id\":\"{id}\",\"kind\":\"render\",\"model\":\"{model}\",\
@@ -1943,14 +1738,10 @@ fn render_line(id: &str, model: &str) -> String {
     )
 }
 
-/// One render line whose reference ids are not what the mock tokenizer
-/// encodes the rendered text to.
 fn differing_line(id: &str, model: &str) -> String {
     render_line(id, model).replace("\"input_ids\":[1]", "\"input_ids\":[2]")
 }
 
-/// The tokenizer crate's mock tokenizer, and where a loader would say it
-/// came from.
 fn mock() -> (Arc<dyn Tokenizer>, String) {
     (
         Arc::new(MockTokenizer::new()),
@@ -1958,8 +1749,6 @@ fn mock() -> (Arc<dyn Tokenizer>, String) {
     )
 }
 
-/// [`compare`] writing to buffers nobody reads, for the tests that read the
-/// report it returns.
 fn compare_quietly(
     root: &Path,
     manifests: &[(String, Manifest)],
@@ -1987,8 +1776,6 @@ fn a_prefix_entry_heals_when_only_cases_listed_by_their_own_id_still_differ() {
         ("m/render/*", "recorded with another pipeline"),
         ("m/render/common-0", "the template drops the role"),
     ]);
-    // common-2 differs under the prefix with no entry of its own: the prefix
-    // is live, and nothing fails the run.
     let root = tree(&[
         ("m/manifest.toml", &manifest(model)),
         ("m/sets.toml", &sets_toml(&[("render/common", 3)])),
@@ -2007,9 +1794,6 @@ fn a_prefix_entry_heals_when_only_cases_listed_by_their_own_id_still_differ() {
         report.failures(root.path(), &listed, &BTreeMap::new()),
         Vec::<String>::new()
     );
-    // Once common-2 matches, the one difference left under the prefix is the
-    // by-id entry's own: the prefix has healed and must go, the by-id entry
-    // stays.
     let root = tree(&[
         ("m/manifest.toml", &manifest(model)),
         ("m/sets.toml", &sets_toml(&[("render/common", 3)])),
@@ -2033,11 +1817,8 @@ fn a_prefix_entry_heals_when_only_cases_listed_by_their_own_id_still_differ() {
     );
 }
 
-/// Two models for the tests of entries that share a case: "m", whose whole
-/// render side an entry covers, with common-0 differing and common-2 as
-/// `m_common_2` says; "n", with no entry of its own, with common-0 as
-/// `n_common_0` says. The case-name entry `*/render/common-0` names common-0
-/// of both.
+/// In these tests, `m/render/*` and `*/render/common-0` overlap on `m`'s differing `common-0`.
+/// Only `m_common_2` can keep the prefix live and only `n_common_0` can keep the suffix live.
 fn two_models(
     m_common_2: fn(&str, &str) -> String,
     n_common_0: fn(&str, &str) -> String,
@@ -2067,8 +1848,6 @@ fn a_prefix_entry_heals_when_only_the_cases_a_suffix_entry_names_still_differ() 
         ("*/render/common-0", "the header the gateway always appends"),
         ("m/render/*", "recorded with another pipeline"),
     ]);
-    // m's common-2 and n's common-0 differ: each entry has a case of its own
-    // (m's common-0, which both cover, counts for neither), nothing fails.
     let root = two_models(differing_line, differing_line).unwrap();
     let manifests = read_manifests(root.path()).unwrap();
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
@@ -2077,9 +1856,6 @@ fn a_prefix_entry_heals_when_only_the_cases_a_suffix_entry_names_still_differ() 
         report.failures(root.path(), &listed, &BTreeMap::new()),
         Vec::<String>::new()
     );
-    // m's common-2 matches: the one difference left under the prefix is a
-    // case the suffix entry names too, so the prefix has healed and must go,
-    // while the suffix lives on n's case.
     let root = two_models(render_line, differing_line).unwrap();
     let manifests = read_manifests(root.path()).unwrap();
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
@@ -2098,9 +1874,6 @@ fn a_suffix_entry_heals_when_its_only_differing_case_sits_under_a_whole_side_pre
         ("*/render/common-0", "the header the gateway always appends"),
         ("m/render/*", "recorded with another pipeline"),
     ]);
-    // n's common-0 matches: the suffix entry's one difference left is m's
-    // common-0, which the prefix covers too, so the suffix has healed and
-    // must go, while the prefix lives on m's common-2.
     let root = two_models(differing_line, render_line).unwrap();
     let manifests = read_manifests(root.path()).unwrap();
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
@@ -2269,8 +2042,6 @@ fn a_model_whose_tokenizer_does_not_load_fails_the_run_after_the_others() {
         failures[0].contains("a: no tokenizer.json"),
         "{failures:#?}"
     );
-    // Listed as known not to load, "a" no longer fails the run; a listed model
-    // whose tokenizer loads must leave the list.
     let listed = BTreeMap::from([("a", "its template uses a statement the engine lacks")]);
     assert_eq!(
         report.failures(root.path(), &BTreeMap::new(), &listed),
@@ -2312,12 +2083,10 @@ fn a_prefix_entry_covers_the_cases_under_it_and_must_cover_one() {
     )]);
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
     assert_eq!(report.differences.len(), 2, "{:#?}", report.differences);
-    // The prefix covers both differing cases, so nothing fails the run.
     assert_eq!(
         report.failures(root.path(), &listed, &BTreeMap::new()),
         Vec::<String>::new()
     );
-    // Without it the two are unlisted.
     let failures = report.failures(root.path(), &BTreeMap::new(), &BTreeMap::new());
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert!(
@@ -2325,10 +2094,6 @@ fn a_prefix_entry_covers_the_cases_under_it_and_must_cover_one() {
             && failures[0].contains("m/render/bfcl-multi-turn-base-1"),
         "{failures:#?}"
     );
-    // A prefix under which every loaded case matches must go, and so must one
-    // under a set the tree holds that no loaded case begins with; one under a
-    // set the tree omits is left alone, since the tree holds one benchmark
-    // set in N, picked by its id.
     let stale = BTreeMap::from([
         (
             "m/render/bfcl-multi-turn-*",
@@ -2381,10 +2146,6 @@ fn an_id_entry_of_an_omitted_benchmark_case_is_left_alone_and_of_a_lost_hand_wri
     let manifests = read_manifests(root.path()).unwrap();
     let report =
         compare_quietly(root.path(), &manifests, &BTreeMap::new(), |_, _| Ok(mock())).unwrap();
-    // A hand-written case that matches now, a case of a set the tree holds
-    // that is not among its cases, and a hand-written name the tree's set
-    // lacks (renamed, dropped, or a typo) are stale; a case of a set the tree
-    // omits is left alone, since the tree holds one benchmark set in N, picked by its id.
     let stale = BTreeMap::from([
         ("m/render/bfcl-multi-turn-base-9", "no such case"),
         ("m/render/text-developer-role", "matches now"),
@@ -2392,7 +2153,6 @@ fn an_id_entry_of_an_omitted_benchmark_case_is_left_alone_and_of_a_lost_hand_wri
         ("m/render/continue-final-message", "no such case"),
         ("m/render/gsm8k-17", "a case of a set the tree omits"),
     ]);
-    // One line names the healed entry, one the gone entries.
     let failures = report.failures(root.path(), &stale, &BTreeMap::new());
     assert_eq!(failures.len(), 2, "{failures:#?}");
     assert!(
@@ -2448,12 +2208,10 @@ fn a_set_entry_covers_the_set_whole_and_must_cover_a_difference() {
     )]);
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
     assert_eq!(report.differences.len(), 2, "{:#?}", report.differences);
-    // The set entry covers both differing cases, so nothing fails the run.
     assert_eq!(
         report.failures(root.path(), &listed, &BTreeMap::new()),
         Vec::<String>::new()
     );
-    // Without it the two are unlisted.
     let failures = report.failures(root.path(), &BTreeMap::new(), &BTreeMap::new());
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert!(
@@ -2461,8 +2219,6 @@ fn a_set_entry_covers_the_set_whole_and_must_cover_a_difference() {
             && failures[0].contains("m/render/glaive-v2-8194-1"),
         "{failures:#?}"
     );
-    // A set entry whose every case matches must go; one for a set the tree
-    // omits is left alone.
     let stale = BTreeMap::from([
         ("m/render/common.jsonl", "matches now"),
         (
@@ -2509,12 +2265,10 @@ fn a_suffix_entry_covers_the_case_of_every_model_and_must_cover_one() {
     )]);
     let report = compare_quietly(root.path(), &manifests, &listed, |_, _| Ok(mock())).unwrap();
     assert_eq!(report.differences.len(), 2, "{:#?}", report.differences);
-    // The suffix covers the case of both models, so nothing fails the run.
     assert_eq!(
         report.failures(root.path(), &listed, &BTreeMap::new()),
         Vec::<String>::new()
     );
-    // Without it the two are unlisted.
     let failures = report.failures(root.path(), &BTreeMap::new(), &BTreeMap::new());
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert!(
@@ -2522,8 +2276,6 @@ fn a_suffix_entry_covers_the_case_of_every_model_and_must_cover_one() {
             && failures[0].contains("n/render/no-generation-prompt"),
         "{failures:#?}"
     );
-    // A suffix whose every loaded case matches must go, and so must one that
-    // no loaded case ends with.
     let stale = BTreeMap::from([
         (
             "*/render/no-generation-prompt",
@@ -2554,8 +2306,6 @@ fn a_suffix_entry_covers_the_case_of_every_model_and_must_cover_one() {
 
 #[test]
 fn stdout_has_one_line_per_model_and_the_report_every_case() {
-    // "m" has one listed difference and SHOWN + 1 unlisted ones, "n" no render
-    // sets, "o" one matching case that the list says differs.
     let (m, o) = ("org/m", "org/o");
     let mut gsm8k = String::new();
     for i in 0..=SHOWN {
@@ -2603,9 +2353,6 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
         String::from_utf8(stdout).unwrap(),
         String::from_utf8(report).unwrap(),
     );
-    // stdout: m's line and its first SHOWN unlisted differences, o's line, the
-    // count of the models without render sets, the totals; no listed
-    // difference, no set read.
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         lines[0],
@@ -2640,8 +2387,6 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
         !stdout.contains("known:") && !stdout.contains("common"),
         "{stdout}"
     );
-    // The report: every difference, with its reason when listed, each set
-    // read, the summary with every model, the totals.
     assert!(
         report.contains("  differs m/render/common-0 (reference hf-template): ")
             && report.contains("\n          known: the reference ids are not the text's\n"),
@@ -2662,7 +2407,6 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
             )),
         "{report}"
     );
-    // Verbose, stdout gets the report too.
     let (mut stdout, mut again) = (Vec::new(), Vec::new());
     compare(
         root.path(),
@@ -2692,9 +2436,7 @@ fn a_failure_shows_its_first_lines_and_counts_the_rest() {
 
 #[test]
 fn the_fan_out_hands_the_items_over_in_their_order_however_they_finish() {
-    // Item 0 waits until item 1 is done, so on two threads item 1 finishes
-    // first and items 2 and 3 may follow it, all before item 0; `then` still
-    // sees them in the items' order.
+    // Item 0 waits for item 1's signal. Items 2 and 3 may also finish before item 0.
     let item_1_done = AtomicBool::new(false);
     let items = [0, 1, 2, 3];
     let mut handed = Vec::new();
@@ -2722,10 +2464,8 @@ fn the_fan_out_hands_the_items_over_in_their_order_however_they_finish() {
 
 #[test]
 fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_more() {
-    // Item 0 fails at once; every other item waits for that failure and then
-    // a while longer, so the flag is up before any other thread looks for its
-    // next item: on two threads, the other thread finishes the one item it
-    // had and takes none of the six left, and the error reaches the caller.
+    // Item 0 signals before returning its error. The extra wait gives the failing thread
+    // time to set the stop flag before the other thread checks for more work.
     let item_0_failed = AtomicBool::new(false);
     let started = AtomicUsize::new(0);
     let items: Vec<usize> = (0..8).collect();
@@ -2756,10 +2496,8 @@ fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_
     );
 }
 
-/// What the loopback server does with one connection once it has read the request: answers
-/// with the head and the body `ok`; closes it before any answer, as a connection the hub
-/// dropped does (the client reads `error sending request`); or announces a long body and cuts
-/// it short (the client reads `error decoding response body`).
+/// `NoAnswer` drops the connection before replying (`error sending request`).
+/// `CutBody` truncates the response body (`error decoding response body`).
 #[derive(Clone, Copy)]
 enum Reply {
     Head(&'static str),
@@ -2767,11 +2505,9 @@ enum Reply {
     CutBody,
 }
 
-/// A loopback server for the loaders' tests: it answers its connections with `replies` in order
-/// (each a response head whole with the body `ok`, or a connection broken below HTTP), then
-/// stops, so a request past the last answer is refused; the count is the requests read, bumped
-/// before the answer goes out. A failure on the server's side ends it, and the test reads it in
-/// the count or in a refused connection.
+/// Count requests before replying, even for a dropped connection. Serve replies in order,
+/// then stop so further connections are refused. An accept or write failure stops the server
+/// early and may show up as a short count or a refused connection.
 fn loopback(replies: &'static [Reply]) -> io::Result<(String, Arc<AtomicUsize>)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -2806,8 +2542,6 @@ fn loopback(replies: &'static [Reply]) -> io::Result<(String, Arc<AtomicUsize>)>
     Ok((url, served))
 }
 
-/// A GET the hub rate-limits is sent again after the wait the answer asks for, and the answer
-/// past the limit is the one returned; after the last try, the limit itself is.
 #[test]
 fn a_rate_limited_get_is_sent_again_after_the_retry_after_wait() {
     const LIMITED: Reply = Reply::Head("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0");
@@ -2832,10 +2566,8 @@ fn a_rate_limited_get_is_sent_again_after_the_retry_after_wait() {
     assert_eq!(served.load(Ordering::SeqCst), RATE_LIMITED_TRIES as usize);
 }
 
-/// The wait between two tries: `Retry-After` in seconds first, else the seconds left in the
-/// hub's window from the `ratelimit` header plus one (whole seconds: a try at the boundary is
-/// limited again), else ten seconds; never more than one window (an HTTP-date `Retry-After` is
-/// not a number and falls through).
+/// Use `Retry-After` seconds (ignore HTTP dates), else `ratelimit` seconds left plus one
+/// to clear the boundary, else 10 seconds. Cap the wait at one window.
 #[test]
 fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     let headers = |pairs: &[(&'static str, &str)]| {
@@ -2874,10 +2606,7 @@ fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     );
 }
 
-/// A cached download the hub rate-limits once lands on the second try, and a call after it
-/// reads the cache; a download that failed under the download lock (limited at every try)
-/// leaves no file and no poisoned lock behind, so the test after it downloads instead of
-/// failing on the poison.
+/// Exhausting rate-limit retries under the download lock must leave the lock usable.
 #[test]
 fn a_cached_download_outlives_a_rate_limit_and_a_failed_download_before_it() {
     const LIMITED: Reply = Reply::Head("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0");
@@ -2908,9 +2637,7 @@ fn a_cached_download_outlives_a_rate_limit_and_a_failed_download_before_it() {
     );
 }
 
-/// The gateway and the tokenizer crate's tests carry the same `hub_fetch.rs`,
-/// so a fix to the retry or the download lock in one reaches
-/// the other: the two files are checked byte for byte.
+/// Keep retry and download lock fixes identical in both copies of `hub_fetch.rs`.
 #[test]
 fn the_hub_fetch_module_is_the_tokenizer_crate_s_copy() {
     assert_eq!(
@@ -2920,8 +2647,6 @@ fn the_hub_fetch_module_is_the_tokenizer_crate_s_copy() {
     );
 }
 
-/// A file the checkpoint does not serve is asked for once: the answer is remembered beside its
-/// name, and the next run reads it without a request.
 #[test]
 fn a_file_the_checkpoint_does_not_serve_is_asked_for_once() {
     let client = smg::server::blocking_http_client();
@@ -2935,8 +2660,6 @@ fn a_file_the_checkpoint_does_not_serve_is_asked_for_once() {
     assert_eq!(served.load(Ordering::SeqCst), 1);
 }
 
-/// A GET whose body breaks below HTTP is sent again after a short wait and the file lands whole
-/// on the second try; a whole first answer costs one request and no wait.
 #[test]
 #[expect(
     clippy::print_stdout,
@@ -2978,10 +2701,7 @@ fn a_download_whose_body_breaks_is_sent_again_and_lands_on_the_second_try() {
     println!("a whole first answer: 1 request, the file landed after {elapsed:?}");
 }
 
-/// `answered` is what decides whether a loader fails or skips: a body the hub cut under the read
-/// on every try is an answered error; a hub that never answers is not; and a try that fails to
-/// connect after answered tries does not turn them into a skip, since `fetch` keeps the first
-/// answered error.
+/// Keep the first answered error so a later connection failure cannot make the loader skip.
 #[test]
 fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     const TRIES: usize = TRANSPORT_ERROR_RETRIES as usize + 1;
@@ -3013,9 +2733,7 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     );
 }
 
-/// A GET that breaks below HTTP at every try (the connection closed before any answer, then the
-/// body cut short) fails after the bounded retries with the waits honoured, no file and no part
-/// left behind: the loader reports the model as not loaded instead of hanging.
+/// Bound retries so the loader can report the model as unloaded instead of hanging.
 #[test]
 #[expect(
     clippy::print_stdout,

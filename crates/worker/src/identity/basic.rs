@@ -58,7 +58,7 @@ use crate::{
     },
 };
 pub use crate::{
-    load::inflight::{WorkerLoadGuard, WorkerRoutingKeyLoad},
+    load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
     runtime::{RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
