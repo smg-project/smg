@@ -42,6 +42,11 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("rate-limit-refused", None),
             ("pair", None),
             ("has-capacity", Some("pair")),
+            ("has-capacity-set", Some("pair")),
+            ("pair-two", None),
+            ("half-full", Some("pair-two")),
+            ("all-but-one-full", Some("pair-two")),
+            ("gate-flip", Some("pair-two")),
             ("all-overloaded", Some("plain")),
             ("admitted", Some("plain")),
             ("ticket", None),
@@ -239,6 +244,50 @@ fn every_switch_of_a_line_is_one_its_bench_program_reads() {
             }
         }
     }
+}
+
+#[test]
+fn gate_flip_times_both_updates_below_the_draw_floor_and_with_block_counts() {
+    let table = Table::builtin().expect("the built-in table");
+    let control = table.cell("pair-two").expect("the control");
+    let flips = table.cell("gate-flip").expect("the two flips");
+    for workers in [4, 8, 64, 512, 513, 1024, 1025] {
+        let mut expected = control.line(workers, 100);
+        expected.extend(["--flips".to_owned(), "1".to_owned()]);
+        assert_eq!(flips.line(workers, 100), expected);
+    }
+    // At four workers the engine never asks for the sets. The timed call must flip them itself.
+    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
+    let mut updates = bench.split("measure(").skip(1).filter_map(|call| {
+        let (call, _) = call.split_once("});")?;
+        let (_, turn) = call.split_once("|seed| {")?;
+        let (before_placement, _) = turn.split_once("decide(seed)")?;
+        before_placement.split_once(".refuse(")
+    });
+    assert!(
+        updates.any(|(_, rest)| rest.starts_with("0)") && rest.contains(".open(0)")),
+        "a measured turn must refuse and reopen the first place before placing"
+    );
+}
+
+#[test]
+fn the_refused_set_bench_leaves_whole_passes_to_live_gates() {
+    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
+    let (_, kept) = bench
+        .split_once("impl PairAdmission for KeptGates {")
+        .expect("the host with sets");
+    let (kept, _) = kept.split_once("\n}\n").expect("end of the implementation");
+    assert!(kept.contains("fn refused_places("));
+    assert!(!kept.contains("fn open_sides("), "sets are draw hints");
+}
+
+#[test]
+fn the_refused_set_bench_rejects_a_host_without_sets() {
+    let bench = include_str!("../../../../grand_central/benches/in_process/pair.rs");
+    assert!(
+        bench.contains("!run.refused_set || (run.live_gates && run.refused != Refused::Limit)"),
+        "every accepted --refused-set run must use the host with sets"
+    );
 }
 
 /// The bench's mix of a turn's number into its seed, letter for letter.
