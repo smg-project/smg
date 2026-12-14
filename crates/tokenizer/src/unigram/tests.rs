@@ -700,6 +700,150 @@ fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
 }
 
 #[test]
+fn a_run_of_unknown_characters_that_is_a_piece_is_that_piece() {
+    // With every score 100 higher, two unknown characters (each the lowest
+    // score less 10) outscore the piece `文文`: the path takes them, and
+    // their run, asked of the model, is that piece.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    vocabulary.push(json!(["\u{6587}\u{6587}", -3.0]));
+    for entry in vocabulary.iter_mut() {
+        entry[1] = json!(entry[1].as_f64().expect("a score") + 100.0);
+    }
+    let (library, ours) = pair(&definition);
+    let id = |piece: &str| {
+        library
+            .token_to_id(piece)
+            .expect("a piece of the vocabulary")
+    };
+    assert_eq!(library.token_to_id("\u{6587}"), None);
+    let run = id("\u{6587}\u{6587}");
+    for (text, expected) in [
+        ("\u{6587}\u{6587}", vec![id(MARKER), run]),
+        ("a\u{6587}\u{6587}", vec![id(MARKER), id("a"), run]),
+        ("\u{6587}\u{6587}b", vec![id(MARKER), run, id("b")]),
+        // A run of three is no piece.
+        ("\u{6587}\u{6587}\u{6587}", vec![id(MARKER), id("<unk>")]),
+    ] {
+        assert_eq!(direct_ids(&ours, text, false), expected, "{text:?}");
+        assert_eq!(library_ids(&library, text, false), expected, "{text:?}");
+    }
+}
+
+#[test]
+fn a_vocabulary_past_the_bits_of_the_set_lets_more_through_with_the_same_ids() {
+    // 60,000 pieces of 3 to 24 letters that no piece of the definition
+    // holds, more than the set has bits: most bits are set, texts that are
+    // no piece get through and are asked of the model, and the ids are the
+    // library's, of every piece and of other words.
+    let mut seed = 0x2545_f491_u64;
+    let mut next = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let letters = b"DEFGHIJKLMNOPQRSTUVWdefghijklmnopqrstuvw";
+    let mut word = |len: usize| -> String {
+        (0..len)
+            .map(|_| char::from(letters[next(letters.len() as u64) as usize]))
+            .collect()
+    };
+    let mut pieces = std::collections::BTreeSet::new();
+    for len in (3..=24).cycle() {
+        if pieces.len() == 60_000 {
+            break;
+        }
+        pieces.insert(word(len));
+    }
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for (at, piece) in pieces.iter().enumerate() {
+        vocabulary.push(json!([piece, -8.0 - (at % 8) as f64]));
+    }
+    let (library, ours) = pair(&definition);
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let set: u32 = encoder
+        .candidates
+        .ends
+        .iter()
+        .map(|word| word.count_ones())
+        .sum();
+    assert!(pieces.len() > super::END_BITS);
+    assert!(4 * set as usize > 3 * super::END_BITS, "{set} bits set");
+    // Every piece alone outscores any split of it into two or more, so a
+    // piece the set turned away would change its own ids.
+    let texts: Vec<String> = (0..400)
+        .map(|at| word(1 + at % 16))
+        .chain(pieces.iter().cloned())
+        .collect();
+    let mut through = 0;
+    for text in &texts {
+        for from in 0..text.len() {
+            for to in from + 2..=text.len() {
+                let part = &text[from..to];
+                if library.token_to_id(part).is_none() && encoder.candidates.may_be(part.as_bytes())
+                {
+                    through += 1;
+                }
+            }
+        }
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&library, text, false),
+            "{text:?}"
+        );
+    }
+    assert!(through > 0, "no text that is no piece got through");
+}
+
+#[test]
+fn no_text_is_a_candidate_of_an_empty_vocabulary() {
+    let candidates = super::Candidates::of(std::iter::empty());
+    for text in ["a", "ab", "abc", "a".repeat(300).as_str()] {
+        let bytes = text.as_bytes();
+        assert!(!candidates.may_be(bytes), "{text:?}");
+        if bytes.len() >= 2 {
+            assert!(!candidates.may_end(bytes[0], bytes), "{text:?}");
+        }
+    }
+    assert!(!candidates.may_be(b""));
+}
+
+#[test]
+fn pieces_longer_than_the_length_field_of_the_key_encode_as_the_library_does() {
+    // The key keeps a length's low eight bits: pieces of 255 to 513 bytes
+    // of `b` share bits with ones 256 shorter, and each is still found.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for len in [255, 256, 257, 288, 511, 512, 513] {
+        vocabulary.push(json!(["b".repeat(len), -7.0]));
+    }
+    let (library, ours) = pair(&definition);
+    for len in (28..=36).chain(250..=262).chain(284..=292).chain(505..=518) {
+        for text in [
+            "b".repeat(len),
+            format!("a{}", "b".repeat(len)),
+            format!("{}c", "b".repeat(len)),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{len} of `b`"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_batch_encodes_as_each_text_alone() {
     let (library, ours) = pair(&definition());
     let batch = ours
