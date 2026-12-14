@@ -4,8 +4,8 @@
 //! noticed that it lost, or leads under a lease that was wiped beside a
 //! gateway that remembers. Its session refuses the frame. A floor the
 //! election accepts makes the leader give up the lease and take above it.
-//! A lone leader refuses a floor until its second passes. A retry can
-//! then raise the term without blocking every gateway on a future floor.
+//! Lone and Kubernetes leaders refuse a floor until its second passes,
+//! so a future floor cannot block every gateway.
 //!
 //! A floor is believed as told, within a range. One further above the term
 //! than [`FLOOR_BELIEVED`], or one whose next term the election cannot
@@ -80,8 +80,8 @@ pub(crate) enum Told {
     Said,
     /// A duplicate or lower floor, or no election.
     Kept,
-    /// The lone leader's clock has not passed this floor. Only a new high warrants a warning.
-    Ahead { first: bool },
+    /// The leader's clock has not passed this floor. Only a new high warrants a warning.
+    Ahead { first: bool, retry_second: u64 },
     /// Not said: the budget has too few terms left for it. `first` at the
     /// first floor it could not hold.
     Spent { first: bool },
@@ -147,10 +147,13 @@ impl Floors {
         }
         match door.saw(floor) {
             Ok(FloorDelivery::Sent) => {}
-            Ok(FloorDelivery::Ahead) => {
+            Ok(FloorDelivery::Ahead { retry_second }) => {
                 let first = floor > words.highest_refused;
                 words.highest_refused = words.highest_refused.max(floor);
-                return Told::Ahead { first };
+                return Told::Ahead {
+                    first,
+                    retry_second,
+                };
             }
             Ok(FloorDelivery::Stopped) | Err(_) => return Told::Kept,
         }

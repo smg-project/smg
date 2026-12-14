@@ -47,11 +47,10 @@
 //!   the lapse keeps the waiver until the word ends. Every other release is
 //!   waited out, another take's under the same term number among them:
 //!   `Elector::named_under`, a call of the controller's build, has the
-//!   rule and its limits. A take writes a term above the highest the
-//!   candidate saw, even if the record vanished. A term is taken once: a run that
-//!   finds its own identity's record from an earlier run takes above it as any
-//!   candidate would, so a run leads under no term below the highest it saw and
-//!   under no term it saw another run lead.
+//!   rule and its limits. A take exceeds every term the candidate saw,
+//!   including its own identity's earlier term, even if the record vanished.
+//!   A Kubernetes holder must confirm its Lease at or after the term's
+//!   second before serving. An empty replacement takes above that second.
 //! - **Renew.** The holder rewrites the record every renew period with a
 //!   later wall timestamp under its own term; a record that moved under it (a
 //!   candidate took the expired lease) refuses the renewal and the holder has
@@ -627,10 +626,8 @@ pub struct Elector {
     /// The take's instant, or one renew deadline after its write returned
     /// if a previous holder may still lead. None while this run holds no lease.
     opens: Option<Instant>,
-    /// The end this run stamped its fence with last: one renew deadline
-    /// past its last write. A renewal no later than it finds the fence
-    /// open and keeps the lead's opening, and reads no shared state to
-    /// know it.
+    /// A renewal through this deadline keeps the opening. A holder waiting
+    /// for the clock has no deadline until it confirms the term.
     until: Option<Instant>,
     /// A previous holder may still lead. A take in doubt keeps this wait
     /// until a confirmed write can date the opening.
@@ -690,8 +687,7 @@ pub struct Elector {
     clock_wait: Option<(u64, Duration)>,
 }
 
-/// A lone elector waits out each term's second so a later start reads a
-/// higher term while the clock advances. A shared lease needs no clock wait.
+/// A lone elector waits out its term's second. Shared takes never wait for the clock.
 #[derive(Clone)]
 pub(crate) struct Pace {
     start: u64,
@@ -706,9 +702,8 @@ impl Pace {
             .map(|elapsed| elapsed.as_secs())
     }
 
-    pub(crate) fn wait_for(&self, term: u64) -> Option<Duration> {
-        let after = UNIX_EPOCH + TERMS_FROM + Duration::from_secs(term + 1);
-        after
+    pub(crate) fn until(&self, second: u64) -> Option<Duration> {
+        (UNIX_EPOCH + TERMS_FROM + Duration::from_secs(second))
             .duration_since((self.wall)())
             .ok()
             .filter(|left| !left.is_zero())
@@ -1086,11 +1081,11 @@ impl Elector {
         Ok(())
     }
 
-    /// Two lone controllers may bind together. Only serving is serialized by the spec store.
+    /// Lone binds can overlap, so recheck the start second under the spec store lock.
     #[cfg(feature = "controller")]
     pub(crate) fn begin_serving(&mut self) -> Result<Option<Pace>, ElectError> {
         let Some(pace) = self.pace.as_mut().filter(|_| self.alone) else {
-            return Ok(None);
+            return Ok(self.single_record_clock().cloned());
         };
         let second = pace.second().ok_or(ElectError::Settings(
             "the wall clock reads before the start of controller terms",
@@ -1100,10 +1095,16 @@ impl Elector {
         Ok(Some(pace.clone()))
     }
 
-    /// The term and time left at a paced take, so the loop can retry before the next renewal.
+    /// The loop retries a take or renewal at the clock boundary.
     #[cfg(feature = "controller")]
     pub(crate) fn clock_wait(&self) -> Option<(u64, Duration)> {
         self.clock_wait
+    }
+
+    fn single_record_clock(&self) -> Option<&Pace> {
+        self.pace
+            .as_ref()
+            .filter(|_| !self.alone && matches!(self.backend, Backend::Single(_)))
     }
 
     /// The highest term this run saw in a record or was told: its next take
@@ -1371,6 +1372,12 @@ impl Elector {
             .max(next.renewed_at_micros);
         let refresh =
             self.held.is_some() || self.observed.as_ref().is_some_and(|seen| seen.pending);
+        // Sample before the conditional write. A Lease lost while the clock
+        // catches up must never open on a timer alone.
+        let wait = self
+            .single_record_clock()
+            .filter(|_| !next.is_released() && (self.held.is_none() || self.until.is_none()))
+            .and_then(|pace| pace.until(next.term));
         let outcome = match (&mut self.backend, previous) {
             (Backend::Files { lease, issued }, Some(last)) if refresh => {
                 lease.refresh(current, next, issued, last)?
@@ -1379,6 +1386,7 @@ impl Elector {
         };
         if outcome == ConditionalWriteOutcome::Done {
             self.highest_stored_term = self.highest_stored_term.max(next.term);
+            self.clock_wait = wait.map(|left| (next.term, left));
         }
         if let (Backend::Files { issued, .. }, Some(last)) = (&mut self.backend, previous) {
             if !refresh && outcome == ConditionalWriteOutcome::Done {
@@ -1588,13 +1596,8 @@ impl Elector {
         }
     }
 
-    /// Stamps the fence at a write of this run's own record at `now`: the
-    /// window runs from the lead's opening to one renew deadline past `now`.
-    /// A write past the end stamped last opens a new window at `now`, since
-    /// the fence had closed by itself, unless the lead's opening is still
-    /// ahead of `now`: a take's wait is kept however late its first renewal
-    /// lands. An opening at or past the new end is no window: a take whose
-    /// renewals do not land never leads.
+    /// A late renewal starts a new window, still subject to the take's opening.
+    /// A take whose deadline never passes that opening never leads.
     fn stamp(&mut self, term: u64, take: Take, now: Instant) {
         let opens = match self.opens {
             Some(opens) if opens > now || self.until.is_some_and(|until| now <= until) => opens,
@@ -1602,9 +1605,9 @@ impl Elector {
         };
         self.opens = Some(opens);
         let until = later(now, self.settings.renew_deadline);
-        self.until = Some(until);
-        self.fence
-            .set(term, take, (opens < until).then_some((opens, until)));
+        self.until = self.clock_wait.is_none().then_some(until);
+        let window = (self.until.is_some() && opens < until).then_some((opens, until));
+        self.fence.set(term, take, window);
     }
 
     /// A holder may have renewed while the take was in flight, so any
@@ -1683,7 +1686,7 @@ impl Elector {
     /// this read's end. `now`, before the read, dates the fence and hold.
     fn acquire(
         &mut self,
-        current: Option<LeaseRecord>,
+        mut current: Option<LeaseRecord>,
         now: Instant,
         seen: Instant,
         ready: bool,
@@ -1794,6 +1797,15 @@ impl Elector {
                 term: self.highest_term(),
             });
         }
+        // An absent Lease has no version. A delayed create could land after
+        // another holder served and lost the object in the meantime.
+        if current.is_none() && self.single_record_clock().is_some() {
+            let empty = LeaseRecord::default();
+            if self.write(None, &empty, None)? == ConditionalWriteOutcome::Moved {
+                return Ok(TickOutcome::Raced);
+            }
+            current = Some(empty);
+        }
         let last = self.last_issued()?;
         let adopted = adopted.filter(|&(term, _)| {
             term > last.term.max(self.floor) && term >= self.highest_stored_term
@@ -1808,7 +1820,7 @@ impl Elector {
             .pace
             .as_ref()
             .filter(|_| self.alone)
-            .and_then(|pace| pace.wait_for(term))
+            .and_then(|pace| pace.until(term + 1))
         {
             self.clock_wait = Some((term, left));
             return Ok(TickOutcome::Waiting {

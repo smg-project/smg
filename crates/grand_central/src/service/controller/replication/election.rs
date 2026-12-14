@@ -592,7 +592,7 @@ pub(crate) struct Running {
     /// The one strong holder of the words: a door holds them weakly, so
     /// the thread hears its channel close when this handle is dropped.
     words: Arc<mpsc::Sender<Word>>,
-    lone_pace: Option<Pace>,
+    floor_clock: Option<Pace>,
     /// Taken once the thread's end was seen.
     end: Option<oneshot::Receiver<()>>,
 }
@@ -612,7 +612,7 @@ impl Running {
     pub(crate) fn door(&self) -> ElectionNotifier {
         ElectionNotifier {
             words: Arc::downgrade(&self.words),
-            lone_pace: self.lone_pace.clone(),
+            floor_clock: self.floor_clock.clone(),
         }
     }
 
@@ -644,21 +644,21 @@ impl Running {
 #[derive(Clone)]
 pub(crate) struct ElectionNotifier {
     words: Weak<mpsc::Sender<Word>>,
-    lone_pace: Option<Pace>,
+    floor_clock: Option<Pace>,
 }
 
 impl ElectionNotifier {
-    /// A floor must leave a term to take.
-    /// A lone leader keeps serving until the floor's second has passed, so
-    /// waiting for the next term costs at most the rest of the current second.
+    /// If leadership depends on the clock, keep the leader until the clock
+    /// reaches the floor's successor. Only a lone take waits out that second too.
     pub(crate) fn saw(&self, above: u64) -> Result<FloorDelivery, ElectError> {
         term_said(Some(above))?;
+        let retry_second = above + 1;
         if self
-            .lone_pace
+            .floor_clock
             .as_ref()
-            .is_some_and(|pace| pace.wait_for(above).is_some())
+            .is_some_and(|clock| clock.until(retry_second).is_some())
         {
-            return Ok(FloorDelivery::Ahead);
+            return Ok(FloorDelivery::Ahead { retry_second });
         }
         let sent = self
             .words
@@ -720,7 +720,7 @@ impl ElectionNotifier {
 #[derive(Debug)]
 pub(crate) enum FloorDelivery {
     Sent,
-    Ahead,
+    Ahead { retry_second: u64 },
     Stopped,
 }
 
@@ -733,7 +733,7 @@ pub(crate) fn start(
 ) -> io::Result<Running> {
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
-    let lone_pace = elector.begin_serving().map_err(io::Error::other)?;
+    let floor_clock = elector.begin_serving().map_err(io::Error::other)?;
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
@@ -760,7 +760,7 @@ pub(crate) fn start(
         })?;
     Ok(Running {
         words: Arc::new(words),
-        lone_pace,
+        floor_clock,
         end: Some(ended),
     })
 }
@@ -1136,15 +1136,25 @@ fn report(
     leading: &mut bool,
 ) -> Option<u64> {
     let clock_wait = elector.clock_wait();
-    let now = match tick {
-        TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
-        TickOutcome::Gone { .. } => Streak::Gone,
-        TickOutcome::Waiting { term } => match clock_wait {
-            None => Streak::Waiting,
-            Some((_, wait)) if *term == 0 && wait <= Duration::from_secs(1) => Streak::None,
-            Some((term, _)) => Streak::Clock(term),
+    let retaking = matches!(tick, TickOutcome::Waiting { term } if *term != 0);
+    let now = match clock_wait {
+        Some((term, _)) if *streak == Streak::Clock(term) => *streak,
+        Some((next_term, wait)) if retaking || wait > Duration::from_secs(1) => {
+            warn!(
+                identity = elector.identity(),
+                next_term,
+                ?wait,
+                "waiting for the clock before leading"
+            );
+            Streak::Clock(next_term)
+        }
+        Some(_) => Streak::None,
+        None => match tick {
+            TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
+            TickOutcome::Gone { .. } => Streak::Gone,
+            TickOutcome::Waiting { .. } => Streak::Waiting,
+            _ => Streak::None,
         },
-        _ => Streak::None,
     };
     let was = std::mem::replace(streak, now);
     let mut followed = None;
@@ -1202,19 +1212,11 @@ fn report(
         }
         TickOutcome::Waiting { term } => {
             following.clear();
-            match (now, clock_wait) {
-                _ if now == was => {}
-                (Streak::Clock(_), Some((next_term, wait))) => warn!(
-                    identity = elector.identity(),
-                    next_term,
-                    ?wait,
-                    "waiting for the clock to pass the next term's second"
-                ),
-                (Streak::Waiting, _) => info!(
+            if now == Streak::Waiting && now != was {
+                info!(
                     identity = elector.identity(),
                     term, "the lease stands free and this replica waits its turn"
-                ),
-                _ => {}
+                );
             }
         }
         TickOutcome::Renewed { .. } | TickOutcome::Raced => {
@@ -1230,7 +1232,7 @@ fn report(
     match tick {
         // A take that started no term says no line of a lead: its lead
         // stays closed, and the loop leaves it in this step or keeps it.
-        TickOutcome::Acquired { .. } if followed.is_some() => {}
+        TickOutcome::Acquired { .. } if followed.is_some() || clock_wait.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {
                 let at = Instant::now();

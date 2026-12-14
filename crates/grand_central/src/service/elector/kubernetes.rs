@@ -14,9 +14,8 @@
 //!
 //! A write replaces the object under the resource version of the object
 //! read last; the server refuses a replace over a version that moved. An
-//! object whose metadata alone moved (a label edit between the read and the
-//! write) is read again and the write retried a bounded number of times, so
-//! a holder loses nothing to an edit that left the record as it was.
+//! acquisition must use that version because a reset can restore the same
+//! record. A holder can retry a renewal or release after a metadata edit.
 //!
 //! The trait is synchronous and the election thread is a plain thread: each
 //! round trip blocks that thread on the runtime handle the backend was
@@ -257,9 +256,9 @@ impl LeaseBackend for KubernetesLease {
                     self.seen = Some(stored);
                     return Ok(ConditionalWriteOutcome::Done);
                 }
-                // The object moved: by its record, which the next round
-                // answers `Moved` for, or by its metadata alone, which the
-                // next round writes over.
+                None if !record.is_released() && record.term != expected.term => {
+                    return Ok(ConditionalWriteOutcome::Moved);
+                }
                 None => {
                     self.fetch()?;
                 }

@@ -30,6 +30,7 @@ pub struct FileLease {
     path: PathBuf,
     lock: PathBuf,
     tmp: PathBuf,
+    durable_term: Option<u64>,
 }
 
 impl FileLease {
@@ -39,7 +40,12 @@ impl FileLease {
         let path = path.into();
         let lock = with_suffix(&path, ".lock");
         let tmp = with_suffix(&path, ".tmp");
-        Self { path, lock, tmp }
+        Self {
+            path,
+            lock,
+            tmp,
+            durable_term: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -99,19 +105,28 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-#[derive(Clone, Copy)]
 enum WriteKind<'a> {
     Lease,
     Term,
     Refresh {
-        issued: &'a FileLease,
+        issued: &'a mut FileLease,
         last: &'a LeaseRecord,
     },
 }
 
 impl FileLease {
+    fn sync_directory(&self) -> Result<(), ElectError> {
+        #[cfg(not(test))]
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = tests::sync_directory;
+        File::open(directory_of(&self.path))
+            .and_then(|dir| sync(&dir))
+            .map_err(|err| self.io(err))
+    }
+
     fn replace(
-        &self,
+        &mut self,
         expected: Option<&LeaseRecord>,
         record: &LeaseRecord,
         kind: WriteKind<'_>,
@@ -130,6 +145,17 @@ impl FileLease {
         if self.read_record(!matches!(kind, WriteKind::Term))?.as_ref() != expected {
             return Ok(ConditionalWriteOutcome::Moved);
         }
+        let refresh = matches!(kind, WriteKind::Refresh { .. });
+        let renewal = expected.is_some_and(|old| {
+            old.term == record.term
+                && old.holder == record.holder
+                && old.acquired_at_micros == record.acquired_at_micros
+        });
+        // A retry can see its own unsynced rename. Confirm it under the lock
+        // before moving the timestamp, or a failed sync can keep standbys waiting.
+        if renewal && !refresh && self.durable_term != Some(record.term) {
+            self.sync_directory()?;
+        }
         let tmp = File::create(&self.tmp).map_err(|err| self.io(err))?;
         let written = self.write_and_rename(tmp, expected, record, kind);
         if !matches!(written, Ok(ConditionalWriteOutcome::Done)) {
@@ -137,22 +163,13 @@ impl FileLease {
             let _ = fs::remove_file(&self.tmp);
             return written;
         }
-        // A refresh has already saved the term. Once durable, a visible
-        // renewal must extend the fence or it can starve every standby.
-        let durable = matches!(kind, WriteKind::Refresh { .. })
-            || expected.is_some_and(|old| {
-                old.term == record.term
-                    && old.holder == record.holder
-                    && old.acquired_at_micros == record.acquired_at_micros
-            });
-        #[cfg(not(test))]
-        let sync = File::sync_all;
-        #[cfg(test)]
-        let sync = tests::sync_directory;
-        let synced = File::open(directory_of(&self.path)).and_then(|dir| sync(&dir));
-        if !durable {
-            synced.map_err(|err| self.io(err))?;
+        // A refresh saved the term in the other file before the rename.
+        let synced = self.sync_directory();
+        if !refresh && !renewal {
+            self.durable_term = None;
+            synced?;
         }
+        self.durable_term = Some(record.term);
         Ok(ConditionalWriteOutcome::Done)
     }
 
@@ -182,10 +199,10 @@ impl FileLease {
     }
 
     pub(super) fn refresh(
-        &self,
+        &mut self,
         expected: Option<&LeaseRecord>,
         next: &LeaseRecord,
-        issued: &Self,
+        issued: &mut Self,
         last: &LeaseRecord,
     ) -> Result<ConditionalWriteOutcome, ElectError> {
         let outcome = self.replace(expected, next, WriteKind::Refresh { issued, last })?;
@@ -196,7 +213,7 @@ impl FileLease {
     }
 
     pub(super) fn save_term(
-        &self,
+        &mut self,
         last: &LeaseRecord,
         next: &LeaseRecord,
     ) -> Result<(), ElectError> {

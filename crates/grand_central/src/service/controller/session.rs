@@ -790,8 +790,7 @@ async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers)
 
 /// A higher floor can reveal a missed loss or a wiped lease. An [`unbelieved`]
 /// floor names the bad field. Floors beyond the budget or reach leave the lease
-/// alone. Until its clock passes the floor, a lone leader keeps the lease and
-/// tells the gateway when to retry.
+/// alone. If the clock blocks a floor, the gateway learns when to retry.
 fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status> {
     if floor <= term {
         return None;
@@ -806,15 +805,17 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
             term,
             "a gateway's term floor is above this controller's term; the election is told to leave the lease"
         ),
-        Told::Ahead { first } => {
-            let retry_second = floor + 1;
+        Told::Ahead {
+            first,
+            retry_second,
+        } => {
             if first {
                 warn!(
                     gateway = %subject,
                     floor,
                     term,
                     retry_second,
-                    "the lone controller's clock has not passed the gateway's term floor"
+                    "the controller's clock has not passed the gateway's term floor"
                 );
             }
             return Some(Status::failed_precondition(format!(

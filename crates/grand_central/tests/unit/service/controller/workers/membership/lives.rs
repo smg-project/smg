@@ -1,10 +1,8 @@
-//! The cases of how a row's life is numbered: by the term above the store's
-//! epoch, from the base a run draws, under a term the log leads alone,
-//! inside the bits each part has, apart for two runs under one term by the
-//! base each draws, and so that a call which names a life that left moves no
-//! later one.
+//! A row's life counts from the run's base under a term its log leads.
+//! A call naming a life that left must leave every later life alone.
 
 use super::*;
+use crate::store::membership::{self, Incarnations};
 
 /// Keep the base bound independent of the implementation.
 const BOUND: u64 = 1 << 32;
@@ -94,16 +92,12 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
 }
 
 #[test]
-fn a_life_is_numbered_by_the_term_above_the_stores_epoch() {
+fn a_life_is_numbered_by_the_term_above_its_registration_count() {
     assert_eq!(life(7, 0), (7 << 33) | 1);
     assert_eq!(life(7, 12), (7 << 33) | 13);
-    assert_eq!(
-        super::super::life(7, 5, 12),
-        (7 << 33) | 18,
-        "from its base"
-    );
+    assert_eq!(membership::life(7, 5, 12), (7 << 33) | 18, "from its base");
     // Even the highest base leaves room for this many writes.
-    let highest = super::super::life(7, BOUND - 1, BOUND - 1);
+    let highest = membership::life(7, BOUND - 1, BOUND - 1);
     assert_eq!(highest, (7 << 33) | ((1 << 33) - 1));
     assert!(
         highest < life(8, 0),
@@ -186,24 +180,48 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
 #[test]
 fn a_term_or_base_outside_its_bits_cannot_mint_a_life() {
     for (term, base) in [(1 << 31, 0), (7, BOUND), (7, u64::MAX), (u64::MAX, 0)] {
-        assert_eq!(super::super::life(term, base, 0), 0);
+        assert_eq!(membership::life(term, base, 0), 0);
     }
 }
 
 const LAST: u64 = (1 << 33) - 1;
 const RESTORED: u64 = TERM + 2;
 
+#[test]
+fn promotion_starts_a_fresh_count_even_after_an_exhausted_checkpoint() {
+    for epoch in [LAST, LAST + 1, LAST - 1, 0] {
+        let (store, door) = door();
+        assert!(store.restore_from(store::StoreCheckpoint {
+            at: Position {
+                seq: epoch + 1,
+                term: TERM + 1,
+            },
+            epoch,
+            rows: Vec::new(),
+        }));
+        store.set_term(RESTORED);
+        let door = Arc::new(door);
+        let writer = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(RESTORED));
+        writer
+            .found_one(&Registrant::Control, URL, &|_| found_facts())
+            .expect("a new term has room");
+        let first = door.objects.read_row_under(URL).expect("the first row");
+        assert_eq!(first.facts.incarnation, life(RESTORED, 0), "epoch {epoch}");
+        door.connect_row(first.id, first.revision, RESTORED);
+        assert_eq!(store.epoch(), epoch + 2);
+        for (term, used) in [(RESTORED, 1), (RESTORED + 1, 0), (RESTORED + 1, 1)] {
+            store.set_term(term);
+            let next = door
+                .register(&operator(), under(term), &ask(spec(URL), Mode::Replace))
+                .expect("the next registration");
+            assert_eq!(row_of(&next).incarnation, life(term, used), "epoch {epoch}");
+        }
+    }
+}
+
 fn with_counts_left(count: u64) -> (Arc<MemoryStore>, Arc<MembershipCalls>) {
-    let (store, door) = door();
-    assert!(store.restore_from(store::StoreCheckpoint {
-        at: Position {
-            seq: LAST,
-            term: TERM + 1,
-        },
-        epoch: LAST - count,
-        rows: Vec::new(),
-    }));
-    store.set_term(RESTORED);
+    let (store, mut door) = door_in(RESTORED);
+    door.lives = Incarnations::after((RESTORED << 33) | (LAST - count));
     (store, Arc::new(door))
 }
 
@@ -220,7 +238,7 @@ fn an_exhausted_incarnation_refuses_the_write_and_keeps_the_last_registration() 
             .register(&operator(), under(RESTORED), &ask(spec(url), mode))
             .expect_err("no count remains");
         assert_eq!(refused.code(), Code::ResourceExhausted);
-        assert_eq!(store.epoch(), LAST);
+        assert_eq!(store.epoch(), 1);
         assert_eq!(
             door.objects.read_row_under(URL).map(|row| row.id.0),
             Some(row.id)
@@ -241,7 +259,17 @@ fn an_exhausted_incarnation_refuses_the_write_and_keeps_the_last_registration() 
         super::super::refused(&refusal).code(),
         Code::ResourceExhausted
     );
-    assert_eq!(store.epoch(), LAST);
+    assert_eq!(store.epoch(), 1);
+    store.set_term(RESTORED + 1);
+    let next = hosted
+        .door
+        .register(
+            &operator(),
+            under(RESTORED + 1),
+            &ask(spec(URL), Mode::Replace),
+        )
+        .expect("a new term has room");
+    assert_eq!(row_of(&next).incarnation, life(RESTORED + 1, 0));
 }
 
 fn register_ranks(
@@ -296,6 +324,62 @@ fn register_ranks(
         .rows(&Registrant::Control, expect, &rows)
         .map(drop)
         .map_err(|reason| super::super::refused(&reason).code())
+}
+
+#[test]
+fn a_rank_registered_during_preparation_cannot_shrink_the_reservation() {
+    for room in [1, 2] {
+        let (store, door) = with_counts_left(room);
+        let writer = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(RESTORED));
+        let rank = |dp_rank| WorkerFacts {
+            key: format!("{URL}@{dp_rank}"),
+            dp_rank,
+            dp_size: 2,
+            ..found_facts()
+        };
+        let first = rank(0);
+        let last = rank(1);
+        let rows = [
+            Stated {
+                url: &first.key,
+                state: &|_| first.clone(),
+            },
+            Stated {
+                url: &last.key,
+                state: &|standing| {
+                    assert!(standing.is_none());
+                    let concurrent = WorkerFacts {
+                        incarnation: 1,
+                        ..last.clone()
+                    };
+                    door.objects
+                        .upsert(&store, concurrent, Registrant::Control)
+                        .expect("a concurrent registration");
+                    last.clone()
+                },
+            },
+        ];
+        let result = writer.rows(&Registrant::Control, Precondition::Any, &rows);
+        let earlier = door.objects.read_row_under(&first.key);
+        let later = door
+            .objects
+            .read_row_under(&last.key)
+            .expect("the last rank");
+        if room == 1 {
+            let error = result.expect_err("both ranks need new incarnations");
+            assert_eq!(
+                super::super::refused(&error).code(),
+                Code::ResourceExhausted
+            );
+            assert!(earlier.is_none(), "the first rank was partially committed");
+            assert_eq!(later.facts.incarnation, 1);
+        } else {
+            result.expect("the original comparison needs both counts");
+            let end = (RESTORED << 33) | LAST;
+            assert_eq!(earlier.expect("first rank").facts.incarnation, end - 1);
+            assert_eq!(later.facts.incarnation, end);
+        }
+    }
 }
 
 #[test]

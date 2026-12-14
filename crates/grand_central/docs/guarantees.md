@@ -244,11 +244,12 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   A drain ends with the registration it named, and only a patch or a second drain keeps it.
 
 - An incarnation packs the leader's 31-bit term above a 33-bit count.
-  The count starts at a random base below 2^32 plus the store's membership epoch plus one.
-  Status and overload changes advance that epoch too.
+  Each term starts counting from the run's random base below 2^32.
+  Only new registrations and replacements spend counts.
+  Restoring a membership epoch or changing status or overload leaves the count alone.
 
 - A registration reserves a count for each new or replaced rank before writing any row.
-  Later changes to the epoch cannot spend those counts.
+  The reservation and the writes use the same comparison of each rank's facts.
   If the counts would exceed 2^33 minus one, the controller returns `RESOURCE_EXHAUSTED` and leaves every rank unchanged.
 
 ### Watches and snapshots
@@ -540,20 +541,27 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   An initial wait of up to one second is silent.
   Longer waits and retake waits warn once per term.
 
-- All controllers reject floors more than 65,536 above their term.
-  A lone leader also refuses a floor at or above its clock second without stepping down or spending any terms.
-  Each higher floor refused for this reason logs one warning with the first second to retry.
+- Controllers reject gateway and standby floors more than 65,536 above their term.
+  Lone and Kubernetes leaders refuse a floor above their term until its second passes.
+  They keep leading and spend no terms.
+  Each new high refused by the clock logs one warning with the first retry second.
 
-- A standby can follow a lower term and take over without waiting for its clock.
+- A standby can follow a lower term and acquire the shared lease without waiting for its clock.
   Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
 
 - A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
   It still waits for any holder to expire.
-  Preserve the record because the clock cannot recover a lost term ahead of it.
+
+- A Kubernetes holder can serve only after a successful Lease write begun at or after its term's second.
+  A holder ahead of the clock keeps renewing while it waits.
+  An empty replacement therefore takes above every term that served while the clocks advance together.
 
 - An election never publishes a stored term outside the 31-bit range.
-  A file election checks both files and starts the term only after saving it durably in `<lease-file>.term`.
+  A controller using a lease file checks both files and durably saves its term in `<lease-file>.term` before leading.
   A retry saves the term before refreshing the lease so a standby can take over if the save keeps failing.
+
+- A file elector without a separate term file must confirm the directory sync before leading.
+  A retry confirms a visible take before moving its renewal time.
 
 - Keep `<lease-file>.term` when restoring the lease.
   It records the term and the latest renewal time.

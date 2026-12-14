@@ -520,6 +520,7 @@ pub(crate) fn lay(
     maker: &Registrant,
     expect: Precondition,
     rows: &[Stated<'_>],
+    check: impl FnOnce(&[Ready]) -> Result<(), MembershipWriteRefused>,
 ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
     if rows.is_empty() {
         return Err(MembershipWriteRefused::Past(FactPastBound {
@@ -552,6 +553,7 @@ pub(crate) fn lay(
     for (row, standing) in rows.iter().zip(standing) {
         ready.push(ready_row(turn, maker, expect, row, standing)?);
     }
+    check(&ready)?;
     lay_ready(turn, maker, expect == Precondition::Absent, ready)
 }
 

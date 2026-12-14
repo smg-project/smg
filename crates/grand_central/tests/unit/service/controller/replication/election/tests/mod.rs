@@ -15,8 +15,8 @@ use tokio::sync::watch;
 
 use super::{
     elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
-    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Running, Word,
-    TERMS_FROM,
+    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running,
+    Word, TERMS_FROM,
 };
 use crate::{
     service::{
@@ -52,11 +52,17 @@ pub(in crate::service::controller) struct Said {
 impl Said {
     /// The door, and what is said through it.
     pub(in crate::service::controller) fn door() -> (ElectionNotifier, Self) {
+        Self::with_clock(None)
+    }
+
+    pub(in crate::service::controller) fn with_clock(
+        floor_clock: Option<Pace>,
+    ) -> (ElectionNotifier, Self) {
         let (words, heard) = mpsc::channel();
         let words = Arc::new(words);
         let door = ElectionNotifier {
             words: Arc::downgrade(&words),
-            lone_pace: None,
+            floor_clock,
         };
         let said = Self {
             _words: words,

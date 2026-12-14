@@ -252,6 +252,63 @@ fn a_shared_take_reaches_the_clock_and_exceeds_the_record_and_floor() -> Result<
 }
 
 #[test]
+fn a_shared_term_ahead_of_the_clock_needs_a_confirmed_write_in_its_second() -> Result<(), ElectError>
+{
+    let settings = ElectionSettings::default();
+    let now = Instant::now() + Duration::from_secs(3_600);
+    let second = 100_000;
+    for (stored, floor, term, lose) in [
+        (second, None, second + 1, true),
+        (second, None, second + 1, false),
+        (second - 1, Some(second + 59), second + 60, false),
+        (second + 59, None, second + 60, true),
+        (0, None, second + 1, false),
+    ] {
+        let mut lease = MemoryLease::new();
+        let release = LeaseRecord {
+            term: stored,
+            ..LeaseRecord::default()
+        };
+        lease.write(None, &release)?;
+        let (at, wall) = set_wall(second * 1_000);
+        let mut first = Elector::new(Box::new(lease.clone()), "a", settings)?;
+        first.starts_at(second, wall)?;
+        if floor.is_some() {
+            first.step_down(floor, now)?;
+        }
+        assert_eq!(first.tick(now)?, TickOutcome::Acquired { term });
+        assert_eq!(first.fence().leader_term(now), None, "release {stored}");
+        let later = now + settings.renew_deadline;
+        at.store(term * 1_000 - 1, Ordering::Relaxed);
+        assert_eq!(first.tick(later)?, TickOutcome::Renewed { term });
+        assert_eq!(first.clock_wait(), Some((term, Duration::from_millis(1))));
+        let boundary = later + Duration::from_millis(1);
+        assert_eq!(first.fence().leader_term(boundary), None);
+        if lose {
+            lease.lose();
+            lease.write(None, &LeaseRecord::default())?;
+            let mut fresh = Elector::new(Box::new(lease), "b", settings)?;
+            let (replacement, wall) = set_wall(term * 1_000 - 1);
+            fresh.starts_at(term - 1, wall)?;
+            assert_eq!(fresh.tick(later)?, TickOutcome::Acquired { term });
+            at.store(term * 1_000, Ordering::Relaxed);
+            assert!(matches!(first.tick(boundary)?, TickOutcome::Lost { .. }));
+            assert_eq!(first.fence().leader_term(boundary), None);
+            replacement.store(term * 1_000, Ordering::Relaxed);
+            let opens = later + settings.renew_deadline;
+            assert_eq!(fresh.tick(opens)?, TickOutcome::Renewed { term });
+            assert_eq!(fresh.fence().leader_term(opens), Some(term));
+        } else {
+            at.store(term * 1_000, Ordering::Relaxed);
+            assert_eq!(first.tick(boundary)?, TickOutcome::Renewed { term });
+            assert_eq!(first.clock_wait(), None);
+            assert_eq!(first.fence().leader_term(boundary), Some(term));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_fresh_candidate_cannot_repeat_a_take_lost_in_the_same_second() -> Result<(), ElectError> {
     let settings = ElectionSettings::default();
     let now = Instant::now() + Duration::from_secs(3_600);
@@ -272,13 +329,15 @@ fn a_fresh_candidate_cannot_repeat_a_take_lost_in_the_same_second() -> Result<()
             lease.write(None, &LeaseRecord::default())?;
         }
         let mut fresh = Elector::new(Box::new(lease), "b", settings)?;
-        fresh.starts_at(second, set_wall(second * 1_000 + 1).1)?;
+        let (at, wall) = set_wall(second * 1_000 + 1);
+        fresh.starts_at(second, wall)?;
         let step = fresh.tick(lost);
         if second == TERM_CEILING - 1 {
             assert!(matches!(step, Err(ElectError::Term(TERM_CEILING))));
         } else {
             assert_eq!(taken(step?), Some(second + 1), "empty {empty}");
             assert!(fresh.waits_to_lead());
+            at.store((second + 1) * 1_000, Ordering::Relaxed);
             assert_eq!(
                 taken(fresh.tick(lost + settings.renew_period)?),
                 Some(second + 1)
@@ -583,26 +642,44 @@ fn a_startup_clock_wait_longer_than_one_second_warns_once() -> Result<(), ElectE
     use super::super::{report, Streak};
     use crate::tests::logs::CapturedLogs;
 
-    for (millis, warned) in [
-        (10_000_999, 0),
-        (10_000_000, 0),
-        (9_999_999, 1),
-        (6_400_000, 1),
+    for (alone, first, later, warned) in [
+        (true, 1, 1, 0),
+        (true, 1_000, 1_000, 0),
+        (true, 1_001, 1_001, 1),
+        (true, 3_601_000, 3_601_000, 1),
+        (false, 1_000, 1, 0),
+        (false, 1_001, 1_001, 1),
+        (false, 1, 3_600_000, 1),
     ] {
         let logs = CapturedLogs::start();
-        let mut elector = Elector::alone("a", unhurried())?;
-        let (at, wall) = set_wall(millis);
+        let mut elector = if alone {
+            Elector::alone("a", unhurried())?
+        } else {
+            let mut lease = MemoryLease::new();
+            let release = LeaseRecord {
+                term: 9_999,
+                ..LeaseRecord::default()
+            };
+            lease.write(None, &release)?;
+            Elector::new(Box::new(lease), "a", unhurried())?
+        };
+        let boundary = if alone { 10_001_000 } else { 10_000_000 };
+        let (at, wall) = set_wall(boundary - first);
         elector.starts_at(10_000, wall)?;
         let _ = elector.begin_serving()?;
         let mut streak = Streak::default();
         let mut following = String::new();
         let mut leading = false;
         let store = MemoryStore::new();
-        for _ in 0..2 {
-            at.store(millis, Ordering::Relaxed);
+        for wait in [first, later, 1, later] {
+            at.store(boundary - wait, Ordering::Relaxed);
             let step = elector.tick(Instant::now())?;
-            assert_eq!(step, TickOutcome::Waiting { term: 0 });
-            at.store(10_000_000, Ordering::Relaxed);
+            if alone {
+                assert_eq!(step, TickOutcome::Waiting { term: 0 });
+            } else {
+                assert!(elector.is_holder());
+            }
+            at.store(boundary, Ordering::Relaxed);
             assert_eq!(
                 report(
                     &elector,
@@ -616,6 +693,7 @@ fn a_startup_clock_wait_longer_than_one_second_warns_once() -> Result<(), ElectE
             );
         }
         let lines = logs.text();
+        assert!(!lines.contains("past the renew deadline"), "{lines}");
         assert_eq!(
             lines.matches("waiting for the clock").count(),
             warned,
@@ -625,6 +703,34 @@ fn a_startup_clock_wait_longer_than_one_second_warns_once() -> Result<(), ElectE
             assert!(lines.contains("next_term=10000"), "{lines}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_standbys_future_term_warns_once_per_new_high() -> Result<(), ElectError> {
+    use crate::{
+        service::controller::{floor::Floors, replication::said},
+        tests::logs::CapturedLogs,
+    };
+
+    let mut elector = Elector::new(Box::new(MemoryLease::new()), "leader", unhurried())?;
+    let (at, wall) = set_wall(47_000);
+    elector.starts_at(40, wall)?;
+    let (door, heard) = Said::with_clock(elector.begin_serving()?);
+    let floors = Floors::default();
+    floors.open(door);
+    let logs = CapturedLogs::start();
+    for seen in [49, 49, 48, 50] {
+        said(&floors, "standby", seen, 40);
+    }
+    assert!(heard.terms().is_empty());
+    let lines = logs.text();
+    assert_eq!(lines.matches("retry_second=").count(), 2, "{lines}");
+    assert!(lines.contains("retry_second=50"), "{lines}");
+    assert!(lines.contains("retry_second=51"), "{lines}");
+    at.store(51_000, Ordering::Relaxed);
+    said(&floors, "standby", 50, 40);
+    assert_eq!(heard.terms(), [50]);
     Ok(())
 }
 

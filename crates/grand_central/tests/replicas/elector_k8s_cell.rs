@@ -15,13 +15,12 @@
 //! stack, the HTTP round trips and the precondition cross real process
 //! boundaries.
 //!
-//! With the `controller` feature, four more cells run the stock
-//! binary over the same stand-in: two replicas named the `Lease` by flag, one
-//! leader, a hand-over at its stop, the stopped process gone only after
-//! its release was stored; a release the stand-in refuses once, written
-//! again a renew period later; a release stored while the stopped leader
-//! still answers, ahead of its settle window; a read the stand-in never
-//! answers, failed at the renew deadline.
+//! With the `controller` feature, the stock binary uses the same stand-in.
+//! A holder renews a future term without serving. A leader refuses a future
+//! gateway floor and keeps serving. Two replicas elect over a Lease named
+//! by flag. A stopping leader that still holds it waits for release before
+//! exiting, retries a refused release a renew period later and can release
+//! while its listeners still answer. An unanswered read fails at the renew deadline.
 #![expect(
     clippy::expect_used,
     reason = "the cell's helpers run inside the test and its child processes; a failure there is the test's failure"
@@ -519,6 +518,77 @@ fn client_configuration(kubeconfig: &Path, url: &str) {
         ),
     )
     .expect("the client configuration");
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binary_renews_a_future_term_without_welcoming_a_gateway() {
+    use replicas::{Lease as Place, Replica};
+    use smg_grand_central::service::elector::TERM_CEILING;
+
+    let shared = Shared::default();
+    let mut released = Lease::default();
+    released.metadata.name = Some(NAME.to_owned());
+    released.metadata.namespace = Some(NAMESPACE.to_owned());
+    let term = TERM_CEILING - 1;
+    released.metadata.annotations =
+        Some([(TERM_ANNOTATION.to_owned(), (term - 1).to_string())].into());
+    store(&mut shared.lock(), released);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let kubeconfig = dir.path().join("kubeconfig");
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    client_configuration(&kubeconfig, &url);
+    let place = Place::Object {
+        name: NAME,
+        kubeconfig: &kubeconfig,
+    };
+    let mut replica = Replica::start("replica-a", place, settings(), 0).expect("a replica");
+    assert!(
+        replica.logs(|_| shared.lock().version >= 3).await,
+        "expected a take and renewal after the release\n{}",
+        replica.log()
+    );
+    let leader = replica.leader().await.expect("Leader answered");
+    assert_eq!(leader.term, term);
+    assert!(!leader.is_leader && leader.address.is_empty(), "{leader:?}");
+    assert_eq!(
+        replica.hello("gateway-a").await,
+        Err("NotLeader".to_owned())
+    );
+    replica.terminate().expect("SIGTERM");
+    assert!(replica.exited().expect("the replica exits").success());
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_future_gateway_floor_leaves_the_kubernetes_leader_serving() {
+    use replicas::{Lease as Place, Record, Replica};
+
+    let shared = Shared::default();
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let kubeconfig = dir.path().join("kubeconfig");
+    client_configuration(&kubeconfig, &url);
+    let place = Place::Object {
+        name: NAME,
+        kubeconfig: &kubeconfig,
+    };
+    let start = |id| Replica::start(id, place, ElectionSettings::default(), 0).expect("a replica");
+    let mut replicas = [start("replica-a"), start("replica-b")];
+    let mut record = Record::default();
+    let (leader, term) = record.agreed(&mut replicas).await.expect("one leader");
+    let current = &replicas[leader];
+    assert_eq!(
+        current.hello_under("gateway-a", term + 65_536).await,
+        Err("FailedPrecondition".to_owned())
+    );
+    // A renewal may already be in flight when the refusal arrives.
+    let version = shared.lock().version;
+    assert!(current.logs(|_| shared.lock().version >= version + 2).await);
+    assert!(shared.lock().releases.is_empty());
+    assert_eq!(current.hello_under("gateway-b", term).await, Ok(term));
+    assert_eq!(record.agreed(&mut replicas).await, Ok((leader, term)));
+    record.check().expect("one leader per term");
 }
 
 /// A leader that still holds the Lease waits for its delayed release even after its listeners close.

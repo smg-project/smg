@@ -8,8 +8,8 @@
     reason = "the store's table of worker records leaves the crate, and its types with it"
 )]
 
-#[cfg(feature = "controller")]
-use std::cell::{Cell, OnceCell};
+#[cfg(any(test, feature = "controller"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
@@ -370,74 +370,54 @@ pub(crate) fn blank(name: &str) -> bool {
     name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The low bits of a life's number hold the store's epoch, counted from the
-/// door's base; the leader's term stands above them, in
-/// [`LeaseId::TERM_BITS`].
-pub(crate) const EPOCH_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
+/// The leader's term stands above the registration count.
+const COUNT_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
 /// Bases in the lower half leave at least half the counts for writes.
-pub const HALF: u64 = 1 << (EPOCH_BITS - 1);
-const LAST_COUNT: u64 = (1 << EPOCH_BITS) - 1;
+pub const HALF: u64 = 1 << (COUNT_BITS - 1);
+const LAST_COUNT: u64 = (1 << COUNT_BITS) - 1;
 
-/// Each registration advances the epoch, so a later life under the same
-/// term has a higher count. Runs draw their own bases in case a term recurs.
-/// Status and overload writes also advance the epoch. A count must never
-/// carry into the term. Zero means a part did not fit and must not be registered.
-pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
-    if term >= 1 << LeaseId::TERM_BITS || base >= HALF || epoch >= LAST_COUNT - base {
+/// Runs draw their own bases in case a term recurs. Zero means a part did
+/// not fit and must not be registered.
+pub fn life(term: u64, base: u64, used: u64) -> u64 {
+    if term >= 1 << LeaseId::TERM_BITS || base >= HALF || used >= LAST_COUNT - base {
         return 0;
     }
-    (term << EPOCH_BITS) | (base + epoch + 1)
+    (term << COUNT_BITS) | (base + used + 1)
 }
 
-/// Reserve the first number and room for every new rank before writing.
-/// Changes between ranks advance the count only as far as the reservation permits.
-#[cfg(feature = "controller")]
+/// Only new lives spend counts. The registration lock covers the capacity
+/// check and every rank, so status writes and restores cannot spend a reservation.
+#[cfg(any(test, feature = "controller"))]
 pub(crate) struct Incarnations {
-    first: u64,
-    first_epoch: OnceCell<u64>,
-    remaining: Cell<u64>,
+    last: AtomicU64,
 }
 
-#[cfg(feature = "controller")]
+#[cfg(any(test, feature = "controller"))]
 impl Incarnations {
-    pub(crate) fn new(term: u64, base: u64, epoch: u64) -> Self {
-        Self::starting_at(life(term, base, epoch))
-    }
-
-    pub(crate) fn starting_at(first: u64) -> Self {
+    pub(crate) fn after(last: u64) -> Self {
         Self {
-            first,
-            first_epoch: OnceCell::new(),
-            remaining: Cell::new(0),
+            last: AtomicU64::new(last),
         }
     }
 
-    pub(crate) fn include(&self, change: Option<WorkerFactsChange>) {
-        if matches!(change, None | Some(WorkerFactsChange::Another)) {
-            self.remaining.set(self.remaining.get() + 1);
-        }
+    fn first(&self, term: u64, base: u64) -> Option<u64> {
+        let start = life(term, base, 0);
+        let next = self.last.load(Ordering::Relaxed).checked_add(1)?.max(start);
+        (start != 0 && next >> COUNT_BITS == term).then_some(next)
     }
 
-    fn available(&self) -> u64 {
-        if self.first == 0 {
-            return 0;
-        }
-        LAST_COUNT - (self.first & LAST_COUNT) + 1
+    pub(crate) fn fits(&self, term: u64, base: u64, count: u64) -> bool {
+        count == 0
+            || self
+                .first(term, base)
+                .is_some_and(|first| count <= LAST_COUNT - (first & LAST_COUNT) + 1)
     }
 
-    pub(crate) fn fits(&self) -> bool {
-        self.remaining.get() <= self.available()
-    }
-
-    pub(crate) fn next(&self, epoch: u64) -> Option<u64> {
-        let count = self.remaining.get();
-        if count == 0 || !self.fits() {
-            return None;
-        }
-        let advanced = epoch.checked_sub(*self.first_epoch.get_or_init(|| epoch))?;
-        self.remaining.set(count - 1);
-        Some(self.first + advanced.min(self.available() - count))
+    pub(crate) fn next(&self, term: u64, base: u64) -> Option<u64> {
+        let next = self.first(term, base)?;
+        self.last.store(next, Ordering::Relaxed);
+        Some(next)
     }
 }
 

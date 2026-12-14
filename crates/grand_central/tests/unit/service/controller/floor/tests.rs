@@ -6,15 +6,10 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use tokio::sync::watch;
-
 use super::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH};
-use crate::{
-    service::{
-        controller::replication::election::{start, tests::Said, ElectionObservation},
-        elector::{ElectionSettings, Elector, MemoryLease, TERMS_FROM, TERM_CEILING},
-    },
-    store::MemoryStore,
+use crate::service::{
+    controller::replication::election::tests::Said,
+    elector::{ElectionSettings, Elector, FileLease, MemoryLease, TERMS_FROM, TERM_CEILING},
 };
 
 impl Floors {
@@ -52,16 +47,24 @@ fn a_floor_above_a_clock_term_is_taken_inside_the_range_and_refused_past_it() {
     assert!(far.starts_with("term_floor is 30065537: "), "{far}");
 }
 
-#[tokio::test]
-async fn only_a_lone_controller_rejects_floors_until_their_second_passes() {
-    for alone in [true, false] {
-        let settings = ElectionSettings::default();
-        let mut elector = if alone {
-            Elector::alone("a", settings)
-        } else {
-            Elector::new(Box::new(MemoryLease::new()), "a", settings)
-        }
-        .expect("valid settings");
+#[test]
+fn a_leader_that_needs_the_clock_rejects_a_floor_until_its_second_passes() {
+    let settings = ElectionSettings::default();
+    let lease = FileLease::new("lease");
+    let highest = 40 + FLOOR_BELIEVED;
+    let ahead = |first, retry_second| Told::Ahead {
+        first,
+        retry_second,
+    };
+    for (candidate, needs_clock) in [
+        (Elector::alone("lone", settings), true),
+        (
+            Elector::new(Box::new(MemoryLease::new()), "shared", settings),
+            true,
+        ),
+        (Elector::on_file(lease, "file".to_owned(), settings), false),
+    ] {
+        let mut elector = candidate.expect("valid settings");
         let millis = Arc::new(AtomicU64::new(40_000));
         let wall = Arc::clone(&millis);
         elector
@@ -69,26 +72,34 @@ async fn only_a_lone_controller_rejects_floors_until_their_second_passes() {
                 UNIX_EPOCH + TERMS_FROM + Duration::from_millis(wall.load(Ordering::Relaxed))
             })
             .expect("a start term");
-        let (standing, _) = watch::channel(ElectionObservation::default());
-        let mut running = start(elector, Arc::new(MemoryStore::new()), standing).expect("election");
+        let (door, heard) = Said::with_clock(elector.begin_serving().expect("serving"));
         let floors = Floors::default();
-        floors.open(running.door());
-        for (at, floor, lone, shared) in [
-            (47_999, 48, Told::Ahead { first: true }, Told::Said),
-            (47_999, 48, Told::Ahead { first: false }, Told::Kept),
-            (47_999, 47, Told::Ahead { first: false }, Told::Kept),
-            (47_999, 49, Told::Ahead { first: true }, Told::Said),
+        floors.open(door);
+        for (at, floor, paced, file) in [
+            (47_999, 48, ahead(true, 49), Told::Said),
+            (47_999, 48, ahead(false, 49), Told::Kept),
+            (47_999, 47, ahead(false, 48), Told::Kept),
+            (47_999, 49, ahead(true, 50), Told::Said),
             (47_999, 46, Told::Said, Told::Kept),
             (48_000, 47, Told::Said, Told::Kept),
+            (50_000, 49, Told::Said, Told::Kept),
+            (50_000, highest, ahead(true, highest + 1), Told::Said),
         ] {
             millis.store(at, Ordering::Relaxed);
-            assert_eq!(floors.say(floor, 40), if alone { lone } else { shared });
-            if alone && matches!(lone, Told::Ahead { .. }) {
-                assert_eq!(floors.spent(), 0);
+            let before = floors.spent();
+            let expected = if needs_clock { paced } else { file };
+            assert_eq!(
+                floors.say(floor, 40),
+                expected,
+                "floor {floor} at {at} ms, needs clock {needs_clock}"
+            );
+            if expected == Told::Said {
+                assert_eq!(heard.terms(), [floor]);
+            } else {
+                assert!(heard.terms().is_empty());
+                assert_eq!(floors.spent(), before);
             }
         }
-        running.stop();
-        running.ended().await;
     }
 }
 

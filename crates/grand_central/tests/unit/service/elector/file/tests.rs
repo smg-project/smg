@@ -36,6 +36,47 @@ pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
     directory.sync_all()
 }
 
+#[test]
+fn a_visible_file_take_must_sync_before_a_retry_can_lead() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + AHEAD;
+    for (released, failures) in [(true, 2), (true, 4), (false, 2)] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut file = FileLease::new(&path);
+        if released {
+            file.write(None, &LeaseRecord::term_only(40))?;
+        }
+        let mut first = candidate(&path, "a");
+        let mut standby = candidate(&path, "b");
+        let term = if released { 41 } else { 1 };
+        let mut visible = None;
+        for step in 0..failures {
+            let now = start + step * settings.renew_period;
+            AT_SYNC.set(Some((1, Box::new(|| Err(io::Error::other("sync failed"))))));
+            let result = first.tick(now);
+            assert!(matches!(result, Err(ElectError::Io { .. })), "{result:?}");
+            assert!(!first.is_holder());
+            assert_eq!(first.fence().term(), 0);
+            let record = file.read()?.expect("the rename landed");
+            assert_eq!(record.term, term);
+            assert_eq!(&record, visible.get_or_insert_with(|| record.clone()));
+            if now < start + settings.duration {
+                assert!(matches!(standby.tick(now)?, TickOutcome::Following { .. }));
+            }
+        }
+        let now = start + failures * settings.renew_period;
+        if now >= start + settings.duration {
+            assert_eq!(standby.tick(now)?, TickOutcome::Acquired { term: term + 1 });
+            assert!(matches!(first.tick(now)?, TickOutcome::Following { .. }));
+        } else {
+            assert_eq!(first.tick(now)?, TickOutcome::Acquired { term });
+            assert_eq!(first.fence().leader_term(now), released.then_some(term));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn a_take_requires_directory_sync_until_its_term_is_durable() -> Result<(), ElectError> {
