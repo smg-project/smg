@@ -3422,9 +3422,10 @@ fn main() {
     });
 }
 
-/// Sum every reused list on both reads, even when two lists have the same workers.
-/// `publish` sends a new snapshot. A conversion count belongs to one list
-/// under one document, so only runs that keep both can report a difference.
+/// The run's decisions, each made by `decide`, and the run's one line.
+/// `publish` sends a new snapshot. `converted` sums every reused list on both
+/// reads, even when two lists have the same workers. A conversion count belongs
+/// to one list under one document, so only runs that keep both can report a difference.
 fn measure(
     run: &Run,
     host: &Host,

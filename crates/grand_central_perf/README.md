@@ -165,7 +165,7 @@ A whole run keeps dropped pull-request cells on the base alone.
 Cells moved to nightly also stay on the base alone unless a cell running on the head needs them as controls.
 Every other selected cell present in both tables runs on both sides.
 The harness chooses the plan that adds only the moved cells every valid plan needs.
-If no such plan exists, the run stops before timing and names the conflicting cells.
+If no such plan exists, or the search for it passes 10,000 steps, the run stops before timing and names the cells.
 
 A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
 `sessions` states its own two lengths, 40,000 and 80,000, for that.

@@ -699,6 +699,63 @@ fn excluding_a_control_rules_out_comparisons_on_either_side_before_branching() {
 }
 
 #[test]
+fn a_search_past_its_bound_stops_and_names_its_group() {
+    // Rows give each cell's shared and base-only paths to moved controls.
+    let chain = |pairs: usize| {
+        let named = |name: &str| Some(name.to_string());
+        let mut rows = vec![
+            ("a".to_string(), named("y"), None),
+            ("b".to_string(), Some(format!("d{pairs:02}")), named("d00")),
+            ("y".to_string(), named("z"), named("s")),
+            ("s".to_string(), None, named("b")),
+            ("z".to_string(), None, named("b")),
+            ("d00".to_string(), None, None),
+        ];
+        for i in 1..=pairs {
+            let (c, d) = (format!("c{i:02}"), format!("d{i:02}"));
+            rows.push((c.clone(), Some(c), Some(d.clone())));
+            rows.push((d, Some(format!("d{:02}", i - 1)), named("a")));
+        }
+        rows
+    };
+    for (pairs, planned) in [(10, true), (30, false)] {
+        let rows = chain(pairs);
+        let moved: CellNames<'_> = rows.iter().map(|row| row.0.as_str()).collect();
+        let limit = 2 * (moved.len() + SEARCH_STEPS);
+        let calls = Counter::new(0);
+        let plan = required_on_head(&moved, |both, alone| {
+            calls.set(calls.get() + 1);
+            assert!(
+                calls.get() <= limit,
+                "{pairs} pairs took over {limit} walks"
+            );
+            let mut needed = BTreeSet::new();
+            for (name, shared, base) in &rows {
+                if both.contains(name.as_str()) {
+                    needed.extend(shared.as_deref());
+                }
+                if alone.contains(name.as_str()) {
+                    needed.extend(base.as_deref());
+                }
+            }
+            needed
+        });
+        if planned {
+            let on_head = |name: &&str| name.starts_with('d') || ["b", "s"].contains(name);
+            let expected: CellNames<'_> = moved.iter().copied().filter(on_head).collect();
+            assert_eq!(plan.expect("one plan"), expected);
+        } else {
+            let error = plan.expect_err("a search past its bound").to_string();
+            let bound = SEARCH_STEPS.to_string();
+            assert!(
+                error.contains("\"c30\"") && error.contains(&bound),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_moved_cell_cannot_be_required_only_by_the_control_it_would_replace() {
     let plain = cell("plain", LINE, "");
     let quiet = cell("quiet", LINE, "control = \"kept\"");

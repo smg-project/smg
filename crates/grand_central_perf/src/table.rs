@@ -166,6 +166,9 @@ fn ordered(what: &str, counts: [u64; 2]) -> Result<()> {
 
 type CellNames<'a> = BTreeSet<&'a str>;
 
+/// Choosing which moved cells stay on the base is satisfiability, so the search is bounded.
+const SEARCH_STEPS: usize = 10_000;
+
 /// Independent control chains cannot explain each other's conflicts.
 fn control_groups<'a>(
     moved: &CellNames<'a>,
@@ -213,7 +216,12 @@ fn required_on_head<'a>(
     let mut choices = vec![(forced, moved.clone())];
     let mut solution: Option<CellNames<'a>> = None;
     let mut conflicts = BTreeSet::new();
+    let mut steps = 0;
     while let Some((mut required, mut possible)) = choices.pop() {
+        steps += 1;
+        if steps > SEARCH_STEPS {
+            bail!("planning the controls of the cells moved to nightly {moved:?} takes over {SEARCH_STEPS} steps: name the cells to run (--cells)");
+        }
         if solution
             .as_ref()
             .is_some_and(|set| set.is_subset(&required))
