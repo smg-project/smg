@@ -271,28 +271,7 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             vec![0, 1],
             2,
             "é",
-            Some(unchanged_split.clone()),
-        ),
-        (
-            "a trailing strip leaves the bytes of a split character it does not match",
-            byte_level_then(json!({"type": "Strip", "content": "!", "start": 0, "stop": 1})),
-            json!({"Ã": 0, "©": 1, "¨": 2, "[UNK]": 3}),
-            vec![0, 1],
-            2,
-            "é",
-            Some(unchanged_split.clone()),
-        ),
-        (
-            "a match the next token cancels",
-            fallback_then(regex("a$", "X")),
-            json!({"a": 0, "b": 1, "c": 2, "[UNK]": 3}),
-            vec![0, 1],
-            2,
-            "Xab",
-            Some(vec![
-                (-1.0, b"X".as_slice(), b"c".as_slice()),
-                (-2.0, b"ab", b"ac"),
-            ]),
+            Some(unchanged_split),
         ),
         (
             "a leading strip past a held byte run",
@@ -321,26 +300,6 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
                 (-2.0, b"\xc3", b"\xa8"),
                 (-3.0, b"\xa9", b"\xa8"),
             ]),
-        ),
-        (
-            "a regex can mention the split character without matching it",
-            byte_level_then(regex("^é+t$", "X")),
-            json!({"Ã": 0, "©": 1, "¨": 2, "[UNK]": 3}),
-            vec![0, 1],
-            2,
-            "é",
-            Some(unchanged_split),
-        ),
-        (
-            "a regex sees each piece before Fuse",
-            sequence(json!([
-                {"type": "ByteFallback"}, regex("^a$", ""), regex("^b$", "ab"), {"type": "Fuse"}
-            ])),
-            json!({"a": 0, "b": 1, "[UNK]": 2}),
-            vec![0, 1],
-            1,
-            "ab",
-            Some(vec![(-2.0, b"ab".as_slice(), b"ab".as_slice())]),
         ),
         (
             "a length cut ahead of a replacement",
@@ -420,43 +379,6 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             Some(vec![
                 (-1.0, b"Hello".as_slice(), b"x".as_slice()),
                 (-2.0, "ok�".as_bytes(), b"x"),
-            ]),
-        ),
-        (
-            "a trailing strip takes the bytes of the token it strips",
-            byte_level_then(json!({"type": "Strip", "content": "é", "start": 0, "stop": 1})),
-            json!({"Ã": 0, "©": 1, "Ã©": 2, "x": 3, "[UNK]": 4}),
-            vec![0, 1, 2],
-            3,
-            "é",
-            Some(vec![
-                (-1.0, b"\xc3".as_slice(), b"x".as_slice()),
-                (-2.0, b"\xa9", b"x"),
-            ]),
-        ),
-        (
-            "an append restores what a trailing strip took",
-            byte_level_then(json!({"type": "Strip", "content": "!", "start": 0, "stop": 1})),
-            json!({"a!": 0, "b": 1, "x": 2, "[UNK]": 3}),
-            vec![0, 1],
-            2,
-            "a!b",
-            Some(vec![
-                (-1.0, b"a".as_slice(), b"x".as_slice()),
-                (-2.0, b"!b", b"!x"),
-            ]),
-        ),
-        (
-            "a regex reads the window with its unfinished character",
-            byte_level_then(regex("^a$|z", "X")),
-            json!({"aÃ": 0, "©Ã": 1, "©z": 2, "x": 3, "[UNK]": 4}),
-            vec![0, 1, 2],
-            3,
-            "aééX",
-            Some(vec![
-                (-1.0, b"a\xc3".as_slice(), b"x".as_slice()),
-                (-2.0, b"\xa9\xc3", b"x"),
-                (-3.0, b"\xa9X", b"x"),
             ]),
         ),
         (
@@ -558,13 +480,9 @@ async fn split_characters_under_a_later_stage_keep_decode_work_linear() {
     ids[4096] = 2;
     let source = "é".repeat(4096);
     let (request, spec) = scoring_request(1);
-    for (rule, t) in [
-        (replace(json!({"String": "t"})), "�"),
-        (replace(json!({"Regex": "t+"})), "�"),
-        (
-            json!({"type": "Strip", "content": "!", "start": 0, "stop": 1}),
-            "t",
-        ),
+    for rule in [
+        replace(json!({"String": "t"})),
+        replace(json!({"Regex": "t+"})),
     ] {
         let counted = Arc::new(Counted {
             inner: tokenizer(&rule),
@@ -574,7 +492,8 @@ async fn split_characters_under_a_later_stage_keep_decode_work_linear() {
         let scorer: Arc<dyn TokenizerTrait> = counted.clone();
         let (text, _, windows) = token_boundaries(&ids, &scorer, true, &source, source.len())
             .await
-            .expect("boundaries");
+            .expect("boundaries")
+            .expect("a followed decoder");
         let decoded = counted.decoded.swap(0, Ordering::Relaxed);
         assert_eq!(text, source);
         assert!(decoded <= 3 * ids.len(), "{decoded} IDs decoded for {rule}");
@@ -582,7 +501,10 @@ async fn split_characters_under_a_later_stage_keep_decode_work_linear() {
             windows.ranges.iter().map(|range| range.len()).max(),
             Some(2)
         );
-        let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
+        let chain = decoder_chain(scorer.as_ref())
+            .ok()
+            .flatten()
+            .expect("a decoder chain");
         let reads = Cell::new(0);
         assert_eq!(windows.ranges.len(), ids.len());
         for window in &windows.ranges[1..] {
@@ -591,11 +513,11 @@ async fn split_characters_under_a_later_stage_keep_decode_work_linear() {
                 .copied()
                 .inspect(|_| reads.set(reads.get() + 1));
             let kept = chain.preserved_range(window, [4], b"\xc3", b"t");
-            assert_eq!(kept, (t == "t").then_some(0..1), "{rule}");
+            assert_eq!(kept, None, "{rule}");
         }
         let reads = reads.get();
         assert!(reads <= 3 * ids.len(), "{reads} pieces for {rule}");
-        for (candidate, expected) in [(3, "x"), (4, t)] {
+        for (candidate, expected) in [(3, "x"), (4, "�")] {
             let choice = counted_choice(&spec, &counted, ids.clone(), candidate).await;
             let decoded = counted.decoded.swap(0, Ordering::Relaxed);
             assert!(
@@ -647,7 +569,8 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
     let streamed = counted.decoded.swap(0, Ordering::Relaxed);
     let (text, _, windows) = token_boundaries(&ids, &scorer, true, &source, source.len())
         .await
-        .expect("boundaries");
+        .expect("boundaries")
+        .expect("a followed decoder");
     // The stop decoder renders this same held window at every step.
     let replay = counted.decoded.swap(0, Ordering::Relaxed);
     assert!(
@@ -656,7 +579,10 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
     );
     assert_eq!(text, source);
     assert_eq!(windows.ranges.len(), ids.len());
-    let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
+    let chain = decoder_chain(scorer.as_ref())
+        .ok()
+        .flatten()
+        .expect("a decoder chain");
     let reads = Cell::new(0);
     // Every token here adds one byte, so position `index` starts at byte `index`.
     for (index, window) in windows.ranges.iter().enumerate().skip(1) {
@@ -730,22 +656,85 @@ async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
     }
 }
 
-/// The replay renders a held piece unless the window already ends in U+FFFD.
+/// A chain whose later stage reads past its own text gets no list,
+/// and the scorer decodes nothing for it.
 #[tokio::test]
-async fn a_piece_held_after_a_stripped_one_still_renders() {
-    let scorer = hf_tokenizer(
-        json!({"type": "Sequence", "decoders": [
-            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
-            {"type": "Strip", "content": "!", "start": 0, "stop": 1},
-            {"type": "Replace", "pattern": {"String": "!éx"}, "content": "Z"}
-        ]}),
-        json!({"!": 0, "Ã": 1, "©": 2, "x": 3, "[UNK]": 4}),
-    );
-    let source = "!éx";
-    let (text, _, _) = token_boundaries(&[0, 1, 2, 3], &scorer, true, source, source.len())
-        .await
-        .expect("boundaries");
-    assert_eq!(text, source);
+async fn a_chain_the_scores_cannot_follow_gets_no_list() {
+    let (request, spec) = scoring_request(1);
+    let byte_level = json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true
+    });
+    let sequence = |decoders: serde_json::Value| json!({"type": "Sequence", "decoders": decoders});
+    let trailing = json!({"type": "Strip", "content": "!", "start": 0, "stop": 1});
+    let mut split = vec![1; 4097];
+    split[0] = 0;
+    split[4096] = 2;
+    for (case, decoder, vocab, ids, candidate, text) in [
+        (
+            "an anchored regex",
+            sequence(json!([
+                byte_level, {"type": "Replace", "pattern": {"Regex": "^a�$"}, "content": "X�"}
+            ])),
+            json!({"aÃ": 0, "©": 1, "¨": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "aé".to_owned(),
+        ),
+        (
+            "a trailing strip a later replacement cancels",
+            sequence(json!([
+                byte_level, trailing,
+                {"type": "Replace", "pattern": {"String": "!"}, "content": ""}
+            ])),
+            json!({"a!": 0, "Ã": 1, "©": 2, "x": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "aé".to_owned(),
+        ),
+        (
+            "a trailing strip over a token of its own",
+            sequence(json!([byte_level, trailing])),
+            json!({"a": 0, "!": 1, "b": 2, "x": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "a!b".to_owned(),
+        ),
+        (
+            "a strip of both ends",
+            sequence(json!([
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 1}
+            ])),
+            json!({" p": 0, "<0xC3>": 1, "<0xA9>": 2, "<0x74>": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "pé".to_owned(),
+        ),
+        (
+            "a trailing strip ahead of a replacement, over 4,096 split characters",
+            sequence(json!([
+                byte_level, trailing,
+                {"type": "Replace", "pattern": {"String": "!éx"}, "content": "Z"}
+            ])),
+            json!({"Ã": 0, "©Ã": 1, "©": 2, "x": 3, "t": 4, "[UNK]": 5}),
+            split,
+            4,
+            "é".repeat(4096),
+        ),
+    ] {
+        let counted = Arc::new(Counted {
+            inner: hf_tokenizer(decoder, vocab),
+            decoded: AtomicUsize::new(0),
+            panic_outside: None,
+        });
+        let choice = counted_choice(&spec, &counted, ids, candidate).await;
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], text, "{case}");
+        let rows = part.get("logprobs").and_then(|rows| rows.as_array());
+        assert!(rows.is_none(), "{case}: {rows:?}");
+        assert_eq!(counted.decoded.load(Ordering::Relaxed), 0, "{case}");
+    }
 }
 
 /// Under ByteLevel a candidate with no pattern character keeps its bytes
@@ -759,7 +748,10 @@ fn a_replacement_pattern_with_u_fffd_keeps_the_byte_level_shortcut() {
         ]}),
         json!({"ï¿½": 0, "x": 1, "z": 2, "[UNK]": 3}),
     );
-    let chain = decoder_chain(tokenizer.as_ref()).expect("a decoder chain");
+    let chain = decoder_chain(tokenizer.as_ref())
+        .ok()
+        .flatten()
+        .expect("a decoder chain");
     let reads = Cell::new(0);
     let window = std::iter::repeat_n(0, 4096).inspect(|_| reads.set(reads.get() + 1));
     assert_eq!(chain.preserved_range(window, [1], b"", b"x"), Some(0..1));

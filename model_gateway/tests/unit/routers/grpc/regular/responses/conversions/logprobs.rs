@@ -1323,7 +1323,8 @@ async fn aligned_byte_ranks_need_no_decoder_replay() {
         let scorer: Arc<dyn TokenizerTrait> = tokenizer.clone();
         let (_, ends, _) = token_boundaries(&ids, &scorer, true, &source, source.len())
             .await
-            .expect("aligned byte ranks");
+            .expect("aligned byte ranks")
+            .expect("exact token bytes");
         assert_eq!(ends[..4], [0, 1, 2, 6]);
         assert_eq!(ends.len(), ids.len() + 1);
         assert_eq!(ends.last(), Some(&source.len()));

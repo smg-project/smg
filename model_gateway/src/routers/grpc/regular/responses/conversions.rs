@@ -1114,8 +1114,12 @@ impl ResponseProcessor {
             return Ok(None);
         };
         let source = events.text();
-        let (text, mut ends, windows) =
-            token_boundaries(ids, tokenizer, skip_special_tokens, &source, last.end).await?;
+        let Some((text, mut ends, windows)) =
+            token_boundaries(ids, tokenizer, skip_special_tokens, &source, last.end).await?
+        else {
+            debug!(request_id, "Scores cannot follow the tokenizer's decoder");
+            return Ok(None);
+        };
         if !text
             .get(..last.end)
             .is_some_and(|prefix| source.starts_with(prefix))
@@ -1130,7 +1134,7 @@ impl ResponseProcessor {
             windows,
             tokenizer: tokenizer.as_ref(),
             skip_special_tokens,
-            chain: decoder_chain(tokenizer.as_ref()),
+            chain: decoder_chain(tokenizer.as_ref()).ok().flatten(),
         };
         let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &decoder).await?
         else {
@@ -1292,12 +1296,19 @@ fn checked_alternative_limits(
     })
 }
 
-fn decoder_chain(mut tokenizer: &dyn TokenizerTrait) -> Option<DecoderChain<'_>> {
+/// `Err` for a Hugging Face decoder the scores cannot follow.
+fn decoder_chain(mut tokenizer: &dyn TokenizerTrait) -> Result<Option<DecoderChain<'_>>, ()> {
     while let Some(cached) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
         tokenizer = cached.inner().as_ref();
     }
-    let hf = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>()?;
-    DecoderChain::new(hf.tokenizers_pipeline())
+    let Some(hf) = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>() else {
+        return Ok(None);
+    };
+    let pipeline = hf.tokenizers_pipeline();
+    match DecoderChain::new(pipeline) {
+        None if pipeline.get_decoder().is_some() => Err(()),
+        chain => Ok(chain),
+    }
 }
 
 #[derive(Default)]
@@ -1600,7 +1611,7 @@ async fn token_boundaries<'a>(
     skip_special_tokens: bool,
     source: &'a str,
     last_byte: usize,
-) -> Result<(Cow<'a, str>, Vec<usize>, DecoderWindows), String> {
+) -> Result<Option<(Cow<'a, str>, Vec<usize>, DecoderWindows)>, String> {
     use std::panic::resume_unwind;
 
     use tokio_util::task::AbortOnDropHandle;
@@ -1626,14 +1637,20 @@ async fn token_boundaries<'a>(
     })
     .await?;
     if end >= last_byte {
-        return Ok((Cow::Borrowed(source), ends, DecoderWindows::default()));
+        return Ok(Some((
+            Cow::Borrowed(source),
+            ends,
+            DecoderWindows::default(),
+        )));
     }
     // Inspecting the chain can build a deferred tokenizer model.
     ends.truncate(1);
     let ids = ids.to_vec();
     let tokenizer = Arc::clone(tokenizer);
     let task = tokio::task::spawn_blocking(move || {
-        let chain = decoder_chain(tokenizer.as_ref());
+        let Ok(chain) = decoder_chain(tokenizer.as_ref()) else {
+            return Ok(None);
+        };
         let (text, ends, mut windows) = replay_boundaries(
             &ids,
             tokenizer.as_ref(),
@@ -1645,16 +1662,16 @@ async fn token_boundaries<'a>(
         if let Some(chain) = chain {
             windows.shorten(&chain);
         }
-        Ok::<_, String>((text, ends, windows))
+        Ok::<_, String>(Some((text, ends, windows)))
     });
-    let (text, ends, windows) =
+    let boundaries =
         AbortOnDropHandle::new(task)
             .await
             .map_err(|error| match error.try_into_panic() {
                 Ok(payload) => resume_unwind(payload),
                 Err(error) => format!("Failed to prepare logprob decoder windows: {error}"),
             })??;
-    Ok((Cow::Owned(text), ends, windows))
+    Ok(boundaries.map(|(text, ends, windows)| (Cow::Owned(text), ends, windows)))
 }
 
 fn replay_boundaries(
