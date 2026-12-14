@@ -110,7 +110,7 @@ async fn fan_out(
         .map(|worker| {
             let worker = Arc::clone(worker);
             let url = worker.base_url().to_string();
-            let full_url = format!("{}/{endpoint}", worker.http_base_url());
+            let full_url = worker.endpoint_url(endpoint);
             let api_key = worker.api_key().cloned();
             let method = method.clone();
 

@@ -340,7 +340,7 @@ fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took
         let took = chosen[usize::from(index)].1;
         let held = store.held_pair(GATEWAY, prefill.id);
         assert_eq!(
-            held.map(|(prefill, decode, ..)| (prefill, decode.map(|at| at.0))),
+            held.map(|held| (held.prefill, held.decode.map(|at| at.0))),
             Ok((p, Some(took)))
         );
         let frame = at_call(n + 10, prefill.id, WireModes::NONE, None);

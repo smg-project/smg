@@ -45,54 +45,122 @@ struct Best {
     id: u32,
 }
 
-/// The byte lengths of the pieces, by the first byte of a piece: a text is
-/// a piece only at a length that some piece with its first byte has.
-struct Lengths {
-    /// The lengths of the pieces that start with byte `b` are
-    /// `lengths[starts[b]..starts[b + 1]]`, ascending.
-    lengths: Vec<u32>,
-    starts: [u32; 257],
+/// Which texts may be pieces. A text is asked of the model only where some
+/// piece has its first byte and its length and, for a text of more than one
+/// character, its first byte, its last two bytes and its length. The second
+/// test is a set of bits of a fixed size, one by a hash of those four for
+/// every piece of two bytes or more: a text it turns away is no piece, and
+/// one it lets through may still be none. A vocabulary with many more pieces
+/// than the set has bits sets most of them, and then most texts are let
+/// through and asked of the model: more asks, the same ids.
+struct Candidates {
+    /// Bit `len - 1` of `short[b]`: a piece of `len` bytes, up to
+    /// [`SHORT_PIECE`], starts with byte `b`. Bit [`SHORT_PIECE`]: a longer
+    /// one does.
+    short: [u32; 256],
+    /// The first byte and the length of each piece longer than
+    /// [`SHORT_PIECE`] bytes, sorted, each pair once.
+    long: Vec<(u8, u32)>,
+    /// The bit of each piece of two bytes or more (see [`Candidates::end_bit`]).
+    ends: Box<[u64; END_WORDS]>,
 }
 
-impl Lengths {
-    /// The lengths of `pieces`, from one pass over them and with no sort of
-    /// the vocabulary: a length up to 64 bytes is a bit in the mask of its
-    /// first byte, and the few longer ones are sorted apart.
+/// The longest piece whose length is a bit of its first byte's mask.
+const SHORT_PIECE: usize = 31;
+/// The bits of the set of [`Candidates`]: a power of two, so that a bit is
+/// the top bits of one product ([`Candidates::end_bit`]), and 4 KB, so that
+/// the set stays in the first-level cache beside the masks of `short`. A
+/// vocabulary of `n` pieces sets at most `n` bits; the more bits are set,
+/// the fewer texts are turned away.
+const END_BITS: usize = 1 << 15;
+/// The words of the set of bits of [`Candidates`].
+const END_WORDS: usize = END_BITS / 64;
+/// The odd multiplier of [`Candidates::end_bit`], a prime near 2^32 over the
+/// golden ratio. Two keys one bit apart never share a bit: their products
+/// differ by the multiplier shifted left, at least 2^17 either way, since no
+/// 15 bits in a row of it are equal.
+const END_KEY_MULTIPLIER: u32 = 0x9E37_79B1;
+
+impl Candidates {
+    /// The candidates of `pieces`, from one pass over them and with no sort
+    /// of the vocabulary.
     fn of<'a>(pieces: impl Iterator<Item = &'a str>) -> Self {
-        let mut short = [0u64; 256];
+        let mut short = [0u32; 256];
         let mut long = Vec::new();
+        let mut ends = Box::new([0u64; END_WORDS]);
         for piece in pieces {
-            let Some(&first) = piece.as_bytes().first() else {
+            let bytes = piece.as_bytes();
+            let Some(&first) = bytes.first() else {
                 continue;
             };
-            match piece.len() {
-                len @ ..=64 => short[usize::from(first)] |= 1 << (len - 1),
-                len => long.push((first, len as u32)),
+            match bytes.len() {
+                len @ ..=SHORT_PIECE => short[usize::from(first)] |= 1 << (len - 1),
+                len => {
+                    short[usize::from(first)] |= 1 << SHORT_PIECE;
+                    long.push((first, len as u32));
+                }
+            }
+            if let Some(&end) = bytes.last_chunk::<2>() {
+                let bit = Self::end_bit(first, end, bytes.len());
+                ends[bit / 64] |= 1 << (bit % 64);
             }
         }
         long.sort_unstable();
         long.dedup();
-        let mut long = long.into_iter().peekable();
-        let mut lengths = Vec::new();
-        let mut starts = [0; 257];
-        for (first, mut mask) in (0u8..=255).zip(short) {
-            starts[usize::from(first)] = lengths.len() as u32;
-            while mask != 0 {
-                lengths.push(mask.trailing_zeros() + 1);
-                mask &= mask - 1;
-            }
-            while let Some((_, len)) = long.next_if(|(byte, _)| *byte == first) {
-                lengths.push(len);
-            }
-        }
-        starts[256] = lengths.len() as u32;
-        Self { lengths, starts }
+        // One pair a long piece was pushed; only the distinct ones stay.
+        long.shrink_to_fit();
+        Self { short, long, ends }
     }
 
-    /// The lengths of the pieces that start with `first`, ascending.
-    fn of_first(&self, first: u8) -> &[u32] {
-        let at = usize::from(first);
-        &self.lengths[self.starts[at] as usize..self.starts[at + 1] as usize]
+    /// The bit of a text of `len` bytes, two or more, that starts with
+    /// `first` and ends with the two bytes `end`. The key holds the length's
+    /// low eight bits, so lengths that differ by a multiple of 256 share a
+    /// bit. The load sets, and the encode tests, the bit this one function
+    /// gives, so a piece always finds its own bit set.
+    fn end_bit(first: u8, end: [u8; 2], len: usize) -> usize {
+        let key = u32::from(first) | u32::from(u16::from_le_bytes(end)) << 8 | (len as u32) << 24;
+        // The product's top bits: together they depend on every bit of the
+        // key, which its low bits do not.
+        (key.wrapping_mul(END_KEY_MULTIPLIER) >> (u32::BITS - END_BITS.trailing_zeros())) as usize
+    }
+
+    /// Whether `text`, starting with `first`, may be a piece by its last two
+    /// bytes: `false` when no piece of its length starts and ends as it
+    /// does. A text of one byte is not tested.
+    fn may_end(&self, first: u8, text: &[u8]) -> bool {
+        debug_assert_eq!(
+            text.first(),
+            Some(&first),
+            "the bit of a text is keyed by its own first byte"
+        );
+        let Some(&end) = text.last_chunk::<2>() else {
+            return true;
+        };
+        let bit = Self::end_bit(first, end, text.len());
+        self.ends[bit / 64] >> (bit % 64) & 1 != 0
+    }
+
+    /// Whether `text` may be a piece: `false` when no piece has its first
+    /// byte and its length, or none of its length starts and ends as it does.
+    fn may_be(&self, text: &[u8]) -> bool {
+        let Some(&first) = text.first() else {
+            return false;
+        };
+        let known = match text.len() {
+            len @ ..=SHORT_PIECE => self.short[usize::from(first)] >> (len - 1) & 1 != 0,
+            len => {
+                u32::try_from(len).is_ok_and(|len| self.long.binary_search(&(first, len)).is_ok())
+            }
+        };
+        known && self.may_end(first, text)
+    }
+
+    /// The pieces longer than [`SHORT_PIECE`] bytes that start with
+    /// `first`, by ascending length.
+    fn long(&self, first: u8) -> &[(u8, u32)] {
+        let from = self.long.partition_point(|&(byte, _)| byte < first);
+        let to = self.long.partition_point(|&(byte, _)| byte <= first);
+        &self.long[from..to]
     }
 }
 
@@ -107,8 +175,8 @@ pub(crate) struct UnigramEncoder {
     suffix: Vec<u32>,
     /// The score of each piece, by id.
     score: Vec<f64>,
-    /// The byte lengths of the pieces, by the first byte of a piece.
-    lengths: Lengths,
+    /// Which texts may be pieces, by their first and last bytes and length.
+    candidates: Candidates,
     /// The id and the score of a character no piece covers.
     unknown: u32,
     unknown_score: f64,
@@ -145,10 +213,10 @@ impl UnigramEncoder {
         let marker = Self::marker(tokenizer)?;
         let (prefix, suffix) = WordPieceEncoder::frame(tokenizer)?;
         let added = Self::added_tokens(tokenizer)?;
-        // One pass over the pieces: the score of each, and its length by
-        // its first byte.
+        // One pass over the pieces: the score of each, and what it adds to
+        // the candidates.
         let mut score = Vec::with_capacity(model.get_vocab_size());
-        let lengths = Lengths::of(model.iter().map(|(piece, piece_score)| {
+        let candidates = Candidates::of(model.iter().map(|(piece, piece_score)| {
             score.push(*piece_score);
             piece.as_str()
         }));
@@ -160,7 +228,7 @@ impl UnigramEncoder {
             unknown: Self::unknown(model)?,
             unknown_score: model.min_score - UNKNOWN_PENALTY,
             score,
-            lengths,
+            candidates,
             kept: Self::kept(normalizer),
         })
     }
@@ -415,22 +483,58 @@ impl UnigramEncoder {
             let mut covered = false;
             // Every piece that starts here: the model's own map is asked
             // for each text that is as long as some piece with this first
-            // byte, ends within the word and between two characters. So one
-            // long piece is one more text to ask where its first byte
-            // stands, not a longer scan at every character.
-            let rest = bytes.len() - start;
-            for &len in self.lengths.of_first(bytes[start]) {
-                let len = len as usize;
-                if len > rest {
+            // byte, ends within the word and between two characters, and
+            // starts and ends as some piece of its length does. So one long
+            // piece is one more text to ask where its first byte stands, not
+            // a longer scan at every character.
+            let first = bytes[start];
+            // Bit `len - 1` for each short length, ascending, and bit
+            // `SHORT_PIECE` for the long ones after them.
+            let lengths = self.candidates.short[usize::from(first)];
+            if lengths == 0 {
+                // No piece starts with this byte.
+                offer(start + char_len, self.unknown, self.unknown_score + so_far);
+                start += char_len;
+                continue;
+            }
+            let tail = &word[start..];
+            // A refusal is never wrong: every piece set, at load, the bit that
+            // `Candidates::end_bit` gives it, and the same function gives the
+            // bit tested here, so a text the candidates turn away is no piece
+            // and the model would answer `None`. A text they let through in
+            // error is asked of the model, which answers `None`: it costs a
+            // lookup, never an id. So the paths, and the ids, are the ones
+            // every text asked would give. A text of one character is asked
+            // as it is: whether it is a piece decides the unknown one.
+            macro_rules! ask {
+                ($len:expr) => {{
+                    let len = $len;
+                    if let Some(text) = tail.get(..len) {
+                        if len == char_len || self.candidates.may_end(first, text.as_bytes()) {
+                            if let Some(id) = piece_id(text) {
+                                offer(start + len, id, self.score[id as usize] + so_far);
+                                covered |= len == char_len;
+                            }
+                        }
+                    }
+                }};
+            }
+            let mut short = lengths & !(1 << SHORT_PIECE);
+            while short != 0 {
+                let len = short.trailing_zeros() as usize + 1;
+                if len > tail.len() {
                     break;
                 }
-                let end = start + len;
-                if !word.is_char_boundary(end) {
-                    continue;
-                }
-                if let Some(id) = piece_id(&word[start..end]) {
-                    offer(end, id, self.score[id as usize] + so_far);
-                    covered |= len == char_len;
+                ask!(len);
+                short &= short - 1;
+            }
+            if lengths >> SHORT_PIECE != 0 && tail.len() > SHORT_PIECE {
+                for &(_, len) in self.candidates.long(first) {
+                    let len = len as usize;
+                    if len > tail.len() {
+                        break;
+                    }
+                    ask!(len);
                 }
             }
             if !covered {
@@ -438,7 +542,16 @@ impl UnigramEncoder {
             }
             start += char_len;
         }
-        // The path is read from its end, so the ids come out last first.
+        // The path is read from its end, so the ids come out last first. A
+        // run of unknown pieces is asked of the model only where the
+        // candidates let its text through: one they turn away is no piece.
+        let run_id = |run: &str| {
+            if self.candidates.may_be(run.as_bytes()) {
+                piece_id(run).unwrap_or(self.unknown)
+            } else {
+                self.unknown
+            }
+        };
         let from = ids.len();
         let mut end = bytes.len();
         let mut unknown_end = None;
@@ -448,14 +561,14 @@ impl UnigramEncoder {
                 unknown_end.get_or_insert(end);
             } else {
                 if let Some(run_end) = unknown_end.take() {
-                    ids.push(piece_id(&word[end..run_end]).unwrap_or(self.unknown));
+                    ids.push(run_id(&word[end..run_end]));
                 }
                 ids.push(last.id);
             }
             end = last.start as usize;
         }
         if let Some(run_end) = unknown_end {
-            ids.push(piece_id(&word[..run_end]).unwrap_or(self.unknown));
+            ids.push(run_id(&word[..run_end]));
         }
         ids[from..].reverse();
     }
