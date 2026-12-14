@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tonic::{Code, Status};
+use tonic::{metadata::BinaryMetadataValue, Code, Status};
 
 use super::{
     super::{no_longer_leads, Replication, BEAT},
@@ -53,6 +53,8 @@ impl Sample {
 pub(crate) struct Samples {
     term: u64,
     generation: u64,
+    // The first publication journals every limit in order without interleaving.
+    first_copy: u64,
     checked: Instant,
     samples: Vec<Sample>,
 }
@@ -139,6 +141,7 @@ impl Replication {
             changed.push(index);
         }
 
+        let mut first_copy = before.map_or(0, |set| set.first_copy);
         if !changed.is_empty() {
             let documents = self
                 .documents
@@ -159,6 +162,9 @@ impl Replication {
                     Status::unavailable("the policy changed during the sample")
                 }
             })?;
+            if before.is_none() {
+                first_copy = first;
+            }
             for (index, seq) in changed.into_iter().zip(first..) {
                 samples[index].header.source_seq = seq;
             }
@@ -166,6 +172,7 @@ impl Replication {
         let set = Arc::new(Samples {
             term,
             generation,
+            first_copy,
             checked: now,
             samples,
         });
@@ -188,10 +195,32 @@ impl Samples {
         self.generation == generation
     }
 
-    /// The positions this set's copies were journaled at, one a limit: a
-    /// standby holds a limit's spending once it holds that limit's position.
     pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
         self.samples.iter().map(|sample| sample.header.source_seq)
+    }
+
+    pub(crate) fn coverage(
+        &self,
+        place: Position,
+        reported: &BinaryMetadataValue,
+    ) -> Option<Vec<u64>> {
+        let bytes = reported.to_bytes().ok()?;
+        let (words, tail) = bytes.as_chunks::<8>();
+        let (generation, positions) = words.split_first()?;
+        if !tail.is_empty()
+            || (place.term, u64::from_be_bytes(*generation)) != (self.term, self.generation)
+            || positions.len() != self.samples.len()
+        {
+            return None;
+        }
+        positions
+            .iter()
+            .zip(self.first_copy..)
+            .map(|(word, first)| {
+                let through = u64::from_be_bytes(*word);
+                (through == 0 || (first..=place.seq).contains(&through)).then_some(through)
+            })
+            .collect()
     }
 
     pub(crate) fn last_seq(&self) -> u64 {

@@ -1967,11 +1967,11 @@ impl GrandCentral for Service {
         self.check_scope(Call::Replicate)?;
         let standby = ReplicaIdentity::from_request(&request)?;
         let term = self.leading(Instant::now())?;
-        let inbound = request.into_inner();
-        self.shared
+        let shared = &self.shared;
+        shared
             .replication
-            .replicate(&self.shared.floors, term, &standby, inbound, |hello| {
-                self.shared.compare_replica(hello)
+            .replicate(&shared.floors, term, &standby, request, |hello| {
+                shared.compare_replica(hello)
             })
             .await
     }

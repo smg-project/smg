@@ -52,7 +52,9 @@ use tokio::{
     time::{interval, MissedTickBehavior, Sleep},
 };
 use tonic::{
-    codegen::tokio_stream::Stream, metadata::AsciiMetadataValue, Code, Response, Status, Streaming,
+    codegen::tokio_stream::Stream,
+    metadata::{AsciiMetadataValue, BinaryMetadataValue},
+    Code, Request, Response, Status, Streaming,
 };
 use tracing::{info, warn};
 
@@ -98,6 +100,9 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// An older leader ignores the hello option. Its stream needs no baseline.
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
+
+/// Big-endian u64s giving the generation then each installed prefix in policy order.
+const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
 
 fn stream_now() -> Instant {
     tokio::time::Instant::now().into_std()
@@ -337,10 +342,11 @@ impl Replication {
         floors: &Floors,
         term: u64,
         standby: &ReplicaIdentity,
-        mut inbound: Streaming<proto::ReplicaFrame>,
+        request: Request<Streaming<proto::ReplicaFrame>>,
         compare: impl FnOnce(&proto::ReplicaHello) -> Option<Mismatch>,
     ) -> Result<Response<Batches>, Status> {
         self.serves(term)?;
+        let (headers, _, mut inbound) = request.into_parts();
         let hello = match inbound.message().await?.map(|first| first.frame) {
             Some(Some(Frame::Hello(hello))) => hello,
             Some(None) => return Err(no_kind()),
@@ -350,7 +356,14 @@ impl Replication {
                 ));
             }
         };
-        let feed = self.joins(floors, term, standby, &hello, stream_now)?;
+        let feed = self.joins(
+            floors,
+            term,
+            standby,
+            &hello,
+            headers.get_bin(RATE_LIMIT_THROUGH),
+            stream_now,
+        )?;
         // Seen ahead of the stream's first look: a write that look misses
         // wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
@@ -379,6 +392,7 @@ impl Replication {
         term: u64,
         standby: &ReplicaIdentity,
         hello: &proto::ReplicaHello,
+        reported: Option<&BinaryMetadataValue>,
         clock: impl Fn() -> Instant,
     ) -> Result<Feed, Status> {
         if !standby.matches(&hello.replica_id) {
@@ -413,7 +427,8 @@ impl Replication {
         let mut feed = Feed::join(self, standby, term, take, hello, now);
         if hello.rate_limit_copies {
             let set = self.sample(term, now, true, clock)?;
-            feed.takes_copies(set.positions());
+            let installed = reported.and_then(|report| set.coverage(feed.place, report));
+            feed.takes_copies(set.positions(), installed.as_deref().unwrap_or_default());
         }
         Ok(feed)
     }
@@ -1080,7 +1095,7 @@ struct Feed {
     /// sent as a pointer owes from its own place to its replacement's, and
     /// the debt moves on where that replacement is itself a pointer: one
     /// debt per replacement, from the earliest place that waits for it. A
-    /// join owes each copy of the set past its place from 1; a restore
+    /// reconnect owes from each limit's first uncovered position. A restore
     /// owes from the place after the last one sent before it, or the
     /// earliest place of a debt whose replacement its cut carries, which it
     /// takes in. A debt lands with an acknowledgement of its own `through`
@@ -1164,21 +1179,34 @@ impl Feed {
         }
     }
 
-    /// A redial owes each missing copy from 1, or the policy replacing earlier
-    /// spending when no limits remain. Worker writes never extend that debt.
-    fn takes_copies(&mut self, copies: impl Iterator<Item = u64>) {
+    fn takes_copies(&mut self, copies: impl Iterator<Item = u64>, installed: &[u64]) {
         self.rate_limit_copies = true;
-        let place = self.place.seq;
+        self.baseline(1, copies, installed);
+        self.ack(self.place.seq);
+    }
+
+    /// A handoff waits for each missing copy or the policy removing the limits.
+    /// Reconnects keep each installed prefix and worker writes never extend the wait.
+    fn baseline(&mut self, from: u64, copies: impl Iterator<Item = u64>, installed: &[u64]) {
         let mut copies = copies.peekable();
         let boundary = if copies.peek().is_none() {
-            self.source.log.spending_through()
+            self.source.log.spending_through().filter(|&at| at > from)
         } else {
             None
         };
-        for copy in copies.chain(boundary).filter(|&copy| copy > place) {
-            self.owe(1, copy);
+        let place = self.place.seq;
+        for (limit, copy) in copies
+            .chain(boundary)
+            .enumerate()
+            .filter(|&(_, copy)| copy > place)
+        {
+            let start = match installed.get(limit) {
+                Some(&0) | None => from,
+                Some(&through) if through == place => continue,
+                Some(&through) => through + 1,
+            };
+            self.owe(start, copy);
         }
-        self.ack(place);
     }
 
     /// Spending sent at `at` that lands at `through` alone.
@@ -1551,24 +1579,30 @@ impl Feed {
                 return self.idle_until(now + RECHECK);
             }
         }
-        if let Some(set) = samples.filter(|set| last.seq < set.last_seq()) {
-            if self.copying.is_none()
+        if let Some(set) = samples {
+            if last.seq >= set.last_seq() {
+                self.copying = None;
+            } else if self.copying.is_none()
                 && events
                     .iter()
                     .any(|row| matches!(row.event, Some(Sent::RateLimits(_))))
             {
-                let Some(room) = self.source.cuts.reserve(now, Held::Replay(set, now)) else {
+                let Some(room) = self
+                    .source
+                    .cuts
+                    .reserve(now, Held::Replay(Arc::clone(&set), now))
+                else {
                     return self.resync(Why::Sample, now);
                 };
                 self.copying = Some(room);
             }
-        } else {
-            self.copying = None;
-        }
-        for (event, seq) in events.iter().zip(first.seq..) {
-            if let Some(Sent::RateLimits(copy)) = &event.event {
-                if copy.replacement_seq != 0 {
-                    self.owe(seq, copy.replacement_seq);
+            for (event, seq) in events.iter().zip(first.seq..) {
+                match &event.event {
+                    Some(Sent::Generation(_)) => self.baseline(seq, set.positions(), &[]),
+                    Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {
+                        self.owe(seq, copy.replacement_seq);
+                    }
+                    _ => {}
                 }
             }
         }

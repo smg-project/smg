@@ -62,6 +62,60 @@ fn a_blocked_stream_delivers_the_last_ack_even_if_the_leader_goes_idle() {
 }
 
 #[tokio::test]
+async fn a_reconnect_reports_the_spending_installed_with_its_snapshot() {
+    use crate::service::controller::replication::tests::successor_snapshot;
+
+    let mut bed = Bed::new().await;
+    bed.confirm_copies();
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let parts = successor_snapshot();
+    let term = parts[0].term;
+    let cut = parts[0].first_seq - 1;
+    let generation = parts[1]
+        .snapshot
+        .as_ref()
+        .expect("a part")
+        .rate_limits
+        .as_ref()
+        .expect("a copy")
+        .generation;
+    standing.send_replace(bed.holds("leader-1", term));
+    let leader = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let first = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        assert!(opened.spending().is_none());
+        opened.says(stream::resync()).await;
+        for part in parts {
+            opened.says(part).await;
+        }
+        opened.frame().await
+    };
+    let (ended, ack) = tokio::join!(standby.stream(&leader, &applied), first);
+    assert!(ended.applied, "{:?}", ended.why);
+    assert_eq!(ack, Some(Frame::Ack(proto::ReplicationAck { seq: cut })));
+    let redial = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("a reconnect");
+        };
+        assert_eq!(
+            (hello.last_applied_term, hello.last_applied_seq),
+            (term, cut)
+        );
+        let raw = opened
+            .spending()
+            .expect("the installed limits")
+            .to_bytes()
+            .expect("binary metadata");
+        let expected = [generation, cut, cut].map(u64::to_be_bytes);
+        assert_eq!(raw.as_ref(), expected.as_flattened());
+    };
+    tokio::join!(standby.stream(&leader, &applied), redial);
+}
+
+#[tokio::test]
 async fn a_cut_whose_rows_landed_without_its_spending_is_never_acknowledged() {
     use crate::{
         service::controller::{
@@ -116,6 +170,7 @@ async fn a_cut_whose_rows_landed_without_its_spending_is_never_acknowledged() {
             (hello.last_applied_seq, hello.last_applied_term),
             (at.seq, 0)
         );
+        assert!(opened.spending().is_none());
         opened.refuses(Status::aborted("the term ended")).await;
     };
     tokio::join!(standby.stream(&leader, &applied), redial);

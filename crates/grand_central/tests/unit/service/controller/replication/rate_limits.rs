@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use tonic::metadata::MetadataMap;
+
 use super::*;
 use crate::{
     engine::framework::{
@@ -58,25 +60,18 @@ pub(super) fn follows_from(
     place: Position,
     copies: bool,
 ) -> Feed {
-    let hello = proto::ReplicaHello {
-        replica_id: STANDBY.to_owned(),
-        last_applied_seq: place.seq,
-        last_applied_term: place.term,
-        rate_limit_copies: copies,
-        ..proto::ReplicaHello::default()
-    };
-    source
-        .joins(
-            &Floors::default(),
-            leader.term,
-            &standby_identity(),
-            &hello,
-            || leader.at,
-        )
-        .expect("the leader accepts the hello")
+    feed_from(source, leader, place, copies, None)
 }
 
-fn standby() -> (Arc<MemoryStore>, Follower) {
+pub(super) fn redial(source: &Replication, leader: &Leader, follower: &Follower) -> Feed {
+    let place = follower.place();
+    let mut headers = MetadataMap::new();
+    follower.report_spending(place, &mut headers);
+    let report = headers.get_bin(RATE_LIMIT_THROUGH);
+    feed_from(source, leader, place, true, report)
+}
+
+pub(super) fn standby() -> (Arc<MemoryStore>, Follower) {
     let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(policies(&store));
     follower.expect_copies(true);
@@ -788,13 +783,14 @@ fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
     assert!(lag.unsynced_at(leader.at));
 
     drop(feed);
-    let mut resumed = follows_from(&source, &leader, follower.place(), true);
+    let mut resumed = redial(&source, &leader, &follower);
     follower.expect_copies(true);
     let place = follower.place().seq;
+    assert_eq!(resumed.said.load(Ordering::Relaxed), 0);
     assert_eq!(
         source.standing.said(leader.term, STANDBY, place),
         Some(false),
-        "a redial behind the set's last copy vouches for no spending"
+        "the missing tenant baseline still needs its replacement"
     );
     let last = batch(resumed.look(leader.at));
     assert_eq!(last.first_seq, next);
@@ -833,8 +829,7 @@ fn a_reconnect_cannot_shorten_the_tail_announced_with_the_first_limit() {
     follower.apply(&first, leader.at).expect("the tenant copy");
     let before = follower.place();
     drop(feed);
-
-    let mut resumed = follows_from(&source, &leader, before, true);
+    let mut resumed = redial(&source, &leader, &follower);
     follower.expect_copies(true);
     let rest = batch(resumed.look(leader.at));
     assert_eq!(rest.events.len(), 2, "the admission copy and the worker");
@@ -1073,6 +1068,11 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
         !lag.unsynced_at(leader.at),
         "its own limits wait for no copy"
     );
+    let restored = follower.place();
+    assert_eq!(restored, cut.at);
+    let mut headers = MetadataMap::new();
+    follower.report_spending(restored, &mut headers);
+    assert!(!headers.contains_key(RATE_LIMIT_THROUGH));
     assert_eq!(store.snapshot().spec().generation(), 1);
 }
 
@@ -1872,7 +1872,7 @@ fn a_debt_waits_for_its_own_copy_wherever_pointers_move_it() {
     let leader = Leader::leading();
     for (copies, pointers, acked, mark) in cases {
         let mut feed = leader.feed(Position { seq: 100, term: 1 }, RING);
-        feed.takes_copies(copies.iter().copied());
+        feed.takes_copies(copies.iter().copied(), &[]);
         feed.place.seq = 200;
         for &(at, replacement) in pointers {
             feed.owe(at, replacement);
@@ -1949,6 +1949,7 @@ fn neither_join_nor_restore_can_publish_a_sample_that_outlasts_the_lease() {
                     leader.term,
                     &standby_identity(),
                     &hello,
+                    None,
                     clock,
                 )
                 .map(|_| ())

@@ -217,6 +217,172 @@ fn a_decision_before_its_lease_must_finish_before_the_first_copy_lands() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_stream() {
+    use self::rate_limits::{follows_from, passes, source_with, standby, PLAIN, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    #[derive(Debug)]
+    enum Later {
+        Nothing,
+        Spending,
+        Policy,
+        Removal,
+    }
+
+    for (later, frames, met) in [
+        (Later::Nothing, 1, false),
+        (Later::Nothing, 2, false),
+        (Later::Nothing, 3, true),
+        (Later::Spending, 3, false),
+        (Later::Spending, 4, true),
+        (Later::Policy, 1, false),
+        (Later::Policy, 4, true),
+        (Later::Removal, 1, false),
+        (Later::Removal, 2, true),
+    ] {
+        let leader = Leader::leading();
+        let removing = matches!(later, Later::Removal);
+        let prior = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+        let source = source_with(&leader, if removing { &prior } else { PLAIN });
+        let (store, follower) = standby();
+        let mut feed = follows_from(&source, &leader, START, true);
+        follower
+            .apply(&batch(feed.look(leader.at)), leader.at)
+            .expect("the original policy");
+        let before = follower.place().seq;
+        feed.ack(before);
+        feed.backlog = 1;
+        let documents = source.documents.as_ref().expect("the door");
+        documents
+            .apply(POLICY.into(), Format::Yaml)
+            .expect("new limits");
+        let target = leader.log.head();
+        assert_eq!(target.seq, before + 1);
+        let (result, ()) = tokio::join!(
+            biased;
+            source.synced_standby(leader.term, STANDBY, 2 * RECHECK),
+            async {
+                if matches!(later, Later::Policy) {
+                    let newer = POLICY.replace("round-robin", "random");
+                    documents.apply(newer.into_bytes(), Format::Yaml).expect("a later policy");
+                }
+                assert!(passes(&leader.store, 7, 10, leader.at));
+                if removing {
+                    documents.apply(PLAIN.into(), Format::Yaml).expect("limits removed");
+                    leader.writes(0);
+                }
+                for frame in 0..frames {
+                    if frame == 1 && matches!(later, Later::Spending) {
+                        assert!(passes(&leader.store, 8, 0, leader.at));
+                        drop(follows_from(&source, &leader, START, true));
+                    }
+                    let sent = batch(feed.look(leader.at));
+                    assert_eq!(sent.events.len(), 1);
+                    if frame == 0 {
+                        assert_eq!(cases(&sent), ["generation"]);
+                        assert_eq!(sent.first_seq, target.seq);
+                    }
+                    follower.apply(&sent, leader.at).expect("one event");
+                    feed.ack(follower.place().seq);
+                }
+            }
+        );
+        let expected = if met { Ok(()) } else { Err(Unsynced::Behind) };
+        assert_eq!(result, expected, "later {later:?}, frames {frames}");
+        if removing && met {
+            assert_eq!(store.snapshot().spec().generation(), 3);
+            assert_eq!(follower.place().seq + 1, leader.log.head().seq);
+        } else if met {
+            assert!(election::taken(&store, leader.term + 1));
+            assert!(!passes(&store, 7, 0, leader.at));
+            assert!(!passes(&store, 9, 1, leader.at));
+        } else {
+            assert_eq!(feed.said.load(Ordering::Relaxed), before);
+        }
+    }
+}
+
+#[test]
+fn a_redial_needs_a_new_baseline_after_a_term_or_policy_change() {
+    use self::rate_limits::{receive_baseline, redial, source, standby, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    for retake in [false, true] {
+        let mut leader = Leader::leading();
+        let source = source(&leader);
+        let (_, follower) = standby();
+        assert_eq!(
+            receive_baseline(&source, &leader, &follower, false, leader.at),
+            Ok(true)
+        );
+        if retake {
+            assert!(leader.elector.release().expect("the first term"));
+            let Ok(TickOutcome::Acquired { term }) = leader.elector.tick(leader.at) else {
+                panic!("the next term");
+            };
+            leader.term = term;
+            leader.store.set_term(term);
+        } else {
+            let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+            let documents = source.documents.as_ref().expect("the policy");
+            documents
+                .apply(changed.into_bytes(), Format::Yaml)
+                .expect("the next policy");
+        }
+        let before = leader.log.head();
+        let mut feed = redial(&source, &leader, &follower);
+        let head = leader.log.head();
+        assert_eq!(head.seq, before.seq + 2);
+        feed.backlog = 1;
+        for _ in follower.place().seq..head.seq {
+            assert_eq!(feed.said.load(Ordering::Relaxed), 0, "retake {retake}");
+            follower
+                .apply(&batch(feed.look(leader.at)), leader.at)
+                .expect("replay under the new term or policy");
+            feed.ack(follower.place().seq);
+        }
+        assert_eq!(feed.said.load(Ordering::Relaxed), head.seq);
+    }
+}
+
+#[test]
+fn a_reconnect_can_only_report_positions_between_each_baseline_and_its_hello() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let generation = leader.store.snapshot().spec().generation();
+    let policy = leader.log.head();
+    let report = |at, words: &[u64], trailing| {
+        let mut bytes: Vec<_> = words.iter().copied().flat_map(u64::to_be_bytes).collect();
+        if trailing {
+            bytes.push(0);
+        }
+        let header = BinaryMetadataValue::from_bytes(&bytes);
+        let feed = feed_from(&source, &leader, at, true, Some(&header));
+        feed.said.load(Ordering::Relaxed)
+    };
+    assert_eq!(
+        report(policy, &[generation, policy.seq, policy.seq], false),
+        0
+    );
+    let head = leader.log.head();
+    let h = head.seq;
+    assert_eq!(h, policy.seq + 2);
+    assert!(rate_limits::passes(&leader.store, 7, 1, leader.at));
+    for (words, trailing, expected) in [
+        (vec![generation, h, h], false, h),
+        (vec![generation, h, h], true, 0),
+        (vec![generation, h], false, 0),
+        (vec![generation, h, h, h], false, 0),
+        (vec![generation + 1, h, h], false, 0),
+        (vec![generation, h, h + 1], false, 0),
+        (vec![generation, h, h - 1], false, 0),
+        (vec![generation, h - 1, h], false, h - 1),
+    ] {
+        assert_eq!(report(head, &words, trailing), expected, "{words:?}");
+    }
+}
+
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 
 /// The standby the cases' feeds name.
@@ -224,6 +390,32 @@ const STANDBY: &str = "controller-1";
 
 fn standby_identity() -> ReplicaIdentity {
     ReplicaIdentity::Stated(STANDBY.to_owned())
+}
+
+fn feed_from(
+    source: &Replication,
+    leader: &Leader,
+    place: Position,
+    copies: bool,
+    reported: Option<&BinaryMetadataValue>,
+) -> Feed {
+    let hello = proto::ReplicaHello {
+        replica_id: STANDBY.to_owned(),
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        rate_limit_copies: copies,
+        ..proto::ReplicaHello::default()
+    };
+    source
+        .joins(
+            &Floors::default(),
+            leader.term,
+            &standby_identity(),
+            &hello,
+            reported,
+            || leader.at,
+        )
+        .expect("the leader accepts the hello")
 }
 
 /// A replica that took a free lease of its own at `at`, and a store
@@ -553,7 +745,14 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
     let floors = Floors::default();
     let joins = |hello: &proto::ReplicaHello, now| {
         replication
-            .joins(&floors, leader.term, &standby_identity(), hello, || now)
+            .joins(
+                &floors,
+                leader.term,
+                &standby_identity(),
+                hello,
+                None,
+                || now,
+            )
             .map(|feed| feed.restore)
             .map_err(|status| status.code())
     };
@@ -608,7 +807,7 @@ fn a_tls_standby_must_prove_its_controller_id_before_the_leader_reads_its_term()
             ..proto::ReplicaHello::default()
         };
         replication
-            .joins(&floors, leader.term, &peer, &hello, || leader.at)
+            .joins(&floors, leader.term, &peer, &hello, None, || leader.at)
             .map(|_| ())
             .map_err(|status| status.code())
     };
@@ -670,7 +869,9 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
     };
     let joins = |hello: &proto::ReplicaHello| {
         replication
-            .joins(&floors, term, &standby_identity(), hello, || leader.at)
+            .joins(&floors, term, &standby_identity(), hello, None, || {
+                leader.at
+            })
             .map(|_| ())
             .map_err(|status| (status.code(), status.message().to_owned()))
     };
@@ -730,7 +931,9 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
         ..Default::default()
     };
     let refused = replication
-        .joins(&floors, term, &standby_identity(), &hello, || leader.at)
+        .joins(&floors, term, &standby_identity(), &hello, None, || {
+            leader.at
+        })
         .map(|_| ())
         .map_err(|status| (status.code(), status.message().to_owned()));
     assert_eq!(
@@ -775,7 +978,7 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         ..Default::default()
     };
     let refused = replication
-        .joins(&floors, 1, &standby_identity(), &hello, Instant::now)
+        .joins(&floors, 1, &standby_identity(), &hello, None, Instant::now)
         .map(|_| ())
         .map_err(|status| status.code());
     assert_eq!(refused, Err(Code::FailedPrecondition));

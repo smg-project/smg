@@ -30,6 +30,7 @@ use tokio::{
 };
 use tokio_stream::{once, wrappers::WatchStream, Stream, StreamExt as _};
 use tonic::{
+    metadata::MetadataMap,
     transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
     Code, Request, Status,
 };
@@ -44,7 +45,7 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH,
 };
 use crate::{
     engine::view::fingerprint,
@@ -159,6 +160,16 @@ impl Follower {
         }
     }
 
+    pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
+        let spending = self.spending.lock();
+        if let Some(installed) = spending
+            .as_ref()
+            .and_then(|progress| progress.installed(place))
+        {
+            headers.insert_bin(RATE_LIMIT_THROUGH, installed);
+        }
+    }
+
     pub(crate) fn staging(&self) -> Staged {
         Staged {
             spending: self.spending.lock().as_ref().map(|_| Incoming::default()),
@@ -249,13 +260,10 @@ impl Follower {
         };
         let world = self.store.snapshot();
         let Some(prepared) = prepared else {
-            if told.is_none() {
-                // With neither a policy nor copies, the leader owes nothing for local limits.
-                return Ok(self
-                    .log
-                    .restore_limits(at, || progress.restored(at, world.spec())));
-            }
-            return Ok(true);
+            // A leader without copies owes nothing for local limits and confirms none of them.
+            return Ok(self
+                .log
+                .restore_limits(at, || progress.restored(at, world.spec(), 0)));
         };
         if !progress.can_install(&self.store, &self.log) {
             return Ok(false);
@@ -1436,7 +1444,9 @@ impl Standby {
             rate_limit_copies: true,
         };
         let (acknowledge, frames) = replica_frames(hello);
-        let opened = client.replicate(self.request(frames));
+        let mut request = self.request(frames);
+        self.follower.report_spending(place, request.metadata_mut());
+        let opened = client.replicate(request);
         let mut batches = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
                 self.follower.expect_copies(

@@ -341,6 +341,16 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
   Older peers can still follow without copies.
 
+- On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
+  Each field is a big-endian 64-bit integer.
+  Each position covers installed spending in the hello's term.
+  Zero means the limit still needs its first copy.
+
+- With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
+  Pointers earn no credit.
+  Later samples preserve reported positions under that policy.
+  Without a valid report, the leader waits for any copies ahead of the hello.
+
 - When both replicas agree to copy spending, the leader samples on connection, on policy changes and about once a second.
   Only changed limits need another log entry.
   A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
@@ -350,6 +360,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   A standby rejects a copy if it cannot establish the same fixed budget.
 
 - Refill includes the time from sampling to send and from receipt through installation.
+  All pages use the longest observed refill interval.
   A split update suspends sync until the standby reaches the reported head.
   Debt carries over.
   Charges and refunds after the last applied sample can be lost.

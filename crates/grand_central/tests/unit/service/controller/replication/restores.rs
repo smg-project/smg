@@ -4,6 +4,80 @@ use std::cell::Cell;
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn every_page_of_a_sample_gets_the_longest_refill_seen_once() {
+    use super::rate_limits::{passes, source_with, standby, POLICY};
+
+    let leader = Leader::leading();
+    let policy = POLICY.replace(
+        "requests_per_minute: 1",
+        "requests_per_minute: 60, burst_s: 1",
+    );
+    let source = source_with(&leader, &policy);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    assert!(!passes(&leader.store, 7, 0, leader.at));
+    let (mut parts, _) = source
+        .restore(leader.term, || leader.at, true)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let document = parts.next(leader.at).expect("the policy").0;
+    let tenant = parts.next(leader.at).expect("a spent bucket").0;
+    let mut shared = parts.next(leader.at).expect("the admission").0;
+    shared.snapshot.as_mut().expect("the last part").part = 4;
+
+    // Sender ages and local gaps in milliseconds. Each page dates the same sample.
+    for (ages, gaps, filled) in [
+        ([0_u64, 1, 2], [0, 1, 1_200], Some(true)),
+        ([0, 1, 1_200], [0, 0, 1], Some(true)),
+        ([0, 700, 701], [0, 1, 500], Some(true)),
+        ([0, 600, 601], [0, 600, 1], Some(false)),
+        ([0, 600, 599], [0, 1_200, 0], None),
+    ] {
+        let (store, follower) = standby();
+        let mut staged = follower.staging();
+        assert!(staged
+            .take(&document, stream_now())
+            .expect("policy")
+            .is_none());
+        for (number, (age, gap)) in (0_u32..).zip(ages.into_iter().zip(gaps)) {
+            let mut sent = tenant.clone();
+            let part = sent.snapshot.as_mut().expect("the tenant part");
+            part.part = number + 1;
+            let page = part.rate_limits.as_mut().expect("a page");
+            page.page = number;
+            page.last_page = number == 2;
+            page.tenant_fingerprints[0] = 7 + u64::from(number);
+            page.age_micros = age * 1_000;
+            tokio::time::advance(Duration::from_millis(gap)).await;
+            let result = staged.take(&sent, stream_now());
+            if number == 2 && filled.is_none() {
+                assert_eq!(
+                    result.expect_err("a younger page").path,
+                    "batch.snapshot.rate_limits"
+                );
+            } else {
+                assert!(result.expect("a page in order").is_none());
+            }
+        }
+        let Some(filled) = filled else { continue };
+        let (cut, told, incoming) = staged
+            .take(&shared, stream_now())
+            .expect("the last part")
+            .expect("the complete copy");
+        assert!(follower
+            .restore(cut, told.as_ref(), incoming)
+            .expect("restored"));
+        assert!(election::taken(&store, leader.term + 1));
+        for key in 7..=9 {
+            assert_eq!(
+                passes(&store, key, 0, stream_now()),
+                filled,
+                "{ages:?}, tenant {key}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot() {
     use crate::service::controller::policy::generations::Format;

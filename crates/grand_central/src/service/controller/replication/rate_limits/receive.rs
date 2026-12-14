@@ -1,6 +1,7 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use prost::Message as _;
+use tonic::metadata::BinaryMetadataValue;
 
 use super::{
     super::{stream_now, MESSAGE_BYTES},
@@ -62,7 +63,23 @@ fn install(ready: Replacement, limit: &Limit, world: &StoreSnapshot) -> bool {
     ready.install(limit, world.micros(stream_now()))
 }
 
-/// A missing baseline has no sequence yet. Zero means the limit is current.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Received {
+    Missing,
+    Installed,
+    Pointer { covered: u64, replacement: u64 },
+}
+
+impl Received {
+    fn through(self, applied: u64) -> u64 {
+        match self {
+            Self::Missing => 0,
+            Self::Installed => applied,
+            Self::Pointer { covered, .. } => covered,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Progress {
     drained_term: u64,
@@ -70,10 +87,22 @@ pub(crate) struct Progress {
     generation: u64,
     // A single sample can change several limits and span several frames.
     through: u64,
-    waiting: Vec<Option<u64>>,
+    copies: Vec<Received>,
 }
 
 impl Progress {
+    pub(crate) fn installed(&self, place: Position) -> Option<BinaryMetadataValue> {
+        if self.term != place.term || self.copies.is_empty() {
+            return None;
+        }
+        let positions = self.copies.iter().map(|copy| copy.through(place.seq));
+        let report: Vec<_> = std::iter::once(self.generation)
+            .chain(positions)
+            .flat_map(u64::to_be_bytes)
+            .collect();
+        Some(BinaryMetadataValue::from_bytes(&report))
+    }
+
     /// Finish old refunds and decisions, including those still about to file a lease.
     pub(crate) fn can_install(&mut self, store: &MemoryStore, log: &Log) -> bool {
         let led = store.led();
@@ -92,17 +121,17 @@ impl Progress {
 
     pub(crate) fn complete(&self, term: u64, applied: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
-            applied >= self.through && self.waiting.iter().all(|seq| *seq == Some(0))
+            applied >= self.through && self.copies.iter().all(|copy| *copy == Received::Installed)
         } else {
             limits(spec).next().is_none()
         }
     }
 
-    pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec) -> bool {
+    pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
         self.term = at.term;
         self.generation = spec.generation();
         self.through = at.seq;
-        self.waiting = vec![Some(0); limits(spec).count()];
+        self.copies = vec![Received::Installed; installed];
         true
     }
 
@@ -144,13 +173,16 @@ impl Progress {
             None
         };
         if same
-            && self.waiting.iter().enumerate().any(|(other, due)| {
-                due.is_some_and(|seq| {
-                    seq != 0
-                        && (seq < at.seq
-                            || (seq == at.seq && index != other)
-                            || (seq > at.seq && index == other && next < seq))
-                })
+            && self.copies.iter().enumerate().any(|(other, &due)| {
+                let Received::Pointer {
+                    replacement: seq, ..
+                } = due
+                else {
+                    return false;
+                };
+                seq < at.seq
+                    || (seq == at.seq && index != other)
+                    || (seq > at.seq && index == other && next < seq)
             })
         {
             return Err(LIVE);
@@ -160,23 +192,33 @@ impl Progress {
         }) {
             return Ok(false);
         }
-        if !same {
+        if !same || self.copies.is_empty() {
             self.term = at.term;
             self.generation = copy.generation;
-            self.waiting = vec![None; limits(spec).count()];
+            self.copies = vec![Received::Missing; limits(spec).count()];
         }
         self.through = head;
-        self.waiting[index] = Some(next);
+        self.copies[index] = if next == 0 {
+            Received::Installed
+        } else {
+            Received::Pointer {
+                covered: self.copies[index].through(at.seq - 1),
+                replacement: next,
+            }
+        };
         Ok(true)
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Incoming(Vec<(RateLimitCopy, Instant)>);
+pub(crate) struct Incoming {
+    copies: Vec<(RateLimitCopy, Instant)>,
+    last_page_age: u64,
+}
 
 impl Incoming {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.copies.is_empty()
     }
 
     pub(crate) fn take(
@@ -186,7 +228,7 @@ impl Incoming {
         now: Instant,
     ) -> Result<(), Refused> {
         let Some(copy) = part.rate_limits.as_deref() else {
-            return if self.0.last().is_some_and(|(last, _)| !last.last_page) {
+            return if self.copies.last().is_some_and(|(last, _)| !last.last_page) {
                 Err(PAGE)
             } else {
                 Ok(())
@@ -220,7 +262,7 @@ impl Incoming {
                     && (copy.spent.is_empty() || copy.spent.len() == width) => {}
             _ => return Err(PAGE),
         }
-        if let Some((last, received)) = self.0.last_mut().filter(|(last, _)| !last.last_page) {
+        if let Some((last, received)) = self.copies.last_mut().filter(|(last, _)| !last.last_page) {
             if copy.page != last.page + 1
                 || copy.source_seq != last.source_seq
                 || copy.generation != last.generation
@@ -230,7 +272,7 @@ impl Incoming {
                 || copy.by != last.by
                 || copy.amount_mask != last.amount_mask
                 || copy.refund_mask != last.refund_mask
-                || copy.age_micros < last.age_micros
+                || copy.age_micros < self.last_page_age
                 || last.tenant_fingerprints.len() + keys > TENANTS
             {
                 return Err(PAGE);
@@ -240,21 +282,26 @@ impl Incoming {
             last.spent.extend_from_slice(&copy.spent);
             last.page = copy.page;
             last.last_page = copy.last_page;
-            // Every page projects the same sample. The last one dates the complete copy.
-            last.age_micros = copy.age_micros;
-            *received = now;
+            // Pages date one sample. Keep the greater elapsed time without adding overlapping intervals.
+            if Duration::from_micros(copy.age_micros - last.age_micros)
+                > now.saturating_duration_since(*received)
+            {
+                last.age_micros = copy.age_micros;
+                *received = now;
+            }
         } else {
             if copy.page != 0
-                || self.0.len() == MAX_ADMISSIONS * MAX_ADMISSION_LIMITS
+                || self.copies.len() == MAX_ADMISSIONS * MAX_ADMISSION_LIMITS
                 || self
-                    .0
+                    .copies
                     .iter()
                     .any(|(earlier, _)| earlier.source_seq == copy.source_seq)
             {
                 return Err(PAGE);
             }
-            self.0.push((copy.clone(), now));
+            self.copies.push((copy.clone(), now));
         }
+        self.last_page_age = copy.age_micros;
         Ok(())
     }
 
@@ -265,14 +312,14 @@ impl Incoming {
         copies: bool,
     ) -> Result<Option<Prepared>, Refused> {
         let expected = if copies { limits(spec).count() } else { 0 };
-        if self.0.len() != expected {
+        if self.copies.len() != expected {
             return Err(PAGE);
         }
         if expected == 0 {
             return Ok(None);
         }
         let mut replacements = Vec::with_capacity(expected);
-        for ((copy, received), row) in self.0.into_iter().zip(limits(spec)) {
+        for ((copy, received), row) in self.copies.into_iter().zip(limits(spec)) {
             if !copy.last_page || !matches(&copy, spec, row) {
                 return Err(PAGE);
             }
@@ -301,6 +348,7 @@ impl Prepared {
         if self.generation != spec.generation() {
             return false;
         }
+        let installed = self.replacements.len();
         if !self
             .replacements
             .into_iter()
@@ -309,6 +357,6 @@ impl Prepared {
         {
             return false;
         }
-        progress.restored(cut, spec)
+        progress.restored(cut, spec, installed)
     }
 }

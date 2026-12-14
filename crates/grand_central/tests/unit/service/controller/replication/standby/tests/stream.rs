@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::metadata::AsciiMetadataValue;
+use tonic::metadata::{AsciiMetadataValue, BinaryMetadataValue};
 
 use super::{
     lag::{standby_reading_stream, take},
@@ -14,7 +14,7 @@ use super::{
     *,
 };
 use crate::service::{
-    controller::{replication::election::tests::Said, service::names_successor},
+    controller::{replication::election::tests::Said, service::names_successor, Controller},
     elector::MemoryLease,
 };
 
@@ -163,14 +163,18 @@ pub(super) const FIVE: Duration = Duration::from_secs(5);
 /// One `Replicate` stream as the scripted leader holds it: the
 /// standby's frames, and where the case puts the batches it answers.
 pub(super) struct Opened {
-    frames: Streaming<proto::ReplicaFrame>,
+    request: Request<Streaming<proto::ReplicaFrame>>,
     batches: mpsc::Sender<Result<proto::ReplicationBatch, Status>>,
 }
 
 impl Opened {
+    pub(super) fn spending(&self) -> Option<&BinaryMetadataValue> {
+        self.request.metadata().get_bin(RATE_LIMIT_THROUGH)
+    }
+
     /// The standby's next frame; `None` once it left the stream.
     pub(super) async fn frame(&mut self) -> Option<Frame> {
-        let next = timeout(FIVE, self.frames.message()).await;
+        let next = timeout(FIVE, self.request.get_mut().message()).await;
         let next = next.expect("a frame, or the stream's end, in five seconds");
         next.ok().flatten().and_then(|frame| frame.frame)
     }
@@ -234,8 +238,7 @@ macro_rules! scripted {
                     pending::<()>().await;
                 }
                 let (batches, sent) = mpsc::channel(16);
-                let frames = request.into_inner();
-                let _ = self.streams.send(Opened { frames, batches });
+                let _ = self.streams.send(Opened { request, batches });
                 let mut response = Response::new(ReceiverStream::new(sent));
                 if self.copies.load(Relaxed) {
                     let confirmed = AsciiMetadataValue::from_static("1");
@@ -372,9 +375,9 @@ fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, 
     let journal = journaled(&place, 1);
     let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
     let (id, address) = ("standby-0".to_owned(), "127.0.0.1:1".to_owned());
-    let catalog = Arc::new(crate::stages::StageRegistry::builtin());
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
     let journal = followed(journal);
-    let source = (catalog, &place);
+    let source = (Arc::new(catalog), &place);
     // The standby writes the lag its shared state reads: one pair.
     let (side, writer) = written(stood);
     let shared =
@@ -1598,7 +1601,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
         replication.serves(term).expect("the log leads the term");
         replication
-            .joins(&floors, term, &peer, &hello, || at)
+            .joins(&floors, term, &peer, &hello, None, || at)
             .expect("the hello is admitted")
     };
     let next = |feed: &mut Feed, at| match feed.look(at) {

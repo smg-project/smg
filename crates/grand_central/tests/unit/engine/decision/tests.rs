@@ -954,7 +954,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Match unrelated constants by file, name and value.
-    const OTHER_WORDS: [(&str, &str); 12] = [
+    const OTHER_WORDS: [(&str, &str); 13] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -998,6 +998,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/service/controller/replication/mod.rs:",
             ": the constant RATE_LIMIT_COPIES spells \"x-smg-rate-limit-copies\"",
+        ),
+        (
+            "src/service/controller/replication/mod.rs:",
+            ": the constant RATE_LIMIT_THROUGH spells \"x-smg-rate-limit-through-bin\"",
         ),
         (
             "src/service/protocol.rs:",
