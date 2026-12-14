@@ -207,7 +207,10 @@ impl ShortPieceKey {
 
     /// The length of `start..end` when a key can stand for it, `1..=15`:
     /// one test for an end before the start, an empty range and one too
-    /// long, since the length of an end before its start wraps past them.
+    /// long, since the length of an end before its start wraps past them
+    /// for every start a slice can index (`isize::MAX` at most). A start
+    /// within 15 of `usize::MAX` wraps back into `1..=15` (`usize::MAX..0`
+    /// gives 1); the caller's `get` of the text refuses it.
     fn len_between(start: usize, end: usize) -> Option<usize> {
         let len = end.wrapping_sub(start);
         (len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES).then_some(len)
@@ -1198,9 +1201,9 @@ mod tests {
     }
 
     /// An entry is the one of a key whatever count it stores, and of no key
-    /// that differs from its own only in the length's highest bit or only
-    /// in the highest bit of a fifteen-byte piece, the bits nearest the
-    /// count.
+    /// that differs from its own only in the length's highest bit, only in
+    /// the highest bit of a fifteen-byte piece (the bits nearest the count),
+    /// or only in the highest or the lowest bit of the key's low half.
     #[test]
     fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
         let long = key(&[0xFF; 15]);
@@ -1208,11 +1211,18 @@ mod tests {
         other[14] = 0x7F;
         let short = key(&[0x41]);
         let nine = key(&[0x41, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The eighth byte's highest bit is bit 63 of the key, the first
+        // byte's lowest is bit 0.
+        let high_of_low = key(&[0x41, 0, 0, 0, 0, 0, 0, 0x80, 0]);
+        let low_of_low = key(&[0x40, 0, 0, 0, 0, 0, 0, 0, 0]);
         for count in 1..=MAX_IDS as u128 {
             for (stored, same, near) in [
                 (long, long, key(&other)),
                 (short, short, nine),
                 (nine, nine, short),
+                (nine, nine, high_of_low),
+                (high_of_low, high_of_low, nine),
+                (nine, nine, low_of_low),
             ] {
                 let entry = Entry {
                     key: stored.0 | (count << COUNT_SHIFT),
@@ -1220,6 +1230,70 @@ mod tests {
                 };
                 assert!(entry.holds(same), "{count}");
                 assert!(!entry.holds(near), "{count}");
+            }
+        }
+    }
+
+    /// The folded probe answers as [`ShortPieceTable::probe`] does. The
+    /// table holds pieces that probe from one slot, two of them with one
+    /// tag, pieces that probe from the last slot (their run wraps), pieces
+    /// alone in their slots, and entries whose ids are in the spill. A
+    /// stored piece is found in the same entry by both, and an absent one,
+    /// one of them with the tag of two stored pieces of its slot, misses at
+    /// the same vacancy.
+    #[test]
+    fn the_folded_probe_answers_as_the_probe() {
+        const BOUND: usize = 1 << 20;
+        const SLOTS: usize = 4_096;
+        let mut groups = homed(SLOTS, &[(0, 300), (SLOTS - 1, 4), (700, 2), (701, 2)]);
+        let mut table = ShortPieceTable::with_slots(SLOTS, SLOTS);
+        // Of 300 pieces that probe from slot 0, three share one of the 128
+        // tags: two are stored, so the second is found past the first, and
+        // the third is absent, so its miss compares with both.
+        let from_zero = groups.remove(0);
+        let mut by_tag = vec![Vec::new(); 256];
+        for piece in &from_zero {
+            by_tag[usize::from(table.first_slot(key(piece)).1)].push(*piece);
+        }
+        let alike = by_tag
+            .into_iter()
+            .find(|pieces| pieces.len() >= 3)
+            .expect("three of 300 pieces share a tag");
+        let mut stored = vec![alike[0], alike[1]];
+        let mut absent = vec![alike[2]];
+        stored.extend(
+            from_zero
+                .iter()
+                .copied()
+                .filter(|piece| !alike[..3].contains(piece))
+                .take(4),
+        );
+        for group in &groups {
+            let (last, rest) = group.split_last().expect("a group of pieces");
+            stored.extend_from_slice(rest);
+            absent.push(*last);
+        }
+        for (i, piece) in stored.iter().enumerate() {
+            // Every third piece has more ids than an entry holds.
+            let count = if i % 3 == 0 { INLINE_IDS + 2 } else { 1 };
+            let ids: Vec<u32> = (0..count as u32).map(|n| i as u32 * 16 + n).collect();
+            assert!(table.insert(key(piece), &ids, BOUND));
+        }
+        assert_eq!(table.slots(), SLOTS);
+        for piece in &stored {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Ok(folded), Ok(masked)) => assert!(std::ptr::eq(folded, masked), "{piece:?}"),
+                _ => panic!("a stored piece is found by both probes: {piece:?}"),
+            }
+        }
+        for piece in &absent {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Err(folded), Err(masked)) => assert_eq!(
+                    (folded.key, folded.slot, folded.mask, folded.tag),
+                    (masked.key, masked.slot, masked.mask, masked.tag),
+                    "{piece:?}"
+                ),
+                _ => panic!("an absent piece is missed by both probes: {piece:?}"),
             }
         }
     }
