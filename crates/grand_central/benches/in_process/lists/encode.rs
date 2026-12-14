@@ -94,7 +94,7 @@ fn images() -> MediaCounts {
     media
 }
 
-/// Reserve the seed's low four bits for the item number before mixing.
+/// Shift the seed left four bits to leave room for the item number before mixing.
 fn keys(seed: u64) -> [Identity<'static>; ITEMS] {
     array::from_fn(|item| Identity::hashed(mix(seed.wrapping_mul(16) | item as u64) | 1))
 }
