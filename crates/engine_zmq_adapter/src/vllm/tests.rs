@@ -2570,15 +2570,34 @@ const TOO_MANY_STOP_IDS: &str = "Too many stop_token_ids: 129. The max number is
 #[test]
 fn at_most_128_distinct_stop_ids_pass() {
     let ids = |n: u32| (0..n).collect::<Vec<u32>>();
-    assert_eq!(refuse_too_many_stop_token_ids(&ids(128)), Ok(()));
+    assert_eq!(refuse_too_many_stop_token_ids(&ids(128), 128), Ok(()));
     assert_eq!(
-        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat()),
+        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat(), 128),
         Ok(())
     );
     assert_eq!(
-        refuse_too_many_stop_token_ids(&ids(129)),
+        refuse_too_many_stop_token_ids(&ids(129), 128),
         Err(TOO_MANY_STOP_IDS.to_string())
     );
+}
+
+/// The cap is the engine's `VLLM_MAX_STOP_TOKEN_IDS` as vLLM reads it, 128
+/// when it is unset or names no count.
+#[test]
+fn the_cap_follows_vllm_max_stop_token_ids() {
+    for (configured, cap) in [
+        (None, 128),
+        (Some("64"), 64),
+        (Some(" 256\n"), 256),
+        (Some("many"), 128),
+    ] {
+        assert_eq!(stop_token_ids_cap(configured), cap, "{configured:?}");
+    }
+    let ids = (0..65).collect::<Vec<u32>>();
+    assert!(refuse_too_many_stop_token_ids(&ids, 64)
+        .unwrap_err()
+        .starts_with("Too many stop_token_ids: 65. The max number is 64."));
+    assert_eq!(refuse_too_many_stop_token_ids(&ids, 256), Ok(()));
 }
 
 /// The cap holds from vLLM 0.35 on, for a connection with any engine there;
@@ -2640,8 +2659,9 @@ async fn received_stop_ids(engine: &mut MockEngine) -> (String, usize) {
 
 /// On a 0.35 engine the stop ids are counted as the engine counts them, on
 /// what it is sent: the extra EOS ids the client holds and a single-token stop
-/// string take a slot each. A request with 128 reaches the engine; one with
-/// 129 is the caller's error in vLLM's words, and is never sent.
+/// string take a slot each. A request with 129 is the caller's error in
+/// vLLM's words and is never sent, nor any choice of it; one with 128 is the
+/// first the engine receives.
 #[tokio::test]
 async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
     let dir = tempfile::tempdir().unwrap();
@@ -2655,14 +2675,17 @@ async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
     .await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let caller_ids = |n: u32| (2000..2000 + n).collect::<Vec<u32>>();
-    // (rid, the caller's ids, stop strings, sent)
-    for (rid, ids, stop, sent) in [
-        ("ids-128", caller_ids(126), &[][..], true),
-        ("ids-129", caller_ids(127), &[], false),
-        ("string-129", caller_ids(126), &["."], false),
+    // (rid, the caller's ids, stop strings, choices, sent): the sent row
+    // last, so an add a refused row let through is the one read.
+    for (rid, ids, stop, n, sent) in [
+        ("ids-129", caller_ids(127), &[][..], 1, false),
+        ("string-129", caller_ids(126), &["."], 1, false),
+        ("n2-129", caller_ids(127), &[], 2, false),
+        ("ids-128", caller_ids(126), &[], 1, true),
     ] {
         // As a caller prepares a request for this client.
         let mut req = stop_ids_req(rid, ids, stop);
+        req.sampling_params.as_mut().unwrap().n = n;
         take_vllm_string_stops(req.sampling_params.as_mut().unwrap(), Some(&tokenizer));
         let result = client.generate_vllm(req).await;
         if sent {

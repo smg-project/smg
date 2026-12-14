@@ -1220,15 +1220,35 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
     Ok(())
 }
 
-/// The most distinct `stop_token_ids` a vLLM engine takes from 0.35 on: the
-/// default of its `VLLM_MAX_STOP_TOKEN_IDS` (vllm-project/vllm#54721). An
-/// engine started with another value is not followed, nor a build between
-/// the releases that reports 0.34 but has the cap (`0.34.1rc0`).
-const MAX_STOP_TOKEN_IDS: usize = 128;
+/// The environment variable a vLLM engine from 0.35 on reads its cap on
+/// distinct `stop_token_ids` from (vllm-project/vllm#54721).
+pub(crate) const MAX_STOP_TOKEN_IDS_ENV: &str = "VLLM_MAX_STOP_TOKEN_IDS";
+
+/// The engine's cap when [`MAX_STOP_TOKEN_IDS_ENV`] is unset.
+const DEFAULT_MAX_STOP_TOKEN_IDS: usize = 128;
+
+/// The cap of an engine whose [`MAX_STOP_TOKEN_IDS_ENV`] is `configured`, as
+/// the engine reads it. The value is read from this process's environment,
+/// which the Rust servicer and `smg serve` share with their engines; a value
+/// that is not a count keeps the default.
+pub(crate) fn stop_token_ids_cap(configured: Option<&str>) -> usize {
+    let Some(value) = configured else {
+        return DEFAULT_MAX_STOP_TOKEN_IDS;
+    };
+    value.trim().parse().unwrap_or_else(|_| {
+        tracing::warn!(
+            "{MAX_STOP_TOKEN_IDS_ENV}={value:?} is not a count; holding vLLM requests \
+             to {DEFAULT_MAX_STOP_TOKEN_IDS} distinct stop ids"
+        );
+        DEFAULT_MAX_STOP_TOKEN_IDS
+    })
+}
 
 /// Whether the requests of a connection to engines of `versions` are held to
-/// [`MAX_STOP_TOKEN_IDS`]: when any engine is of a release from 0.35 on, as
-/// the rank a request goes to is picked only as it is sent.
+/// a cap on distinct stop ids: when any engine is of a release from 0.35 on,
+/// as the rank a request goes to is picked only as it is sent. A build between
+/// the releases that reports 0.34 but has the cap (`0.34.1rc0`) is not held
+/// to it.
 pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str>) -> bool {
     versions.any(|version| VllmLayout::release(version).is_some_and(|release| release >= (0, 35)))
 }
@@ -1239,15 +1259,15 @@ pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str
 /// request over it ends the engine's input thread and the engine takes no
 /// later request. The refusal is vLLM's message and then what was counted:
 /// a caller's own ids can be under the cap and the ids sent over it.
-pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32]) -> Result<(), String> {
+pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32], max: usize) -> Result<(), String> {
     // Never more distinct ids than ids: the common request is settled here.
-    if ids.len() <= MAX_STOP_TOKEN_IDS {
+    if ids.len() <= max {
         return Ok(());
     }
     let distinct = ids.iter().collect::<HashSet<_>>().len();
-    if distinct > MAX_STOP_TOKEN_IDS {
+    if distinct > max {
         return Err(format!(
-            "Too many stop_token_ids: {distinct}. The max number is {MAX_STOP_TOKEN_IDS}. \
+            "Too many stop_token_ids: {distinct}. The max number is {max}. \
              The count includes the model's EOS token ids and single-token stop strings, \
              which are sent as stop_token_ids."
         ));
