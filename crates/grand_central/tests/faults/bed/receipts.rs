@@ -309,6 +309,9 @@ async fn every_explained_pick_must_fit_between_the_write_and_worker_entry() {
 async fn a_pick_dated_past_worker_entry_is_asked_again_and_its_earliest_date_stands() {
     use std::cell::Cell;
 
+    /// A pick's date in µs, a record evicted since, or the reader's error.
+    type Answer = Result<Option<u64>, &'static str>;
+
     let url = "http://worker";
     let killed = time::Instant::now().into_std();
     let us = Duration::from_micros;
@@ -316,22 +319,21 @@ async fn a_pick_dated_past_worker_entry_is_asked_again_and_its_earliest_date_sta
     let entered = killed + us(3_100_000);
     let next = entered + PACE;
     let write = killed + us(3_050_000);
-    let rows: &[(&[Option<u64>], usize, bool)] = &[
-        (&[Some(3_100_000)], 1, true),
-        (&[Some(3_100_001)], 1, true),
-        (&[Some(3_101_800), Some(3_099_800)], 2, true),
-        (&[Some(3_101_800), None, Some(3_099_800)], 3, true),
+    let late: Answer = Ok(Some(3_101_800));
+    let rows: &[(&[Answer], usize, bool)] = &[
+        (&[Ok(Some(3_100_000))], 1, true),
+        (&[Ok(Some(3_100_001))], 1, true),
+        (&[late, Ok(Some(3_099_800))], 2, true),
+        (&[late, Ok(None), Ok(Some(3_099_800))], 3, true),
         (
-            &[Some(3_101_800), Some(3_102_500), Some(3_100_001)],
-            3,
-            true,
-        ),
-        (
-            &[Some(3_101_800), Some(3_100_900), Some(3_100_002)],
-            3,
+            &[late, Err("a pick for worker 99"), Ok(Some(3_099_800))],
+            2,
             false,
         ),
-        (&[Some(3_049_998)], 1, false),
+        (&[late, Err("unavailable"), Ok(Some(3_099_800))], 2, false),
+        (&[late, Ok(Some(3_102_500)), Ok(Some(3_100_001))], 3, true),
+        (&[late, Ok(Some(3_100_900)), Ok(Some(3_100_002))], 3, false),
+        (&[Ok(Some(3_049_998))], 1, false),
     ];
     for &(answers, asks, valid) in rows {
         for local in [true, false] {
@@ -341,8 +343,8 @@ async fn a_pick_dated_past_worker_entry_is_asked_again_and_its_earliest_date_sta
                 let n = asked.get();
                 asked.set(n + 1);
                 answers[n.min(answers.len() - 1)]
-                    .map(|micros| Some(UNIX_EPOCH + us(micros)))
-                    .ok_or_else(|| "unavailable".to_owned())
+                    .map(|at| at.map(|micros| UNIX_EPOCH + us(micros)))
+                    .map_err(str::to_owned)
             };
             let gateway = async |_, id: usize, _: &str| {
                 if local && id == 7 {
@@ -372,7 +374,7 @@ async fn a_pick_dated_past_worker_entry_is_asked_again_and_its_earliest_date_sta
                 routes.into(),
                 killed,
                 UNIX_EPOCH,
-                write..acquired,
+                killed + PACE..acquired,
                 &mut recovery,
             );
             assert_eq!(

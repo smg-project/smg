@@ -247,6 +247,7 @@ impl Receipt {
     }
 
     /// A server's two clock reads can only date a pick late: re-ask past entry, keep the earliest.
+    /// An error stands on any ask; a record evicted since leaves the date read.
     async fn earliest(
         &self,
         source: &str,
@@ -260,9 +261,8 @@ impl Receipt {
             if date(at) <= self.entered + DECISION_PRECISION {
                 break;
             }
-            if let Ok(Ok(Some(again))) = self.lookup(source, deadline, ask()).await {
-                answer = Ok(Some(at.min(again)));
-            }
+            let reply = self.lookup(source, deadline, ask()).await?;
+            answer = reply.map(|dated| Some(dated.map_or(at, |again| again.min(at))));
         }
         Ok(answer)
     }

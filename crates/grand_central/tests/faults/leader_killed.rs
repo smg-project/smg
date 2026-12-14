@@ -75,14 +75,14 @@ fn check_takeover(
     }
     let outcome = match (replication, took_unsynced) {
         (Replication::Off, true) => {
-            return Err("a replica with replication off waited for sync".to_owned());
+            return Err("a replica with replication off waited for sync".to_owned())
         }
         (Replication::Refused, false) => {
-            return Err("the refused follower did not wait for sync".to_owned());
+            return Err("the refused follower did not wait for sync".to_owned())
         }
         (Replication::Copying, true) if attempt < SYNC_ATTEMPTS => Takeover::Retry,
         (Replication::Copying, true) => {
-            return Err(format!("no synced takeover in {attempt} attempts"));
+            return Err(format!("no synced takeover in {attempt} attempts"))
         }
         (Replication::Copying | Replication::Off, false) | (Replication::Refused, true) => {
             Takeover::Confirmed
