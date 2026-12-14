@@ -283,40 +283,47 @@ fn validate_strict_tool_schemas(
             }
         }
     }
-    let demands: Vec<_> = strict
-        .iter()
-        .map(|&(.., parameters)| WORK_PER_VALUE * values_in(parameters).count())
-        .collect();
-    let level = work_level(&demands);
-    for ((message, index, name, parameters), demand) in strict.into_iter().zip(demands) {
-        if SchemaGraph::read(parameters, demand.min(level)).has_endless_schema() {
-            let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
-            let field = format!("{prefix}tools[{index}].function.parameters");
-            let message = format!(
-                "Invalid schema for function '{name}' ({field}): a schema it declares recurses without \
-                 end, so no finite value satisfies it"
-            );
-            return Err(invalid_at(field, "invalid_function_parameters", message));
-        }
+    let parameters: Vec<_> = strict.iter().map(|&(.., parameters)| parameters).collect();
+    let verdicts = endless_schemas(&parameters);
+    let first = strict
+        .into_iter()
+        .zip(verdicts)
+        .find(|&(_, endless)| endless);
+    if let Some(((message, index, name, _), _)) = first {
+        let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
+        let field = format!("{prefix}tools[{index}].function.parameters");
+        let message = format!(
+            "Invalid schema for function '{name}' ({field}): a schema it declares recurses without \
+             end, so no finite value satisfies it"
+        );
+        return Err(invalid_at(field, "invalid_function_parameters", message));
     }
     Ok(())
 }
 
-/// Each strict tool's work is fixed before any is read, so no verdict depends
-/// on the order of tools: what a tool's own values buy, cut to an equal share
-/// of what the smaller tools leave of the request's work.
-fn work_level(demands: &[usize]) -> usize {
-    let mut demands = demands.to_vec();
-    demands.sort_unstable();
-    let mut left = WORK_PER_REQUEST;
-    for (at, &demand) in demands.iter().enumerate() {
-        let share = left / (demands.len() - at);
-        if demand > share {
-            return share;
+/// Smallest demand first, each schema may spend what its own values buy, cut to
+/// an equal share of the work the smaller ones left unspent. Equal demands share
+/// one cut, so no verdict depends on the order of tools.
+fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
+    let demands: Vec<_> = schemas
+        .iter()
+        .map(|schema| WORK_PER_VALUE * values_in(schema).count())
+        .collect();
+    let mut order: Vec<_> = (0..schemas.len()).collect();
+    order.sort_by_key(|&at| demands[at]);
+    let mut endless = vec![false; schemas.len()];
+    let (mut left, mut waiting) = (WORK_PER_REQUEST, schemas.len());
+    for equal in order.chunk_by(|&a, &b| demands[a] == demands[b]) {
+        let share = left / waiting;
+        for &at in equal {
+            let budget = demands[at].min(share);
+            let graph = SchemaGraph::read(schemas[at], budget);
+            left -= budget - graph.left;
+            endless[at] = graph.has_endless_schema();
         }
-        left -= demand;
+        waiting -= equal.len();
     }
-    usize::MAX
+    endless
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -517,6 +524,18 @@ struct Positions<'a> {
     counted: bool,
 }
 
+impl Positions<'_> {
+    /// The prefix positions before the tail, and how many the tail may hold.
+    fn tail(&self) -> (u64, u64) {
+        let before = self.entries.len().saturating_sub(1) as u64;
+        let room = match self.maximum {
+            u64::MAX => u64::MAX,
+            max => max - before,
+        };
+        (before, room)
+    }
+}
+
 #[derive(Clone, Default)]
 struct SlotMatch<'a> {
     kinds: Kinds,
@@ -628,16 +647,8 @@ impl<'a> SchemaGraph<'a> {
         }
     }
 
-    fn defer(&mut self, task: Deferred<'a>, required: bool) {
-        if required {
-            self.choices.push_back(task);
-        } else {
-            self.optional.push_back(task);
-        }
-    }
-
     /// A wide choice can spend the entire budget. Finish mandatory descendants
-    /// first, and expand counts position by position only after every choice.
+    /// first, and expand names and positions only after every choice.
     fn read_nodes(&mut self) -> WalkResult {
         self.id(&[self.root], ANY, &[])?;
         loop {
@@ -848,9 +859,11 @@ impl<'a> SchemaGraph<'a> {
                 self.nodes[owner].needs.push(child);
             }
         }
-        let has_matches = !slots.matches.is_empty();
-        if has_matches || required < entries.len() {
-            self.defer(Deferred::Array(owner, slots), has_matches);
+        if !slots.matches.is_empty() {
+            self.clause_counts(owner, &slots)?;
+            self.choices.push_back(Deferred::Array(owner, slots));
+        } else if required < entries.len() {
+            self.optional.push_back(Deferred::Array(owner, slots));
         }
         Ok(())
     }
@@ -874,15 +887,11 @@ impl<'a> SchemaGraph<'a> {
         let minima = counts.iter().map(|&(min, _)| min);
         let total = minima.fold(0, u64::saturating_add);
         let bounded = counts.iter().any(|&(_, max)| max < positions.maximum);
-        let before = positions.entries.len().saturating_sub(1) as u64;
-        let room = match positions.maximum {
-            u64::MAX => u64::MAX,
-            max => max - before,
-        };
+        let (_, room) = positions.tail();
         let expands = clauses.len() > 1 && total.max(positions.minimum) > 0;
         if expands && (bounded || room < total) && !positions.counted {
             positions.counted = true;
-            self.tail_counts(owner, &positions, before, room)?;
+            self.tail_counts(owner, &positions)?;
             self.expansions.push_back(Deferred::Array(owner, positions));
             return Ok(());
         }
@@ -1012,24 +1021,93 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    /// Tail positions are interchangeable: every minimum they must still meet
-    /// is counted by weight, each match capped by the clauses it adds to.
-    fn tail_counts(
-        &mut self,
-        owner: usize,
-        positions: &Positions<'a>,
-        before: u64,
-        room: u64,
-    ) -> WalkResult {
-        let (clauses, entries) = (&positions.matches, &positions.entries);
+    /// The schemas every position past the prefix must satisfy.
+    fn tail_schemas(&mut self, entries: &[ArrayEntry<'a>]) -> WalkResult<Vec<&'a Value>> {
         let mut schemas = Vec::new();
         for entry in entries {
             self.spend(1 + entry.items_starting_here.len())?;
             schemas.extend_from_slice(&entry.items_starting_here);
         }
         schemas.extend(entries.last().into_iter().flat_map(|e| &e.prefix));
+        Ok(schemas)
+    }
+
+    /// Each match clause alone, at a cost linear in the clauses: the tail
+    /// holds the hits no prefix position can make, and the misses beyond the
+    /// clause's maximum that the required prefix positions cannot make.
+    fn clause_counts(&mut self, owner: usize, positions: &Positions<'a>) -> WalkResult {
+        let (before, room) = positions.tail();
+        let required = positions.minimum.min(before);
+        // Prefix positions by kind: all of them, and the required ones.
+        let mut prefix_kinds: IndexMap<Kinds, (u64, u64)> = IndexMap::new();
+        let mut items = ANY;
+        for (at, entry) in (0..before).zip(&positions.entries) {
+            self.spend(1 + entry.items_starting_here.len() + entry.prefix.len())?;
+            for &schema in &entry.items_starting_here {
+                items &= self.named_bounds(schema)?.kinds.possible;
+            }
+            let mut kinds = items;
+            for &schema in &entry.prefix {
+                kinds &= self.named_bounds(schema)?.kinds.possible;
+            }
+            let count = prefix_kinds.entry(kinds).or_default();
+            count.0 += 1;
+            count.1 += u64::from(at < required);
+        }
+        let mut tail = self.tail_schemas(&positions.entries)?;
+        let mut excluded = positions.excluded.clone();
+        for &(min, max, schema) in &positions.matches {
+            let kinds = self.named_bounds(schema)?.kinds;
+            self.spend(1 + prefix_kinds.len())?;
+            let (mut may_hit, mut must_hit, mut may_miss) = (0, 0, 0);
+            for (&prefix, &(all, required)) in &prefix_kinds {
+                if prefix & kinds.possible != 0 {
+                    may_hit += all;
+                }
+                if prefix & !kinds.guaranteed == 0 {
+                    must_hit += all;
+                } else {
+                    may_miss += required;
+                }
+            }
+            let hits = min.saturating_sub(may_hit);
+            if hits > 0 {
+                let start = tail.len();
+                if kinds.possible != kinds.guaranteed {
+                    tail.push(schema);
+                }
+                let child = self.id(&tail, kinds.possible, &positions.excluded)?;
+                tail.truncate(start);
+                let weight = room.min(max.saturating_sub(must_hit));
+                self.nodes[owner]
+                    .alternatives
+                    .push((hits, vec![(child, weight)]));
+            }
+            let misses = positions
+                .minimum
+                .saturating_sub(max)
+                .saturating_sub(may_miss);
+            if misses > 0 {
+                excluded.push(schema);
+                let child = self.id(&tail, ANY, &excluded)?;
+                excluded.pop();
+                self.nodes[owner]
+                    .alternatives
+                    .push((misses, vec![(child, room)]));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tail positions are interchangeable: every minimum they must still meet
+    /// is counted by weight, each match capped by the clauses it adds to.
+    fn tail_counts(&mut self, owner: usize, positions: &Positions<'a>) -> WalkResult {
+        let (before, room) = positions.tail();
+        let clauses = &positions.matches;
+        let mut schemas = self.tail_schemas(&positions.entries)?;
         let options = self.match_options(clauses, &positions.excluded)?;
-        let mut weighted = Vec::with_capacity(options.len());
+        // The last list counts every option against the size minimum.
+        let mut counted = vec![Vec::new(); clauses.len() + 1];
         for option in &options {
             self.spend(1 + option.schemas.len() + option.hits.len())?;
             let start = schemas.len();
@@ -1041,20 +1119,17 @@ impl<'a> SchemaGraph<'a> {
                 .iter()
                 .map(|&hit| clauses[hit].1)
                 .fold(room, u64::min);
-            weighted.push((child, weight, &option.hits));
+            for &hit in option.hits.iter().chain([&clauses.len()]) {
+                counted[hit].push((child, weight));
+            }
         }
         let minima = clauses
             .iter()
             .map(|&(min, ..)| min)
             .chain([positions.minimum]);
-        for (index, minimum) in minima.enumerate() {
+        for (minimum, choices) in minima.zip(counted) {
             let needed = minimum.saturating_sub(before);
             if needed > 0 {
-                self.spend(weighted.len())?;
-                let counted = weighted
-                    .iter()
-                    .filter(|(.., hits)| index == clauses.len() || hits.contains(&index));
-                let choices = counted.map(|&(child, weight, _)| (child, weight)).collect();
                 self.nodes[owner].alternatives.push((needed, choices));
             }
         }
@@ -1217,7 +1292,12 @@ impl<'a> SchemaGraph<'a> {
         if extra > 0 || !fields.is_empty() {
             object.minimum = extra;
             object.maximum -= required.len() as u64;
-            self.defer(Deferred::Properties(owner, object), extra > 0);
+            let names = Deferred::Properties(owner, object);
+            if extra > 0 {
+                self.expansions.push_back(names);
+            } else {
+                self.optional.push_back(names);
+            }
         }
         Ok(())
     }
@@ -1290,25 +1370,61 @@ impl<'a> SchemaGraph<'a> {
                 choices.push((self.id(&schemas, ANY, &[])?, minimum));
             }
         }
-        for (&id, &node) in &named {
-            let mut child = node;
+        let mut closures = IndexMap::with_capacity(named.len());
+        for &id in named.keys() {
+            let mut closure = IndexSet::from([id]);
             if object.dependencies.contains_key(&id) {
-                let mut active = IndexSet::from([id]);
-                self.expand_names(&mut active, &object.dependencies)?;
-                active.retain(|name| !object.required.contains(name));
-                if active.len() as u64 > object.maximum {
-                    continue;
-                }
-                for name in active.into_iter().skip(1) {
-                    child = self.require_both(Some(child), named[&name]);
-                }
+                self.expand_names(&mut closure, &object.dependencies)?;
+                closure.retain(|name| !object.required.contains(name));
+            }
+            closures.insert(id, closure);
+        }
+        let other_names = choices.len();
+        // Names that require each other occur together, so they count as one group.
+        let mut groups = Vec::new();
+        for (&id, closure) in &closures {
+            if closure.len() as u64 > object.maximum {
+                continue;
+            }
+            self.spend(closure.len())?;
+            let mut child = named[&id];
+            for name in closure.iter().skip(1) {
+                child = self.require_both(Some(child), named[name]);
             }
             choices.push((child, 1));
+            let group = closure
+                .iter()
+                .filter(|&&name| closures[&name].contains(&id));
+            if group.clone().all(|&name| name >= id) {
+                groups.push(group.count());
+            }
+        }
+        if !self.groups_fit(&groups, minimum, object.maximum)? {
+            choices.truncate(other_names);
         }
         if minimum > 0 {
             self.nodes[owner].alternatives.push((minimum, choices));
         }
         Ok(())
+    }
+
+    /// Whether whole groups of these sizes can make a count within the bounds.
+    fn groups_fit(&mut self, sizes: &[usize], minimum: u64, maximum: u64) -> WalkResult<bool> {
+        let total: usize = sizes.iter().sum();
+        let Some(maximum) = usize::try_from(maximum).ok().filter(|&max| max < total) else {
+            return Ok(true);
+        };
+        let mut reachable = vec![false; maximum + 1];
+        reachable[0] = true;
+        for &size in sizes.iter().filter(|&&size| size > 1) {
+            self.spend(maximum + 1)?;
+            for sum in (size..=maximum).rev() {
+                reachable[sum] |= reachable[sum - size];
+            }
+        }
+        // Single names fill any gap up to the maximum.
+        let singles = sizes.iter().filter(|&&size| size == 1).count();
+        Ok((0..=maximum).any(|sum| reachable[sum] && (sum + singles) as u64 >= minimum))
     }
 
     /// Only declarations and patterns in this part exempt a name from its fallback.

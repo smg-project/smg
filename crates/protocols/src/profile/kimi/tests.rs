@@ -5,7 +5,7 @@ use super::*;
 /// Reads a schema as the only strict tool of its request.
 fn read(schema: &Value) -> SchemaGraph<'_> {
     let demand = WORK_PER_VALUE * values_in(schema).count();
-    SchemaGraph::read(schema, demand.min(work_level(&[demand])))
+    SchemaGraph::read(schema, demand.min(WORK_PER_REQUEST))
 }
 
 #[test]
@@ -497,14 +497,9 @@ fn a_definition_many_branches_point_at_is_read_once() {
     assert!(!read(&schema).stopped);
 }
 
-/// Inert data buys a tool at most an equal share of what the smaller tools leave.
+/// Inert data buys a tool no more than the request's work.
 #[test]
-fn padding_buys_a_tool_none_of_the_work_a_smaller_tool_needs() {
-    let (small, padded) = (WORK_PER_VALUE * 7, usize::MAX / 2);
-    assert_eq!(work_level(&[small, small]), usize::MAX);
-    assert_eq!(work_level(&[padded]), WORK_PER_REQUEST);
-    assert_eq!(work_level(&[padded, small]), WORK_PER_REQUEST - small);
-    assert_eq!(work_level(&[padded; 4]), WORK_PER_REQUEST / 4);
+fn padding_buys_a_tool_no_more_than_the_requests_work() {
     let letters: Map<String, Value> = ('a'..='z').map(|c| (c.to_string(), json!({}))).collect();
     let padded = json!({"type": "object", "minProperties": 1, "patternProperties": letters,
                         "examples": vec![0; WORK_PER_REQUEST]});
@@ -519,6 +514,12 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
     let digits: Map<String, Value> = (0..10).map(|d| (d.to_string(), json!({}))).collect();
     let nullable = json!({"anyOf": [{"$ref": "#"}, {"type": "null"}]});
     for (shape, schema) in [
+        (
+            "branches that each require a recursive name beside names ten patterns multiply",
+            json!({"type": "object", "oneOf": [true, {"const": {}}],
+                   "additionalProperties": {"$ref": "#"}, "patternProperties": digits.clone(),
+                   "anyOf": [{"required": ["next"]}, {"required": ["other"]}]}),
+        ),
         (
             "names that ten patterns multiply",
             json!({"type": "object", "minProperties": 2, "required": ["next"], "properties": {
@@ -572,28 +573,99 @@ fn a_ruled_out_empty_container_needs_one_entry() {
     }
 }
 
-/// Each strict tool keeps the work its own size buys, whatever the tools before it spend.
+/// Each strict tool keeps the work its own size buys, whatever the tools beside it
+/// spend, and work a smaller tool leaves unspent passes to the larger ones.
 #[test]
 fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
-    let cycle = json!({"type": "object", "required": ["next"],
-                       "properties": {"next": {"$ref": "#"}}});
-    for (tools, field) in [
-        ([&heavy, &cycle], "tools[1].function.parameters"),
-        ([&cycle, &heavy], "tools[0].function.parameters"),
-    ] {
-        let tools: Vec<_> = tools
-            .iter()
-            .zip(["first", "second"])
-            .map(|(parameters, name)| {
-                json!({"type": "function", "function": {
-                "name": name, "strict": true, "parameters": parameters}})
-            })
-            .collect();
-        let request: ChatCompletionRequest = serde_json::from_value(json!({"model": "kimi-k3",
-            "tools": tools, "messages": [{"role": "user", "content": "hi"}]}))
-        .unwrap();
-        let error = validate_strict_tool_schemas(&request).unwrap_err();
-        assert_eq!(error.params["field"], field);
+    let idle = json!({"type": "object", "examples": vec![json!({}); 4_096]});
+    for (other, padding) in [(heavy, 0), (idle, 22_000)] {
+        let cycle = json!({"type": "object", "required": ["next"],
+                           "properties": {"next": {"$ref": "#"}},
+                           "allOf": vec![json!({}); padding]});
+        for (tools, field) in [
+            ([&other, &cycle], "tools[1].function.parameters"),
+            ([&cycle, &other], "tools[0].function.parameters"),
+        ] {
+            let tools: Vec<_> = tools
+                .iter()
+                .zip(["first", "second"])
+                .map(|(parameters, name)| {
+                    json!({"type": "function", "function": {
+                    "name": name, "strict": true, "parameters": parameters}})
+                })
+                .collect();
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "kimi-k3", "tools": tools,
+                "messages": [{"role": "user", "content": "hi"}]}))
+            .unwrap();
+            let Err(error) = validate_strict_tool_schemas(&request) else {
+                panic!("served beside a tool of {padding} padding branches");
+            };
+            assert_eq!(error.params["field"], field, "{padding}");
+        }
     }
+}
+
+/// Each match clause alone bounds the tail before any clauses combine: its
+/// hits, and the misses its maximum leaves, that the prefix cannot supply.
+#[test]
+fn each_match_clause_bounds_the_tail_before_clauses_combine() {
+    let recursive_or =
+        |kind: &str| json!({"type": ["array", kind], "minItems": 1, "items": {"$ref": "#"}});
+    let constants: Vec<_> = (0..11)
+        .map(|at| json!({"contains": {"const": at}}))
+        .collect();
+    let capped = |kind: &str, maximum: u64| json!({"contains": {"type": kind}, "minContains": 0, "maxContains": maximum});
+    let cases = [
+        (
+            "a recursive match beside eleven constant matches",
+            json!({"type": "array", "contains": {"$ref": "#"}, "maxContains": 1,
+                   "allOf": constants.clone()}),
+            true,
+        ),
+        (
+            "eleven constant matches",
+            json!({"type": "array", "allOf": constants}),
+            false,
+        ),
+        (
+            "booleans capped below the size",
+            json!({"type": "array", "minItems": 6, "maxItems": 6,
+                   "items": recursive_or("boolean"), "contains": {"type": "boolean"},
+                   "minContains": 0, "maxContains": 5,
+                   "allOf": [{"contains": {"const": true}}]}),
+            true,
+        ),
+        (
+            "booleans capped at the size",
+            json!({"type": "array", "minItems": 6, "maxItems": 6,
+                   "items": recursive_or("boolean"), "contains": {"type": "boolean"},
+                   "minContains": 0, "maxContains": 6,
+                   "allOf": [{"contains": {"const": true}}]}),
+            false,
+        ),
+        (
+            "nulls capped below the size, one of them in the prefix",
+            json!({"type": "array", "minItems": 12, "prefixItems": [{"const": null}],
+                   "items": recursive_or("null"),
+                   "contains": {"type": "array"}, "minContains": 0, "maxContains": 9,
+                   "allOf": [capped("null", 11)]}),
+            true,
+        ),
+        (
+            "nulls capped at the size, one of them in the prefix",
+            json!({"type": "array", "minItems": 12, "prefixItems": [{"const": null}],
+                   "items": recursive_or("null"),
+                   "contains": {"type": "array"}, "minContains": 0, "maxContains": 9,
+                   "allOf": [capped("null", 12)]}),
+            false,
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .filter(|(_, schema, endless)| read(schema).has_endless_schema() != *endless)
+        .map(|(shape, ..)| *shape)
+        .collect();
+    assert!(wrong.is_empty(), "judged wrongly: {wrong:?}");
 }

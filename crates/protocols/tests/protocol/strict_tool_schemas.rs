@@ -987,6 +987,25 @@ fn strict_tool_object_size_counts_distinct_eligible_names() {
 }
 
 #[test]
+fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
+    let recursive = json!({"$ref": "#"});
+    let pairs = json!({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"]});
+    let chains = json!({"a": ["b"], "c": ["d"]});
+    for (dependencies, minimum, maximum, additional, refusal) in [
+        (&pairs, 3, 3, &recursive, true),
+        (&pairs, 3, 4, &recursive, false),
+        (&pairs, 2, 2, &recursive, false),
+        (&pairs, 3, 3, &json!({}), false),
+        (&chains, 3, 3, &recursive, false),
+    ] {
+        let schema = json!({"type": "object", "minProperties": minimum,
+            "maxProperties": maximum, "properties": {"a": {}, "b": {}, "c": {}, "d": {}},
+            "dependentRequired": dependencies, "additionalProperties": additional});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
 fn strict_tool_min_properties_can_require_a_patterned_name() {
     let recursive = json!({"$ref": "#"});
     for (patterns, additional, min, refusal) in [
