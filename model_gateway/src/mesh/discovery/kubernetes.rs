@@ -109,7 +109,6 @@ fn pod_address(
 struct WatchedPod {
     uid: String,
     listed: bool,
-    reported_terminating: bool,
 }
 
 #[derive(Default)]
@@ -214,18 +213,13 @@ impl RouterPods {
             .or_insert_with(|| WatchedPod {
                 uid: uid.clone(),
                 listed: true,
-                reported_terminating: false,
             });
         watched.listed = true;
-        let terminating = pod.metadata.deletion_timestamp.is_some();
         if watched.uid != *uid {
             watched.uid.clone_from(uid);
             members.pod_replaced(name);
-        } else if terminating && watched.reported_terminating {
-            // A repeated sight of the same terminating UID must leave later probes valid.
-            return;
         }
-        watched.reported_terminating = terminating;
+        let terminating = pod.metadata.deletion_timestamp.is_some();
         let address =
             pod_address(pod, name, config, default_mesh_port).map(|addr| addr.to_string());
         let ready = !terminating

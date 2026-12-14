@@ -614,30 +614,36 @@ impl GossipController {
                     let failed = anyhow::anyhow!(
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
                     );
-                    let Some(probed) = probe.live_target() else {
-                        write_member(
-                            &mut read_state.write(),
+                    let (held, verdict) = {
+                        let mut table = read_state.write();
+                        let held = table.get(peer_name).cloned();
+                        let verdict = write_member(
+                            &mut table,
                             &self.self_name,
                             Write::Retire {
                                 probe: &probe,
                                 answered: None,
                             },
                         );
-                        return Err(failed);
+                        (held, verdict)
                     };
-                    let mut members = read_state.read().clone();
+                    if probe.live_target().is_none() {
+                        return Err(failed);
+                    }
 
-                    // Broadcast only the unreachable node's status is enough.
-                    match members.remove(peer_name) {
-                        Some(entry) => match Self::probe_verdict(&entry, probed) {
-                            Some(unreachable_node) => {
-                                // Broadcast target nodes should include self.
-                                let target_nodes: Vec<NodeState> = members
+                    match held {
+                        Some(entry) => match verdict {
+                            Some((_, unreachable_node)) => {
+                                let was = status_of(&entry);
+                                let how = format_args!("failed probe; was {was:?}");
+                                log::info!("{}", member_transition_line(&unreachable_node, how));
+                                let target_nodes: Vec<NodeState> = read_state
+                                    .read()
                                     .values()
                                     .filter(|v| {
-                                        v.name.ne(peer_name)
+                                        v.name != self.self_name
+                                            && v.name.ne(peer_name)
                                             && v.status == NodeStatus::Alive as i32
-                                            && v.status != NodeStatus::Leaving as i32
                                     })
                                     .cloned()
                                     .collect();

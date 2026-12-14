@@ -142,7 +142,7 @@ impl MeshAdapters {
 }
 
 /// [`PeerList`] impl backed by the mesh [`ClusterState`]. Reports every
-/// node whose `NodeStatus == Alive` other than this node. Read on the
+/// confirmed `Alive` member except this node. Read on the
 /// gossip tick (repair scan), so a read-lock is fine.
 struct ClusterStatePeerList {
     state: ClusterState,

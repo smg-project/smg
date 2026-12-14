@@ -644,6 +644,12 @@ fn answered_as(state: &ClusterState, pod: &str, member: &str) -> NodeState {
         .get_mut("discovered")
         .expect("discovery marker")
         .extend_from_slice(member.as_bytes());
+    let own = &mut held
+        .get_mut("this-gateway")
+        .expect("watching gateway")
+        .metadata;
+    own.insert(format!("pod-member:{pod}"), member.as_bytes().to_vec());
+    own.insert(format!("member-pod:{member}"), pod.as_bytes().to_vec());
     let confirmed = live_member(member, "10.9.0.1:7100");
     held.insert(confirmed.name.clone(), confirmed.clone());
     confirmed
@@ -664,7 +670,7 @@ fn a_cluster_watch_withdraws_the_member_named_for_its_pod() {
         (Apply(terminating(green.clone())), Alive),
         (Apply(not_ready(green.clone())), Alive),
     ] {
-        let state = ClusterState::default();
+        let state = gateway_at("this-gateway", "10.1.0.8:7000");
         let table = members(&state);
         let mut routers = RouterPods::default();
         let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
@@ -714,17 +720,22 @@ fn a_corrected_socket_on_an_unavailable_pod_applies_through_removal() {
     use NodeStatus::{Down, Suspected};
 
     let (config, blue, _) = router_namesakes();
-    let mut original = not_ready(blue.clone());
-    original.metadata.annotations = None;
-    for (corrected, expected) in [
-        (not_ready(blue.clone()), Suspected),
-        (terminating(blue.clone()), Down),
+    let mut fallback = not_ready(blue.clone());
+    fallback.metadata.annotations = None;
+    let ending = terminating(blue.clone());
+    let mut no_ip = ending.clone();
+    no_ip.status = None;
+    for (original, corrected, expected) in [
+        (fallback.clone(), not_ready(blue.clone()), Suspected),
+        (fallback.clone(), ending.clone(), Down),
+        (terminating(fallback), ending.clone(), Down),
+        (no_ip, ending, Down),
     ] {
         let state = gateway_at("this-gateway", "10.1.0.8:7000");
         let table = members(&state);
         let mut routers = RouterPods::default();
         let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
-        apply(Event::Apply(original.clone()));
+        apply(Event::Apply(original));
         let member = live_member("r1", "10.1.0.1:7100");
         state.write().insert(member.name.clone(), member.clone());
         apply(Event::Apply(corrected));
@@ -761,6 +772,9 @@ fn a_new_uid_can_reuse_a_retired_alias_after_removal() {
         assert_eq!(status_of(&held["blue/r1"]), NodeStatus::Alive);
         assert_eq!(held["blue/r1"].address, "10.1.0.1:7100");
         assert_eq!(held["old"], old);
+        let watch = &held["this-gateway"].metadata;
+        assert!(!watch.contains_key("pod-member:blue/r1"));
+        assert!(!watch.contains_key("member-pod:old"));
     }
 }
 
