@@ -1329,10 +1329,40 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
 }
 
 /// The Pillow-exact resize keeps the kernels of a size from the second time it meets it.
-/// The first call of a size builds its kernels for itself alone; the second builds the
-/// same kernels and keeps them, one call more, the block they are shared through; from the
-/// third on a call builds no kernel, fewer calls than the first. Each window follows a warm call of the transposed size, so the
-/// output's room and the pool are warm and the kernels are new to the process.
+/// The first call of a size builds its kernels for itself alone and makes the calls `main`
+/// makes for the resize (`FIRST_CALLS`, recorded on `main` per row path); the second builds
+/// the same kernels and keeps them, one call more, the block they are shared through; from
+/// the third on a call builds no kernel, fewer calls than the first. The counted calls
+/// follow a warm call of the transposed size, so the output's room and the pool are warm
+/// and the kernels are new to the process.
+/// The calls of the first resize of a size, per row path, as `main` makes them; a path
+/// this repository has no host to record on reads `None`.
+const FIRST_CALLS: FirstCalls = FirstCalls {
+    portable: Some(11),
+    avx2: Some(15),
+    avx512: None,
+    other: None,
+};
+
+/// A count per row path that may be unrecorded: the x86-64 arms, and every other path.
+struct FirstCalls {
+    portable: Option<usize>,
+    avx2: Option<usize>,
+    avx512: Option<usize>,
+    other: Option<usize>,
+}
+
+impl FirstCalls {
+    fn here(&self) -> Option<usize> {
+        match row_path() {
+            "portable" => self.portable,
+            "avx2" => self.avx2,
+            "avx512" => self.avx512,
+            _ => self.other,
+        }
+    }
+}
+
 #[test]
 fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() {
     let _window = window();
@@ -1351,6 +1381,12 @@ fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() 
             .calls
     });
     let [first, second, third, fourth] = calls;
+    if let Some(on_main) = FIRST_CALLS.here() {
+        assert_eq!(
+            first, on_main,
+            "calls {calls:?}: a size met once makes the calls it makes on main"
+        );
+    }
     assert_eq!(
         second,
         first + 1,

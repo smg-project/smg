@@ -1559,12 +1559,11 @@ impl WidthArm {
 }
 
 impl WidthPass {
-    fn new<const C: usize>(kernel: &FixedKernel) -> Self {
+    fn new<const C: usize>(
+        #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+    ) -> Self {
         match WidthArm::here() {
-            WidthArm::Portable => {
-                let _ = kernel;
-                Self::Portable
-            }
+            WidthArm::Portable => Self::Portable,
             #[cfg(target_arch = "x86_64")]
             WidthArm::Avx2 => Self::Avx2(SplitTaps::of_width::<C>(kernel)),
             #[cfg(target_arch = "x86_64")]
@@ -1593,13 +1592,10 @@ impl WidthPass {
     /// Whether [`Self::new`] picks the AVX2 rows on this host, for a caller
     /// that asks before it has a kernel.
     fn runs_avx2_rows() -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !avx512::detected() && std::arch::is_x86_feature_detected!("avx2")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
+        match WidthArm::here() {
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx2 => true,
+            _ => false,
         }
     }
 
@@ -4321,9 +4317,15 @@ fn resize_pil_bytes_into<const C: usize>(
 /// keys of the sets it built last and did not keep.
 const KEPT_SETS: usize = 4;
 
-/// The bytes the process's kept sets hold together at most. The largest set
-/// a release class asks for (7680x4320 to 3584x2016) holds about 0.5 MB on
-/// the AVX2 rows; a test holds that four of it fit.
+/// The bytes the process's kept sets hold together at most. Four sets of the
+/// largest resize a release class asks for (7680x4320 to 3584x2016) take,
+/// by filter, on the portable, AVX2 and AVX-512 layouts: Bicubic 1,309,792,
+/// 1,997,920 and 3,168,256 bytes; Lanczos 1,688,672, 2,606,176 and
+/// 4,097,792; Bilinear 924,944, 1,383,696 and 2,232,752. A test holds that
+/// they fit. Were four sets of one size not to fit on an arm, keeping the
+/// fourth would push the least recently used out, and four such sizes in
+/// turn would be built again on every call: the bytes right, the gain
+/// smaller.
 const KEPT_BYTES: usize = 4 << 20;
 
 /// The heap bytes of `values`' capacity.
@@ -4393,6 +4395,8 @@ impl ResampleKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
+        #[cfg(test)]
+        kept_test::resampling();
         match (&self.width, &self.height) {
             (None, None) => out.copy_from_slice(data),
             (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
@@ -4548,7 +4552,8 @@ impl KeptKernels {
             Found::Kept(kernels) => run(&kernels),
             Found::Again => {
                 let kernels = Arc::new(ResampleKernels::new::<C>(key));
-                self.keep(*key, &kernels);
+                // The sets pushed out are freed here, the lock released.
+                drop(self.keep(*key, &kernels));
                 run(&kernels)
             }
             Found::Not => run(&ResampleKernels::new::<C>(key)),
@@ -4562,7 +4567,7 @@ impl KeptKernels {
             return kernels;
         }
         let kernels = Arc::new(ResampleKernels::new::<C>(&key));
-        self.keep(key, &kernels);
+        drop(self.keep(key, &kernels));
         kernels
     }
 
@@ -4595,9 +4600,7 @@ impl KeptKernels {
                 }
             }
         }
-        if let Some(index) = state.seen.iter().position(|seen| *seen == Some(*key)) {
-            state.seen[index] = None;
-            state.seen[index..].rotate_left(1);
+        if take_seen(&mut state.seen, key) {
             Found::Again
         } else {
             state.seen.rotate_right(1);
@@ -4607,16 +4610,19 @@ impl KeptKernels {
     }
 
     /// Keeps `kernels`, built from `key`, in front of the kept sets, in
-    /// place of the least recently used ones it needs the room of; a set
-    /// larger than the bytes bound by itself is not kept and pushes nothing
-    /// out, nor is a set another call kept meanwhile.
-    fn keep(&self, key: KernelKey, kernels: &Arc<ResampleKernels>) {
+    /// place of the least recently used ones it needs the room of, and takes
+    /// `key` off the keys met once; a set larger than the bytes bound by
+    /// itself is not kept and pushes nothing out, nor is a set another call
+    /// kept meanwhile. Returns the sets pushed out, which the caller frees
+    /// after the lock is released.
+    fn keep(&self, key: KernelKey, kernels: &Arc<ResampleKernels>) -> [Option<KeptSet>; KEPT_SETS] {
+        let mut dropped: [Option<KeptSet>; KEPT_SETS] = [const { None }; KEPT_SETS];
         let bytes = kernels.heap_bytes();
         if bytes > self.most_bytes {
-            return;
+            return dropped;
         }
-        let mut dropped: [Option<KeptSet>; KEPT_SETS] = [const { None }; KEPT_SETS];
         if let Some(mut state) = self.try_state() {
+            take_seen(&mut state.seen, &key);
             let sets = &mut state.sets;
             if !sets.iter().flatten().any(|kept| kept.key == key) {
                 let mut held: usize = sets.iter().flatten().map(|kept| kept.bytes).sum();
@@ -4637,9 +4643,18 @@ impl KeptKernels {
                 });
             }
         }
-        // The sets that made room are freed once the lock is released.
-        drop(dropped);
+        dropped
     }
+}
+
+/// Takes `key` off the keys met once, if it is there: whether it was.
+fn take_seen(seen: &mut [Option<KernelKey>; KEPT_SETS], key: &KernelKey) -> bool {
+    let Some(index) = seen.iter().position(|seen| *seen == Some(*key)) else {
+        return false;
+    };
+    seen[index] = None;
+    seen[index..].rotate_left(1);
+    true
 }
 
 /// The `window` (`x, y, width, height` of the output) of
@@ -7022,6 +7037,35 @@ pub(crate) fn resize_bicubic_torch_f32(
     torch_cubic_passes(tensor, &x_axis, &y_axis)
 }
 
+/// What the tests of the kept kernels see of a set's resample: a check a
+/// test runs on this thread as a set starts to resample.
+#[cfg(test)]
+mod kept_test {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DURING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// A set starts to resample on this thread.
+    pub(super) fn resampling() {
+        let check = DURING.take();
+        if let Some(mut check) = check {
+            check();
+            DURING.set(Some(check));
+        }
+    }
+
+    /// `run` with `check` called each time a set starts to resample on
+    /// this thread.
+    pub(super) fn during<T>(check: impl FnMut() + 'static, run: impl FnOnce() -> T) -> T {
+        DURING.set(Some(Box::new(check)));
+        let out = run();
+        DURING.set(None);
+        out
+    }
+}
+
 /// What the tests of the torch-style passes see of them: which body ran, a
 /// processor without fused multiply-add on one that has it, and the window
 /// around each band's fill of a kept width.
@@ -8190,8 +8234,9 @@ mod tests {
     }
 
     /// A window of the resample computed alone equals the crop of the whole,
-    /// under both tap quantizations, on its first call, the call that keeps
-    /// its kernels and a call over them: the LLaVA 1.5 shapes (a 16:9 and a
+    /// under both tap quantizations, on each of three calls through the
+    /// process's store (which other tests use at the same time, so the test
+    /// asserts the bytes and not what the store kept): the LLaVA 1.5 shapes (a 16:9 and a
     /// 9:16 source to a 336 short side, the center crop's window), small
     /// windows at the edges, an axis kept, both axes kept.
     #[test]
@@ -8591,10 +8636,11 @@ mod tests {
         out
     }
 
-    /// The first call of a key builds a set for itself alone, the second
-    /// builds and keeps one, the third runs over the kept set; every one of
-    /// them, and the process's own path through its kept sets, writes the
-    /// per-sample reference's bytes: each filter, quantization and channel
+    /// On a store of the test's own, the first call of a key builds a set for
+    /// itself alone, the second builds and keeps one, the third runs over the
+    /// kept set; every one of them, and three calls through the process's
+    /// store (whose state the test does not read), writes the per-sample
+    /// reference's bytes: each filter, quantization and channel
     /// count over both axes, one axis and a long window, up and down; and one
     /// color resample large enough to spread over the pool, which this test
     /// holds as the pool's own tests do.
@@ -8919,9 +8965,20 @@ mod tests {
     fn the_largest_sets_are_kept_or_refused_by_their_bytes() {
         let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
         let bytes = |key: &KernelKey| ResampleKernels::new::<3>(key).heap_bytes();
-        // The 8k class (7680x4320) to the largest plan of a release processor.
+        // The 8k class (7680x4320) to the largest plan of a release processor:
+        // four sets of it fit on every arm, whatever the host runs.
         let release = KernelKey::of::<3>(((7680, 4320), (3584, 2016)), kernel);
-        assert!(4 * bytes(&release) <= KEPT_BYTES);
+        for filter in [
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+            PilResizeFilter::Bilinear,
+        ] {
+            let release = KernelKey { filter, ..release };
+            for arm in arms() {
+                let set = set_on_arm(&release, arm).heap_bytes();
+                assert!(4 * set <= KEPT_BYTES, "{filter:?} on {arm:?}: {set} bytes");
+            }
+        }
         let widest = KernelKey::of::<3>(((1_000_000, 16), (1_000, 16)), kernel);
         assert!(bytes(&widest) > KEPT_BYTES);
         let kept = KeptKernels::new(KEPT_BYTES);
@@ -9016,59 +9073,127 @@ mod tests {
         assert_eq!(kept_keys(&kept), []);
     }
 
-    /// No lock is held while a set's resample runs: over a kept set, a set
-    /// met again (kept by this call) and a set met once, another thread's
-    /// `try_lock` succeeds from inside the call's turn over the set, and
-    /// that thread's own call of the kept key finds the kept set; each call
-    /// writes a fresh set's bytes.
+    /// No lock is held while a set's resample runs: for 1, 3 and 4
+    /// channels, through the store's own entry (`KeptKernels::resample_into`)
+    /// over a kept set, a set met again (kept by this call) and a set met
+    /// once, another thread's `try_lock` succeeds as the set starts to
+    /// resample, and that thread's own look-up of the kept key finds the kept
+    /// set; each call writes a fresh set's bytes.
     #[test]
     fn no_lock_is_held_while_a_set_resamples() {
-        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
-        let key_of_width = |width| KernelKey::of::<3>(((width, 29), (23, 17)), kernel);
-        let kept = KeptKernels::new(KEPT_BYTES);
-        let image = gradient_rgb(43, 29, 9);
-        let kept_key = key_of_width(41);
-        for _ in 0..2 {
-            kept.with_kernels::<3, _>(&kept_key, |_| ());
-        }
-        let kept_kernels = kept_set(&kept, &kept_key).expect("kept");
-        assert!(matches!(kept.find(&key_of_width(43)), Found::Not));
-        for (width, what) in [(41, "kept"), (43, "met again"), (42, "met once")] {
-            let key = key_of_width(width);
-            let data = crop_bytes::<3>(&image, 43, (0, 0, width as usize, 29));
-            let expected = fresh_resample::<3>(&data, &key);
-            let (out, other) = kept.with_kernels::<3, _>(&key, |kernels| {
-                let other = std::thread::scope(|scope| {
-                    scope
-                        .spawn(|| {
-                            let free = kept.state.try_lock().is_ok();
-                            let found = match kept.find(&kept_key) {
-                                Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
-                                Found::Again | Found::Not => false,
-                            };
-                            (free, found)
-                        })
-                        .join()
-                        .unwrap()
-                });
+        fn check<const C: usize>(seed: usize) {
+            use std::{cell::RefCell, rc::Rc};
+
+            let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+            let key_of_width = |width| KernelKey::of::<C>(((width, 29), (23, 17)), kernel);
+            let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+            let image = gradient_of::<C>(43, 29, seed);
+            let kept_key = key_of_width(41);
+            for _ in 0..2 {
+                kept.with_kernels::<C, _>(&kept_key, |_| ());
+            }
+            let kept_kernels = kept_set(&kept, &kept_key).expect("kept");
+            assert!(matches!(kept.find(&key_of_width(43)), Found::Not));
+            for (width, what) in [(41, "kept"), (43, "met again"), (42, "met once")] {
+                let key = key_of_width(width);
+                let data = crop_bytes::<C>(&image, 43, (0, 0, width as usize, 29));
+                let expected = fresh_resample::<C>(&data, &key);
+                let seen = Rc::new(RefCell::new(Vec::new()));
+                let look = {
+                    let (kept, kept_kernels, seen) = (
+                        Arc::clone(&kept),
+                        Arc::clone(&kept_kernels),
+                        Rc::clone(&seen),
+                    );
+                    move || {
+                        let other = std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| {
+                                    let free = kept.state.try_lock().is_ok();
+                                    let found = match kept.find(&kept_key) {
+                                        Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
+                                        Found::Again | Found::Not => false,
+                                    };
+                                    (free, found)
+                                })
+                                .join()
+                                .unwrap()
+                        });
+                        seen.borrow_mut().push(other);
+                    }
+                };
                 let (source, target) = key.sides();
-                let mut out = vec![0_u8; target.0 * target.1 * 3];
-                kernels.resample_into::<3>(&data, source, target, Buffers::Fresh, &mut out);
-                (out, other)
-            });
-            assert_eq!(
-                other,
-                (true, true),
-                "{what}: the lock is free, the kept set found"
-            );
-            assert_same_bytes(&out, &expected, what);
+                let mut out = vec![0_u8; target.0 * target.1 * C];
+                kept_test::during(look, || {
+                    kept.resample_into::<C>(
+                        &key,
+                        &data,
+                        (source, target),
+                        Buffers::Fresh,
+                        &mut out,
+                    );
+                });
+                assert_eq!(
+                    *seen.borrow(),
+                    [(true, true)],
+                    "{C} channels, {what}: the lock is free, the kept set found"
+                );
+                assert_same_bytes(&out, &expected, &format!("{C} channels, {what}"));
+            }
         }
+        check::<1>(9);
+        check::<3>(10);
+        check::<4>(11);
+    }
+
+    /// A gradient of `C` channels.
+    fn gradient_of<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+        match C {
+            1 => gradient_grey(w, h, seed),
+            3 => gradient_rgb(w, h, seed),
+            _ => gradient_rgba(w, h, seed),
+        }
+    }
+
+    /// The arms whose width layouts a set can hold on this target: every
+    /// x86-64 arm, whatever the host runs (the builders are plain code).
+    fn arms() -> Vec<WidthArm> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            vec![WidthArm::Portable, WidthArm::Avx2, WidthArm::Avx512]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            vec![WidthArm::Portable]
+        }
+    }
+
+    /// The 3-channel set of `key` with its width taps in `arm`'s layout.
+    fn set_on_arm(key: &KernelKey, arm: WidthArm) -> ResampleKernels {
+        fn layout(
+            #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+            arm: WidthArm,
+        ) -> WidthPass {
+            match arm {
+                WidthArm::Portable => WidthPass::Portable,
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx2 => WidthPass::Avx2(SplitTaps::of_width::<3>(kernel)),
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx512 => WidthPass::Avx512(Avx512Taps::new::<3>(kernel)),
+            }
+        }
+        let mut set = ResampleKernels::new::<3>(key);
+        if let Some((kernel, pass)) = &mut set.width {
+            *pass = layout(kernel, arm);
+        }
+        set
     }
 
     /// A set's bytes are the capacity its buffers hold, not their length:
     /// room reserved past a buffer's length in either kernel's bounds and
-    /// taps, and in the width taps where the host runs the AVX2 arm, counts
-    /// element for element.
+    /// taps, and in the width taps of every layout this target builds (on
+    /// x86-64 the portable, AVX2 and both AVX-512 layouts, whatever the host
+    /// runs), counts element for element.
     #[test]
     fn a_set_s_bytes_are_its_buffers_capacity() {
         fn grow<T>(set: &mut ResampleKernels, values: fn(&mut ResampleKernels) -> &mut Vec<T>) {
@@ -9090,27 +9215,138 @@ mod tests {
         fn height(set: &mut ResampleKernels) -> &mut FixedKernel {
             set.height.as_mut().expect("the height changes")
         }
-        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
-        let mut set = ResampleKernels::new::<3>(&KernelKey::of::<3>(((41, 29), (23, 17)), kernel));
-        grow(&mut set, |set| &mut width(set).bounds);
-        grow(&mut set, |set| &mut width(set).taps.values);
-        grow(&mut set, |set| &mut width(set).taps.starts);
-        grow(&mut set, |set| &mut height(set).bounds);
-        grow(&mut set, |set| &mut height(set).taps.values);
-        grow(&mut set, |set| &mut height(set).taps.starts);
-        #[cfg(target_arch = "x86_64")]
-        if matches!(set.width, Some((_, WidthPass::Avx2(_)))) {
-            fn split(set: &mut ResampleKernels) -> &mut SplitTaps {
-                let Some((_, WidthPass::Avx2(split))) = &mut set.width else {
-                    panic!("the AVX2 arm was checked");
-                };
-                split
-            }
-            grow(&mut set, |set| &mut split(set).hi);
-            grow(&mut set, |set| &mut split(set).lo);
-            grow(&mut set, |set| &mut split(set).wide);
-            grow(&mut set, |set| &mut split(set).fours);
+        fn pass(set: &mut ResampleKernels) -> &mut WidthPass {
+            &mut set.width.as_mut().expect("the width changes").1
         }
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        // A short window (the AVX-512 arm groups its outputs) and a long one.
+        let keys = [((41, 29), (23, 17)), ((300, 29), (7, 17))];
+        let mut layouts = Vec::new();
+        for sizes in keys {
+            for arm in arms() {
+                let mut set = set_on_arm(&KernelKey::of::<3>(sizes, kernel), arm);
+                grow(&mut set, |set| &mut width(set).bounds);
+                grow(&mut set, |set| &mut width(set).taps.values);
+                grow(&mut set, |set| &mut width(set).taps.starts);
+                grow(&mut set, |set| &mut height(set).bounds);
+                grow(&mut set, |set| &mut height(set).taps.values);
+                grow(&mut set, |set| &mut height(set).taps.starts);
+                match pass(&mut set) {
+                    WidthPass::Portable => layouts.push("portable"),
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx2(_) => {
+                        fn split(set: &mut ResampleKernels) -> &mut SplitTaps {
+                            let WidthPass::Avx2(split) = pass(set) else {
+                                panic!("the AVX2 layout");
+                            };
+                            split
+                        }
+                        grow(&mut set, |set| &mut split(set).hi);
+                        grow(&mut set, |set| &mut split(set).lo);
+                        grow(&mut set, |set| &mut split(set).wide);
+                        grow(&mut set, |set| &mut split(set).fours);
+                        layouts.push("avx2");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Groups(_)) => {
+                        fn groups(set: &mut ResampleKernels) -> &mut GroupTaps {
+                            let WidthPass::Avx512(Avx512Taps::Groups(groups)) = pass(set) else {
+                                panic!("the grouped AVX-512 layout");
+                            };
+                            groups
+                        }
+                        grow(&mut set, |set| &mut groups(set).table);
+                        grow(&mut set, |set| &mut groups(set).steps);
+                        layouts.push("avx512 groups");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Long(_)) => {
+                        fn long(set: &mut ResampleKernels) -> &mut LongTaps {
+                            let WidthPass::Avx512(Avx512Taps::Long(long)) = pass(set) else {
+                                panic!("the long AVX-512 layout");
+                            };
+                            long
+                        }
+                        grow(&mut set, |set| &mut long(set).table);
+                        layouts.push("avx512 long");
+                    }
+                }
+            }
+        }
+        layouts.sort_unstable();
+        layouts.dedup();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            layouts,
+            ["avx2", "avx512 groups", "avx512 long", "portable"]
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(layouts, ["portable"]);
+    }
+
+    /// A set pushed out of the store is returned to the caller of `keep`,
+    /// which frees it after the lock is released, and is found no more:
+    /// once the caller drops what `keep` returned, the pushed-out set's last
+    /// reference is the test's own. The same for a set pushed out by the
+    /// bytes bound.
+    #[test]
+    fn a_set_pushed_out_is_returned_to_the_caller_and_found_no_more() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let set = |width| Arc::new(ResampleKernels::new::<3>(&key(width)));
+        for (most_bytes, pushing) in [(1 << 30, 104), (0, 102)] {
+            let one_set = set(100).heap_bytes();
+            let most_bytes = if most_bytes == 0 {
+                2 * one_set + one_set / 2
+            } else {
+                most_bytes
+            };
+            let kept = KeptKernels::new(most_bytes);
+            let first = set(100);
+            assert!(kept.keep(key(100), &first).iter().all(Option::is_none));
+            for width in 101..pushing {
+                assert!(kept
+                    .keep(key(width), &set(width))
+                    .iter()
+                    .all(Option::is_none));
+            }
+            assert_eq!(Arc::strong_count(&first), 2);
+            let pushed = kept.keep(key(pushing), &set(pushing));
+            let out: Vec<&KeptSet> = pushed.iter().flatten().collect();
+            assert_eq!(out.len(), 1, "one set pushed out by {pushing}");
+            assert_eq!(out[0].key, key(100));
+            assert!(Arc::ptr_eq(&out[0].kernels, &first));
+            assert!(
+                !matches!(kept.find(&key(100)), Found::Kept(_)),
+                "a pushed-out set is found"
+            );
+            drop(pushed);
+            assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+            assert!(!kept_keys(&kept).contains(&key(100)));
+        }
+    }
+
+    /// A clip keeps its set without taking a slot of the keys met once: a
+    /// single resize's size met once, three other keys and a clip later, is
+    /// still known the second time.
+    #[test]
+    fn a_clip_takes_no_slot_of_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        for width in [100, 101, 102] {
+            assert!(matches!(kept.find(&key(width)), Found::Not));
+        }
+        let clip = kept.shared::<3>(key(200));
+        assert!(Arc::ptr_eq(
+            &clip,
+            &kept_set(&kept, &key(200)).expect("kept")
+        ));
+        assert!(matches!(kept.find(&key(103)), Found::Not));
+        assert!(
+            matches!(kept.find(&key(100)), Found::Again),
+            "the clip took a slot"
+        );
     }
 
     /// The banded passes write the per-sample reference's bytes whatever the
