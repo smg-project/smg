@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     f64::consts::PI,
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, TryLockError},
 };
 
 use fast_image_resize::{
@@ -4317,11 +4317,14 @@ fn resize_pil_bytes_into<const C: usize>(
 /// keys of the sets it built last and did not keep.
 const KEPT_SETS: usize = 4;
 
-/// The bytes the process's kept sets hold together at most. Four sets of the
-/// largest resize a release class asks for (7680x4320 to 3584x2016) take,
-/// by filter, on the portable, AVX2 and AVX-512 layouts: Bicubic 1,309,792,
-/// 1,997,920 and 3,168,256 bytes; Lanczos 1,688,672, 2,606,176 and
-/// 4,097,792; Bilinear 924,944, 1,383,696 and 2,232,752. A test holds that
+/// The bytes the process's kept sets hold together at most, counted as
+/// each set's buffers' capacity and the allocation that holds the set
+/// ([`ResampleKernels::held_bytes`], 288 bytes of it the allocation on
+/// x86-64). Four sets of the largest resize a release class asks for
+/// (7680x4320 to 3584x2016) take, by filter, on the portable, AVX2 and
+/// AVX-512 layouts: Bicubic 1,310,944, 1,999,072 and 3,169,408 bytes;
+/// Lanczos 1,689,824, 2,607,328 and 4,098,944; Bilinear 926,096, 1,384,848
+/// and 2,233,904. A test holds that
 /// they fit. Were four sets of one size not to fit on an arm, keeping the
 /// fourth would push the least recently used out, and four such sizes in
 /// turn would be built again on every call: the bytes right, the gain
@@ -4365,6 +4368,12 @@ impl ResampleKernels {
         });
         let height = (in_h != out_h).then(|| axis(in_h, out_h, y..y + h));
         Self { width, height }
+    }
+
+    /// The heap bytes a kept set holds: its buffers' capacity and the one
+    /// allocation that holds the set, an `Arc`'s two counters and the set.
+    fn held_bytes(&self) -> usize {
+        self.heap_bytes() + size_of::<(AtomicUsize, AtomicUsize, Self)>()
     }
 
     /// The heap bytes the set's kernels and width taps hold: their buffers'
@@ -4559,9 +4568,11 @@ impl KeptKernels {
     }
 
     /// The kernels of `key` for a caller that runs them more than once (the
-    /// frames of a clip): a kept set, or one built now and kept.
+    /// frames of a clip): a kept set, or one built now and kept. It looks at
+    /// the kept sets alone and never puts a key on the keys met once.
     fn shared<const C: usize>(&self, key: KernelKey) -> Arc<ResampleKernels> {
-        if let Found::Kept(kernels) = self.find(&key) {
+        let kept = self.try_state().and_then(|mut state| state.kept(&key));
+        if let Some(kernels) = kept {
             return kernels;
         }
         let kernels = Arc::new(ResampleKernels::new::<C>(&key));
@@ -4592,14 +4603,8 @@ impl KeptKernels {
         let Some(mut state) = self.try_state() else {
             return Found::Not;
         };
-        for index in 0..KEPT_SETS {
-            if let Some(kept) = &state.sets[index] {
-                if kept.key == *key {
-                    let kernels = Arc::clone(&kept.kernels);
-                    state.sets[..=index].rotate_right(1);
-                    return Found::Kept(kernels);
-                }
-            }
+        if let Some(kernels) = state.kept(key) {
+            return Found::Kept(kernels);
         }
         if take_seen(&mut state.seen, key) {
             Found::Again
@@ -4618,7 +4623,7 @@ impl KeptKernels {
     /// after the lock is released.
     fn keep(&self, key: KernelKey, kernels: &Arc<ResampleKernels>) -> [Option<KeptSet>; KEPT_SETS] {
         let mut dropped: [Option<KeptSet>; KEPT_SETS] = [const { None }; KEPT_SETS];
-        let bytes = kernels.heap_bytes();
+        let bytes = kernels.held_bytes();
         if bytes > self.most_bytes {
             return dropped;
         }
@@ -4645,6 +4650,23 @@ impl KeptKernels {
             }
         }
         dropped
+    }
+}
+
+impl KeptState {
+    /// The kept set of `key`, moved to the front.
+    #[inline(always)]
+    fn kept(&mut self, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        for index in 0..KEPT_SETS {
+            if let Some(kept) = &self.sets[index] {
+                if kept.key == *key {
+                    let kernels = Arc::clone(&kept.kernels);
+                    self.sets[..=index].rotate_right(1);
+                    return Some(kernels);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -8585,7 +8607,7 @@ mod tests {
         );
         assert!(sets.iter().map(|set| set.bytes).sum::<usize>() <= kept.most_bytes);
         for set in &sets {
-            assert_eq!(set.bytes, set.kernels.heap_bytes());
+            assert_eq!(set.bytes, set.kernels.held_bytes());
         }
         sets.iter().map(|set| set.key).collect()
     }
@@ -8906,7 +8928,7 @@ mod tests {
         assert_eq!(meet(&kept, 200), "not");
 
         // Room for two sets of this size: a third pushes the oldest out.
-        let one_set = ResampleKernels::new::<3>(&key(100)).heap_bytes();
+        let one_set = ResampleKernels::new::<3>(&key(100)).held_bytes();
         let kept = KeptKernels::new(2 * one_set + one_set / 2);
         for width in [100, 101, 102] {
             meet(&kept, width);
@@ -8916,7 +8938,7 @@ mod tests {
         // A set past the bytes bound by itself is built and run, never kept,
         // and pushes nothing out.
         let large = KernelKey::of::<3>(((2000, 40), (32, 32)), kernel);
-        assert!(ResampleKernels::new::<3>(&large).heap_bytes() > kept.most_bytes);
+        assert!(ResampleKernels::new::<3>(&large).held_bytes() > kept.most_bytes);
         for _ in 0..3 {
             let data = gradient_rgb(2000, 40, 1);
             let mut out = vec![0_u8; 32 * 32 * 3];
@@ -8936,7 +8958,7 @@ mod tests {
     #[test]
     fn the_largest_sets_are_kept_or_refused_by_their_bytes() {
         let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
-        let bytes = |key: &KernelKey| ResampleKernels::new::<3>(key).heap_bytes();
+        let bytes = |key: &KernelKey| ResampleKernels::new::<3>(key).held_bytes();
         // The 8k class (7680x4320) to the largest plan of a release processor:
         // four sets of it fit on every arm, whatever the host runs.
         let release = KernelKey::of::<3>(((7680, 4320), (3584, 2016)), kernel);
@@ -8947,7 +8969,7 @@ mod tests {
         ] {
             let release = KernelKey { filter, ..release };
             for arm in arms() {
-                let set = set_on_arm(&release, arm).heap_bytes();
+                let set = set_on_arm(&release, arm).held_bytes();
                 assert!(4 * set <= KEPT_BYTES, "{filter:?} on {arm:?}: {set} bytes");
             }
         }
@@ -9250,7 +9272,7 @@ mod tests {
         let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
         let set = |width| Arc::new(ResampleKernels::new::<3>(&key(width)));
         for (most_bytes, pushing) in [(1 << 30, 104), (0, 102)] {
-            let one_set = set(100).heap_bytes();
+            let one_set = set(100).held_bytes();
             let most_bytes = if most_bytes == 0 {
                 2 * one_set + one_set / 2
             } else {
@@ -9345,26 +9367,73 @@ mod tests {
         }
     }
 
-    /// A clip keeps its set without taking a slot of the keys met once: a
-    /// single resize's size met once, three other keys and a clip later, is
-    /// still known the second time.
+    /// A clip looks at the kept sets alone and never touches the keys met
+    /// once: after four keys met once by single resizes, one clip, or two
+    /// clips in one request (either order), every one of the four is still
+    /// known at its second meeting; and a key met once by a single resize
+    /// and then kept by a clip leaves the keys met once.
     #[test]
     fn a_clip_takes_no_slot_of_the_keys_met_once() {
         let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
         let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for clips in [&[200][..], &[200, 201], &[201, 200]] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102, 103] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            for &clip in clips {
+                let set = kept.shared::<3>(key(clip));
+                assert!(Arc::ptr_eq(
+                    &set,
+                    &kept_set(&kept, &key(clip)).expect("kept")
+                ));
+            }
+            for width in [100, 101, 102, 103] {
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "clips {clips:?}: {width} pushed off the keys met once"
+                );
+            }
+        }
         let kept = KeptKernels::new(KEPT_BYTES);
         for width in [100, 101, 102] {
             assert!(matches!(kept.find(&key(width)), Found::Not));
         }
-        let clip = kept.shared::<3>(key(200));
-        assert!(Arc::ptr_eq(
-            &clip,
-            &kept_set(&kept, &key(200)).expect("kept")
-        ));
-        assert!(matches!(kept.find(&key(103)), Found::Not));
-        assert!(
-            matches!(kept.find(&key(100)), Found::Again),
-            "the clip took a slot"
+        drop(kept.shared::<3>(key(101)));
+        let seen = kept.state.lock().unwrap().seen;
+        assert_eq!(seen, [Some(key(102)), Some(key(100)), None, None]);
+    }
+
+    /// A kept set is charged its buffers and the allocation that holds it:
+    /// a height-only set whose buffers take exactly the bound (1x1048568 to
+    /// 1x1) is refused, and a store bounded by exactly a set's charge keeps
+    /// that set.
+    #[test]
+    fn a_set_is_charged_its_buffers_and_its_own_allocation() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let block = size_of::<(AtomicUsize, AtomicUsize, ResampleKernels)>();
+        assert!(block > size_of::<ResampleKernels>());
+        let tall = key_of::<3>(((1, 1_048_568), (1, 1)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&tall));
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(set.heap_bytes(), KEPT_BYTES);
+        }
+        assert_eq!(set.held_bytes(), set.heap_bytes() + block);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        assert!(kept.keep(tall, &set).iter().all(Option::is_none));
+        assert_eq!(
+            kept_keys(&kept),
+            [],
+            "a set past the bound with its block is kept"
+        );
+        let small = key_of::<3>(((100, 40), (32, 32)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&small));
+        let exact = KeptKernels::new(set.held_bytes());
+        drop(exact.keep(small, &set));
+        assert_eq!(
+            kept_keys(&exact),
+            [small],
+            "a set of exactly the bound is refused"
         );
     }
 

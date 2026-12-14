@@ -1366,6 +1366,11 @@ impl FirstCalls {
 #[test]
 fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() {
     let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
     let image = |width, height| {
         DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8])
