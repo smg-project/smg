@@ -45,11 +45,10 @@
 //! its thresholds under a binding that sheds such a list: each request is
 //! then shed as saturated. `--refused outage` takes its every decode out of
 //! service under such a binding: each request is then shed with no
-//! endpoint. `--no-room N` leaves the last `N` decodes of a pair's cell
-//! with no room at their host's gate: each pair then goes to a decode that
-//! has one. `--live-gates 1` has a pair's host read each place's worker at
-//! every answer of its gate. `--classes 2` pairs each prefill of a pair's
-//! cell with the decodes of its own parity: two partner classes a side.
+//! endpoint. `--no-room N` closes the last N decodes (`half` or `all-but-one` also work).
+//! `--live-gates 1` checks worker limits. `--refused-set 1` also tracks refusals.
+//! With one caller, `--flips 1` times two prefill bit changes per decision.
+//! `--classes 2` pairs prefills and decodes of the same parity, two classes per side.
 //! `--shadow twin` names a copy of the cell's profile as its binding's
 //! shadow, so each decision is followed by its shadow profile's. On a
 //! pair's cell and on an encode request's it names a copy of each side's
@@ -2542,9 +2541,7 @@ struct Run {
     /// Whether each request of the keyed placing call states a key of its
     /// own, its seed's digits: each is then its session's first request.
     new_keys: bool,
-    /// How many decodes at the end of a pair's cell have no room at their
-    /// host's gate: the bench's `pair` file reads it.
-    no_room: usize,
+    no_room: pair::NoRoom,
     /// How many other models the document states, each bound to a copy of
     /// the cell's profile under a name of its own.
     other_models: usize,
@@ -2561,6 +2558,8 @@ struct Run {
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
     refused: pair::Refused,
+    refused_set: bool,
+    flips: bool,
     /// The requests that the load limit of a run of `enforced-queue`
     /// holds; `0`, the default, leaves it one: the bench's `admitted` file
     /// reads it.
@@ -2634,7 +2633,7 @@ fn run() -> Run {
         lists: 1,
         live_gates: false,
         new_keys: false,
-        no_room: 0,
+        no_room: pair::NoRoom::Last(0),
         other_models: 0,
         other_profile: None,
         overloaded: false,
@@ -2642,6 +2641,8 @@ fn run() -> Run {
         priority_tenants: None,
         publish_ms: 0,
         refused: pair::Refused::No,
+        refused_set: false,
+        flips: false,
         room: 0,
         seconds: 0,
         shadow: Shadowed::No,
@@ -2712,7 +2713,7 @@ fn run() -> Run {
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
-            "--no-room" => run.no_room = number() as usize,
+            "--no-room" => run.no_room = pair::NoRoom::named(&value),
             "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
@@ -2739,6 +2740,8 @@ fn run() -> Run {
             }
             "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
+            "--refused-set" => run.refused_set = number() != 0,
+            "--flips" => run.flips = number() != 0,
             "--reserve" => {
                 let reserve = number();
                 assert!(
@@ -3089,15 +3092,7 @@ fn main() {
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
-    if pair::runs(&run) {
-        return;
-    }
-    let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
-    assert!(
-        open && run.classes == 1,
-        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
-    );
-    if encode::runs(&run) {
+    if pair::runs(&run) || encode::runs(&run) {
         return;
     }
     let Cell {

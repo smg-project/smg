@@ -36,7 +36,7 @@ def mix(value):
 class Workloads(unittest.TestCase):
     def test_switches_are_checked_before_a_cell_can_take_over(self):
         main = BENCH.with_suffix(".rs").read_text().split("fn main() {", 1)[1]
-        first_dispatch = min(main.index(f"if {kind}::runs(") for kind in ("pair", "encode"))
+        first_dispatch = min(main.index(f"{kind}::runs(&run)") for kind in ("pair", "encode"))
         for check in ("rebuilt::fits", "composed::fits", "admitted::met"):
             with self.subTest(check=check):
                 self.assertIn(f"{check}(&run)", main[:first_dispatch])

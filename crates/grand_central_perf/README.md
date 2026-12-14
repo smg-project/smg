@@ -74,6 +74,10 @@ A cell is one line of one of Grand Central's own bench programs.
 | `rate-limit-refused` | A request that a rate limit sheds. |
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
+| `has-capacity-set` | The same whole pass with a host that supplies refusal hints to draws. |
+| `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
+| `half-full`, `all-but-one-full` | That pair with half the decodes full, or all but the first. |
+| `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |
 | `all-overloaded` | A decision over a pool whose every worker is overloaded. |
 | `admitted` | A request with room under an admission in `enforce`. |
 | `ticket` | A request that finds its load limit full, takes a ticket and gives it up. |
@@ -135,7 +139,7 @@ No workflow runs `--set nightly`.
 
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
-`has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
+`has-capacity` beside `pair` is what the host's gate adds, `half-full` beside `pair-two` what full places add, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
 
 Both sides use the head's control for a shared cell, even if the base led to that cell.
