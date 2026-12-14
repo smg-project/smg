@@ -1,0 +1,186 @@
+admissions.{}.load_limits.{decode}
+admissions.{}.load_limits.{encode}
+admissions.{}.load_limits.{prefill}
+admissions.{}.load_limits.{}[].headroom_percent
+admissions.{}.load_limits.{}[].limit = load.max_running
+admissions.{}.load_limits.{}[].reopen_at_percent
+admissions.{}.rate_limits[].mode = count-only
+admissions.{}.scheduler.queues[].can_preempt
+admissions.{}.scheduler.queues[].order = best-fit
+admissions.{}.scheduler.queues[].order = fifo
+admissions.{}.scheduler.queues[].order = first-fit
+admissions.{}.scheduler.queues[].order = smallest-first
+admissions.{}.scheduler.queues[].preemptible
+admissions.{}.scheduler.queues[].preemptible = always
+admissions.{}.scheduler.queues[].preemptible = before_first_byte
+admissions.{}.scheduler.queues[].preemptible = never
+admissions.{}.scheduler.queues[].reserved_share
+admissions.{}.scheduler.size
+admissions.{}.share
+admissions.{}.share = auto
+bindings[].canary.profile.{decode}
+bindings[].canary.profile.{encode}
+bindings[].canary.profile.{prefill}
+bindings[].canary.tenants
+bindings[].match.prompt_tokens.max
+bindings[].match.uncached_tokens
+bindings[].match.uncached_tokens.max
+bindings[].match.uncached_tokens.min
+bindings[].overload.enabled
+bindings[].override
+bindings[].override = allowed
+bindings[].override = locked
+bindings[].plan
+bindings[].plan = epd
+bindings[].plan = pd-pair
+bindings[].plan = single
+bindings[].profile.{decode}
+bindings[].profile.{encode}
+bindings[].profile.{prefill}
+explain
+explain.sample
+generation
+index
+index.{}.kind
+index.{}.kind = hash
+index.{}.kind = tree
+index.{}.max_size
+index.{}.sweep_s
+index.{}.ttl_s
+plans
+plans.pd-pair
+plans.pd-pair.decode
+plans.pd-pair.decode = after-prefill
+plans.pd-pair.decode = with-prefill
+plans.pd-pair.pairing
+plans.pd-pair.pairing = lenient
+plans.pd-pair.pairing = off
+plans.pd-pair.pairing = strict
+plugins
+plugins.{}.failure
+plugins.{}.failure = closed
+plugins.{}.failure = open
+profiles.{}.filter[] = has-capacity
+profiles.{}.filter[] = has-room
+profiles.{}.filter[].has-room
+profiles.{}.filter[].has-room.capacity_per_worker
+profiles.{}.filter[].has-room.headroom
+profiles.{}.filter[].has-room.used
+profiles.{}.filter[].has-room.used.{candidate.in_flight}
+profiles.{}.filter[].has-room.used.{load.active_kv_permille}
+profiles.{}.filter[].has-room.used.{load.kv_usage_permille}
+profiles.{}.filter[].has-room.used.{load.queued}
+profiles.{}.filter[].has-room.used.{load.resident_tokens}
+profiles.{}.filter[].has-room.used.{load.running}
+profiles.{}.filter[].has-room.used.{load.waiting_uncached_tokens}
+profiles.{}.filter[].has-room.used.{request.max_output_tokens}
+profiles.{}.filter[].has-room.used.{request.prompt_tokens}
+profiles.{}.filter[].has-room.used.{sent.requests}
+profiles.{}.filter[].has-room.used.{sent.tokens}
+profiles.{}.score[] = bucket
+profiles.{}.score[] = consistent-hash
+profiles.{}.score[] = prefix-affinity
+profiles.{}.score[] = session-affinity
+profiles.{}.score[] = warmup-slice
+profiles.{}.score[].bucket
+profiles.{}.score[].bucket.abs_threshold
+profiles.{}.score[].bucket.adjust_interval_s
+profiles.{}.score[].bucket.rel_threshold
+profiles.{}.score[].bucket.weight
+profiles.{}.score[].consistent-hash
+profiles.{}.score[].consistent-hash.bounded_load
+profiles.{}.score[].consistent-hash.bounded_load.abs_margin
+profiles.{}.score[].consistent-hash.bounded_load.factor
+profiles.{}.score[].consistent-hash.prefix_tokens
+profiles.{}.score[].consistent-hash.session_key_keeps_overloaded_owner
+profiles.{}.score[].consistent-hash.weight
+profiles.{}.score[].fewest-sessions
+profiles.{}.score[].fewest-sessions.weight
+profiles.{}.score[].kv-pressure
+profiles.{}.score[].kv-pressure.ceiling
+profiles.{}.score[].kv-pressure.spread
+profiles.{}.score[].kv-pressure.weight
+profiles.{}.score[].least-cost.margin
+profiles.{}.score[].least-cost.margin.absolute
+profiles.{}.score[].least-cost.margin.relative
+profiles.{}.score[].least-cost.terms.{load.active_kv_permille}
+profiles.{}.score[].least-cost.terms.{load.resident_tokens}
+profiles.{}.score[].least-cost.terms.{load.running}
+profiles.{}.score[].least-cost.terms.{load.waiting_uncached_tokens}
+profiles.{}.score[].least-cost.terms.{sent.tokens}
+profiles.{}.score[].least-cost.unreported.over-least
+profiles.{}.score[].least-cost.unreported.over-least.request_cost
+profiles.{}.score[].least-load
+profiles.{}.score[].least-load.default_throughput
+profiles.{}.score[].least-load.kv_pressure_weight
+profiles.{}.score[].least-load.mean_prefill_tokens
+profiles.{}.score[].least-load.weight
+profiles.{}.score[].least-requests
+profiles.{}.score[].least-requests.weight
+profiles.{}.score[].prefix-affinity.accounting_ttl_ms
+profiles.{}.score[].prefix-affinity.decay
+profiles.{}.score[].prefix-affinity.proportional
+profiles.{}.score[].prefix-affinity.source
+profiles.{}.score[].prefix-affinity.source = index
+profiles.{}.score[].prefix-affinity.source = merged
+profiles.{}.score[].prefix-affinity.source = predictor
+profiles.{}.score[].prefix-affinity.spill
+profiles.{}.score[].prefix-affinity.spill.abs
+profiles.{}.score[].prefix-affinity.spill.prefix_margin_tokens
+profiles.{}.score[].prefix-affinity.spill.rel
+profiles.{}.score[].prefix-affinity.spill.uncached_credit
+profiles.{}.score[].prefix-affinity.temperature
+profiles.{}.score[].prefix-affinity.threshold
+profiles.{}.score[].resident-work.weight
+profiles.{}.score[].session-affinity
+profiles.{}.score[].session-affinity.weight
+profiles.{}.score[].warmup-slice.blocks
+profiles.{}.score[].warmup-slice.divert_every
+profiles.{}.score[].warmup-slice.miss_share
+profiles.{}.score[].warmup-slice.secs
+profiles.{}.score[].warmup-slice.share
+profiles.{}.score[].warmup-slice.thin_ratio
+profiles.{}.sent_ttl_ms
+sessions.{}.assignment = delegate
+sessions.{}.assignment = min_load
+sessions.{}.assignment = random
+sessions.{}.headers
+sessions.{}.issue_session_id
+sessions.{}.recovery
+sessions.{}.recovery = latest
+sessions.{}.recovery = original
+sessions.{}.rule_placed
+sessions.{}.rule_placed = told
+sessions.{}.rule_placed = untold
+sessions.{}.sides
+sessions.{}.sides[] = decode
+sessions.{}.sides[] = prefill
+sessions.{}.sweep_s
+sessions.{}.ttl_s
+signals
+signals.{}.across_ranks
+signals.{}.across_ranks = max
+signals.{}.across_ranks = mean
+signals.{}.across_ranks = min
+signals.{}.across_ranks = sum
+signals.{}.max_age_ms
+signals.{}.unit
+tenants.{}.priority
+view.block_size
+view.boundaries
+view.engines
+view.max_block_hashes
+view.priority
+view.priority.default
+view.priority.header
+view.priority.values
+view.routing_key
+view.routing_key.sources
+view.routing_key.sources[].client
+view.routing_key.sources[].header
+view.routing_key.sources[].max_bytes
+view.routing_key.sources[].rid
+view.routing_key.sources[].target
+view.routing_key.strip_lineage
+view.runtimes
+view.zones

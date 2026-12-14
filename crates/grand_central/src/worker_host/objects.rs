@@ -39,6 +39,8 @@ use smg_worker::{
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+#[cfg(feature = "in-process")]
+use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
@@ -72,7 +74,8 @@ use crate::document::spec::ViewLists;
 use crate::{
     document::spec::Pairing,
     engine::{
-        DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList, PartnerClasses, Role,
+        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
+        PartnerClasses, Role,
     },
     store::{
         encoding::EncodeOffer,
@@ -97,6 +100,12 @@ use self::since::Since;
 /// How a status write dates its row's [`Since`]: [`Since::follow`] after a
 /// write of one status, [`Since::anew`] after a cut laid whole.
 type Dating = fn(&Since, ObjectStatus, Instant);
+
+/// The models whose last ring the holder keeps ([`Objects::ring`]). A ring
+/// holds 150 points a worker, 16 bytes each: 2.4 megabytes at a thousand
+/// workers. A name past these lays its next ring whole.
+#[cfg(feature = "in-process")]
+const RINGS_KEPT: usize = 8;
 
 /// Says once a process that the host's own client cache built no client,
 /// with the cause the cache returns. Every row asks that cache for the
@@ -441,6 +450,14 @@ pub struct Objects<G> {
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// The ring the holder laid last for each of a few models
+    /// ([`Self::ring`]), the latest lay first: a model's next generation
+    /// lays its ring over the one kept here. A ring names its workers by
+    /// address alone, so no worker stays alive by a kept ring. Behind a
+    /// lock that is a leaf of the holder's order: it is held for a read or
+    /// a write of this list alone, and under it nothing is taken.
+    #[cfg(feature = "in-process")]
+    rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -538,6 +555,8 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            rings: Mutex::new(Vec::new()),
         }
     }
 
@@ -692,22 +711,25 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    /// Build each object with `settings`, the host's own breaker settings, so a
-    /// worker of another's list is held back and tried again where one the host
-    /// registers is. A row states no breaker settings.
+    /// Build each object with `settings`, the host's own breaker settings, so a worker of another's
+    /// list is held back and tried again where one the host registers is. A row states no breaker
+    /// settings.
     ///
-    /// Without them objects take the worker crate's default (the stock
-    /// controller hands none): five failures in a row, each within 60 seconds
-    /// of the one before, open a breaker for 30 seconds, and two successes in a
-    /// row close it.
+    /// Without them objects take the worker crate's default (the stock controller hands none): five
+    /// failures in a row, each within 60 seconds of the one before, open a breaker for 30 seconds,
+    /// and two successes in a row close it.
     ///
-    /// An object laid in a standing object's place is built with the same
-    /// settings, so it keeps that object's breaker: its failure count and its
-    /// open window.
+    /// An object laid in a standing object's place is built with the same settings, so it keeps
+    /// that object's breaker: its failure count and its open window.
     #[must_use]
     pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
         self.breaker = Some(settings);
         self
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn breaker_settings(&self) -> CircuitBreakerConfig {
+        self.breaker.clone().unwrap_or_default()
     }
 
     /// Hand the holder the KV tables its rows' lanes are made in. A row is
@@ -802,6 +824,11 @@ impl<G: Generation> Objects<G> {
     /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
+    }
+
+    #[cfg(feature = "controller")]
+    fn judges_overload(&self, worker: &dyn Worker) -> bool {
+        worker.metadata().overload.is_enabled() && self.dials(worker)
     }
 
     /// Whether this host dials `worker`, as a host's load monitor asks
@@ -1405,16 +1432,16 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        // The found credential, only for a row the host's own discovery
-        // made.
-        let found = matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY);
-        if let Some(credential) = self.found.as_ref().filter(|_| found) {
-            worker = worker.api_key(credential.clone());
+        let found = match &row.maker {
+            Registrant::Provider(by) if by.provider() == DISCOVERY => Some(by.key()),
+            _ => None,
+        };
+        if let (Some(original), Some(credential)) = (found, &self.found) {
+            worker = worker.discovery_api_key(original, credential);
         }
-        // The one cache the HTTP client comes from, as the two HTTP client
-        // builders say. A cache built for HTTP/2 upstreams dials by the version
-        // the row says its worker answered.
-        let found_clients = self.found_clients.as_ref().filter(|_| found);
+        // Only discovery's own rows take its credentials and cache. Both caches
+        // use HTTP/2 only where enabled and the row says the worker answered it.
+        let found_clients = self.found_clients.as_ref().filter(|_| found.is_some());
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
             let http2 = clients.upstream_http2() && answers_http2(row);
@@ -1470,13 +1497,13 @@ impl<G: Generation> Objects<G> {
         // ends first, or only its entry leaves where it hands its running
         // state on, and the trees learn what `tell_a_list_left` decides.
         let others = |other: &RowRevision| other.row != row.id;
-        let mut handed = None;
+        let mut handed = false;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
-                handed = self.object_of(other.row);
+                handed = true;
                 let mut held = self.held.write();
                 #[cfg(feature = "controller")]
                 held.tell_a_list_left(other.row, &object, &row.facts);
@@ -1537,7 +1564,27 @@ impl<G: Generation> Objects<G> {
         // hands on: it is a removal's. A next life admitted anew counts its
         // probes anew and reads pending unless such a mark stands.
         let told_draining = object.status() == ObjectStatus::Draining;
-        let clear_drain = handed.is_some() && !told_draining;
+        let clear_drain = handed && !told_draining;
+        // A controller may have a newer verdict on the old handle. Wait out
+        // that write and mark the fresh runtime so the registry transfers
+        // its count without lowering the flag during the swap. A verdict
+        // stands only on the thresholds that made it.
+        #[cfg(feature = "controller")]
+        if let Some(old) = standing.as_ref().filter(|old| {
+            self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+        }) {
+            let previous = &old.object;
+            let carry = |worker: &Arc<dyn Worker>| {
+                if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
+                    if let Some(state) = object.runtime_state() {
+                        state.set_overloaded(true);
+                    }
+                }
+                ((), None)
+            };
+            self.registry
+                .apply_if_revision(&id, previous.revision(), carry);
+        }
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry
@@ -1551,12 +1598,6 @@ impl<G: Generation> Objects<G> {
         // one it was built in, or the one it took from an object it was
         // laid in the place of. A word that names another is dated here.
         self.date_status(&id, object.revision(), Since::follow);
-        if let Some(standing) = &standing {
-            self.release_verdict(&standing.object, &object);
-        }
-        if let Some(handed) = &handed {
-            self.release_verdict(handed, &object);
-        }
         if standing.is_some() || left.is_some() {
             // Behind the registry's write the object counts on the running
             // state it took there: the entry answers its own count.
@@ -1583,27 +1624,11 @@ impl<G: Generation> Objects<G> {
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
+}
 
-    /// Release the overload verdict `laid` took from `standing` where only `standing`
-    /// states a threshold: no report would clear it. A write through `standing` of the
-    /// value its flag lacks takes the overload writers' lock and is dropped (one of the
-    /// held value returns before it, [`WorkerRegistry::set_worker_overloaded`]), to
-    /// wait out a writer from before the swap; then the release is the flag's last write.
-    fn release_verdict(&self, standing: &Arc<dyn Worker>, laid: &Arc<dyn Worker>) {
-        let judged = |object: &Arc<dyn Worker>| object.metadata().overload.is_enabled();
-        if !judged(standing) || judged(laid) {
-            return;
-        }
-        // The swap went through: the registry holds `laid`, and no longer
-        // `standing`.
-        let held = self.registry.get_by_url(laid.url());
-        if !held.is_some_and(|held| Arc::ptr_eq(&held, laid)) {
-            return;
-        }
-        self.registry
-            .set_worker_overloaded(standing, !standing.is_overloaded());
-        self.registry.set_worker_overloaded(laid, false);
-    }
+/// Whether two objects judge overload by the same thresholds.
+fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
+    one.metadata().overload == other.metadata().overload
 }
 
 /// A removal of row `id`: `told`, the store's write, then `behind` where it
@@ -1678,21 +1703,45 @@ impl Objects<Members> {
         generation.reach(role, |members| self.fixed_facts(members))
     }
 
-    /// The hash ring over `generation`'s workers, as a gateway lays its own
-    /// over a model's workers ([`MembersRing`]): the workers of the lists
-    /// [`Self::lent`] lends, each once, named by the id its row states. A
-    /// host that decides for gateways lends it to the decision of a request
-    /// whose gateway states its place on that ring.
+    /// The hash ring over `generation`'s workers, as a gateway lays its own over a model's workers
+    /// ([`MembersRing`]): the workers of the lists [`Self::lent`] lends, each once, named by the id
+    /// its row states. A host that decides for gateways lends it to the decision of a request whose
+    /// gateway states its place on that ring.
     ///
-    /// Laid once, at the generation's first ask of it, after its lists are
-    /// cut ([`Self::lent`]): a generation none of whose requests states a
-    /// place lays none.
+    /// Laid once, at the generation's first ask of it, after its lists are cut ([`Self::lent`]): a
+    /// generation none of whose requests states a place lays none.
+    ///
+    /// `model` is the name the asking request states. The holder keeps the ring it laid last under
+    /// the name the registry finds the generation by, so an alias and its model keep one ring. It
+    /// keeps [`RINGS_KEPT`] names, and lays a name's next ring over its kept one: the workers both
+    /// generations hold keep their points, and only the ones that joined are hashed
+    /// ([`MembersRing`]). A name's first ring is laid whole, and so is the ring of a name the
+    /// holder keeps no more.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
-    pub(crate) fn ring<'a>(&self, generation: &'a Members) -> &'a MembersRing {
-        generation.ring(|members| self.fixed_facts(members))
+    pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        // The name of a ring this ask lays. Only a lay reads the registry
+        // for it: an ask that finds the ring laid reads nothing.
+        let mut laid: Option<Box<str>> = None;
+        let before = || {
+            let name = self.registry.resolve_model_alias(model);
+            let name: Box<str> = name.as_deref().unwrap_or(model).into();
+            let rings = self.rings.lock();
+            let kept = rings.iter().find(|(kept, _)| *kept == name);
+            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            laid = Some(name);
+            kept
+        };
+        let ring = generation.ring(|members| self.fixed_facts(members), before);
+        if let Some(name) = laid {
+            let mut rings = self.rings.lock();
+            rings.retain(|(kept, _)| *kept != name);
+            rings.insert(0, (name, Arc::clone(ring)));
+            rings.truncate(RINGS_KEPT);
+        }
+        ring
     }
 
     /// How many of the holder's rows name an engine family, and how many a
@@ -1744,15 +1793,33 @@ impl Objects<Members> {
         self.unstated.load(Relaxed)
     }
 
-    /// What `row` states for a request's hard demands, as a lent list
-    /// carries it. A controller's holder states its own number for the
-    /// runtime of a row that states none ([`Self::numbering_wires`]).
-    fn demands_of(&self, row: &RowRemainder) -> DemandFacts {
-        let mut demands = row.demand_facts;
-        if self.numbers_wires && demands.runtime == 0 {
-            demands.runtime = wire_number(&row.engine_kind, row.wire_modes);
+    /// What `row` states for a request's hard demands, as a lent list carries it. A controller's
+    /// holder numbers the runtime of a row that states none ([`Self::numbering_wires`]). A row
+    /// whose block states nothing is read for references and pipeline by its labels.
+    fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
+        let stated = row.demand_facts;
+        let runtime = match stated.runtime {
+            0 if self.numbers_wires => wire_number(&row.engine_kind, row.wire_modes),
+            runtime => runtime,
+        };
+        let blank = stated == DemandFacts::default();
+        let (cache_salt, extra_key) = labels::cache_partition_support(worker);
+        DemandFacts {
+            runtime,
+            references: stated.references || (blank && labels::accepts_media_refs(worker)),
+            host_pipeline: stated.host_pipeline || (blank && labels::runs_gateway_pipeline(worker)),
+            window: stated.window,
+            decoding: stated.decoding,
+            realtime: worker.is_realtime_capable(),
+            support: RouteSupport {
+                cache_salt,
+                extra_key,
+                stripped_decode: *worker.worker_type() == WorkerType::Decode
+                    && labels::worker_takes_stripped_refs_side(worker),
+                media_hints: labels::worker_applies_hints(worker),
+                media_detail: labels::worker_takes_item_detail(worker),
+            },
         }
-        demands
     }
 
     /// What the holder's rows say of each of `members`, in order; `None`,
@@ -1780,12 +1847,7 @@ impl Objects<Members> {
                         laid.remainder.vision,
                     ),
                     id: Some(laid.remainder.standing.row),
-                    // As the row states (`demands_of`), but realtime, which
-                    // no registration's block states, is the object's own.
-                    demands: DemandFacts {
-                        realtime: member.is_realtime_capable(),
-                        ..self.demands_of(&laid.remainder)
-                    },
+                    demands: self.demands_of(&laid.remainder, member.as_ref()),
                 },
                 reach: Reach::of(&laid.remainder),
             })

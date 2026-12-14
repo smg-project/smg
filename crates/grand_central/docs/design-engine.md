@@ -25,7 +25,7 @@ No stage is kept unless both documents were validated over one stage table: the 
 A profile's stages are built from its own block, the document's `view`, its `signals` and the `plugins` entry of each plugin the profile names.
 A change to `signals` rebuilds every profile.
 For the view, `AppliedSpec::keep_from` compares the fields that `ViewSpec::same_for_stages` checks.
-A change to `view.headers`, `view.routing_key` or both keeps the stages if the other fields agree.
+A change to `view.headers`, `view.priority`, `view.routing_key` or any of them keeps the stages if the other fields agree.
 A change to any other view field rebuilds every profile.
 
 A changed `plugins` entry builds anew the profiles that name its plugin, and no other.
@@ -307,7 +307,7 @@ pub struct RequestFacts<'a> {
     pub model: &'a str,            // the resolved model id
     pub phase: Phase,              // Single, Prefill, Decode or Encode
     pub tenant: Identity<'a>,      // the tenant
-    pub priority: i32,             // priority band
+    pub priority: i32,             // the requested band on entry, the cut band in a stage's view
     pub streaming: bool,
     pub max_output_tokens: u32,
     pub prompt_tokens: u32,        // the prompt's token ids, counted; 0 for a request of text alone
@@ -592,19 +592,21 @@ The pick is the profile's own picker's (the table's first four rows).
 Under round robin such a request and a new key's first request take the turns of one rotation, the list's own.
 A request that states a key takes the full path, where the rule places it.
 
-A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`, is decided by one pick as well, for a request that states no key the ring places by: no routing key and no client's value.
-The ring ranks no row for such a request, and on the full path `best` draws it a worker by the decision's seed.
+A lone `consistent-hash` under bare `best` also uses one pick for a request with neither a session key nor a client key.
+The ring must have neither `prefix_tokens` nor `bounded_load`.
 The profile holds no filter beyond the health tests, and its binding names no sessions rule, no shadow and no canary.
-The pick is the same draws (the table's last row).
+With no key the ring ranks no row, so the short path tries up to eight draws from one fresh seed on the calling thread.
+After eight misses the full path runs, where `best` uses the decision's seed to break ties.
+
 A request that states either value takes the full path, where the ring places it.
-So does every request under the prefix form of the ring, under a bounded-load rule, beside a second scorer and under another picker.
+Only a session key can use `session_key_keeps_overloaded_owner`.
 
 1. The engine asks `maker.plain()`.
    The request takes the short path where all of this holds:
 
    - the request is plain and a single one;
 
-   - the document states no tenant's highest band (`tenants`), or the engine's own placing call asks: under such a document a request that its host's maker hands is built, so that its band is cut;
+   - the document neither states nor reads priority, or the engine's own placing call asks with the [cut band](policy-spec.md#tenants).
 
    - the host handed one list;
 
@@ -622,7 +624,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
    | `best` | With no scorer that orders the workers, every worker ties. It draws among them as `random` does, by the same rule. |
-   | the `manual` picker under a rule of assignment `random`, and `best` behind the hash ring keyed by a key's own text | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
+   | the `manual` picker under a rule of assignment `random`, and bare `best` behind a lone plain ring | With no key, try up to eight draws as for `random`. If none succeeds, take the full path. Together these draw uniformly among eligible workers. |
 
    Where no worker of the list is eligible, the request takes the full path.
    Where the engine's one read of the list found no eligible worker, the list remembers it under the process's count of published worker states.
@@ -704,8 +706,11 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where it refuses that worker, the call decides again among the workers the rule takes.
    Under the crate's own `passthrough`, which picks in the list's order, the call decides no second time there: the rule is asked on of the list in that order, from the worker behind the pick, and the first eligible worker it takes is the request's place.
    A document that keeps a sample of its decisions or takes a word on a lease, a host's own picker and a call that holds places already keep the second decision.
+   A retry that one pick answers is picked among the workers its rule takes (a retry, below).
 
-   A pair and an encode request take the full path, and they are held to their rule's workers the same way where a picker that may decide a side of the pair takes turns.
+   A pair and an encode request take the full path, and they are held to their rule's workers the same way where a profile that may decide a side of the pair holds it.
+   Such a profile's picker takes turns, or it draws no two rows and one of its scorers orders that side by its rows.
+   Under the crate's own pickers that draw two rows a pair's rule is asked of the pick.
    The rule is asked of every prefill and then of every decode ahead of the first decision.
    For a pair's own request that states a hard demand it is asked among the workers that meet the demand.
    A list of which it refuses a worker and takes another is decided among the workers it takes, and a list of which it refuses none takes the turn a request with no rule takes.
@@ -723,8 +728,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    The picker's word and the scorers' are read by the request's model, ahead of the request's facts, where one binding takes the model's every request.
    They are read of that binding's profile and of its canary's: a canary decides the requests it takes, and the hold is asked ahead of the key and the seed that say which of the two decides one.
-   For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those pickers takes turns.
-   A request that is then decided under pickers that keep no order is decided among its rule's workers all the same.
+   For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those profiles holds a side.
+   A request that is then decided under profiles that hold none is decided among its rule's workers all the same.
    A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile: the call states the facts a binding's match reads, once for the hold, and reads the two words of the profiles of the binding they find, its own and its canary's.
    The decision behind the hold states the same facts, so the hold and the decision find one binding.
 2. If no stage of the document needs lease events, that is all.
@@ -785,7 +790,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    At one seed the decision names the same workers, issues the same lease and tells each stage the same as the decision over the built request.
    Under a document where a count of sends is all that takes a lease's event, and no sample is kept, the bare decision issues no lease.
    Neither does the decision over a single request that the one call built (section 6).
-   No routing key is derived, no block is hashed, no ring is asked, and the decision reads no header.
+
+   This pass derives no routing key, hashes no block and asks no ring.
+   Its picker and scorer read no header.
    A document that keeps a sample keeps one as on the whole pass.
    The list's value keeps the place's answer beside the profile one pick decides (5.2).
    A host's own maker states its request's seed where it builds the request, so its request is built.
@@ -839,21 +846,46 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under 16 it draws only where no filter refuses a worker: the request names no worker tried or excluded, is held to no places and stands under no veto of its host, and every worker of the list publishes its routing state available; a request with a session key is not drawn under 16, and neither is a list that holds the ranks of a data-parallel engine.
    Every other decision under 16 has every record written and is the whole pass's.
    The two workers such a draw hands out are the two the whole pass hands out for that seed, in that order; a worker whose state moved since the list said so ends the draw at once where the draw asks about it, and the whole pass decides as if nothing had been drawn.
-   A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written.
+
+   When both sides use power of two, each compares at most two candidates and writes a record for each place it tries.
    A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object.
-   A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
-   Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
-   A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
+
+   A drawn pair asks the host's gate only for the places it tries, once per place.
+   With no refusals at the gates or in the sets, the targets and trace match the whole pass for that seed.
+   Without a set, a draw can miss a refusal and pick a different pair from the whole pass.
+   The trace counts every prefill unless the prefill draw excludes a place or retries.
+
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
-   The trace of a pair whose prefill draw went past a refused place counts no survivors.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
-   Where the draws give up, the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
-   That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
-   The trace of that decision keeps the request's seed, from which the whole decision replays.
+
+   Only an eligible power-of-two pair borrows refusal views from the worker snapshot (`PairAdmission::refused_places`).
+   Each view must match its list in size and order.
+   Prefills use theirs only with `has-capacity`, decodes only with `has-room`.
+   Each side draws among the places left open and still checks each drawn place at the gate.
+
+   An exact view matches the whole pass when every other filter keeps every open place and the draw needs no retries.
+   A hint with one open place draws that place alone if its filters keep it.
+   An all-open or all-refused view uses live draws by position.
+   With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
+
+   Prefills draw from the request seed and decodes from a stream seeded by its first value.
+   A lost rank shrinks the next draw's range.
+   With a view, a place that fails a filter spends the refusal budget once across hinted and live draws.
+   Live draws use the remaining budget when the view reports zero open ranks or eight draws hit missing ranks or previously refused places.
+   A live draw that repeats a refused place draws a fresh rank among the untried places.
+   After a retry, ties use the side's stream past the draws.
+
+   If the draws give up, the whole pass reuses the gate answers and checks the remaining places.
+   After a filter rejects a place or a draw loses a rank, that pass masks the seed so spent values cannot bias the pick.
+   The trace keeps the original seed.
+
    A drawn pair of either kind asks both lists again behind its draws, whose host's answers take their own time: a worker that turned not available meanwhile leaves the pair to the whole pass.
    A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the draws do not give up behind a place the host's admission refuses; and where the document names no shadow and reads neither signal cells nor affinity.
    Every other pair has every record of both lists written.
-   Where the draws give up behind a place the host's admission refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
+
+   If a draw fails after either side's gate filter rejects a place, the prefill list uses the whole pass for a tenth of a second.
+   Losing a rank alone or discarding a completed pick after availability changes leaves later draws enabled.
+
    A request whose session key holds no pin is decided on a draw too, where its sessions rule leaves a new key to a profile whose picker takes turns and whose filters are one test of a worker's record.
    The worker the list's counter points at has its record written first, with no turn taken.
    Where the filters keep that worker, the workers the draw then takes have theirs written, and so has a worker that another request claimed for the key meanwhile.
@@ -883,7 +915,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    An encoder that is open under the veto keeps it standing for every other.
    So classic may still send an item to an encoder over its thresholds where the engine does not.
    That is beside an open encoder that serves no pair classic can place (section 9.2).
-   A single request with a routing key keeps its key's worker over the overload veto, beside free workers too, where its binding does not shed, the plain ring alone places its profile and every worker it may take is a single worker.
+
+   Under `single`, a ring with `session_key_keeps_overloaded_owner: true` keeps a session on its overloaded owner even beside free workers.
+   The binding must steer and every eligible worker must be a single worker.
    A sessions rule adds conditions of its own.
    Over workers of another role the veto stands, and the key passes on to the next worker its ring reaches.
 
@@ -921,7 +955,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
 11. The answer is the decision with its lease.
 
-**A retry** names the workers it tried and takes the full path.
+**A retry** names the workers it tried and takes the full path, but for the two below that a set's turn or one pick answers.
 How its tried workers are widened:
 
 - Where its list holds several workers of one engine, the ranks of a data-parallel engine, the engine over worker lists names every worker of a tried worker's engine as tried before the key's pin is read and the filters run.
@@ -936,6 +970,25 @@ Over a list whose every worker is available, no record is written and no worker 
 The workers it has not tried take their own rotation's turn, read off the list's fixed rows.
 Over any other list of 16 workers or more, every record is written at once and the full path decides.
 The answer is the full path's either way, to its targets and its trace.
+
+The one call for a request (`InProcess::place`) picks one more retry with no request built, on its first ask.
+It does so where no stage, count of sends or session table takes a lease's events and no sample is kept.
+That is a retry that is plain but for its attempt, the workers it tried, its route's rule and a hard demand that every worker of its list meets.
+Its place is one that a pick decides for every request, under the built-in `passthrough`, `random` or `best`.
+The pick is the picker's own rule over the list (step 1's table), held off the workers tried where the profile lists `not-tried`.
+`passthrough` so takes the first eligible worker that the retry did not try, and a draw is uniform over those workers.
+The pick is made among the workers the route's rule takes.
+The rule is asked of each worker the pick lands on that is eligible and that the retry did not try, and of the pick once more.
+It is asked there of four workers at the most, as many as a decision names targets.
+Where it refuses all four, the pick names nobody: the rule is asked of the whole list only behind a decision, as before.
+A rule that refuses the pick at that second call sends the retry on as a first attempt whose pick it refuses.
+Under `passthrough` the rule is then asked on of the workers behind the pick, a walk that leaves no worker out.
+So a retry that states a rule is picked there only where each worker it tried stands ahead of the pick.
+No road then hands a retry a worker it tried while another can be sent to.
+Where the pick names nobody, the retry takes the full path, which hands a tried worker again where no other is left.
+A retry that names a worker it tried, over a list of ranks and under a profile that lists `not-tried`, takes the full path too.
+So does one under a host's own picker or beside a scorer.
+So does one whose demand a worker of its list fails: the full path holds it to the workers that meet the demand.
 
 Every other retry is decided as a first attempt is, by the full path where its draw keeps nobody.
 That is a retry under a document that holds a profile of another kind, and one under 16 workers over a list where a worker is not available.

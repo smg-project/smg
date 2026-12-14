@@ -89,6 +89,7 @@
 //! the trim of what the routing side booked.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt::Debug,
     sync::{
@@ -118,6 +119,7 @@ use crate::{
     identity::{
         basic::{try_http_client, ConnectionMode, Worker},
         endpoint::Endpoint,
+        metadata::http_route_url,
     },
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
@@ -387,9 +389,7 @@ impl NativeLoadsPath {
         }
     }
 
-    /// Where to probe this route on `worker`: its HTTP dial base (the SNI
-    /// origin when a pinned TLS client dials an IP-hosted backend, else the
-    /// rank-free base URL without the router's `@rank` suffix).
+    /// The load route on the worker's rank-free HTTP base or pinned SNI origin.
     fn probe_url(self, worker: &Arc<dyn Worker>) -> String {
         let base = worker.http_base_url();
         match self {
@@ -401,9 +401,9 @@ impl NativeLoadsPath {
                 [card] => {
                     let model: String =
                         url::form_urlencoded::byte_serialize(card.id.as_bytes()).collect();
-                    format!("{base}/loads?model={model}")
+                    http_route_url(base, &format!("/loads?model={model}"))
                 }
-                _ => format!("{base}/loads"),
+                _ => http_route_url(base, "/loads"),
             },
         }
     }
@@ -412,7 +412,8 @@ impl NativeLoadsPath {
     /// `core` degrade gracefully: an engine that does not report them omits
     /// the fields, which deserialize to `None`.
     fn engine_url(base: &str) -> String {
-        format!("{base}{ENGINE_LOADS_ROUTE}?include=core,disagg,queues,memory")
+        let route = format!("{ENGINE_LOADS_ROUTE}?include=core,disagg,queues,memory");
+        http_route_url(base, &route)
     }
 }
 
@@ -511,6 +512,14 @@ impl NativeLoadsFile {
     }
 }
 
+/// Publishes readings under the term and policy generation at poll start or push receipt.
+pub trait OverloadWriter: Send + Sync {
+    /// Terms increase on takeover. Within a term each new policy advances the generation.
+    fn version(&self) -> Option<(u64, u64)>;
+    /// Reject stale readings and return whether the worker's flag changed.
+    fn write(&self, worker: &Arc<dyn Worker>, overloaded: bool, version: (u64, u64)) -> bool;
+}
+
 /// The routing side as the load monitor sees it: whoever reads the loads the
 /// monitor publishes and books requests on workers. The gateway's policy
 /// registry implements it; the monitor names no policy.
@@ -522,19 +531,16 @@ pub trait LoadConsumer: Send + Sync {
     /// still holds there.
     fn reconcile_in_flight(&self, worker: &dyn Worker);
 
-    /// Whether the monitor asks `worker` for its load. A worker the routing
-    /// side says no of is no member of a tick: no poll goes to it, no load
-    /// stream is wanted for it, and a tick judges and trims nothing on it.
-    /// Yes by default. A host that cannot dial every worker of its registry
-    /// says which it can. A record pushed for a worker it says no of is
-    /// still taken and judged: the push asks nothing here.
-    ///
-    /// The answer is read at each tick. A worker whose answer turns from
-    /// yes to no keeps its last published report and its last verdict: a
-    /// tick prunes and judges its members alone. Both stand until the
-    /// monitor evicts the worker's loads, as at its removal, or resets. A
-    /// host that answers by a fact of the worker's life leaves neither
-    /// behind.
+    /// A host that owns its verdicts takes each reading, including repeats.
+    /// Missing reports, evictions and resets leave those verdicts alone.
+    fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+        None
+    }
+
+    /// A worker excluded at a tick is neither polled nor trimmed, and
+    /// wants no load stream. Pushed records are still taken and judged.
+    /// A change to false keeps the last report and the monitor's verdict
+    /// until eviction or reset.
     fn polls(&self, _worker: &dyn Worker) -> bool {
         true
     }
@@ -550,10 +556,11 @@ pub trait LoadConsumer: Send + Sync {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
-    /// When each row of the report last had each of its two fixed token
-    /// counts stated: one statement a row, in the rows' order. A row comes
-    /// and goes with its statement ([`Self::retain_rows`]).
-    counts_stated: Vec<CountsStated>,
+    /// Minimum expected DP rank count (1 for pinned workers; declared `dp_size`
+    /// or polled width for unpinned workers so partial pushes stay incomplete).
+    expected_dp_ranks: usize,
+    /// The term, generation and token count times travel with each rank.
+    samples: Vec<RankSample>,
     /// A record came while the pusher was not `Ready`: its rank is on file
     /// and its engine series is held. The file stays in the flush's queue
     /// until a flush finds the pusher `Ready`: that one writes every
@@ -564,26 +571,116 @@ struct PushedFile {
     queued: bool,
 }
 
+fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
+    if worker.dp_rank().is_some() {
+        return 1;
+    }
+    if worker.metadata().spec.runtime_type == RuntimeType::Vllm {
+        // Multi-frontend vLLM serves a subset of cluster-wide `dp_size` labels,
+        // so use only verified `spec.dp_size`; otherwise floor at 1 and learn from polls.
+        return worker.dp_size().unwrap_or(1).max(1);
+    }
+    let declared = worker.dp_size().or_else(|| {
+        let labels = &worker.metadata().discovered_labels;
+        let dp = labels.get("dp_size").and_then(|v| v.parse::<usize>().ok());
+        let attn = labels
+            .get("attn_dp_size")
+            .and_then(|v| v.parse::<usize>().ok());
+        match (dp, attn) {
+            (None, None) => None,
+            _ => dp.unwrap_or(1).checked_mul(attn.unwrap_or(1)),
+        }
+    });
+    declared.unwrap_or(1).max(1)
+}
+
+type PolledRankWidth = (Weak<dyn Worker>, usize);
+
+fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
+    weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
+}
+
+/// Count distinct considered DP ranks in `load`, capped at `MAX_RANKS` (zero heap alloc).
+fn distinct_dp_ranks(load: &WorkerLoadResponse) -> usize {
+    let mut seen = [0_i32; value_bounds::MAX_RANKS];
+    let mut count = 0;
+    for row in &load.loads {
+        if value_bounds::considers(None, row.dp_rank) && !seen[..count].contains(&row.dp_rank) {
+            seen[count] = row.dp_rank;
+            count += 1;
+            if count == value_bounds::MAX_RANKS {
+                break;
+            }
+        }
+    }
+    count
+}
+
+/// Whether a poll carries per-rank telemetry (gRPC `GetLoads`, even when KV
+/// capacity is unprofiled, or HTTP with absolute token capacity) rather than an
+/// aggregated ratio-only `/metrics` scrape.
+fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool {
+    is_grpc || load.has_absolute_token_data()
+}
+
+/// Whether a poll establishes the complete set of managed DP ranks.
+///
+/// Requires absolute token capacity on non-empty responses so ratio-only
+/// `/metrics` scrapes and zero-capacity partial gRPC replies (e.g. from older
+/// servicers) cannot shrink an established rank width or retract pushed ranks.
+fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
+    if load.loads.is_empty() {
+        load.dp_rank_count <= 0
+    } else {
+        load.has_absolute_token_data() && load.lists_every_rank()
+    }
+}
+
+/// Floor a non-empty per-rank poll's `dp_rank_count` at the worker's static
+/// declared DP width while leaving aggregated ratio-only `/metrics` scrapes complete.
+fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResponse) {
+    let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+    if !load.loads.is_empty()
+        && load.ranks_are_dp_ranks()
+        && carries_per_rank_telemetry(is_grpc, load)
+    {
+        let declared = pushed_expected_dp_ranks(worker);
+        if declared > 1 {
+            load.dp_rank_count = load
+                .dp_rank_count
+                .max(i32::try_from(declared).unwrap_or(i32::MAX));
+        }
+    }
+}
+
 impl PushedFile {
-    /// An empty report that the first record of `pusher` starts.
-    fn started_by(pusher: &Arc<dyn Worker>) -> Self {
+    fn pushed_by(&self, worker: &Arc<dyn Worker>) -> bool {
+        Arc::ptr_eq(&self.pusher, worker)
+    }
+
+    /// An empty report started by `pusher`, seeded with any pre-push polled width.
+    fn started_by(pusher: &Arc<dyn Worker>, polled_expected: usize) -> Self {
+        let expected_dp_ranks = if pusher.dp_rank().is_some() {
+            1
+        } else {
+            pushed_expected_dp_ranks(pusher).max(polled_expected)
+        };
         Self {
             report: WorkerLoadResponse::default(),
+            expected_dp_ranks,
             pusher: Arc::clone(pusher),
-            counts_stated: Vec::new(),
+            samples: Vec::new(),
             series_held: false,
             queued: false,
         }
     }
 
-    /// Keeps the rows `keep` says to, each with the statement of its two
-    /// counts: a row that goes takes its statement along, so the two stay
-    /// in one order. `keep` may write the row and its statement.
+    // When a rank leaves, remove its sample at the same index.
     fn retain_rows(
         &mut self,
-        mut keep: impl FnMut(&mut SchedulerLoadSnapshot, &mut CountsStated) -> bool,
+        mut keep: impl FnMut(&mut SchedulerLoadSnapshot, &mut RankSample) -> bool,
     ) {
-        let stated = &mut self.counts_stated;
+        let stated = &mut self.samples;
         let (mut read, mut kept) = (0, 0);
         self.report.loads.retain_mut(|row| {
             let mut own = stated.get(read).copied().unwrap_or_default();
@@ -600,6 +697,32 @@ impl PushedFile {
         stated.truncate(kept);
     }
 
+    // Other consumers still need the telemetry of ranks last seen under an older policy or term.
+    fn for_verdict<'a>(
+        &self,
+        report: &'a WorkerLoadResponse,
+        version: Option<(u64, u64)>,
+    ) -> Cow<'a, WorkerLoadResponse> {
+        if self
+            .samples
+            .iter()
+            .all(|sample| sample.counts_for_verdict(version))
+        {
+            return Cow::Borrowed(report);
+        }
+        let current = |row: &&SchedulerLoadSnapshot| {
+            self.report
+                .loads
+                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                .ok()
+                .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+        };
+        Cow::Owned(WorkerLoadResponse {
+            loads: report.loads.iter().filter(current).cloned().collect(),
+            ..Default::default()
+        })
+    }
+
     /// One rank of the report goes to its engine series. A file is reached
     /// through the lock of the reports alone, so every live write of a
     /// pusher's series is made under that lock, where the sentinel is
@@ -614,36 +737,49 @@ impl PushedFile {
     }
 }
 
-/// When each of the two fixed token counts of one rank's row was last
-/// stated: the sample instant of the record of the stream that stated it,
-/// or of the poll's answer laid on the row. A record that leaves a count
-/// out keeps it, and says by these how old it is
-/// ([`SchedulerLoadSnapshot::kept_used_tokens_age_ms`]).
-///
-/// Held for each row of a file, in a report of one rank and of several. A
-/// reader dates a kept count by its row's own sample instant less the
-/// count's age, and the row states that instant beside the age
-/// ([`SchedulerLoadSnapshot::sampled_at`]): no other rank's record moves
-/// it. A row that is new on the file has had nothing stated.
+/// A push can omit either fixed token count. Its age then dates back to
+/// the push or poll that supplied it, measured from this rank's sample
+/// instant regardless of when another rank reported.
 #[derive(Clone, Copy, Default)]
-struct CountsStated {
+struct RankSample {
+    version: Option<(u64, u64)>,
     used: Option<Instant>,
     total: Option<Instant>,
+    verdict_excluded: bool,
 }
 
-impl CountsStated {
-    /// Both counts stated at `at`: a poll's answer states every figure of
-    /// its entry.
-    fn both(at: Instant) -> Self {
+impl RankSample {
+    fn belongs_to(&self, version: Option<(u64, u64)>) -> bool {
+        self.version == version
+    }
+
+    fn counts_for_verdict(&self, version: Option<(u64, u64)>) -> bool {
+        !self.verdict_excluded && (version.is_none() || self.belongs_to(version))
+    }
+
+    // A receipt breaks ties only within one term and generation. Either
+    // source can finish after a newer version has already updated the rank.
+    fn keeps_rank(&self, version: Option<(u64, u64)>, pushed_since: bool) -> bool {
+        self.version > version || (pushed_since && self.belongs_to(version))
+    }
+
+    fn polled(at: Instant, version: Option<(u64, u64)>) -> Self {
         Self {
+            version,
             used: Some(at),
             total: Some(at),
+            verdict_excluded: false,
         }
     }
 
-    /// Dates the two counts of `entry`, the row a record sampled at `at`
-    /// has just written.
-    fn date(&mut self, entry: &mut SchedulerLoadSnapshot, at: Instant) {
+    fn date(
+        &mut self,
+        entry: &mut SchedulerLoadSnapshot,
+        at: Instant,
+        version: Option<(u64, u64)>,
+    ) {
+        self.version = version;
+        self.verdict_excluded = false;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
@@ -778,6 +914,9 @@ pub struct WorkerMonitor<G> {
     /// answer: the lock rule of [`LoadSink`]. Each report stands with the
     /// incarnation that started it ([`PushedFile`]).
     pushed_reports: Mutex<FxHashMap<String, PushedFile>>,
+    /// Pre-push DP rank width learned from polls per URL; consumed when the
+    /// incarnation starts its [`PushedFile`].
+    polled_dp_ranks: Mutex<FxHashMap<String, PolledRankWidth>>,
     /// The workers whose report changed since the last coalesced publish,
     /// each the incarnation that pushed, for the publish fence. A file's
     /// mark keeps its pusher here once a window, so a record hashes no URL
@@ -788,8 +927,7 @@ pub struct WorkerMonitor<G> {
     /// What the polls did, for a host's read ([`Self::poll_totals`]). A
     /// group's tick adds to it, and nothing else does.
     poll_counts: Arc<PollCounts>,
-    /// The sink [`Self::new`] built, for the cases that read its receipts.
-    #[cfg(test)]
+    /// The sink [`Self::new`] built, to judge a poll while its rows are known.
     classic: Option<Arc<ClassicLoadSink<G>>>,
 }
 
@@ -811,7 +949,7 @@ type EngineAnswer = Vec<(Arc<dyn Worker>, Option<WorkerLoadResponse>)>;
 /// not state (`SchedulerLoadSnapshot::kept`) is the fresh snapshot's own,
 /// written at its making, and nothing here sets the mark. How old a kept
 /// token count is, which the entry offers by name with it, is written
-/// behind this call ([`CountsStated::date`]).
+/// behind this call ([`RankSample::date`]).
 fn keep_telemetry(
     fresh: &mut SchedulerLoadSnapshot,
     previous: SchedulerLoadSnapshot,
@@ -883,9 +1021,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// workers have been registered. Until then, `worker_load_manager`
     /// is still safe to read; it just stays empty.
     ///
-    /// The sink this builds writes its overload vetoes on the registry's
-    /// workers. The monitor's drop says no reset, so a host that drops the
-    /// monitor and keeps the registry takes the vetoes off with
+    /// By default the sink writes overload vetoes on the registry's workers.
+    /// Drop skips reset. A host keeping the registry clears them with
     /// [`WorkerRegistry::clear_all_overload_flags`].
     pub fn new(
         worker_registry: Arc<WorkerRegistry<G>>,
@@ -900,20 +1037,15 @@ impl<G: Generation> WorkerMonitor<G> {
             load_consumer,
             Arc::clone(&worker_load_manager),
         ));
-        #[cfg(test)]
-        let kept = Arc::clone(&classic);
         let mut monitor = Self::with_sink(
             worker_registry,
-            classic,
+            classic.clone(),
             default_interval_secs,
             engine_metrics,
             conditional_polling,
         );
         monitor.worker_load_manager = worker_load_manager;
-        #[cfg(test)]
-        {
-            monitor.classic = Some(kept);
-        }
+        monitor.classic = Some(classic);
         monitor
     }
 
@@ -944,11 +1076,11 @@ impl<G: Generation> WorkerMonitor<G> {
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
             pushed_reports: Mutex::new(FxHashMap::default()),
+            polled_dp_ranks: Mutex::new(FxHashMap::default()),
             pending_pushed: Mutex::new(Vec::new()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
             poll_counts: Arc::new(PollCounts::default()),
-            #[cfg(test)]
             classic: None,
         }
     }
@@ -979,28 +1111,18 @@ impl<G: Generation> WorkerMonitor<G> {
         self.poll_counts.totals()
     }
 
-    /// A load record pushed on a worker's KV-event stream (`KvEventBatch.load`,
-    /// the servicer's scheduler report for `dp_rank`, received at
-    /// `received_at`). Its fixed fields have the shape of a poll. It replaces
-    /// the rank's entry in the worker's report in place, goes to the overload
-    /// verdict and the wedged rule at once, which read the report where it
-    /// is, to its own rank's `smg_engine_*` gauges, set through the handles
-    /// kept for that rank, and into the shared snapshot, which routing
-    /// reads, in the next coalesced publish, which copies the report once
-    /// per window: a record allocates no report, key, label or timestamp of
-    /// its own. The report's `sampled_at` is the receipt less the record's
-    /// age and the one-way margin, what a policy releases its dispatch credit
-    /// against. Negative ranks and records for another virtual worker's rank
-    /// are ignored before updating freshness, liveness, metrics or routing
-    /// state, and before any reader of the record is called. A record that
-    /// finds no report, or the report of another worker, starts one for the
-    /// registry's worker at the URL alone, whatever its status: the sink
-    /// and the wedged rule hear a registered worker that is not `Ready`,
-    /// and its rows and its series are held back for the flush that finds
-    /// it `Ready`. Any other is dropped ahead of the report, the sink, the
-    /// series and the publish. Its worker is still marked as one whose
-    /// stream pushes, as for any record. A record of a rank the report does
-    /// not consider is dropped the same way, its worker marked the same.
+    /// Apply `KvEventBatch.load` for `dp_rank` at `received_at` unless a later version
+    /// already updated this rank. Overload and liveness see it immediately. Only a mix of
+    /// terms or policy generations needs a filtered report for overload. Routing
+    /// sees one copy per publish window. Dispatch credit uses `sampled_at`, the
+    /// receipt less the record's age and the one-way margin.
+    ///
+    /// Negative ranks and other virtual workers' ranks reach no reader and update
+    /// no state. Other records mark the stream live, even if the rank exceeds
+    /// the report's bounds or the handle cannot start a report. Only the current
+    /// handle at the URL can start or replace one. The sink and liveness still
+    /// hear a worker outside `Ready`, but its rows and gauges wait for a flush
+    /// that finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1015,8 +1137,9 @@ impl<G: Generation> WorkerMonitor<G> {
         {
             return;
         }
-        // An age the margin overflows, or one older than the clock, reads as
-        // sampled at the receipt.
+        // The policy or term can change while this record waits for the reports lock.
+        let version = self.classic.as_ref().and_then(|sink| sink.version());
+        // Use receipt time if adding the margin overflows or the sample predates the clock.
         let sampled_at = record
             .age()
             .checked_add(PUSHED_ONE_WAY_MARGIN)
@@ -1028,42 +1151,35 @@ impl<G: Generation> WorkerMonitor<G> {
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
             state.note_load_record();
+            state.enable_load_timeline();
+        } else {
+            worker.enable_load_timeline();
         }
-        // A rank the report does not consider: the record said the stream
-        // works, above, and is dropped ahead of the report, the sink and
-        // the series.
         if !value_bounds::considers(worker.dp_rank(), dp_rank) {
             return;
         }
-        // A worker's entry is made on its first record; the lookup that
-        // finds it copies no key.
+        // Only the first record needs to copy the key.
         let mut reports = self.pushed_reports.lock();
-        // The status is read under this hold, for the series below. A
-        // leave's eviction takes the hold behind the status's change, and
-        // writes the sentinel there with the report it removes: a record
-        // behind that eviction reads the change, and one ahead of it has
-        // its series under that sentinel.
+        // Eviction writes its sentinel under this lock after changing status.
+        // We either see that change or publish the gauges before the sentinel.
         let ready = runtime
             .as_deref()
             .map_or_else(|| worker.status(), |state| state.status())
             == WorkerStatus::Ready;
-        let mut on_file = reports
-            .get_mut(url)
-            .filter(|file| Arc::ptr_eq(&file.pusher, worker));
+        let mut on_file = reports.get_mut(url).filter(|file| file.pushed_by(worker));
         if on_file.is_none() {
-            // A report is on file for the registry's worker at its URL
-            // alone, by identity, and holds that worker's records alone.
-            // Its status is not read: a worker that is not `Ready` still
-            // feeds the sink and the wedged rule, and the publish fence
-            // holds its rows back. A host ends a worker's stream after the
-            // registry let the worker go, and starts its successor's with
-            // no word to the monitor. So a record can land behind its
-            // worker's eviction or ahead of its predecessor's: it starts a
-            // report for the registry's worker and is dropped for any other.
+            // Streams can outlive removal or start before the old report's eviction.
+            // The registry's handle identifies which worker can start a report.
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
-            let started = PushedFile::started_by(worker);
+            let polled_expected = self
+                .polled_dp_ranks
+                .lock()
+                .remove(url)
+                .filter(|(w, _)| same_worker_weak(w, worker))
+                .map_or(1, |(_, width)| width);
+            let started = PushedFile::started_by(worker, polled_expected);
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -1077,20 +1193,15 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             on_file = reports.get_mut(url);
         }
-        // On file: made just above when it was not.
         let Some(file) = on_file else {
             return;
         };
         let report = &mut file.report;
-        // What a poll would have put in the rank's entry, with the telemetry
-        // the record left out (an event batch's record is the core only)
-        // kept from the last record that carried it.
-        // The record's named values are its own: the entry's list is this
-        // record's, and none of the last record's is kept.
+        // A partial push keeps omitted telemetry from the last report that
+        // supplied it. The push always replaces the full list of named values.
         let mut fresh = record.snapshot();
         fresh.dp_rank = dp_rank;
-        // The entry states its own sample. The report's instant is its
-        // last record's, of whatever rank.
+        // Each rank keeps its own sample time. The report dates its last push.
         fresh.sampled_at = Some(sampled_at);
         // The values the record named and its snapshot does not hold were
         // dropped at the snapshot's bounds. They are counted here, where
@@ -1103,6 +1214,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank)
         {
+            Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at) => {
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
@@ -1110,28 +1222,35 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+                report.dp_rank_count =
+                    i32::try_from(report.loads.len().max(file.expected_dp_ranks))
+                        .unwrap_or(i32::MAX);
                 // A row that is new on the file has had nothing stated.
-                file.counts_stated.insert(at, CountsStated::default());
+                file.samples.insert(at, RankSample::default());
                 at
             }
         };
-        // A token count the entry keeps is offered by name as old as its
-        // last statement, for each rank of the report: the age counts back
-        // from the entry's own sample.
-        if let Some(stated) = file.counts_stated.get_mut(at) {
-            stated.date(&mut report.loads[at], sampled_at);
+        if let Some(stated) = file.samples.get_mut(at) {
+            stated.date(&mut report.loads[at], sampled_at, version);
         }
         report.sampled_at = Some(sampled_at);
-        // The sink takes the receipt and judges the report where it is,
-        // under this hold of the reports: its receipt and the row stand
-        // together.
-        self.sink
-            .record(worker, dp_rank, &*report, received_at, sampled_at);
+        // Keep the receipt and its row under the same lock. Skip `for_verdict`
+        // cloning when overload protection is disabled on this worker.
+        if let Some(classic) = &self.classic {
+            let reading = if worker.metadata().overload.is_enabled() {
+                file.for_verdict(&file.report, version)
+            } else {
+                Cow::Borrowed(&file.report)
+            };
+            classic.record_at(worker, dp_rank, &reading, received_at, version);
+        } else {
+            self.sink
+                .record(worker, dp_rank, report, received_at, sampled_at);
+        }
         liveness::on_load_report(
             worker,
             runtime.as_deref(),
-            report.total_waiting_reqs(),
+            file.report.total_waiting_reqs(),
             record.engine_silence(),
             record.reports_every_step(),
             record.prefill_pending(),
@@ -1187,8 +1306,6 @@ impl<G: Generation> WorkerMonitor<G> {
         routing_needs_load || self.engine_metrics || overload_needs_load
     }
 
-    /// The poll decision of the sink [`Self::new`] built, by URL, for the
-    /// cases.
     #[cfg(test)]
     pub(crate) fn poll_mode(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         self.classic.as_ref().map_or(PollMode::Poll, |classic| {
@@ -1196,8 +1313,6 @@ impl<G: Generation> WorkerMonitor<G> {
         })
     }
 
-    /// Whether the sink [`Self::new`] built holds a receipt for `rank` of
-    /// `url`, for the cases.
     #[cfg(test)]
     pub(crate) fn has_receipt(&self, url: &str, rank: i32) -> bool {
         self.classic
@@ -1205,9 +1320,33 @@ impl<G: Generation> WorkerMonitor<G> {
             .is_some_and(|classic| classic.has_receipt(url, rank))
     }
 
-    /// A poll's answer for one worker, for the cases: the two halves the
-    /// tick runs for an engine ([`Self::reconcile_engine`]), the sink's
-    /// merge and the file's lay, under one hold of the reports.
+    /// Record a worker's polled DP rank width before any `PushedFile` exists,
+    /// preserving learned width across incomplete polls and updating on complete ones.
+    fn record_polled_rank_width(
+        &self,
+        worker: &Arc<dyn Worker>,
+        declared: usize,
+        polled_width: usize,
+        confirmed_complete: bool,
+    ) {
+        let mut polled = self.polled_dp_ranks.lock();
+        let prev = polled
+            .get(worker.url())
+            .filter(|(w, _)| same_worker_weak(w, worker))
+            .map_or(1, |(_, width)| *width);
+        let updated = if confirmed_complete {
+            declared.max(polled_width)
+        } else {
+            prev.max(polled_width).max(declared)
+        };
+        if updated > 1 {
+            polled.insert(worker.url().to_string(), (Arc::downgrade(worker), updated));
+        } else {
+            polled.remove(worker.url());
+        }
+    }
+
+    /// As in a tick, the sink and the file reconcile under one lock.
     #[cfg(test)]
     pub(crate) fn apply_polled_load(
         &self,
@@ -1215,35 +1354,43 @@ impl<G: Generation> WorkerMonitor<G> {
         load: &WorkerLoadResponse,
         polled_at: Instant,
     ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
+        let worker = self.worker_registry.get_by_url(url);
+        let mut adjusted;
+        let load = if let Some(worker) = worker.as_ref() {
+            adjusted = load.clone();
+            floor_declared_rank_count(worker, &mut adjusted);
+            &adjusted
+        } else {
+            load
+        };
         let mut reports = self.pushed_reports.lock();
         let mut ranks = PolledRanks::default();
         if let Some(classic) = self.classic.as_ref() {
-            let on_file = reports.get(url).map(|file| &file.report);
+            let on_file = reports
+                .get(url)
+                .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)))
+                .map(|file| &file.report);
             classic.merge(url, load, on_file, polled_at, &mut ranks);
         }
-        Self::lay_polled(&mut reports, url, load, &ranks, polled_at)
+        let file = reports
+            .get_mut(url)
+            .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
+        self.lay_polled(worker.as_ref(), file, load, &ranks, polled_at, None)
     }
 
-    /// The file's half of a poll's answer with rows for one member (`load`,
-    /// the report of `url`), by the ranks the sink named for the member's
-    /// engine: the row of a rank whose stream is the newer stays and is
-    /// handed back, any other takes the answer's entry for it, and the row
-    /// of a rank that leaves is dropped, so the worker's next pushed record
-    /// does not publish it again. A worker with no pushed record on file has
-    /// no report to lay: the poll's report stands on its own. Returns the
-    /// rows of the newer ranks and, when there are any, the report on file's
-    /// sample instant, for a publish that carries them over the poll's under
-    /// their own sample boundary. `polled_at` is the instant the poll's
-    /// report is dated at: a row that takes the answer's entry is sampled
-    /// then ([`SchedulerLoadSnapshot::sampled_at`]) and has its two fixed
-    /// token counts stated then ([`CountsStated`]), whatever other ranks
-    /// the file lists.
+    /// Return the ranks retained over the poll and their report's sample time.
+    /// Remove departing ranks so a later push cannot publish them again.
+    /// Retain the learned rank width per worker incarnation even before the
+    /// first push, and shrink it only on a confirmed membership change.
+    /// Each rank that takes the poll dates both token counts at `polled_at`.
     fn lay_polled(
-        reports: &mut FxHashMap<String, PushedFile>,
-        url: &str,
+        &self,
+        worker: Option<&Arc<dyn Worker>>,
+        file: Option<&mut PushedFile>,
         load: &WorkerLoadResponse,
         ranks: &PolledRanks,
         polled_at: Instant,
+        version: Option<(u64, u64)>,
     ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
         // A rollup from a gateway registered as a worker is keyed by
         // downstream worker, not by rank: its entries all say rank 0 and
@@ -1252,29 +1399,77 @@ impl<G: Generation> WorkerMonitor<G> {
         if !load.ranks_are_dp_ranks() {
             return (Vec::new(), None);
         }
-        let Some(file) = reports.get_mut(url) else {
+        let owner = worker.or_else(|| file.as_deref().map(|file| &file.pusher));
+        let pinned = owner.and_then(|w| w.dp_rank());
+        let is_grpc = owner.is_some_and(|w| *w.connection_mode() == ConnectionMode::Grpc);
+        let declared = owner.map_or(1, pushed_expected_dp_ranks);
+        let polled_width = if pinned.is_some() {
+            usize::from(!load.loads.is_empty())
+        } else {
+            // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
+            // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
+            let advertised = if is_grpc {
+                usize::try_from(load.dp_rank_count).unwrap_or(0)
+            } else {
+                0
+            };
+            distinct_dp_ranks(load).max(advertised)
+        };
+        let confirmed_complete = confirms_complete_ranks(load);
+        let Some(file) = file else {
+            if let Some(worker) = worker
+                .filter(|w| w.dp_rank().is_none() && self.worker_registry.is_current_handle(w))
+            {
+                self.record_polled_rank_width(worker, declared, polled_width, confirmed_complete);
+            }
             return (Vec::new(), None);
         };
         let on_file = file.report.loads.len();
+        let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
-            if ranks.newer.contains(&row.dp_rank) {
+            let pushed = ranks.newer.contains(&row.dp_rank);
+            let keep = stated.keeps_rank(version, pushed);
+            if !keep {
+                if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
+                    row.clone_from(entry);
+                    row.sampled_at = Some(polled_at);
+                    *stated = RankSample::polled(polled_at, version);
+                    return true;
+                }
+            }
+            if keep || pushed {
                 newer.push(row.clone());
                 return true;
             }
-            if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
-                // The row is the answer's from here: sampled at the poll's
-                // instant, with both counts stated then.
-                row.clone_from(entry);
-                row.sampled_at = Some(polled_at);
-                *stated = CountsStated::both(polled_at);
-                return true;
+            if ranks.leaving.contains(&row.dp_rank) {
+                false
+            } else {
+                // Exclude omitted pre-poll rows from overload verdicts until
+                // refreshed, but only when this poll actually wrote a verdict
+                // (empty polls on `OverloadWriter` hosts write no verdict).
+                if version.is_none() || !load.loads.is_empty() {
+                    stated.verdict_excluded = true;
+                }
+                true
             }
-            !ranks.leaving.contains(&row.dp_rank)
         });
         let report = &mut file.report;
-        if report.loads.len() < on_file {
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+        let retained = report.loads.len();
+        let departed = retained < on_file;
+        file.expected_dp_ranks = if pinned.is_some() {
+            1
+        } else if !stale_version && (confirmed_complete || departed) {
+            declared.max(polled_width).max(retained)
+        } else {
+            file.expected_dp_ranks.max(polled_width).max(declared)
+        };
+        report.dp_rank_count =
+            i32::try_from(retained.max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
+        if departed {
+            if let Some(classic) = &self.classic {
+                classic.retain_receipts(file.pusher.url(), report);
+            }
         }
         let sampled_at = if newer.is_empty() {
             None
@@ -1282,17 +1477,6 @@ impl<G: Generation> WorkerMonitor<G> {
             report.sampled_at
         };
         (newer, sampled_at)
-    }
-
-    /// The file's half of an answer that brought a member no row: the rows
-    /// of the ranks that leave are dropped. A report left without ranks
-    /// publishes nothing.
-    fn drop_leaving(reports: &mut FxHashMap<String, PushedFile>, url: &str, leaving: &[i32]) {
-        if let Some(file) = reports.get_mut(url) {
-            file.retain_rows(|row, _| !leaving.contains(&row.dp_rank));
-            let report = &mut file.report;
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
-        }
     }
 
     /// A batch of a group's answers, for the sink: every Ready worker of
@@ -1391,27 +1575,25 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// One engine's answer of a tick, reconciled with what its members'
-    /// streams pushed. The sink is told the answer whole, under the lock of
-    /// the reports, and names the ranks whose stream is the newer and the
-    /// ranks that leave the file; the file is laid by that answer under the
-    /// same hold, so a record that lands between the two is not undone.
-    /// Each member's answer then takes the rows of its newer ranks, and
-    /// every step after reads the report so reconciled. A fetch that failed
-    /// for every member is said with no lock held. Returns, by member,
-    /// whether its answer carried rank capacity
-    /// ([`PolledReport::carries_rank_capacity`]).
+    #[cfg(test)]
     fn reconcile_engine(
         &self,
         engine: &mut [(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
         polled_at: Instant,
     ) -> Vec<bool> {
-        // Whether the rank cache takes the answer as the worker's ranks is
-        // the answer's own fact, the one the merge reads too: asked before
-        // the stream's rows are laid over it, whose token capacity is not
-        // the answer's. The merge reads one fact more, the answer's count
-        // against its rows: a short answer feeds the cache and retracts no
-        // rank from the file.
+        self.reconcile_poll(engine, polled_at, None)
+    }
+
+    /// Reconcile ranks and judge the result under the reports lock so a
+    /// newer push cannot be undone. A failed fetch needs no lock.
+    fn reconcile_poll(
+        &self,
+        engine: &mut [(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
+        polled_at: Instant,
+        version: Option<(u64, u64)>,
+    ) -> Vec<bool> {
+        // Only the poll's own token counts qualify it for the rank cache.
+        // A short answer feeds the cache but retracts no rank from the file.
         let carries_rank_capacity: Vec<bool> = engine
             .iter()
             .map(|(_, response)| {
@@ -1431,56 +1613,68 @@ impl<G: Generation> WorkerMonitor<G> {
         let with_rows = engine
             .iter()
             .any(|(_, response)| response.as_ref().is_some_and(|load| !load.loads.is_empty()));
-        let read_at = Instant::now();
-        let mut kept = Vec::with_capacity(engine.len());
-        {
-            let mut reports = self.pushed_reports.lock();
-            let ranks = {
-                let answer: Vec<PolledMember<'_>> = engine
-                    .iter()
-                    .map(|(worker, response)| PolledMember {
-                        worker,
-                        answer: response.as_ref(),
-                        on_file: reports.get(worker.url()).map(|file| &file.report),
-                    })
-                    .collect();
-                if with_rows {
-                    self.sink.report(&answer, polled_at)
-                } else {
-                    PolledRanks {
-                        newer: Vec::new(),
-                        leaving: self.sink.report_empty(&answer, polled_at),
-                    }
-                }
-            };
-            for (worker, response) in engine.iter() {
-                kept.push(match response {
-                    Some(load) if !load.loads.is_empty() => {
-                        Self::lay_polled(&mut reports, worker.url(), load, &ranks, read_at)
-                    }
-                    Some(_) => {
-                        Self::drop_leaving(&mut reports, worker.url(), &ranks.leaving);
-                        (Vec::new(), None)
-                    }
-                    None => (Vec::new(), None),
-                });
+        for (worker, response) in &mut *engine {
+            if let Some(load) = response.as_mut() {
+                floor_declared_rank_count(worker, load);
             }
         }
-        // A worker polled because a rank's records went quiet (`fallback`)
-        // takes the poll's figures for the ranks that pushed nothing since
-        // the tick began. A rank that pushed since keeps the stream's row,
-        // in the report on file and in the report this poll publishes,
-        // whether the poll's answer names the rank or not.
-        for ((_, response), (newer, stream_sampled_at)) in engine.iter_mut().zip(kept) {
-            let Some(load) = response.as_mut().filter(|load| !load.loads.is_empty()) else {
+        let read_at = Instant::now();
+        let mut reports = self.pushed_reports.lock();
+        let ranks = {
+            let answer: Vec<PolledMember<'_>> = engine
+                .iter()
+                .map(|(worker, response)| PolledMember {
+                    worker,
+                    answer: response.as_ref(),
+                    on_file: reports
+                        .get(worker.url())
+                        .filter(|file| file.pushed_by(worker))
+                        .map(|file| &file.report),
+                })
+                .collect();
+            if with_rows {
+                self.sink.report(&answer, polled_at)
+            } else if let Some(classic) = &self.classic {
+                // Retain `newer` for ranks that pushed during an empty poll so
+                // `lay_polled` does not mark them `verdict_excluded`.
+                classic.report(&answer, polled_at)
+            } else {
+                PolledRanks {
+                    newer: Vec::new(),
+                    leaving: self.sink.report_empty(&answer, polled_at),
+                }
+            }
+        };
+        // As on file, ranks that pushed since the poll began keep their
+        // rows even if the answer omitted them. The rest take the poll.
+        for (worker, response) in engine {
+            let Some(load) = response else {
                 continue;
             };
-            // One sample instant per report, the earlier of the two: the
-            // carried rows keep their stream's, so the scorer releases
-            // no dispatch they never saw; the poll's own rows cost their
-            // in-flight dispatches once more until the next report, the
-            // safe side.
+            let mut file = reports
+                .get_mut(worker.url())
+                .filter(|file| file.pushed_by(worker));
+            let (newer, stream_sampled_at) = self.lay_polled(
+                Some(worker),
+                file.as_deref_mut(),
+                load,
+                &ranks,
+                read_at,
+                version,
+            );
+            if load.loads.is_empty() {
+                continue;
+            }
+            let pushed = newer.len();
+            // The earlier instant keeps credit for sends the push missed,
+            // even if the polled rows count them again until the next report.
+            // Two polls can carry the same push, so date their own rows.
             load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
+            if stream_sampled_at.is_some() {
+                for row in &mut load.loads {
+                    row.sampled_at.get_or_insert(read_at);
+                }
+            }
             let polled_rows = load.loads.len();
             for row in newer {
                 if let Some(entry) = load
@@ -1490,9 +1684,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 {
                     *entry = row;
                 } else {
-                    // A rank the answer does not name: the row goes in
-                    // before the first entry of a greater rank, its
-                    // rank's place where the answer is listed by rank.
                     let at = load
                         .loads
                         .iter()
@@ -1501,12 +1692,37 @@ impl<G: Generation> WorkerMonitor<G> {
                     load.loads.insert(at, row);
                 }
             }
-            // The rank count is never below the rows the report carries; a
-            // larger count of the poll's own stands, so a partial report
-            // stays partial for the readers that ask.
-            if load.loads.len() > polled_rows {
-                let carried = i32::try_from(load.loads.len()).unwrap_or(i32::MAX);
-                load.dp_rank_count = load.dp_rank_count.max(carried);
+            // Keep `dp_rank_count` at or above the rows carried and any learned
+            // unpinned per-rank width (already updated by `lay_polled` on
+            // confirmed shrinks), so incomplete/zero-capacity polls stay partial.
+            let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+            let mut min_count = if load.loads.len() > polled_rows {
+                load.loads.len()
+            } else {
+                0
+            };
+            if worker.dp_rank().is_none()
+                && load.ranks_are_dp_ranks()
+                && carries_per_rank_telemetry(is_grpc, load)
+            {
+                let learned = match file.as_deref() {
+                    Some(file) => file.expected_dp_ranks.max(file.report.loads.len()),
+                    None => self
+                        .polled_dp_ranks
+                        .lock()
+                        .get(worker.url())
+                        .filter(|(w, _)| same_worker_weak(w, worker))
+                        .map_or(0, |(_, width)| *width),
+                };
+                min_count = min_count.max(learned);
+            }
+            if min_count > 0 {
+                load.dp_rank_count = load
+                    .dp_rank_count
+                    .max(i32::try_from(min_count).unwrap_or(i32::MAX));
+            }
+            if let (Some(classic), Some(version)) = (&self.classic, version) {
+                classic.judge_poll(worker, load, file.as_deref(), pushed, version);
             }
         }
         carries_rank_capacity
@@ -1562,7 +1778,7 @@ impl<G: Generation> WorkerMonitor<G> {
             // nothing here: that one queued itself.
             let Some(file) = reports
                 .get_mut(worker.url())
-                .filter(|file| Arc::ptr_eq(&file.pusher, &worker))
+                .filter(|file| file.pushed_by(&worker))
             else {
                 continue;
             };
@@ -1584,12 +1800,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.series_held = false;
             }
             let report = &file.report;
+            let dp_rank_count =
+                i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
             fresh.push((
                 worker,
                 Arc::new(WorkerLoadResponse {
                     timestamp: timestamp.clone(),
                     version: "pushed".to_string(),
-                    dp_rank_count: report.dp_rank_count,
+                    dp_rank_count,
                     loads: report.loads.clone(),
                     aggregate: None,
                     sampled_at: report.sampled_at,
@@ -1729,8 +1947,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// stream that pushes goes off every registered worker. Last the
     /// monitor resets as its rebuild from the registry does: the shared
     /// snapshot is published empty, the probe memo goes, and the sink is
-    /// told the reset ([`LoadSink::reset`]). The monitor's own sink takes
-    /// every overload veto off the registry's workers there.
+    /// told the reset ([`LoadSink::reset`]). By default this clears the
+    /// registry's overload vetoes.
     ///
     /// The monitor then runs no task: its snapshot is empty, its probe memo
     /// is gone and its sink was told the reset. No pusher has a report on
@@ -1840,6 +2058,7 @@ impl<G: Generation> WorkerMonitor<G> {
         for pusher in &pushers {
             self.evict_worker_loads(pusher);
         }
+        self.polled_dp_ranks.lock().clear();
         self.stop_all_groups();
     }
 
@@ -1889,6 +2108,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // worker on a path that only runs on lag recovery.
         self.load_state.clear();
         self.native_loads_memo.clear();
+        self.polled_dp_ranks.lock().retain(|_, (w, _)| {
+            w.upgrade()
+                .is_some_and(|w| self.load_state.is_current_incarnation(&w))
+        });
         // What the sink keeps is void with the feed, and the sink is told:
         // the monitor's own drops its cache of rank loads and fails every
         // overload veto open.
@@ -2035,10 +2258,16 @@ impl<G: Generation> WorkerMonitor<G> {
             .remove_if(url, |_, file| file.is_of(worker));
         {
             let mut reports = self.pushed_reports.lock();
-            if reports
-                .get(url)
-                .is_none_or(|file| Arc::ptr_eq(&file.pusher, worker))
             {
+                let mut polled = self.polled_dp_ranks.lock();
+                if polled
+                    .get(url)
+                    .is_some_and(|(w, _)| same_worker_weak(w, worker))
+                {
+                    polled.remove(url);
+                }
+            }
+            if reports.get(url).is_none_or(|file| file.pushed_by(worker)) {
                 // The pushed report goes with the worker that pushed it: a
                 // replacement is polled until its own stream pushes. The
                 // sink forgets under this hold, so a record of the next
@@ -2145,7 +2374,7 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         let other = reports
             .get(worker.url())
-            .filter(|other| !Arc::ptr_eq(&other.pusher, worker) && !other.series_held)
+            .filter(|other| !other.pushed_by(worker) && !other.series_held)
             .map(|other| {
                 (
                     intern_model_label(other.pusher.model_id()),
@@ -2373,6 +2602,23 @@ impl<G: Generation> WorkerMonitor<G> {
         response
     }
 
+    /// Preserve an empty unpinned engine response's positive `dp_rank_count`
+    /// when `for_dp_rank(None)` yields `None`, avoiding false rank retractions.
+    fn scoped_report(
+        report: Option<WorkerLoadResponse>,
+        dp_rank: Option<usize>,
+        empty_count: i32,
+    ) -> WorkerLoadResponse {
+        match report {
+            Some(report) => report,
+            None if dp_rank.is_none() && empty_count > 0 => WorkerLoadResponse {
+                dp_rank_count: empty_count,
+                ..Default::default()
+            },
+            None => WorkerLoadResponse::default(),
+        }
+    }
+
     /// A native answer as one worker's report. An engine's is scoped to the
     /// worker's DP rank, if any: a missing rank is unavailable, not a reason
     /// to substitute the backend-wide Prometheus average. A gateway's fleet
@@ -2383,7 +2629,14 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: Option<usize>,
     ) -> WorkerLoadResponse {
         match path {
-            NativeLoadsPath::Engine => load.for_dp_rank(dp_rank).unwrap_or_default(),
+            NativeLoadsPath::Engine => {
+                let empty_count = if load.loads.is_empty() {
+                    load.dp_rank_count
+                } else {
+                    0
+                };
+                Self::scoped_report(load.for_dp_rank(dp_rank), dp_rank, empty_count)
+            }
             NativeLoadsPath::Gateway => load,
         }
     }
@@ -2399,11 +2652,25 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some((last, ahead)) = members.split_last() else {
             return;
         };
+        let empty_count = if answer.loads.is_empty() {
+            answer.dp_rank_count
+        } else {
+            0
+        };
         for member in ahead {
-            let own = Self::copy_for_dp_rank(&answer, member.dp_rank());
-            reports.push(Some(own.unwrap_or_default()));
+            let dp_rank = member.dp_rank();
+            reports.push(Some(Self::scoped_report(
+                Self::copy_for_dp_rank(&answer, dp_rank),
+                dp_rank,
+                empty_count,
+            )));
         }
-        reports.push(Some(answer.for_dp_rank(last.dp_rank()).unwrap_or_default()));
+        let last_rank = last.dp_rank();
+        reports.push(Some(Self::scoped_report(
+            answer.for_dp_rank(last_rank),
+            last_rank,
+            empty_count,
+        )));
     }
 
     /// [`WorkerLoadResponse::for_dp_rank`] of a copy, for a member that
@@ -2569,7 +2836,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_vllm(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.http_base_url());
+        let url = worker.endpoint_url("/metrics");
         let body = Self::authed_text(worker, &url).await?;
         scrape::vllm(&body)
             .map(Self::single_rank)
@@ -2582,7 +2849,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_sglang(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.http_base_url());
+        let url = worker.endpoint_url("/metrics");
         let body = Self::authed_text(worker, &url).await?;
         scrape::sglang(&body)
             .map(Self::single_rank)
@@ -2896,20 +3163,17 @@ impl<G: Generation> WorkerMonitor<G> {
         // under, here: ahead of the sink and of every reader.
         for (member, report) in &mut answers {
             // The rows first. A rollup lists one row a downstream worker,
-            // so it may state a rank more than once. One engine's count
-            // follows the rows that left for their rank, a repeated row
-            // aside: a whole listing still reads as whole.
+            // so it may state a rank more than once. Keep an unpinned engine's
+            // advertised `dp_rank_count` intact even when `bound_ranks` drops
+            // ranks >= `MAX_RANKS` so completeness checks (`lists_every_rank()`)
+            // never mistake a truncated report for a full listing.
             if let Some(answer) = report {
                 let one_engine = answer.ranks_are_dp_ranks();
-                let left =
-                    value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
+                value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
-                } else if one_engine && left != 0 {
-                    let left = i32::try_from(left).unwrap_or(i32::MAX);
-                    answer.dp_rank_count = answer.dp_rank_count.saturating_sub(left).max(0);
                 }
             }
             let dropped: usize = report
@@ -3305,14 +3569,12 @@ async fn group_monitor_loop<G: Generation>(
     }
 }
 
-/// The engine fetches a group has open: asked at a tick and not answered
-/// yet. The group's loop keeps them from one tick to the next, so a tick
-/// waits for no engine past its own end and asks no engine whose last
-/// request is still open.
+type PollAnswer = (Instant, Option<(u64, u64)>, EngineAnswer);
+
+/// Fetches outlive their tick. No tick waits past its end or asks an engine twice.
 #[derive(Default)]
 struct OpenFetches {
-    /// Each fetch answers with the instant it was asked at.
-    answers: FuturesUnordered<BoxFuture<'static, (Instant, EngineAnswer)>>,
+    answers: FuturesUnordered<BoxFuture<'static, PollAnswer>>,
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
     asked: Vec<Arc<dyn Worker>>,
@@ -3372,7 +3634,17 @@ impl OpenFetches {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
         let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
         for worker in workers {
-            let mode = monitor.sink.poll_mode(worker, now, interval);
+            let mut mode = monitor.sink.poll_mode(worker, now, interval);
+            // A replacement can be polled before eviction drops its predecessor's receipts.
+            if mode != PollMode::Poll && monitor.classic.is_some() {
+                let reports = monitor.pushed_reports.lock();
+                if reports
+                    .get(worker.url())
+                    .is_none_or(|file| !file.pushed_by(worker))
+                {
+                    mode = PollMode::Poll;
+                }
+            }
             monitor
                 .poll_counts
                 .decided(worker.url(), mode, on_connection);
@@ -3380,8 +3652,7 @@ impl OpenFetches {
                 polled.push(Arc::clone(worker));
             }
         }
-        // One answer an engine, its polled members together: the sink is
-        // told an engine's answer whole.
+        let version = monitor.classic.as_ref().and_then(|sink| sink.version());
         for members in polled_engines(&polled) {
             self.asked.extend(members.first().cloned());
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
@@ -3395,7 +3666,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                (now, answer)
+                (now, version, answer)
             }));
         }
     }
@@ -3504,6 +3775,9 @@ async fn poll_group<G: Generation>(
             of_engines(&workers, &members, true)
         });
         let to_ask = joiners.as_deref().unwrap_or(&workers);
+        for worker in to_ask {
+            worker.enable_load_timeline();
+        }
         if open.asked.is_empty() {
             open.ask(monitor, group_key, interval, now, to_ask);
         } else {
@@ -3541,8 +3815,8 @@ async fn poll_group<G: Generation>(
         // The engines whose answer comes behind the tick that asked them.
         let late: Vec<Arc<dyn Worker>> = engines
             .iter()
-            .filter(|(asked_at, _)| *asked_at < now)
-            .filter_map(|(_, engine)| engine.first())
+            .filter(|(asked_at, _, _)| *asked_at < now)
+            .filter_map(|(_, _, engine)| engine.first())
             .map(|(worker, _)| Arc::clone(worker))
             .collect();
         if open.answers.is_empty() {
@@ -3550,7 +3824,7 @@ async fn poll_group<G: Generation>(
         } else {
             let answered: FxHashSet<(bool, &str)> = engines
                 .iter()
-                .filter_map(|(_, engine)| engine.first())
+                .filter_map(|(_, _, engine)| engine.first())
                 .map(|(worker, _)| engine_of(worker.as_ref()))
                 .collect();
             open.asked
@@ -3570,13 +3844,13 @@ async fn poll_group<G: Generation>(
         // answered with no row: the publish keeps a failed one's last report
         // beside the entries.
         let mut failed: Vec<Arc<dyn Worker>> = Vec::new();
-        for (asked_at, mut engine) in engines {
+        for (asked_at, version, mut engine) in engines {
             // A fetch that failed is said to the sink for the workers it
             // was asked for, as at any tick: that word names workers and
             // lays nothing at a URL.
             let failed_fetch = engine.iter().all(|(_, response)| response.is_none());
             if failed_fetch {
-                monitor.reconcile_engine(&mut engine, asked_at);
+                monitor.reconcile_poll(&mut engine, asked_at, version);
             }
             // An answer for a worker whose URL another worker holds by now
             // says nothing at that URL: the rank counts and the row there
@@ -3598,7 +3872,7 @@ async fn poll_group<G: Generation>(
             let carries_rank_capacity = if failed_fetch {
                 vec![false; engine.len()]
             } else {
-                monitor.reconcile_engine(&mut engine, asked_at)
+                monitor.reconcile_poll(&mut engine, asked_at, version)
             };
             for ((worker, response), carries_rank_capacity) in
                 engine.into_iter().zip(carries_rank_capacity)
@@ -4684,9 +4958,10 @@ mod native_loads_tests {
     /// rank, by either path: the rows its poll's answer states and the
     /// records its stream pushes. Rank 64 is dropped on both, and of a rank
     /// an answer states twice the first row stands: the bound is by rank,
-    /// not by place, and the answer counts the ranks kept. The worker
-    /// registered for rank 64 keeps it by either path, counted once where
-    /// the engine states it twice.
+    /// not by place, while an unpinned poll preserves the engine's
+    /// advertised rank count so truncated listings remain incomplete. The
+    /// worker registered for rank 64 keeps it by either path, counted once
+    /// where the engine states it twice.
     #[tokio::test]
     async fn a_load_report_considers_the_ranks_below_64() {
         let mut answer = host_answer(65);
@@ -4722,7 +4997,7 @@ mod native_loads_tests {
         let last = |loads: &[SchedulerLoadSnapshot]| loads.last().map(|load| load.dp_rank);
         assert_eq!(
             (polled.loads.len(), polled.dp_rank_count, pushed.len()),
-            (64, 64, 64)
+            (64, 65, 64)
         );
         assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
         assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
@@ -7652,18 +7927,578 @@ mod native_loads_tests {
 
         let sni_pinned: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("https://10.0.0.5:8443")
-                .http_request_base_url("https://vllm.ml.svc:8443")
+                .http_request_base_url("https://vllm.ml.svc:8443/prefix/?token=v#local")
                 .model(ModelCard::new("llama"))
                 .build(),
         );
         assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
         assert_eq!(
             NativeLoadsPath::Engine.probe_url(&sni_pinned),
-            "https://vllm.ml.svc:8443/v1/loads?include=core,disagg,queues,memory"
+            "https://vllm.ml.svc:8443/prefix/v1/loads?token=v&include=core,disagg,queues,memory"
         );
         assert_eq!(
             NativeLoadsPath::Gateway.probe_url(&sni_pinned),
-            "https://vllm.ml.svc:8443/loads?model=llama"
+            "https://vllm.ml.svc:8443/prefix/loads?token=v&model=llama"
+        );
+    }
+
+    fn reg_worker(
+        registry: &Arc<WorkerRegistry>,
+        url: &str,
+        cfg: impl FnOnce(BasicWorkerBuilder) -> BasicWorkerBuilder,
+    ) -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> =
+            Arc::new(cfg(BasicWorkerBuilder::new(url).model(ModelCard::new("m"))).build());
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).unwrap();
+        w
+    }
+
+    fn dp_poll(dp_rank_count: i32, ranks: &[i32], max_tokens: i32) -> WorkerLoadResponse {
+        WorkerLoadResponse {
+            dp_rank_count,
+            loads: ranks
+                .iter()
+                .map(|&dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_total_num_tokens: max_tokens,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn push_snap(
+        monitor: &Arc<WorkerMonitor>,
+        w: &Arc<dyn Worker>,
+        ranks: &[i32],
+        rec: &PushedRecord,
+        at: Instant,
+    ) -> WorkerLoadResponse {
+        for &r in ranks {
+            monitor.apply_pushed_load(w, r, rec, at);
+        }
+        monitor.flush_pushed();
+        monitor
+            .load_state
+            .snapshot()
+            .get(w.url())
+            .expect("pushed")
+            .clone()
+    }
+
+    fn shape(r: &WorkerLoadResponse) -> (usize, i32, bool) {
+        (r.loads.len(), r.dp_rank_count, r.lists_every_rank())
+    }
+
+    #[tokio::test]
+    async fn declared_and_vllm_multi_frontend_dp_rank_widths() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let (t0, idle) = (Instant::now(), PushedRecord::requests(0, 0));
+        let dp4 = || HashMap::from([("dp_size".to_string(), "4".to_string())]);
+
+        // Non-vLLM grouped worker uses discovered `dp_size` until all 4 ranks push.
+        let grouped = reg_worker(&reg, "grpc://grouped.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .discovered_labels(dp4())
+        });
+        assert_eq!(
+            shape(&push_snap(&mon, &grouped, &[0], &idle, t0)),
+            (1, 4, false)
+        );
+        assert_eq!(
+            shape(&push_snap(&mon, &grouped, &[1, 2, 3], &idle, t0)),
+            (4, 4, true)
+        );
+
+        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete.
+        for (url, ranks) in [
+            ("grpc://vllm-a.invalid:50051", [0, 1]),
+            ("grpc://vllm-b.invalid:50051", [2, 3]),
+        ] {
+            let fe = reg_worker(&reg, url, |b| {
+                b.connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .discovered_labels(dp4())
+            });
+            assert_eq!(
+                shape(&push_snap(&mon, &fe, &ranks, &idle, t0)),
+                (2, 2, true),
+                "{url}"
+            );
+        }
+
+        // Verified `zmq_engine_group(4)` survives short 1-row poll; absolute-token short poll is floored.
+        let v4 = reg_worker(&reg, "grpc://vllm-4.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .zmq_engine_group(4)
+        });
+        let _ = push_snap(&mon, &v4, &[0], &idle, t0);
+        let _ = mon.apply_polled_load(v4.url(), &dp_poll(1, &[0], 0), t0);
+        assert_eq!(shape(&push_snap(&mon, &v4, &[1], &idle, t0)), (2, 4, false));
+        let mut eng = vec![(Arc::clone(&v4), Some(dp_poll(1, &[0], 1000)))];
+        let _ = mon.reconcile_engine(&mut eng, t0 + Duration::from_secs(1));
+        assert_eq!(shape(eng[0].1.as_ref().unwrap()), (1, 4, false));
+
+        // Aggregated ratio-only HTTP `/metrics` scrape stays 1/1 complete despite `dp_size=4`.
+        let http = reg_worker(&reg, "http://sglang-m.invalid:8000", |b| {
+            b.connection_mode(ConnectionMode::Http)
+                .discovered_labels(dp4())
+        });
+        let scraped = scrape::single_rank(SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            token_usage: 0.25,
+            ..Default::default()
+        });
+        let mut m_eng = vec![(http, Some(scraped))];
+        let _ = mon.reconcile_engine(&mut m_eng, t0 + Duration::from_secs(1));
+        assert_eq!(shape(m_eng[0].1.as_ref().unwrap()), (1, 1, true));
+    }
+
+    #[tokio::test]
+    async fn polled_rank_width_seeds_and_persists_across_full_partial_and_empty_polls() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let (t0, idle) = (Instant::now(), PushedRecord::requests(0, 0));
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+
+        // Matrix: {poll-first, push-first} x {full 4/4, partial 1/4, empty 0/4} preserves width 4.
+        let cases = [
+            (
+                "grpc://push-full.invalid:50051",
+                false,
+                vec![dp_poll(4, &[0, 1, 2, 3], 0)],
+            ),
+            (
+                "grpc://poll-full.invalid:50051",
+                true,
+                vec![dp_poll(4, &[0, 1, 2, 3], 1000), dp_poll(4, &[0], 1000)],
+            ),
+            (
+                "grpc://poll-part.invalid:50051",
+                true,
+                vec![dp_poll(4, &[0], 1000)],
+            ),
+            (
+                "grpc://push-part.invalid:50051",
+                false,
+                vec![dp_poll(4, &[0], 1000)],
+            ),
+            (
+                "grpc://poll-emp.invalid:50051",
+                true,
+                vec![dp_poll(4, &[], 0)],
+            ),
+        ];
+        for (url, pre_push, polls) in cases {
+            let w = reg_worker(&reg, url, vllm);
+            if !pre_push {
+                let _ = push_snap(&mon, &w, &[0], &idle, t0);
+            }
+            for (i, p) in polls.iter().enumerate() {
+                let _ = mon.apply_polled_load(w.url(), p, t0 + Duration::from_secs(i as u64));
+            }
+            let (next_r, rows) = if pre_push { (0, 1) } else { (1, 2) };
+            assert_eq!(
+                shape(&push_snap(
+                    &mon,
+                    &w,
+                    &[next_r],
+                    &idle,
+                    t0 + Duration::from_secs(5)
+                )),
+                (rows, 4, false),
+                "{url}"
+            );
+            assert_eq!(
+                shape(&push_snap(
+                    &mon,
+                    &w,
+                    &[0, 1, 2, 3],
+                    &idle,
+                    t0 + Duration::from_secs(6)
+                )),
+                (4, 4, true),
+                "{url}"
+            );
+        }
+
+        // Partial 1/4 vLLM fallback via `reconcile_engine` stays incomplete and keeps 4 pushed rows.
+        let fb = reg_worker(&reg, "grpc://vllm-fb.invalid:50051", vllm);
+        let _ = push_snap(&mon, &fb, &[0, 1, 2, 3], &idle, t0);
+        let one_of_four = dp_poll(4, &[0], 1000);
+        let mut eng = vec![(Arc::clone(&fb), Some(one_of_four.clone()))];
+        let _ = mon.reconcile_engine(&mut eng, t0 + Duration::from_secs(10));
+        assert_eq!(shape(eng[0].1.as_ref().unwrap()), (1, 4, false));
+        let _ = mon.apply_polled_load(fb.url(), &one_of_four, t0 + Duration::from_secs(11));
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &fb,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(12)
+            )),
+            (4, 4, true)
+        );
+
+        // Empty 0/4 poll survives scoping and retains pushed receipts & rows.
+        let emp = reg_worker(&reg, "grpc://vllm-emp.invalid:50051", vllm);
+        let _ = push_snap(&mon, &emp, &[0, 1], &PushedRecord::requests(2, 1), t0);
+        let empty_four = dp_poll(4, &[], 0);
+        assert_eq!(
+            WorkerMonitor::scoped_native_load(NativeLoadsPath::Engine, empty_four.clone(), None)
+                .dp_rank_count,
+            4
+        );
+        let mut scoped = Vec::new();
+        WorkerMonitor::scope_to_members(&mut scoped, std::slice::from_ref(&emp), empty_four);
+        let ans = scoped.pop().flatten().expect("scoped");
+        assert_eq!((ans.loads.len(), ans.dp_rank_count), (0, 4));
+        let _ = mon.reconcile_engine(
+            &mut [(Arc::clone(&emp), Some(ans))],
+            t0 + Duration::from_secs(10),
+        );
+        assert!(mon.has_receipt(emp.url(), 0) && mon.has_receipt(emp.url(), 1));
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &emp,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(11)
+            )),
+            (2, 4, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn profiled_complete_poll_shrinks_learned_width_while_zero_capacity_preserves_it() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let (t0, idle) = (Instant::now(), PushedRecord::requests(0, 0));
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+
+        // Profiled (`max_tokens=1000`) complete polls shrink learned width (active & pre-push),
+        // while incomplete polls preserve it.
+        let shrink_cases = [
+            (
+                "grpc://sh-ap.invalid:50051",
+                true,
+                dp_poll(2, &[0, 1], 1000),
+                Some(dp_poll(2, &[0], 1000)),
+                dp_poll(1, &[0], 1000),
+            ),
+            (
+                "grpc://sh-pp.invalid:50051",
+                false,
+                dp_poll(2, &[0, 1], 1000),
+                None,
+                dp_poll(1, &[0], 1000),
+            ),
+        ];
+        for (url, active, seed, inc, shrunk) in shrink_cases {
+            let w = reg_worker(&reg, url, vllm);
+            if active {
+                let _ = push_snap(&mon, &w, &[0, 1], &idle, t0);
+            }
+            let _ = mon.apply_polled_load(w.url(), &seed, t0 + Duration::from_secs(1));
+            if let Some(inc) = inc {
+                let _ = mon.apply_polled_load(w.url(), &inc, t0 + Duration::from_secs(2));
+                assert_eq!(
+                    shape(&push_snap(
+                        &mon,
+                        &w,
+                        &[0],
+                        &idle,
+                        t0 + Duration::from_secs(2)
+                    )),
+                    (2, 2, true),
+                    "{url} incomplete poll preserves width"
+                );
+            }
+            let _ = mon.apply_polled_load(w.url(), &shrunk, t0 + Duration::from_secs(3));
+            assert_eq!(
+                shape(&push_snap(
+                    &mon,
+                    &w,
+                    &[0],
+                    &idle,
+                    t0 + Duration::from_secs(4)
+                )),
+                (1, 1, true),
+                "{url} profiled complete poll shrinks width"
+            );
+        }
+
+        // Zero-capacity gRPC replies (`max_tokens=0`, e.g. unprofiled or older-servicer partial
+        // 1/1) must NOT shrink an established 4-rank width, retract pushed ranks, or emit 1/1.
+        let pre_zcap = reg_worker(&reg, "grpc://zcap-pre.invalid:50051", vllm);
+        let _ = mon.apply_polled_load(pre_zcap.url(), &dp_poll(4, &[], 0), t0);
+        let mut pre_eng = vec![(Arc::clone(&pre_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut pre_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(pre_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "emitted pre-push zero-capacity 1/1 gRPC poll stays floored to width 4"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &pre_zcap,
+                &[0, 1],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 4, false),
+            "pre-push zero-capacity 1/1 gRPC poll must not shrink seeded width 4"
+        );
+
+        let active_zcap = reg_worker(&reg, "grpc://zcap-active.invalid:50051", vllm);
+        let _ = push_snap(&mon, &active_zcap, &[0, 1, 2, 3], &idle, t0);
+        let mut active_eng = vec![(Arc::clone(&active_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut active_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(active_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "emitted active zero-capacity 1/1 gRPC poll stays floored to width 4"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &active_zcap,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (4, 4, true),
+            "active zero-capacity 1/1 gRPC poll must not shrink width or retract pushed ranks"
+        );
+
+        // Partial 1-of-4 zero-capacity gRPC on declared-4 SGLang is floored and retains rank 0.
+        let sgl = reg_worker(&reg, "grpc://sgl-zcap.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .zmq_engine_group(4)
+        });
+        let _ = push_snap(&mon, &sgl, &[0, 1], &idle, t0);
+        let mut eng = vec![(Arc::clone(&sgl), Some(dp_poll(1, &[1], 0)))];
+        let _ = mon.reconcile_engine(&mut eng, t0 + Duration::from_secs(1));
+        assert_eq!(shape(eng[0].1.as_ref().unwrap()), (1, 4, false));
+        assert!(mon.has_receipt(sgl.url(), 0));
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &sgl,
+                &[1],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 4, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn first_push_after_stream_timeline_enable_reconciles_local_baseline() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let grpc = |b: BasicWorkerBuilder| b.connection_mode(ConnectionMode::Grpc);
+        let busy = PushedRecord::requests(10, 0);
+
+        let early = reg_worker(&reg, "grpc://push-early.invalid:50051", grpc);
+        let before_enable = Instant::now();
+        early.enable_load_timeline();
+        let _ = push_snap(&mon, &early, &[0], &busy, before_enable);
+        assert_eq!(
+            mon.load_state
+                .snapshot()
+                .report_for_worker(&early)
+                .map(|r| r.2),
+            Some(None)
+        );
+
+        let later = reg_worker(&reg, "grpc://push-later.invalid:50051", grpc);
+        later.enable_load_timeline();
+        tokio::time::sleep(PUSHED_ONE_WAY_MARGIN + Duration::from_millis(10)).await;
+        let _ = push_snap(&mon, &later, &[0], &busy, Instant::now());
+        assert_eq!(
+            mon.load_state
+                .snapshot()
+                .report_for_worker(&later)
+                .map(|r| r.2),
+            Some(Some(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_poll_overload_verdict_exclusion_respects_writer_and_concurrent_pushes() {
+        let ov_worker = |reg: &Arc<WorkerRegistry>, url: &str| {
+            reg_worker(reg, url, |b| {
+                b.worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .overload(OverloadUpdate {
+                        waiting_requests: Some(8),
+                        token_usage: None,
+                    })
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+            })
+        };
+        let (reg, mon) = monitor_with_readers(LoadReaders::Blind);
+        let (t0, hot, idle) = (
+            Instant::now(),
+            PushedRecord::requests(1, 8),
+            PushedRecord::requests(0, 0),
+        );
+        let empty_two = dp_poll(2, &[], 0);
+
+        // Default sink: empty 0/2 poll clears veto and excludes stale pre-poll rank 0 until refresh.
+        let w = ov_worker(&reg, "grpc://vllm-ov.invalid:50051");
+        let _ = push_snap(&mon, &w, &[0], &hot, t0);
+        assert!(w.is_overloaded());
+        mon.reconcile_engine(
+            &mut [(Arc::clone(&w), Some(empty_two.clone()))],
+            t0 + Duration::from_secs(1),
+        );
+        assert!(!w.is_overloaded());
+        assert_eq!(
+            shape(&mon.pushed_reports.lock()[w.url()].report),
+            (1, 2, false)
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &w,
+                &[1],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 2, true)
+        );
+        assert!(
+            !w.is_overloaded(),
+            "idle sibling must not resurrect stale pre-poll veto"
+        );
+        mon.apply_pushed_load(&w, 0, &hot, t0 + Duration::from_secs(3));
+        assert!(w.is_overloaded(), "fresh rank 0 restores veto");
+
+        // Concurrent push during an empty 0/2 poll (`received_at > polled_at`) stays unexcluded.
+        let w_race = ov_worker(&reg, "grpc://vllm-race.invalid:50051");
+        let poll_at = t0 + Duration::from_secs(5);
+        mon.apply_pushed_load(&w_race, 0, &hot, poll_at + Duration::from_millis(50));
+        mon.reconcile_engine(
+            &mut [(Arc::clone(&w_race), Some(empty_two.clone()))],
+            poll_at,
+        );
+        mon.apply_pushed_load(&w_race, 1, &idle, poll_at + Duration::from_millis(100));
+        assert!(
+            w_race.is_overloaded(),
+            "rank pushing during empty poll stays in verdict"
+        );
+
+        // `OverloadWriter` host writes no verdict on empty polls so omitted rank 0 stays active.
+        struct Writer(Arc<WorkerRegistry>);
+        impl OverloadWriter for Writer {
+            fn version(&self) -> Option<(u64, u64)> {
+                Some((1, 1))
+            }
+            fn write(&self, w: &Arc<dyn Worker>, ov: bool, _: (u64, u64)) -> bool {
+                self.0.set_worker_overloaded(w, ov)
+            }
+        }
+        impl LoadConsumer for Writer {
+            fn needs_loads(&self) -> bool {
+                false
+            }
+            fn reconcile_in_flight(&self, _: &dyn Worker) {}
+            fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+                Some(self)
+            }
+        }
+        let w_reg = Arc::new(WorkerRegistry::new());
+        let w_mon = Arc::new(WorkerMonitor::new(
+            Arc::clone(&w_reg),
+            Arc::new(Writer(Arc::clone(&w_reg))),
+            1,
+            false,
+            false,
+        ));
+        let w_gc = ov_worker(&w_reg, "grpc://gc-ov.invalid:50051");
+        w_mon.apply_pushed_load(&w_gc, 0, &hot, t0);
+        w_mon.reconcile_poll(
+            &mut [(Arc::clone(&w_gc), Some(empty_two))],
+            t0 + Duration::from_secs(1),
+            Some((1, 1)),
+        );
+        assert!(
+            w_gc.is_overloaded(),
+            "empty poll writes no verdict on OverloadWriter host"
+        );
+        w_mon.apply_pushed_load(&w_gc, 1, &idle, t0 + Duration::from_secs(2));
+        assert!(
+            w_gc.is_overloaded(),
+            "idle sibling must not clear active OverloadWriter veto"
+        );
+    }
+
+    #[tokio::test]
+    async fn ranks_above_max_keep_advertised_denominator_across_poll_and_push() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Blind);
+        let (t0, idle) = (Instant::now(), PushedRecord::requests(0, 0));
+        let ranks_64: Vec<i32> = (0..64).collect();
+
+        let vllm = reg_worker(&reg, "grpc://vllm-65.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        mon.reconcile_engine(&mut [(Arc::clone(&vllm), Some(dp_poll(65, &[], 0)))], t0);
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &vllm,
+                &ranks_64,
+                &idle,
+                t0 + Duration::from_millis(10)
+            )),
+            (64, 65, false)
+        );
+
+        let mut answer = host_answer(65);
+        for row in &mut answer.loads {
+            row.max_total_num_tokens = 1000;
+        }
+        let conn = SourceConnector::keeping(Some(answer));
+        let polled_w = hosted_worker("http://engine-65.invalid:8000", &conn, None);
+        let polled = engine_fetch(vec![polled_w], &DashMap::new())
+            .await
+            .pop()
+            .flatten()
+            .unwrap();
+        assert_eq!(shape(&polled), (64, 65, false));
+
+        let sgl = reg_worker(&reg, "grpc://sgl-65.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .zmq_engine_group(65)
+        });
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &sgl,
+                &ranks_64,
+                &idle,
+                t0 + Duration::from_millis(10)
+            )),
+            (64, 65, false)
         );
     }
 }

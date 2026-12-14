@@ -23,7 +23,7 @@ pub use lease::{
     Said, Side, Signal, TransportClass,
 };
 #[cfg(feature = "in-process")]
-pub use placed::{Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent};
+pub use placed::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent};
 #[cfg(feature = "in-process")]
 pub use placement::Encoders;
 #[cfg(feature = "in-process")]

@@ -75,7 +75,6 @@ fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision
     tried(warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision_in_a_try(
     made: u32,
 ) -> bool {
@@ -265,7 +264,6 @@ fn the_longest_span_is_kept_also_where_a_span_unwinds() {
         nap <= kept && kept <= around,
         "a span that ends is kept at its time: {kept:?}, and {around:?} around it"
     );
-    // A span that unwinds is kept as well.
     let unwinds = Longest::default();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         unwinds.clocked(|| {
@@ -276,7 +274,6 @@ fn the_longest_span_is_kept_also_where_a_span_unwinds() {
     assert!(unwound.is_err(), "the span unwound");
     let kept = unwinds.read();
     assert!(kept >= nap, "a span that unwinds is kept: {kept:?}");
-    // The longest stays behind a shorter one, and gives way to a longer.
     let longest = Longest::default();
     let long = nap * 4;
     longest.keep(long);
@@ -882,7 +879,6 @@ fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider() {
     tried(a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try(
     made: u32,
 ) -> bool {
@@ -1002,7 +998,6 @@ fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells() {
     tried(a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try(made: u32) -> bool {
     const CASE: &str = "a thread that decided or warmed under no name";
     let runtime = runtime();
@@ -1196,7 +1191,6 @@ fn a_thread_whose_first_instance_the_close_rebuilt_hears_what_it_tells() {
     tried(a_thread_whose_first_instance_the_close_rebuilt_hears_what_it_tells_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_thread_whose_first_instance_the_close_rebuilt_hears_what_it_tells_in_a_try(made: u32) -> bool {
     const CASE: &str = "a first instance the close rebuilt";
     // The host's warnings are kept from here on: a rebuild that fails says why.
@@ -1322,7 +1316,6 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
     tried(a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself_in_a_try(
     made: u32,
 ) -> bool {
@@ -1337,7 +1330,6 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
     let plain = Arc::new(plugin_engine(&plugin));
     let ending = engine_that(&plugin, &plain, Inside::TellsUnderNoName);
     let pick = |seed| pick_ids(&decide(&plain, &pool(4), seed)).first().copied();
-    // The thread is a decider of its own: its instance heard nothing.
     assert_eq!(pick(1), Some(100));
     let first = DecisionSlot::new(5);
     HELD_NAME.set(Some(first.enter()));

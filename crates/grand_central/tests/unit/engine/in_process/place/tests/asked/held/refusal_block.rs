@@ -18,7 +18,6 @@ fn answering() -> InProcess {
     scheduler.refusal = serde_json::from_value(written).expect("a well-formed block");
     document.generation = 1;
     let catalog = StageRegistry::builtin()
-        .stating_priorities()
         .holding_requests()
         .answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);

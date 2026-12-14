@@ -8,6 +8,7 @@ use super::*;
 use crate::{
     app_context::testing::app_context_for_tests,
     config::RouterConfig,
+    observability::logging::test_support::{test_subscriber, TestSubscriber},
     routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::HubEnv},
 };
 
@@ -552,10 +553,10 @@ async fn two_names_over_one_tokenizer_directory_hold_one_tokenizer() {
 }
 
 /// A count of the factory's log lines written on this thread from here
-/// on, with the guard that keeps the count running: a test runs on one
+/// on, with the subscriber that keeps the count running: a test runs on one
 /// runtime thread, and a load that parsed on it would write them there.
-fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, tracing::subscriber::DefaultGuard) {
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, TestSubscriber) {
+    use tracing_subscriber::layer::{Context, Layer};
 
     struct FactoryLines(Arc<AtomicUsize>);
     impl<S: tracing::Subscriber> Layer<S> for FactoryLines {
@@ -567,9 +568,7 @@ fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, tracing::subscriber::Def
     }
 
     let lines = Arc::new(AtomicUsize::new(0));
-    let on_this_thread = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(FactoryLines(Arc::clone(&lines))),
-    );
+    let on_this_thread = test_subscriber(FactoryLines(Arc::clone(&lines)));
     (lines, on_this_thread)
 }
 

@@ -6,13 +6,16 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     health::overload::OverloadThresholds,
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        endpoint::Scheme,
+        error::{WorkerError, WorkerResult},
+    },
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType, TagVocabulary,
-        WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -120,6 +123,147 @@ impl DecodingLabels {
     }
 }
 
+/// Why a keyed gRPC worker that asks for TLS is refused.
+pub const KEYED_GRPC_NEEDS_TLS: &str =
+    "the gRPC worker channel does not support authenticated TLS.";
+
+/// A keyed gRPC worker must explicitly select the plaintext worker channel.
+pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
+    "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
+
+pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkerKeyCheck {
+    original: Option<Arc<str>>,
+    refusal: Option<&'static str>,
+}
+
+impl WorkerKeyCheck {
+    pub(crate) fn discovered_at(address: &str) -> Self {
+        Self {
+            original: Some(Arc::from(address)),
+            refusal: None,
+        }
+    }
+
+    pub(crate) fn validate(&mut self, spec: &mut WorkerSpec) {
+        // A withheld discovery key leaves only its refusal until a caller supplies a new key.
+        let Some(key) = spec.api_key.as_deref() else {
+            return;
+        };
+        let mode = spec.key_transport();
+        self.refusal = self.check(spec, mode, key).err();
+        if (mode == ConnectionMode::Grpc && key.is_empty())
+            || (self.original.is_some() && self.refusal.is_some())
+        {
+            spec.api_key = None;
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        spec: &WorkerSpec,
+        mode: ConnectionMode,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        if mode == ConnectionMode::Grpc && key.is_empty() {
+            return Ok(());
+        }
+        if let Some(original) = &self.original {
+            check_worker_key(original, Some(mode), true)?;
+        }
+        check_worker_key(&spec.url, Some(mode), true)?;
+        if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
+            check_worker_key(base, Some(mode), true)?;
+        }
+        check_grpc_header(Some(mode), Some(key))
+    }
+
+    pub(crate) fn result(&self) -> Result<(), &'static str> {
+        self.refusal.map_or(Ok(()), Err)
+    }
+}
+
+impl ConnectionMode {
+    /// A gRPC worker with a local key cannot be advertised to hosts that receive no credentials.
+    pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
+        self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
+    }
+}
+
+impl EngineDial {
+    /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
+    pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
+        if self.key_unsent() {
+            return Err(UNSENT_KEY);
+        }
+        check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+    }
+}
+
+fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<(), &'static str> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if matches!(mode, None | Some(ConnectionMode::Grpc)) && EngineDial::header_rejects(key) {
+        return Err(UNSENT_KEY);
+    }
+    Ok(())
+}
+
+impl WorkerUpdateRequest {
+    /// A bare group can select gRPC ranks even when its plain registration uses HTTP.
+    pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
+        let mode = ConnectionMode::from_url(url);
+        check_grpc_header(mode, self.api_key.as_deref())
+    }
+}
+
+/// Check the address and the worker's transport before sending a key.
+pub fn check_worker_key(
+    url: &str,
+    mode: Option<ConnectionMode>,
+    has_key: bool,
+) -> Result<(), &'static str> {
+    if !has_key {
+        return Ok(());
+    }
+    if url.starts_with("grpc://") {
+        return match mode {
+            None | Some(ConnectionMode::Grpc) => Ok(()),
+            _ => Err("a grpc:// URL requires gRPC to send the API key."),
+        };
+    }
+    match (Scheme::split_from(url), mode) {
+        (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_TLS)
+        }
+        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+        }
+        _ => Ok(()),
+    }
+}
+
+impl WorkerSpec {
+    // A registration spec defaults to HTTP before connection detection.
+    pub(crate) fn key_transport(&self) -> ConnectionMode {
+        if self.url.starts_with("grpc://") {
+            ConnectionMode::Grpc
+        } else {
+            self.connection_mode
+        }
+    }
+
+    /// Check the transport and header before queuing, probing or reusing a connection.
+    pub fn check_key(&self) -> Result<(), &'static str> {
+        self.api_key.as_deref().map_or(Ok(()), |key| {
+            WorkerKeyCheck::default().check(self, self.key_transport(), key)
+        })
+    }
+}
+
 impl WorkerMetadata {
     // ── Identity / transport ────────────────────────────────────────
 
@@ -134,10 +278,7 @@ impl WorkerMetadata {
         self.spec.bootstrap_port
     }
 
-    /// The base URL without any DP rank suffix and, for an `http://` or
-    /// `https://` base, without a trailing slash: every route joins to it with
-    /// one slash, however the URL was registered. A socket address stays as
-    /// given. The worker's `url()` keeps the registered form, the registry's key.
+    /// The rank-free base used for requests. The worker's `url()` keeps the registry key.
     pub fn base_url(&self) -> &str {
         join_base(
             self.spec
@@ -282,16 +423,41 @@ impl WorkerMetadata {
     }
 }
 
-/// The form of a URL a route is joined to: an `http://` or `https://` base
-/// without its trailing slash, so both joins in use, `{base}/{route}` and
-/// `{base}{route}`, read one slash whether the URL was registered as
-/// `http://h:8000` or `http://h:8000/`. Any other address (`ipc://`, `tcp://`,
-/// `grpc://`) is not a base routes join to and stays as given: the ZMQ
-/// adapter hashes the exact path for its handshake port and socket files.
+/// Trim trailing slashes only from an HTTP path. A slash in a query can be
+/// part of a token, and the ZMQ adapter hashes the exact socket path.
 pub fn join_base(url: &str) -> &str {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if url.ends_with('/')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.contains(['?', '#'])
+    {
         url.trim_end_matches('/')
     } else {
         url
     }
+}
+
+/// Join a worker route to the path. Keep the worker's query before any
+/// route parameters and leave the fragment off the wire.
+pub fn http_route_url(base: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    let route = route.split_once('#').map_or(route, |(path, _)| path);
+    let mut url = String::with_capacity(base.len() + 1 + route.len());
+    let (prefix, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+    url.push_str(prefix.trim_end_matches('/'));
+    url.push('/');
+    if !suffix.starts_with('?') {
+        url.push_str(route);
+        return url;
+    }
+    let query = suffix.split_once('#').map_or(suffix, |(query, _)| query);
+    let (path, params) = route.split_once('?').unwrap_or((route, ""));
+    url.push_str(path);
+    url.push_str(query);
+    if !params.is_empty() {
+        if query != "?" {
+            url.push('&');
+        }
+        url.push_str(params);
+    }
+    url
 }

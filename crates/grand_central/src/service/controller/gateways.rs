@@ -15,7 +15,7 @@
 //! Invariants:
 //! - Presence is computed from the clock at each query; no task notifies readers. The
 //!   sweep only releases, so a late sweep changes no answer.
-//! - Leadership ([`Fence`]): a replica whose fence is closed releases nothing. On taking
+//! - Leadership ([`Fence`]): this table releases no gateway while the fence is closed. On taking
 //!   the lead, every absent gateway's grace period restarts, since none could reconnect
 //!   here meanwhile. A `Hello` is seated only under the term the table's own fence read
 //!   shows under its lock ([`Refused::Stepped`]).
@@ -52,7 +52,7 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::{
-    sync::{watch, Notify},
+    sync::{watch, Mutex as AsyncMutex, Notify},
     time::MissedTickBehavior,
 };
 use tracing::{info, warn};
@@ -155,7 +155,7 @@ pub(crate) enum Vetoed {
     Over,
 }
 
-/// Why a `Hello` takes no seat. A refused `Hello` changes nothing.
+/// Why a `Hello` cannot take a seat or finish restoring its pages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refused {
     /// A gateway of another subject is present under the same key.
@@ -164,10 +164,21 @@ pub(crate) enum Refused {
     Exhausted,
     /// The table is at its ceiling and this `Hello` would add a row.
     Full { ceiling: usize },
-    /// The table's fence read does not show the term the session read for this `Hello`: the
-    /// fence is closed (`None`) or open under a later term.
+    /// Another session took this gateway's place before its `Welcome`.
+    Replaced,
+    /// The fence closed (`None`) or opened under a later term after the session read its `Hello`.
     Stepped { read: u64, shown: Option<u64> },
 }
+
+pub(super) fn check_hello_term(read: u64, shown: Option<u64>) -> Result<(), Refused> {
+    if shown != Some(read) {
+        return Err(Refused::Stepped { read, shown });
+    }
+    Ok(())
+}
+
+/// How long a reconnect waits between looks at the frames it waits for.
+const REPORTS_POLL: Duration = Duration::from_millis(1);
 
 /// The presence table.
 pub(crate) struct Gateways {
@@ -230,6 +241,8 @@ struct Row {
     gone: Option<Instant>,
     /// Notifies the current session when a newer one replaces it.
     superseded: Arc<Replaced>,
+    /// A reconnect waits for the last batch that passed the previous session's seat check.
+    restoring: Arc<AsyncMutex<()>>,
     /// Replaced sessions that have not ended. The gateway is not released while one runs: a
     /// frame past its seat check may still be written.
     replaced: Vec<Weak<Replaced>>,
@@ -278,6 +291,7 @@ pub(crate) struct SessionPlace {
     gateway: GatewayId,
     session: u64,
     superseded: Arc<Replaced>,
+    restoring: Arc<AsyncMutex<()>>,
 }
 
 impl Row {
@@ -363,6 +377,58 @@ impl SessionPlace {
     pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
         self.gateways
             .restore(self.gateway, self.session, vetoes, now)
+    }
+
+    pub(super) async fn restore_step<T>(
+        &self,
+        term: u64,
+        step: impl FnOnce() -> T,
+    ) -> Result<T, Refused> {
+        let _batch = self.restoring.lock().await;
+        self.if_current(term, step)
+    }
+
+    fn if_current<T>(&self, term: u64, step: impl FnOnce() -> T) -> Result<T, Refused> {
+        let _restoring = self
+            .gateways
+            .store
+            .try_restore_leases()
+            .ok_or(Refused::Stepped {
+                read: term,
+                shown: None,
+            })?;
+        if self.replaced() {
+            return Err(Refused::Replaced);
+        }
+        check_hello_term(term, self.gateways.fence.leader_term(Instant::now()))?;
+        Ok(step())
+    }
+
+    /// Waits until every frame handed before the call is applied. A file's mark may also cover
+    /// frames handed after the call.
+    pub(super) async fn wait_for_reports(&self, term: u64) -> Result<(), Refused> {
+        let store = &self.gateways.store;
+        let mut marks = Vec::new();
+        while !self
+            .restore_step(term, || store.applied_through(&mut marks))
+            .await?
+        {
+            tokio::time::sleep(REPORTS_POLL).await;
+        }
+        Ok(())
+    }
+
+    /// Runs `write`, a frame's change to the gateway's leases, unless a newer session took the
+    /// seat. Under the lock a reconnect's restore takes, so its wait for reports covers the frame.
+    pub(super) async fn if_seated<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let _batch = self.restoring.lock().await;
+        (!self.replaced()).then(write)
+    }
+
+    /// Queue the first frame before another session can take this seat.
+    pub(super) fn send_welcome(&self, term: u64, send: impl FnOnce(u32)) -> Result<(), Refused> {
+        let _seat = self.gateways.table.lock();
+        self.if_current(term, || send(self.gateways.stated()))
     }
 }
 
@@ -547,9 +613,7 @@ impl Gateways {
         self.observe(&mut table, shown, now);
         // Seat only under the term this read shows: a Hello read under a term the
         // election has left would replace a session of the current term.
-        if shown != Some(term) {
-            return Err(Refused::Stepped { read: term, shown });
-        }
+        check_hello_term(term, shown)?;
         if table
             .rows
             .get(&gateway)
@@ -591,6 +655,7 @@ impl Gateways {
             session: 0,
             gone: None,
             superseded: Arc::new(Replaced::default()),
+            restoring: Arc::default(),
             replaced: Vec::new(),
             vetoes: FxHashMap::default(),
             held: 0,
@@ -620,6 +685,7 @@ impl Gateways {
         row.zone.clear();
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
+        let restoring = Arc::clone(&row.restoring);
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         // The count includes the gateway from its `Welcome`.
@@ -629,6 +695,7 @@ impl Gateways {
             gateway,
             session,
             superseded,
+            restoring,
         })
     }
 

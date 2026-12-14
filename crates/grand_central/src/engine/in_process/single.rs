@@ -18,6 +18,9 @@
 //! - A retry over a list where an engine holds several workers counts every
 //!   worker of a tried worker's engine as tried ([`retried`]); a tried worker
 //!   the list no longer holds counts alone.
+//! - A retry the engine's own call made is answered on that call's first ask
+//!   by one pick, off the workers it tried, where one pick decides its place
+//!   ([`PoolMembers::pick_retry`]); a pick that keeps nobody leaves it to the whole pass.
 //! - A request with a subset hint, or one that states wires over a list with a
 //!   worker dialed on a wire it does not state, is declined ([`declined`]).
 //! - The keyed decision leaves a request held to places ([`Constraints::places`])
@@ -35,19 +38,20 @@ use super::{
     keys,
     made::Made,
     overlap::{self, Keeps, Lending, Room},
+    request::{Retried, WorkerRule},
     Loaded, PoolMembers,
 };
 use crate::{
     document::AppliedSpec,
     engine::{
-        decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
+        decision::{Decision, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{undecided, AloneAsks, Engine, RowTest},
+        framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
         lease_events,
-        records::{self, PoolRecords},
+        records::{self, DecisionClock, PoolRecords},
         sticky_sessions::SessionVerdict,
-        view::{AffinityHolder, Constraints, Phase, RequestFacts, Session, WorkerId},
+        view::{AffinityHolder, Constraints, Phase, RequestFacts, Role, Session, WorkerId},
     },
     stages::Lifecycle,
     tracking::lease::{EventKind, Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -196,6 +200,119 @@ pub(super) fn alone_by(
         profile: profile.0,
         generation: spec.generation(),
     })
+}
+
+impl PoolMembers {
+    /// One pick for a retry that is plain but for its attempt, the workers it tried, what it demands
+    /// and its route's rule ([`Made::retried`]), at a place of `model` that one pick decides and that
+    /// asks nothing of a request ([`AloneAsks::Nothing`]): the place in this pool and its profile.
+    ///
+    /// The pick is the profile's picker's own over the list ([`Engine::retries_alone`]), held off the
+    /// workers tried where the profile lists that filter, so it names a worker the whole pass would.
+    /// `ask` checks the route's rule for up to [`MAX_TARGETS`] workers. Its `None` ends the pick.
+    /// The call asks the rule of the pick once more. Under the picker that picks in a list's order
+    /// a refusal there walks the list behind the pick (`place::asked_on`), so a retry that states a
+    /// rule is picked only where each worker it tried stands ahead of the pick.
+    ///
+    /// `None` leaves the retry to the whole pass: under a rotation or a host's own picker, where a
+    /// worker of the list may fail its demands ([`PoolRecords::all_meet`]), off a tried worker over a
+    /// list of ranks ([`PoolRecords::has_ranks`]), under the in-order picker where a tried worker is
+    /// not ahead of the pick, and where the pick keeps nobody.
+    pub(super) fn pick_retry<'a>(
+        &self,
+        spec: &AppliedSpec,
+        clock: &DecisionClock,
+        model: &str,
+        plain: Plain,
+        retry: Retried<'a>,
+        mut ask: impl FnMut(WorkerRule<'a>, &dyn Worker) -> Option<bool>,
+    ) -> Option<AlonePick> {
+        let Retried {
+            tried,
+            demands,
+            admits,
+        } = retry;
+        debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
+        // The whole pass declines such a list by name.
+        if !plain.wires.is_empty() && !plain.wires.contains(self.wires()) {
+            return None;
+        }
+        let (word, _) = self.alone_at(spec, model);
+        let Some((profile, AloneAsks::Nothing)) = word else {
+            return None;
+        };
+        let leaves_tried = spec.engine().retries_alone(profile.0)?;
+        let picker = spec.engine().alone_picker(profile)?;
+        let workers = &self.workers;
+        // What a worker of the request's role holds of the demands, as the
+        // whole pass judges them ([`held_in`]). The list's records are read where
+        // the pick is held to a demand or off a worker, and nowhere else: a
+        // retry that demands nothing and names nobody reads none, and neither
+        // does one that demands nothing under a profile that keeps the workers
+        // tried.
+        let demands = demands.held_by(plain.phase.role());
+        let off_tried = leaves_tried && !tried.is_empty();
+        // The list's records, where the pick is held off a worker.
+        let mut listed = None;
+        if off_tried || !demands.is_none() {
+            let records = self.records(spec, clock);
+            if !(demands.is_none() || records.all_meet(demands)) {
+                return None;
+            }
+            if off_tried {
+                if records.has_ranks() {
+                    return None;
+                }
+                listed = Some(records);
+            }
+        }
+        let ids = listed.map_or(&[][..], PoolRecords::ids);
+        let pool = PoolWord {
+            rows: workers.len(),
+            word: &self.rotation.0,
+        };
+        // The calls of the rule the pick has left. Behind the last of them it
+        // keeps no worker and reads none.
+        let mut asks = MAX_TARGETS;
+        let position = picker.pick_alone(&pool, &mut |at| {
+            if asks == 0 {
+                return false;
+            }
+            let was_tried = ids.get(at).is_some_and(|id| tried.contains(id));
+            let worker = workers.get(at).filter(|_| !was_tried);
+            let Some(worker) = worker.filter(|worker| worker.routing_state().eligible()) else {
+                return false;
+            };
+            // A retry that states no rule is sent to a worker that is ready.
+            admits.is_none_or(|admits| {
+                asks -= 1;
+                let taken = ask(admits, worker.as_ref());
+                // A rule that panicked is asked no more.
+                if taken.is_none() {
+                    asks = 0;
+                }
+                taken == Some(true)
+            })
+        })?;
+        let place = u32::try_from(position).ok()?;
+        // The call asks the rule of the pick once more, and a rule may refuse
+        // there the worker it took here. Under the picker that picks in a
+        // list's order the call then asks it on of the list behind the pick
+        // (`place::asked_on`), a walk that leaves no worker out. So such a pick
+        // stands only where each worker the retry tried has a place in the
+        // list ahead of it: the walk then reads none of them.
+        if let (Some(records), Some(_)) = (listed, admits) {
+            let ahead = |id: &WorkerId| records.place_of(*id).is_some_and(|at| at < place);
+            if spec.engine().picks_in_order(profile.0) && !tried.iter().all(ahead) {
+                return None;
+            }
+        }
+        Some(AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        })
+    }
 }
 
 /// The pick of a plain single request at a place whose binding asks only its labels,
@@ -844,7 +961,13 @@ pub(super) fn decide_lent(
     // whether such a decision may be answered the rows a rank left in front.
     let first_alone =
         document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
+    let verdicts = if late.is_some_and(Made::passed) {
+        None
+    } else {
+        own.worker_verdicts(facts, &[members], loads, now)
+    };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
+        .judged_by(Role::Single, verdicts.as_ref())
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);

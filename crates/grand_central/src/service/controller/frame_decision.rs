@@ -353,10 +353,7 @@ fn decide_at(
     } = buffers;
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of the lists the decision takes from: the order
-    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
-    let leaving = objects.leaving().then_some((store, world));
-    let generation = generation_of(objects, model);
+    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
@@ -383,6 +380,7 @@ fn decide_at(
                     // What the frame's gateway says of the admission step:
                     // a request an admission holds is answered by it.
                     let asker = taken.asker();
+                    let front = front.for_ticket(asker.ticket, asker.gateway);
                     // A number holds the frame where its profile reads it;
                     // any other frame goes as one that states none.
                     let stated = frame.named_worker();
@@ -563,7 +561,7 @@ fn ring_under<'a, const HEADS: bool>(
     if !engine.key_place_of(profiles) && !by_heads() {
         return None;
     }
-    let ring: &dyn LentRing = objects.ring(generation);
+    let ring: &dyn LentRing = objects.ring(generation, frame.model());
     Some(ring)
 }
 
@@ -627,6 +625,18 @@ fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>
     registry.model_generation(model)
 }
 
+/// The leaving count, then `model`'s generation: the other way round, a list could lend a worker
+/// whose leave the count no longer shows. [`named_front`]'s earlier read decides nothing.
+#[inline(always)]
+fn leaving_then_generation<'a>(
+    (store, world): Leaving<'a>,
+    objects: &Objects<Members>,
+    model: &str,
+) -> (Option<Leaving<'a>>, Option<Arc<Members>>) {
+    let leaving = objects.leaving().then_some((store, world));
+    (leaving, generation_of(objects, model))
+}
+
 /// Counts in `own` the workers the asking gateway's wires took at the last
 /// ask of `places`.
 #[inline(always)]
@@ -656,7 +666,7 @@ fn taken_of<'a>(
 ) -> Taken<'a> {
     // Each place a veto or a hold states is one of `records`, and it is
     // read in `reach`.
-    debug_assert_eq!(reach.workers().len(), records.len(), "one list");
+    debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
         None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
@@ -677,13 +687,11 @@ fn taken_of<'a>(
 /// - Under the world of such a write (a removal, a key's next life, a cut laid whole) or a later
 ///   one, no answer names a worker whose row it took out: each named worker comes off a taking.
 /// - The order holds that: the holder counts the write, the store publishes, the object ends, the
-///   count is let go; a decider loads its world, reads the count, then the lists it decides over.
+///   count is let go; a decider loads its world, then reads in [`leaving_then_generation`]'s order.
 /// - A decider under the published world that reads no count read behind the object's end: the
 ///   registry made the worker not ready there. One that reads a count holds the worker back here.
 /// - A decision under an older world takes the worker under that world's vetoes; until the end,
 ///   the lists lend it as its object states it.
-/// - No place is stated twice: a world's vetoes name its members alone (a veto needs a row, a leave
-///   takes them out), so no veto states a place the hold does.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -694,8 +702,13 @@ fn taken_of_members<'a>(
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
     let member = |id| world.lists(id) || store.lists(id);
-    // The places of the workers that are no member. The ids go by place:
-    // the places rise.
+    // A veto needs a row in its world, so no veto states a place the hold below does.
+    let vetoes = vetoes.inspect(|veto| {
+        let id = records.ids().get(veto.place as usize);
+        let listed = id.is_some_and(|&id| world.lists(id));
+        debug_assert!(listed, "a veto names a member");
+    });
+    // The places of the workers that are no member. The ids go by place: the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
     let hold = left.map(|(place, _)| StandingVeto { place, held: true });
     places.taken(reach, asking, vetoes.chain(hold))
@@ -974,17 +987,12 @@ fn decide_sides(
     let keyed = items.is_some_and(|items| !items.keys.is_empty());
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of the lists the decision takes from: the order
-    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
-    let leaving = objects.leaving().then_some((store, world));
-    let generation = generation_of(objects, model);
+    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     // The room for what each side's shadow says behind a pair's first
     // decision: the frame's booking takes it to the pair's filing.
     let mut said = [None; 2];
     let (decision, _) = match generation.as_ref() {
         Some(generation) => {
-            // One side as the decision reads it: the list its role lends,
-            // its records, and who may dial its workers.
             let side = |role| {
                 let lent = objects.lent(generation, role);
                 let records = front.members_of(lent).records(spec, front.clock());
@@ -1097,6 +1105,7 @@ fn decide_sides(
                         // step: a pair an admission holds is answered by
                         // it, and so is an encode request.
                         let asker = taken.asker();
+                        let front = front.for_ticket(asker.ticket, asker.gateway);
                         match (three, frame.named_worker()) {
                             (None, None) => {
                                 let room = Some(&mut said);
@@ -1324,15 +1333,8 @@ fn decide_named_pair(
         }
     };
     match reached {
-        ReachedPair::Places(prefill, decode) => {
-            let (prefill, decode) = ([prefill], decode.map(|decode| [decode]));
-            let held_to = PairLists {
-                prefill_places: Some(&prefill),
-                decode_places: decode
-                    .as_ref()
-                    .map_or(pair.decode_places, |decode| Some(decode)),
-                ..pair
-            };
+        ReachedPair::Places(places) => {
+            let held_to = pair.held_to(&places);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,
@@ -1868,7 +1870,7 @@ pub(crate) fn issue_pair(
 }
 
 /// The decision of a decode call's frame, as [`decide_pair`] takes it: the pair's decode decided
-/// again behind the prefill its lease holds, where `held` is the store's answer for that lease
+/// again behind the prefill its lease holds, where `held_pair` is the store's answer for that lease
 /// ([`HeldPair`]). The decode side's list alone is the gateway's to take: the prefill was sent, and
 /// the engine finds it in its list wherever it stands. The answers come in a pair's order for that
 /// side; only then is the engine asked, and it alone looks for the prefill. Where it would be asked
@@ -1891,7 +1893,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros, untold, canary, sent_under): HeldPair,
+    held_pair: HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -1927,17 +1929,17 @@ pub(crate) fn decide_decode(
         ..
     } = buffers;
     let read = lists.of(frame);
-    // The target the pair holds: its prefill, and the decode its first decision chose for it,
-    // under that decision's words of the side and of the canary ([`HeldPair`]).
-    let decode_placing = if untold {
+    let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
+    let (claimed, issued_micros) = (held_pair.claimed, held_pair.issued_micros);
+    let decode_placing = if held_pair.untold {
         DecodePlacing::RULE_UNTOLD
     } else {
         DecodePlacing::STAGES
     };
-    let decode_placing = decode_placing.decided_under(canary);
+    let decode_placing = decode_placing.decided_under(held_pair.canary);
     let held = Target {
         id: prefill,
-        pair: first.map(|(decode_id, decode_dp_rank)| Pair {
+        pair: held_pair.decode.map(|(decode_id, decode_dp_rank)| Pair {
             decode_id,
             decode_dp_rank,
             decode_placing,
@@ -1946,12 +1948,7 @@ pub(crate) fn decide_decode(
         ..Target::default()
     };
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of the lists the decision takes from: the order
-    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
-    let leaving = objects.leaving().then_some((store, world));
-    let generation = generation_of(objects, model);
-    // The decodes as the decision reads them: the list their role lends,
-    // and its records.
+    let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         let records = front.members_of(lent).records(spec, front.clock());
@@ -1973,9 +1970,7 @@ pub(crate) fn decide_decode(
                 prefills.place_of(prefill)
             };
             let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
-                // The engine would be asked, and [`row_moved`] refuses the held prefill's row:
-                // the engine's own answer for a prefill that left its list, and no stage asked.
-                Taken::Held(_) if row_moved(objects, generation, prefill, sent_under, placed) => {
+                Taken::Held(_) if row_moved(objects, generation, prefill, prefill_row, placed) => {
                     let (seed, generation) = (frame.seed(), spec.generation());
                     let gone = shed(ShedReason::NoEndpoints, PREFILL_GONE, seed, generation);
                     Ok(gone.of_side(PairSide::Prefill))
@@ -2187,8 +2182,11 @@ pub(crate) fn issue_decode(
     if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
         if hears {
             decode_taken(stages, lease);
+            if stages.puts_out() {
+                admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
+            }
         }
-        // Under a limit of tokens the charge waits for the pair's next word ([`decode_unasked`]).
+        // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its
         // lease file's decider, and no other thread applies a report at that file meanwhile.
         if admitted.trues_up() {
@@ -2204,8 +2202,7 @@ pub(crate) fn issue_decode(
 /// admission: the booking the pair's lease keeps ends on the decodes' load limits, since a count of
 /// sends takes the decode at that issue. A lease that keeps no booking ends nothing. It runs behind
 /// the counts at a pair's filing for a decode issued with its prefill ([`issue_pair`]), at a decode
-/// call's issue for a later decode ([`issue_decode`]), and where a decider takes its own issue back
-/// (`decision_slots::take_back`).
+/// call's issue for a later decode ([`issue_decode`]).
 ///
 /// [`lease_words`]: super::lease_words
 ///
@@ -2215,15 +2212,13 @@ pub(crate) fn issue_decode(
 ///   its dispatch, where a count takes the send and the file's teller ends it ([`lease_words`]).
 /// - An issue taken back, its answer not leaving, books no more: the file tells it as the side's
 ///   release, which ends what a kept side's issue left booked.
-/// - A decider that takes its own issue back tells the file nothing and ends the part here: the
-///   lease may leave the file at that write.
 /// - From there, where the side's stages heard its issue, the decodes' load limits read one decode
 ///   too few until the pair's next decode call or its end.
 /// - A kept side's next issue is counted nowhere and books nothing again: its load limits read one
 ///   too few until that side's dispatch, or the pair's end.
 #[cold]
 #[inline(never)]
-pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
+fn decode_taken(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
         admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
     }
@@ -2239,22 +2234,6 @@ pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
 fn stands_chosen(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
         admitted.stands_chosen(Key::Lease(lease.0));
-    }
-}
-
-/// Behind a decider's take-back of its own decode call's issue, under a
-/// document that states a limit of tokens: the decode stands chosen again,
-/// and the word of the pair's charge with it
-/// ([`Admitted::decode_given_up_under`]). The file tells no word of that
-/// take-back, so its teller ends nothing for it
-/// (`decision_slots::take_back`).
-///
-/// [`Admitted::decode_given_up_under`]: crate::engine::framework::admission::Admitted::decode_given_up_under
-#[cold]
-#[inline(never)]
-pub(super) fn decode_unasked(stages: &Engine, lease: LeaseId) {
-    if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
-        admitted.decode_given_up_under(Key::Lease(lease.0));
     }
 }
 

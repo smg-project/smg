@@ -702,13 +702,14 @@ const THREE_RANKS: &str = r#"{"dp_rank_count":3,"loads":[
 
 /// A worker object that stands for three ranks, two of which push their
 /// load, through the worker crate's own monitor. The monitor's file of
-/// pushed records counts the two rows it holds, and no value is made of
-/// them: the object stands for three. Then the two ranks go quiet and the
-/// monitor polls the engine, whose answer lists all three ranks: the
-/// poll's report reads one value, their sum. The poll adds no rank to the
-/// file, so the worker's next pushed record publishes two rows under a
-/// count of two again, and again no value is read. Read by the report's
-/// own count alone, those two rows would stand for the whole worker.
+/// pushed records floors `dp_rank_count` at the worker's known three-rank
+/// width, and no value is made of the two rows: the object stands for
+/// three. Then the two ranks go quiet and the monitor polls the engine,
+/// whose answer lists all three ranks: the poll's report reads one value,
+/// their sum. The poll adds no rank to the file, so the worker's next
+/// pushed record publishes two rows under the three-rank width again, and
+/// again no value is read. Read by the report's count alone without
+/// expecting three, those two rows would stand for the whole worker.
 #[tokio::test]
 async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whole_poll() {
     const INTERVAL: Duration = Duration::from_secs(10);
@@ -732,7 +733,7 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
     monitor.apply_pushed_load(&list[0], 0, &pushes(50.0), pushed_at);
     monitor.apply_pushed_load(&list[0], 1, &pushes(70.0), pushed_at);
     let pushed = published(&monitor, &channel);
-    assert_eq!(stated(&pushed), (2, 2), "the file counts the rows it holds");
+    assert_eq!(stated(&pushed), (2, 3), "the file expects three ranks");
     assert_eq!(read(&pushed, pushed_at), None, "two rows of three ranks");
 
     let group = WorkerGroupKey {
@@ -750,8 +751,8 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
     let pushed = published(&monitor, &channel);
     assert_eq!(
         stated(&pushed),
-        (2, 2),
-        "the poll added no rank to the file"
+        (2, 3),
+        "the poll added no rank and the file still expects three"
     );
     assert_eq!(read(&pushed, next), None, "two rows of three ranks again");
 }

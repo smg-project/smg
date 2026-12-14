@@ -110,7 +110,7 @@ pub(crate) struct RowRemainder {
     /// How the worker's signals reach the store.
     pub signals: Signals,
     /// What the worker states for a request's hard demands.
-    pub demand_facts: DemandFacts,
+    pub demand_facts: DemandFacts<()>,
     /// The HTTP version the worker answered its registration.
     pub http_version: HttpVersion,
     /// The number the row's controller told of its runtime and transport,
@@ -130,6 +130,7 @@ impl RowRemainder {
             id,
             facts,
             status: _,
+            overloaded: _,
             revision,
             admitted_at,
             maker,
@@ -267,6 +268,7 @@ impl RowRemainder {
                 wire_number: *wire_number,
             },
             status: row_status(worker.status()),
+            overloaded: worker.is_overloaded(),
             revision: standing.revision,
             admitted_at: *admitted_at,
             maker: maker.clone(),
