@@ -126,7 +126,7 @@ pub(crate) fn grpc_ctx_over_stores(
             .conversation_storage(conversation_storage)
             .conversation_item_storage(conversation_item_storage)
             .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
             .mcp_orchestrator(mcp_orchestrator)
             .build()
             .expect("app context"),

@@ -350,14 +350,18 @@ impl WordPieceEncoder {
     /// The short pieces of `model`: borrowed from the read's listing of the
     /// vocabulary where the load made one, else from the copy of its map
     /// the model hands out.
+    /// The longest piece of each kind is measured on the way, with the
+    /// continuation prefix (see [`Self::pieces`]).
     fn short_vocab(read: Option<&ReadBpe>, model: &WordPiece) -> ShortVocab {
+        let prefix = model.continuing_subword_prefix.as_str();
         match read.and_then(|read| read.tokens.as_deref()) {
-            Some(tokens) => ShortVocab::of(tokens.entries()),
+            Some(tokens) => ShortVocab::of(tokens.entries(), prefix),
             None => ShortVocab::of(
                 model
                     .get_vocab()
                     .iter()
                     .map(|(piece, &id)| (piece.as_str(), id)),
+                prefix,
             ),
         }
     }
@@ -876,7 +880,11 @@ impl WordPieceEncoder {
     /// The model on the word in hand: the longest piece that starts the
     /// word, then the longest piece that continues it (looked up behind the
     /// continuation prefix), to the word's end; a rest no piece starts makes
-    /// the whole word the unknown token. Each lookup goes through `short`.
+    /// the whole word the unknown token. Each lookup goes through `short`;
+    /// the model's map is asked only for a text no longer than the longest
+    /// piece of its kind (a continuation is a text that starts with the
+    /// prefix): a longer one is no piece, so a long word costs map asks
+    /// only at lengths up to the longest piece of its kind.
     fn pieces(&self, run: &mut Run<'_>) {
         let Run {
             model,
@@ -896,11 +904,17 @@ impl WordPieceEncoder {
                 probe.push_str(rest);
                 (probe.as_str(), self.marker.len())
             };
+            debug_assert!(
+                lead == 0 || text.starts_with(&*self.marker),
+                "a continuation is bounded by the longest prefixed piece only if it starts with the prefix"
+            );
             let mut len = rest.len();
             let found = loop {
                 if let Some(id) = self
                     .short
-                    .id(&text[..lead + len], |text| model.token_to_id(text))
+                    .id_of_kind(&text[..lead + len], lead > 0, |text| {
+                        model.token_to_id(text)
+                    })
                 {
                     break Some(id);
                 }
