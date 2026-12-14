@@ -26,7 +26,11 @@ pub(crate) struct Persisted {
 pub(crate) enum SpecStore {}
 
 impl SpecStore {
-    pub(crate) fn kept(&self) -> &[Persisted] {
+    pub(super) fn find_generation(&self, _: u64) -> Option<Persisted> {
+        match *self {}
+    }
+
+    pub(super) fn retains(&self, _: Persisted) -> bool {
         match *self {}
     }
 
