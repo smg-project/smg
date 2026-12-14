@@ -45,7 +45,7 @@ fn store_of(mut document: PolicySpec) -> Arc<MemoryStore> {
     store
 }
 
-/// A prefill or decode hash-ring preset supplies the view's target source.
+/// A prefill or decode side on the plain hash ring (`RING`) supplies the view's target source.
 fn encode_plan_of(encode: &str, prefill: &str, decode: &str) -> PolicySpec {
     let document = PolicySpec::epd_presets(encode, prefill, decode);
     document.expect("presets of this build")

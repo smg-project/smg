@@ -433,7 +433,7 @@ async fn a_lease_moves_under_a_decode_call(orphan: bool, sent: bool) {
     assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 0);
 }
 
-/// Under a decode-pairing plan, an unleased frame returns reasonless `Busy` and
+/// Under a decode-pairing plan, an unleased decode frame returns reasonless `Busy` and
 /// counts under pair sides.
 #[tokio::test]
 async fn a_decode_frame_that_names_no_lease_has_no_decision_and_is_counted() {
@@ -1072,7 +1072,8 @@ fn queued(lease: LeaseId, beside: wire::Beside, at: Instant) -> wire::Leased {
     }
 }
 
-/// Giving up a decode answer defers rollback and notification to the decider that owns the file.
+/// Giving up a decode answer while a decider is at work at the lease's file defers the
+/// rollback and its notification to that decider.
 #[tokio::test]
 async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     let (mut bed, told, prefill) = later_bed();

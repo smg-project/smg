@@ -403,6 +403,7 @@ async fn held(at_read: std_mpsc::Receiver<()>) {
 
 #[tokio::test]
 async fn a_present_gateways_requests_are_decided_in_their_order_under_the_leaders_term() {
+    // A queue deep enough to hold the case's burst of 16 requests whole.
     let bed = bed_with((2, 16), None, []).await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
