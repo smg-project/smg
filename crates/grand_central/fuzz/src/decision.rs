@@ -6,9 +6,9 @@
 //! share one pairing class and all take images, so they can be placed together.
 //!
 //! The decision is shallow on purpose. The workers are idle, and the request states no tenant,
-//! header, session key or priority, so the engine places it and never sheds or queues it. A first
-//! binding that matches on one of those is passed over, and the request is decided by a later
-//! binding or declined.
+//! header or session key and a prompt of 16 tokens, so its priority is the spec's default. A
+//! first binding whose matcher asks more of a request than that does not match it: a later
+//! binding decides the request, or the engine sheds it.
 
 use smg_grand_central::{
     document::{PlanName, PolicySpec},

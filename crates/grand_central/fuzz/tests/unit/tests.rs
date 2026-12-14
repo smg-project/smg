@@ -98,28 +98,36 @@ fn every_base_unedited_is_checked_without_a_panic() {
         let _ = check(document.as_bytes());
         read += 1;
     }
-    // Six spec fixtures and 28 corpus items, before the specs the pages show.
+    // Six spec fixtures and 28 corpus items, and then the specs the pages show. A source that
+    // gives no base stops the harness where the bases are read.
     assert!(
-        read >= 34,
-        "the fixtures and the corpus are bases, of {read}"
+        read > 34,
+        "the fixtures, the corpus and some page's spec are bases, of {read}"
     );
 }
 
 #[test]
-fn empty_bytes_give_the_first_base_unedited_and_it_reaches_a_pick() {
-    // The bases are the sorted specs first, so the first is `admission-bare-key.yaml`.
-    let spec: serde_yaml::Value =
-        serde_yaml::from_str(include_str!("../../../tests/specs/admission-bare-key.yaml")).unwrap();
-    let document = shaped::document(&[]);
+fn a_page_gives_its_yaml_blocks_under_either_line_ending() {
+    let page = "Text.\n```sh\ncargo test\n```\n- An item:\n\n  ```yaml\n  profiles:\n    main: {}\n  ```\n```yaml\na: 1\n```\n";
+    let blocks = ["profiles:\n  main: {}\n", "a: 1\n"];
     assert_eq!(
-        document,
-        serde_yaml::to_string(&spec).unwrap(),
-        "empty bytes give the first spec in path order as it is committed"
+        shaped::fenced(page),
+        blocks,
+        "the page gives its two yaml blocks, the indented one without its margin"
     );
-    let result = check(document.as_bytes());
-    assert!(
-        matches!(result, Ok(Decision::Pick(_))),
-        "the unedited spec reaches a pick, got {result:?}"
+    assert_eq!(
+        shaped::fenced(&page.replace('\n', "\r\n")),
+        blocks,
+        "the page gives the same blocks when its lines end in CRLF"
+    );
+}
+
+#[test]
+fn empty_bytes_give_the_first_base_unedited() {
+    assert_eq!(
+        Some(shaped::document(&[])),
+        shaped::bases().next(),
+        "empty bytes give the first base as it is written"
     );
 }
 
@@ -136,8 +144,8 @@ fn a_second_call_with_the_same_bytes_gives_the_same_document() {
 
 #[test]
 fn random_bytes_give_yaml_that_reaches_a_pick_under_each_plan_and_both_kinds_of_refusal() {
-    let (mut unread, mut invalid, mut picked) = (0, 0, 0);
-    let (mut pair_picks, mut encode_pair_picks) = (0, 0);
+    let (mut unread, mut invalid) = (0, 0);
+    let (mut single_picks, mut pair_picks, mut encode_pair_picks) = (0, 0, 0);
     for bytes in inputs(4096) {
         let document = shaped::document(&bytes);
         assert!(
@@ -152,7 +160,6 @@ fn random_bytes_give_yaml_that_reaches_a_pick_under_each_plan_and_both_kinds_of_
         match &result {
             Err(SpecRejected::Unparsed { .. }) => unread += 1,
             Err(SpecRejected::Invalid(_)) => invalid += 1,
-            Ok(Decision::Pick(_)) => picked += 1,
             _ => {}
         }
         // The plan of the first binding, which is the one the decision is asked for.
@@ -167,13 +174,17 @@ fn random_bytes_give_yaml_that_reaches_a_pick_under_each_plan_and_both_kinds_of_
                 .first()
                 .is_some_and(|target| target.pair.is_some());
             match plan {
+                Some(PlanName::Single) if !paired => single_picks += 1,
                 Some(PlanName::PdPair) if paired => pair_picks += 1,
                 Some(PlanName::Epd) if paired => encode_pair_picks += 1,
                 _ => {}
             }
         }
     }
-    assert!(picked > 0, "some documents reach a pick");
+    assert!(
+        single_picks > 0,
+        "some single documents reach a pick of one worker"
+    );
     assert!(
         pair_picks > 0,
         "some pd-pair documents reach a pick of a pair"

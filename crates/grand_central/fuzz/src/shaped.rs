@@ -1,8 +1,8 @@
 //! Spec-shaped documents: a committed policy spec with a few edits the fuzz bytes choose.
 //!
-//! The **bases** are the documents the crate already holds (`SOURCES`): its spec fixtures, each
-//! corpus item's expected spec and the specs its pages show. The bytes pick one and up to
-//! [`MAX_EDITS`] edits. An edit walks down as far as the bytes say and there sets a scalar,
+//! The **bases** are the documents the Grand Central crate already holds (`SOURCES`): its spec
+//! fixtures, each corpus item's expected spec and the specs its pages show. The bytes pick one
+//! and up to [`MAX_EDITS`] edits. An edit walks down as far as the bytes say and there sets a scalar,
 //! removes the node, or grafts or inserts what a base holds at the same **slot**. A value's slots
 //! are its key and each of its parent's slots with `/*` appended, so every profile is in
 //! `profiles/*` and every binding in `bindings/*`.
@@ -11,9 +11,10 @@
 //! at most one node of a base, so a document is no larger than [`MAX_EDITS`] + 1 bases. A key is
 //! one a base writes: a field no base writes is out of this generator's reach.
 //!
-//! The bases are read where the crate was built, at the first document. Bytes mean a document
-//! only beside the bases they were made with, so a failure is kept as its YAML ([`Shaped`]),
-//! which `spec_bytes` replays whatever the bases have become.
+//! The bases are read where the crate was built. Bytes mean a document only beside the bases
+//! they were made with, and libFuzzer keeps a failure as its bytes. While the bases are those
+//! that found it, `cargo fuzz fmt spec_shaped <artifact>` prints the failure's document
+//! ([`Shaped`]). Kept, that YAML replays through `spec_bytes` at any later commit.
 
 use std::{collections::BTreeMap, fmt, fs, path::Path, sync::LazyLock};
 
@@ -23,8 +24,11 @@ use serde_yaml::{Mapping, Value};
 /// The most edits one input makes to its base.
 pub const MAX_EDITS: usize = 8;
 
-/// Where the bases are, under the Grand Central crate: a `.yaml` file is one document, and a
-/// `.md` page holds one in each fenced `yaml` block that writes `profiles`.
+/// Where the bases are, under the Grand Central crate: a page, or a folder of files. A `.yaml`
+/// file is one document, and a `.md` page holds one in each fenced `yaml` block that reads as
+/// YAML and writes `profiles`. A fixture that does not read stops the harness, and so does a
+/// source that gives no base; a page's block that does not read is prose's business and is left
+/// out.
 const SOURCES: [&str; 5] = [
     "tests/specs",
     "tests/corpus",
@@ -48,8 +52,9 @@ static BASES: LazyLock<Bases> = LazyLock::new(|| {
     let mut bases = Bases::default();
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     for source in SOURCES.map(|source| root.join(source)) {
+        let before = bases.specs.len();
         let mut paths = vec![source.clone()];
-        if source.is_dir() {
+        if source.extension().is_none() {
             let entries = fs::read_dir(&source)
                 .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
             paths = entries
@@ -66,29 +71,56 @@ static BASES: LazyLock<Bases> = LazyLock::new(|| {
             }
             let text = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let documents = if page { fenced(&text) } else { vec![&*text] };
+            let documents = if page { fenced(&text) } else { vec![text] };
             for document in documents {
-                let spec: Value = serde_yaml::from_str(document)
-                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-                // A page's block that writes no profile is a fragment, not a spec.
-                if !page || spec.get("profiles").is_some() {
-                    bases.file(&spec, &[String::new()]);
-                    bases.specs.push(spec);
-                }
+                let spec = match serde_yaml::from_str::<Value>(&document) {
+                    // A page's block that writes no profile is a fragment, not a spec.
+                    Ok(spec) if !page || spec.get("profiles").is_some() => spec,
+                    Err(error) if !page => panic!("{}: {error}", path.display()),
+                    _ => continue,
+                };
+                bases.file(&spec, &[String::new()]);
+                bases.specs.push(spec);
             }
         }
+        // A source that moved or lost its specs would narrow the generator without a word.
+        assert!(
+            bases.specs.len() > before,
+            "{}: no spec to start from",
+            source.display()
+        );
     }
     bases.strings.sort();
     bases.strings.dedup();
     bases
 });
 
-/// The fenced `yaml` blocks of a Markdown page.
-fn fenced(page: &str) -> Vec<&str> {
-    page.split("```yaml\n")
-        .skip(1)
-        .filter_map(|block| block.split("```").next())
-        .collect()
+/// The fenced `yaml` blocks of a Markdown page, read by its lines so that a page checked out
+/// with either line ending gives the same blocks. A block under a list item stands indented:
+/// its lines lose the indentation of the fence that opens it.
+pub(crate) fn fenced(page: &str) -> Vec<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut blocks = Vec::new();
+    // The `yaml` block that stands open, and where its opening fence begins.
+    let mut open: Option<(String, usize)> = None;
+    // Whether a block of another language stands open: the bare fence that closes it opens
+    // nothing.
+    let mut other = false;
+    for line in page.lines() {
+        let fence = line.trim().strip_prefix("```").map(str::trim);
+        match (open.take(), fence) {
+            (Some((block, _)), Some("")) => blocks.push(block),
+            (Some((mut block, margin)), _) => {
+                block.push_str(&line[indent(line).min(margin)..]);
+                block.push('\n');
+                open = Some((block, margin));
+            }
+            (None, Some("yaml")) if !other => open = Some((String::new(), indent(line))),
+            (None, Some(language)) => other = !other || !language.is_empty(),
+            (None, None) => {}
+        }
+    }
+    blocks
 }
 
 /// Every base, unedited, as [`document`] writes one.
@@ -146,8 +178,8 @@ pub fn document(data: &[u8]) -> String {
     serde_yaml::to_string(&spec).unwrap_or_default()
 }
 
-/// A document [`document`] makes of a fuzz input, kept as its YAML: a failure's report prints
-/// the document itself, not bytes that mean it only beside the bases they were made with.
+/// The document [`document`] makes of a fuzz input, as the target's input type: its `Debug` is
+/// the YAML, so a failure's report and `cargo fuzz fmt` print the document the bytes meant.
 pub struct Shaped(pub String);
 
 impl<'a> Arbitrary<'a> for Shaped {

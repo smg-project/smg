@@ -1,9 +1,13 @@
 //! The policy spec fuzz harness: a document is either refused with a message or makes one decision.
 //!
-//! [`run`] reads the bytes as YAML the way a host reads its spec file, validates the spec into the
-//! generation a gateway would apply and asks that generation's engine for one decision. A refusal
-//! carries a message, and nothing on the way panics (#11404). An assertion that fails names its
-//! class after the word `breach`, so a run's failures can be told apart by their text.
+//! [`run`] reads the bytes as YAML the way a host reads its spec file, validates the spec into a
+//! generation and asks that generation's engine for one decision. A refusal carries a message,
+//! and nothing on the way panics (#11404). An assertion that fails names its class after the word
+//! `breach`, so a run's failures can be told apart by their text.
+//!
+//! The validation is over the stock catalog. That catalog refuses, as not in this build, what
+//! only a host can state: a tenant, a held request, a named profile, an issued session id. A
+//! gateway's own catalog takes those, so the checks behind them are out of this harness's reach.
 
 mod decision;
 pub mod shaped;
