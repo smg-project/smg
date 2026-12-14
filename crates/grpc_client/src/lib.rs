@@ -326,7 +326,7 @@ pub(crate) async fn boxed_generate<Req, Resp>(
     grpc: &mut tonic::client::Grpc<Channel>,
     request: tonic::Request<Req>,
     path: &'static str,
-) -> Result<tonic::Streaming<Box<Resp>>, tonic::Status>
+) -> Result<tonic::Response<tonic::Streaming<Box<Resp>>>, tonic::Status>
 where
     Req: prost::Message + Send + Sync + 'static,
     Resp: prost::Message + Default + Send + Sync + 'static,
@@ -334,11 +334,12 @@ where
     grpc.ready()
         .await
         .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
-    let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
-    let response = grpc
-        .server_streaming(request, PathAndQuery::from_static(path), codec)
-        .await?;
-    Ok(response.into_inner())
+    grpc.server_streaming(
+        request,
+        PathAndQuery::from_static(path),
+        codec::SizedProstCodec::<Req, Box<Resp>>::default(),
+    )
+    .await
 }
 
 /// Two strings compared byte by byte in a `const` context: the engine
