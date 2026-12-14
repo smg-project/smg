@@ -297,6 +297,26 @@ def test_a_lock_file_of_its_own_moving_a_workspace_crate_is_version_only(
     )
 
 
+@pytest.mark.parametrize(
+    "replacement",
+    ["", "version = 2\n", 'version = ""\n', 'version = "latest"\n'],
+    ids=["missing", "integer", "empty", "malformed"],
+)
+@pytest.mark.parametrize("side", ["head", "base"])
+def test_a_lock_move_needs_two_valid_versions(
+    mod, crv, tree: Tree, replacement: str, side: str
+) -> None:
+    harness = "bench/harness/Cargo.lock"
+    original = entry("smg-symphony", "2.0.0")
+    broken = original.replace('version = "2.0.0"\n', replacement)
+    before, after = (original, broken) if side == "head" else (broken, original)
+    tree.base = tree.head({harness: before})
+    head = tree.head({harness: after})
+    done = verdict(mod, crv, tree, head)
+    assert not done.version_only, done.reason
+    assert done.reason == f"{harness}: smg-symphony: invalid or missing version string"
+
+
 def test_a_dependency_pin_in_a_manifest_is_not(mod, crv, tree: Tree) -> None:
     pinned = BASE["model_gateway/Cargo.toml"].replace(
         'serde = { version = "1.0.1" }', 'serde = { version = "1.0.2" }'
