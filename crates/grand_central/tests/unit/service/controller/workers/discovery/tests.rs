@@ -499,39 +499,39 @@ async fn a_controller_only_offers_grpc_workers_a_following_gateway_can_call(
         let job = register(spec, WorkerJobAsker::Discovery);
         let objects = controller.workers();
         let mut readiness = controller.readiness();
-        controller
-            .serve(async {
-                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                let outcome = queue.submit_and_wait(job, SERVED).await;
-                assert_eq!(readiness.state(), State::Leader);
-                let Err(JobOutcomeError::Failed(why)) = outcome else {
-                    panic!("expected a failed registration, got {outcome:?}");
-                };
-                assert_eq!(engine.key_refusals() > 0, refused, "{why}");
-                let reason = if refused {
-                    DETECT_CONNECTION_MODE_STEP
-                } else {
-                    "following gateway"
-                };
-                assert!(why.contains(reason), "{why}");
-                assert!(!why.contains(KEY) && !why.contains("another-key"));
-                assert!(objects.read_row_under(&url).is_none());
-                assert!(objects.registry().get_by_url(&url).is_none());
-                #[cfg(feature = "follower")]
-                if !refused {
-                    let (public, _stop, _engine) = grpc_engine("served").await;
-                    let control = register(WorkerSpec::new(public.as_str()), WorkerJobAsker::Api);
-                    queue
-                        .submit_and_wait(control, SERVED)
-                        .await
-                        .expect("a public worker");
-                    time::timeout(SERVED, generate_through_follower(address, &public))
-                        .await
-                        .expect("the follower received the list and generated");
-                    assert_eq!(engine.key_refusals(), 0);
-                }
-            })
-            .await?;
+        let served = controller.serve(async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let outcome = queue.submit_and_wait(job, SERVED).await;
+            assert_eq!(readiness.state(), State::Leader);
+            let Err(JobOutcomeError::Failed(why)) = outcome else {
+                panic!("expected a failed registration, got {outcome:?}");
+            };
+            assert_eq!(engine.key_refusals() > 0, refused, "{why}");
+            let reason = if refused {
+                DETECT_CONNECTION_MODE_STEP
+            } else {
+                "following gateway"
+            };
+            assert!(why.contains(reason), "{why}");
+            assert!(!why.contains(KEY) && !why.contains("another-key"));
+            assert!(objects.read_row_under(&url).is_none());
+            assert!(objects.registry().get_by_url(&url).is_none());
+            #[cfg(feature = "follower")]
+            if !refused {
+                let (public, _stop, _engine) = grpc_engine("served").await;
+                let control = register(WorkerSpec::new(public.as_str()), WorkerJobAsker::Api);
+                queue
+                    .submit_and_wait(control, SERVED)
+                    .await
+                    .expect("a public worker");
+                time::timeout(SERVED, generate_through_follower(address, &public))
+                    .await
+                    .expect("the follower received the list and generated");
+                assert_eq!(engine.key_refusals(), 0);
+            }
+        });
+        // With every feature on, this future is over clippy's size limit: it goes on the heap.
+        Box::pin(served).await?;
     }
     Ok(())
 }
