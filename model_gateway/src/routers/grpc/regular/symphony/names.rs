@@ -322,6 +322,12 @@ impl PromptThought {
     pub fn or_switch(self, switch: impl FnOnce() -> bool) -> bool {
         !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
     }
+
+    /// Whether the request's thinking switch alone opened the thought, given `reasoning_open`,
+    /// [`Self::or_switch`]'s answer: the prompt opened none, so the model writes the opener.
+    pub fn opened_by_the_switch(self, reasoning_open: bool) -> bool {
+        reasoning_open && !self.open
+    }
 }
 
 /// [`keeps_special_tokens_for`] over the table decision read here ([`reading`]; `None` when it

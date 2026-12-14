@@ -111,6 +111,7 @@ pub(super) fn tagged(
 /// ([`opens_with_free_text`]), comes marked ([`Prepared::OpensWithFreeText`]): text that owes
 /// nothing at its end does not hold the model to the call, so preparation gives the call's
 /// JSON schema in the tag's place where that schema can be built ([`Prepared::held_by`]).
+/// `model_opens_thought` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model, \
@@ -123,21 +124,24 @@ fn calls_tag(
     tools: &[Tool],
     one_call: bool,
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> PreparedConstraint {
-    let grammar = format.grammar_for(
-        tools,
-        Options {
-            at_least_one: true,
-            reasoning_open,
-            thought_closed,
-            one_call,
-            start,
-        },
-    );
+    let options = Options {
+        at_least_one: true,
+        reasoning_open,
+        thought_closed,
+        one_call,
+        start,
+    };
+    let grammar = if model_opens_thought {
+        format.grammar_opening_the_thought(tools, options)
+    } else {
+        format.grammar_for(tools, options)
+    };
     forced_tag(
         grammar,
         compiled,
@@ -289,6 +293,7 @@ fn references_in(schema: &Value) -> Vec<Option<(&str, &Value)>> {
 /// ([`tagged`]). `vocabulary` is the one the worker's grammar compiler takes. With
 /// `answer_opened`, the prompt opened the answer itself and the tag is the schema and the
 /// answer's end alone, whatever `start` ([`Format::opened_answer_grammar`]).
+/// `model_opens_thought` as for [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model, \
@@ -300,6 +305,7 @@ fn answer_tag(
     model: &str,
     schema: &Arc<Value>,
     reasoning_open: bool,
+    model_opens_thought: bool,
     answer_opened: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
@@ -307,6 +313,8 @@ fn answer_tag(
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
     let grammar = if answer_opened {
         format.opened_answer_grammar(schema)
+    } else if model_opens_thought {
+        format.answer_grammar_opening_the_thought(schema, start)
     } else {
         format.answer_grammar_for(schema, reasoning_open, start)
     };
@@ -787,6 +795,7 @@ pub(crate) fn constraint(
         tools,
         forced_calls(tools).as_deref(),
         reasoning_open,
+        false,
         thought_closed,
         false,
         start,
@@ -819,7 +828,10 @@ pub(crate) fn constraint(
 /// ([`Format::answer_opened`]): a JSON answer then owes the schema and the answer's end alone,
 /// from the first token on every worker, and a forced call's tag starts inside that answer
 /// ([`Format::opened_call_grammar`]), from the first token on every worker as well; a table with
-/// no tag from inside its answer keeps the tag of the turn.
+/// no tag from inside its answer keeps the tag of the turn. `model_opens_thought` says the
+/// thought is open by the request's thinking switch alone: the prompt left it for the model to
+/// open, and a tag that leads with the thought from the first token writes its opener
+/// ([`Format::grammar_opening_the_thought`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
@@ -830,6 +842,7 @@ pub(crate) fn constraint_for(
     tools: &[Tool],
     kept: Option<&ForcedCalls>,
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     answer_opened: bool,
     start: GrammarStart,
@@ -855,6 +868,7 @@ pub(crate) fn constraint_for(
             compiled,
             one_call,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -895,6 +909,7 @@ pub(crate) fn constraint_for(
             tools,
             one_call,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -926,6 +941,7 @@ pub(crate) fn constraint_for(
                 model: asks.model().to_string(),
                 schema: Arc::new(schema.into_owned()),
                 reasoning_open,
+                model_opens_thought,
                 past_the_thought,
                 answer_opened,
                 continues,
@@ -942,7 +958,8 @@ pub(crate) fn constraint_for(
 /// nothing, so nothing is refused: `Ok(None)` when no table reads the response ([`reading`]), the
 /// request takes no tag for its calls ([`Asks::auto_calls`]), the table has none for them, or
 /// the worker's grammar backend has no spelling of it ([`auto_tag`]). A thought and an answer
-/// alone are not constrained today. `thought_closed` as for [`constraint_for`].
+/// alone are not constrained today. `model_opens_thought` and `thought_closed` as for
+/// [`constraint_for`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model"
@@ -952,6 +969,7 @@ pub(crate) fn auto_constraint(
     asks: Asks<'_>,
     tools: &[Tool],
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
@@ -963,6 +981,7 @@ pub(crate) fn auto_constraint(
             &format,
             tools,
             reasoning_open,
+            model_opens_thought,
             thought_closed,
             start,
             vocabulary,
@@ -975,27 +994,35 @@ pub(crate) fn auto_constraint(
 /// when `one_call`, in the `vocabulary` the worker's grammar compiler takes; `None` when the
 /// table has no tag for them or the worker's grammar backend has no spelling of it
 /// ([`Unspelled`]): the request asked for no constraint, so none is refused.
+/// `model_opens_thought` as for [`constraint_for`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the table, the tools, where the prompt and the engine leave the model, the \
+              vocabulary its compiler takes"
+)]
 pub(super) fn auto_tag(
     format: &Format,
     tools: &[Tool],
     reasoning_open: bool,
+    model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     one_call: bool,
 ) -> Option<ToolConstraint> {
-    format
-        .grammar_for(
-            tools,
-            Options {
-                at_least_one: false,
-                reasoning_open,
-                thought_closed,
-                one_call,
-                start,
-            },
-        )
-        .and_then(|grammar| structural_tag(grammar, vocabulary).ok())
+    let options = Options {
+        at_least_one: false,
+        reasoning_open,
+        thought_closed,
+        one_call,
+        start,
+    };
+    let grammar = if model_opens_thought {
+        format.grammar_opening_the_thought(tools, options)
+    } else {
+        format.grammar_for(tools, options)
+    };
+    grammar.and_then(|grammar| structural_tag(grammar, vocabulary).ok())
 }
 
 /// A constraint an engine decodes under: a JSON schema, or a structural tag. The request builders
@@ -1174,6 +1201,8 @@ pub(crate) struct AnswerTag {
     schema: Arc<Value>,
     /// The prompt leaves the model inside its thought.
     reasoning_open: bool,
+    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    model_opens_thought: bool,
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
     past_the_thought: bool,
@@ -1208,6 +1237,7 @@ impl AnswerTag {
             &self.model,
             &self.schema,
             reasoning_open,
+            self.model_opens_thought,
             self.answer_opened,
             start,
             vocabulary,
@@ -1247,6 +1277,7 @@ impl fmt::Debug for AnswerTag {
             .field("compiled", &self.compiled)
             .field("model", &self.model)
             .field("reasoning_open", &self.reasoning_open)
+            .field("model_opens_thought", &self.model_opens_thought)
             .field("past_the_thought", &self.past_the_thought)
             .field("answer_opened", &self.answer_opened)
             .field("continues", &self.continues)
@@ -1314,6 +1345,8 @@ pub(crate) struct AutoTag {
     pub request: AutoRequest,
     /// The prompt leaves the model inside its thought.
     pub reasoning_open: bool,
+    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    pub model_opens_thought: bool,
     /// The prompt closed the thought itself and wrote the template's text after it, which the tag
     /// owes nothing of ([`Format::thought_closed`]).
     pub thought_closed: bool,
@@ -1370,6 +1403,7 @@ impl AutoTag {
             asks,
             &tools,
             self.reasoning_open,
+            self.model_opens_thought,
             self.thought_closed,
             start,
             vocabulary,
@@ -1409,6 +1443,7 @@ impl fmt::Debug for AutoTag {
         let mut tag = f.debug_struct("AutoTag");
         tag.field("model", &self.model())
             .field("reasoning_open", &self.reasoning_open)
+            .field("model_opens_thought", &self.model_opens_thought)
             .field("thought_closed", &self.thought_closed);
         if let AutoRequest::Messages {
             tools, continues, ..

@@ -848,7 +848,20 @@ impl Format {
     /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
     /// [`Self::grammar`].
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
-        self.calls_from(tools, options, None)
+        self.calls_from(tools, options, None, false)
+    }
+
+    /// [`Self::grammar_for`]'s tag where the prompt wrote no opener and the thinking switch alone
+    /// opened the thought, so the model writes the opener first. From the first token, the
+    /// thought that leads the tag starts with that opener, since the table reads the output from
+    /// the turn's own state. On every other start, and for a table whose thought does not open
+    /// from there, the tag is [`Self::grammar_for`]'s with [`Options::reasoning_open`].
+    pub fn grammar_opening_the_thought(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        let options = Options {
+            reasoning_open: true,
+            ..options
+        };
+        self.calls_from(tools, options, None, true)
     }
 
     /// The structural tag of a call the request owes on a prompt that opened the answer itself
@@ -873,16 +886,19 @@ impl Format {
                 ..Options::default()
             },
             Some(answer),
+            false,
         )
     }
 
     /// [`Self::grammar_for`]'s tag from where the prompt left the model: the turn's own state or
     /// its thought, or, with `opened`, inside the answer the prompt opened (the answer's state).
+    /// `model_opens` as for [`Self::grammar_opening_the_thought`].
     fn calls_from(
         &self,
         tools: &[Tool],
         options: Options,
         opened: Option<usize>,
+        model_opens: bool,
     ) -> Option<Grammar> {
         let named: Vec<&Tool> = tools
             .iter()
@@ -1074,6 +1090,7 @@ impl Format {
             prefixed,
             options.start,
             after,
+            model_opens,
         )?;
         // Where the template opens no turn (Inkling 2's), a call owed at once starts between
         // the messages: the opener the model writes itself leads it, as in the answer's tag.
@@ -1132,6 +1149,28 @@ impl Format {
         reasoning_open: bool,
         start: GrammarStart,
     ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, reasoning_open, start, false)
+    }
+
+    /// [`Self::answer_grammar_for`]'s tag with the thought open, as
+    /// [`Self::grammar_opening_the_thought`] is for a call.
+    pub fn answer_grammar_opening_the_thought(
+        &self,
+        schema: &Arc<Value>,
+        start: GrammarStart,
+    ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, true, start, true)
+    }
+
+    /// [`Self::answer_grammar_for`]'s tag; `model_opens` as for
+    /// [`Self::grammar_opening_the_thought`].
+    fn answer_grammar_from(
+        &self,
+        schema: &Arc<Value>,
+        reasoning_open: bool,
+        start: GrammarStart,
+        model_opens: bool,
+    ) -> Option<Grammar> {
         let answer = Grammar::JsonSchema {
             schema: Arc::clone(schema),
             style: None,
@@ -1171,7 +1210,16 @@ impl Format {
                 start => start,
             };
             return self
-                .led(answer, reasoning_open, false, false, true, start, "")
+                .led(
+                    answer,
+                    reasoning_open,
+                    false,
+                    false,
+                    true,
+                    start,
+                    "",
+                    model_opens,
+                )
                 .map(|grammar| self.bounded(grammar));
         }
         // The model starts in its thought when the prompt opened it, and otherwise in the turn's
@@ -1279,6 +1327,7 @@ impl Format {
             false,
             start,
             "",
+            model_opens,
         )
         .map(|grammar| self.bounded(grammar))
     }
@@ -1379,7 +1428,8 @@ impl Format {
     /// there when the tag cannot start with the marker. Empty where the table has no layout, or
     /// the caller writes `after` itself (an answer's tag). Where the prompt closed the thought
     /// itself and wrote `after` (`thought_closed`: a request with thinking switched off), the tag
-    /// owes it on no start ([`Self::thought_the_model_may_write_first`]).
+    /// owes it on no start ([`Self::thought_the_model_may_write_first`]). `model_opens` as for
+    /// [`Self::grammar_opening_the_thought`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the body, whether the request owes it, and where the prompt and the engine \
@@ -1394,6 +1444,7 @@ impl Format {
         prefixed: bool,
         start: GrammarStart,
         after: &str,
+        model_opens: bool,
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
@@ -1405,7 +1456,7 @@ impl Format {
                 // the thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
-                GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
+                GrammarStart::FirstToken => self.after_the_closed_thought(body, after, model_opens),
                 // The engine does not say, or the engines that may take the request are of
                 // either kind: the prefix that fits both where the tag takes one. Before a call
                 // the request owes, nothing stands between a close the model writes and the call.
@@ -1507,12 +1558,25 @@ impl Format {
     /// engine neither forces `body` into the thought nor lets free text run on after the close.
     /// A table without a thought has no prefix, and gives `body` as it is; a thought that closes
     /// only into the block has no prefix, its close being its own way in, and gives `None`
-    /// ([`Self::thought_markers`]).
-    fn after_the_closed_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
+    /// ([`Self::thought_markers`]). With `model_opens`, the thought starts with its opener where
+    /// the turn's own state opens it ([`Self::grammar_opening_the_thought`]).
+    fn after_the_closed_thought(
+        &self,
+        body: Grammar,
+        after: &str,
+        model_opens: bool,
+    ) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
         };
         let (_, closes) = self.thought_markers(reasoning)?;
+        let begin = match self.thought_from_the_turn_start() {
+            Some((open, _)) if model_opens => {
+                let before = self.around(|layout| layout.thought.as_ref()).0;
+                format!("{before}{open}")
+            }
+            _ => String::new(),
+        };
         let end = match closes.as_slice() {
             [close] => Bound::Text((*close).to_string()),
             closes => Bound::Texts(closes.iter().map(|close| (*close).to_string()).collect()),
@@ -1520,7 +1584,7 @@ impl Format {
         let text = Grammar::AnyText {
             excludes: self.excluded_but(&[]),
         };
-        let thought = Grammar::Tag(Tag::bounded("", text, end));
+        let thought = Grammar::Tag(Tag::bounded(begin, text, end));
         let mut elements = vec![thought];
         elements.extend(after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))

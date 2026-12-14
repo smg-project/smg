@@ -143,6 +143,8 @@ pub(crate) struct ForcedCallKey {
     pub(crate) one_call: bool,
     /// The prompt leaves the model inside its thought.
     pub(crate) reasoning_open: bool,
+    /// The thought is open by the request's thinking switch alone, and the model opens it.
+    pub(crate) model_opens_thought: bool,
     /// The prompt closed the thought itself.
     pub(crate) thought_closed: bool,
     /// Where the model's workers start the grammar together.
@@ -161,6 +163,7 @@ impl ForcedCallKey {
             && self.compiled == other.compiled
             && self.one_call == other.one_call
             && self.reasoning_open == other.reasoning_open
+            && self.model_opens_thought == other.model_opens_thought
             && self.thought_closed == other.thought_closed
             && self.start == other.start
             && self.vocabulary == other.vocabulary
