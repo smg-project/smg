@@ -871,29 +871,113 @@ impl ShortPieceTable {
 /// a candidate text that short before the model's map. Where the seed took
 /// every such piece, a short text the table lacks is no piece of the
 /// vocabulary and the map is not asked; where the table refused one, the map
-/// answers every short text the table lacks. About 2 MiB for a vocabulary of
-/// 30,000 short pieces.
+/// answers every short text the table lacks. A text longer than the longest
+/// piece of its kind is no piece either, and [`Self::id_of_kind`] does not
+/// ask the map for it. About 2 MiB for a vocabulary of 30,000 short pieces.
 pub(crate) struct ShortVocab {
     table: ShortPieceTable,
     /// Whether the table took every piece of 1 to
     /// [`SHORT_PIECE_MAX_BYTES`] bytes the seed read.
     took_every: bool,
+    /// The bytes of the longest piece of the vocabulary, and of the longest
+    /// that starts with the prefix the seed was given, each at least
+    /// [`SHORT_PIECE_MAX_BYTES`]: no text longer is a piece of that kind.
+    longest: Longest,
+}
+
+/// The longest pieces a [`ShortVocab`] was seeded with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Longest {
+    any: usize,
+    prefixed: usize,
+}
+
+impl Longest {
+    const SHORT: Self = Self {
+        any: SHORT_PIECE_MAX_BYTES,
+        prefixed: SHORT_PIECE_MAX_BYTES,
+    };
+
+    /// Takes in a piece that has no short key: one longer than
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes, or empty. Out of line: a vocabulary
+    /// holds few such pieces.
+    #[cold]
+    #[inline(never)]
+    fn measure(&mut self, piece: &str, prefix: &str) {
+        self.any = self.any.max(piece.len());
+        if piece.starts_with(prefix) {
+            self.prefixed = self.prefixed.max(piece.len());
+        }
+    }
 }
 
 impl ShortVocab {
     /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes. The
     /// vocabulary is walked twice, once to count its short pieces and once
     /// to store them, so no list of them is made on the way.
-    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)> + Clone) -> Self {
+    /// The pieces that have no short key (longer than that, or empty) are
+    /// measured on the second walk, for [`Self::id_of_kind`]: the longest
+    /// of all, and the longest that starts with `prefix`. A short piece the
+    /// table refuses is not measured: each bound starts at
+    /// [`SHORT_PIECE_MAX_BYTES`], so the map is still asked for it.
+    pub(crate) fn of<'a>(
+        vocab: impl Iterator<Item = (&'a str, u32)> + Clone,
+        prefix: &str,
+    ) -> Self {
         let short =
             |(piece, id): (&'a str, u32)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id));
         let count = vocab.clone().filter_map(short).count();
         let mut table = ShortPieceTable::for_entries(count);
         let mut took_every = true;
-        for (key, id) in vocab.filter_map(short) {
-            took_every &= table.insert(key, &[id], count);
+        let mut longest = Longest::SHORT;
+        for (piece, id) in vocab {
+            match ShortPieceKey::of(piece.as_bytes()) {
+                Some(key) => took_every &= table.insert(key, &[id], count),
+                None => longest.measure(piece, prefix),
+            }
         }
-        Self { table, took_every }
+        Self {
+            table,
+            took_every,
+            longest,
+        }
+    }
+
+    /// [`Self::id`] for a text of one kind: one that starts with the prefix
+    /// the seed was given (`prefixed`), or any text. The map is not asked
+    /// for a text longer than the longest piece of that kind: no piece is
+    /// that long. `prefixed` is set only for a text that starts with the
+    /// prefix; the longest prefixed piece does not bound any other text, and
+    /// a piece longer than it is not found for one. The caller holds that:
+    /// this function has no prefix to test the text by.
+    #[inline]
+    pub(crate) fn id_of_kind(
+        &self,
+        text: &str,
+        prefixed: bool,
+        map: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<u32> {
+        self.id(text, |text| self.map_within(text, prefixed, map))
+    }
+
+    /// `map` asked for `text` where a piece of its kind can be that long.
+    /// Out of line: the bound is read only on the branch that asks the map.
+    #[inline(never)]
+    fn map_within(
+        &self,
+        text: &str,
+        prefixed: bool,
+        map: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<u32> {
+        let longest = if prefixed {
+            self.longest.prefixed
+        } else {
+            self.longest.any
+        };
+        if text.len() > longest {
+            return None;
+        }
+        map(text)
     }
 
     /// The id of `text`: from the table where it has 1 to
@@ -1331,7 +1415,10 @@ mod tests {
         let pieces: Vec<String> = (0..20_000)
             .map(|i| String::from_utf8(word(i)).expect("a word"))
             .collect();
-        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
         for (id, piece) in (0u32..).zip(&pieces) {
             assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
         }
@@ -1343,6 +1430,93 @@ mod tests {
         assert_eq!(vocab.id(long, |text| (text == long).then_some(7)), Some(7));
     }
 
+    /// The map is asked for a text up to the longest piece of its kind and
+    /// for none longer: a prefixed text is bounded by the longest prefixed
+    /// piece, any other by the longest piece of all; a vocabulary of short
+    /// pieces alone is bounded by the table's own length.
+    #[test]
+    fn a_short_vocabulary_asks_the_map_up_to_its_longest_piece_of_a_kind() {
+        let pieces = ["ab", "##cd", "a piece of 20 bytes.", "##of 17 bytes now"];
+        assert_eq!((pieces[2].len(), pieces[3].len()), (20, 17));
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        let asked = |len: usize, prefixed: bool| {
+            let text = if prefixed {
+                format!("##{}", "x".repeat(len - 2))
+            } else {
+                "x".repeat(len)
+            };
+            asks(&vocab, &text, prefixed)
+        };
+        for (len, any, prefixed) in [(16, 1, 1), (17, 1, 1), (18, 1, 0), (20, 1, 0), (21, 0, 0)] {
+            assert_eq!(asked(len, false), any, "any text of {len} bytes");
+            assert_eq!(asked(len, true), prefixed, "a prefixed text of {len} bytes");
+        }
+        for (id, piece) in (0u32..).zip(pieces) {
+            let prefixed = piece.starts_with("##");
+            let found = vocab.id_of_kind(piece, prefixed, |text| (text == piece).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        let short = ShortVocab::of(["ab", "##cd"].into_iter().zip(0u32..), "##");
+        assert_eq!(
+            short.longest,
+            Longest {
+                any: SHORT_PIECE_MAX_BYTES,
+                prefixed: SHORT_PIECE_MAX_BYTES,
+            }
+        );
+        assert_eq!(
+            short.id_of_kind(&"x".repeat(16), false, |_| panic!("the map asked")),
+            None
+        );
+    }
+
+    /// How often [`ShortVocab::id_of_kind`] asks the map for `text`.
+    fn asks(vocab: &ShortVocab, text: &str, prefixed: bool) -> usize {
+        let mut asks = 0;
+        vocab.id_of_kind(text, prefixed, |_| {
+            asks += 1;
+            None
+        });
+        asks
+    }
+
+    /// The bounds are bytes, not characters: a piece beyond ASCII that is
+    /// the longest of all in bytes, and the longest prefixed one, are
+    /// asked of the map, and a text one byte longer is not.
+    #[test]
+    fn a_short_vocabulary_bounds_the_map_by_bytes_of_pieces_beyond_ascii() {
+        let wide = "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}\u{3b9}";
+        let prefixed = "##\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}";
+        let pieces = ["ab", "##cd", "sixteen bytes ok", wide, prefixed];
+        assert_eq!((pieces[2].len(), wide.len(), prefixed.len()), (16, 18, 18));
+        assert!(wide.chars().count() < 16 && prefixed.chars().count() < 16);
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        for (id, piece) in (0u32..).zip(pieces) {
+            let kind = piece.starts_with("##");
+            let found = vocab.id_of_kind(piece, kind, |text| (text == piece).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        assert_eq!(asks(&vocab, &"x".repeat(18), false), 1);
+        assert_eq!(asks(&vocab, &"x".repeat(19), false), 0);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(16)), true), 1);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(17)), true), 0);
+    }
+
+    /// A piece that starts with the prefix bounds every text when it is the
+    /// longest of all: a word may start with the prefix's characters, and
+    /// such a start piece is asked of the map at that length.
+    #[test]
+    fn a_prefixed_piece_longer_than_every_other_bounds_any_text() {
+        let longest = "##abcdefghijklmnopqrst";
+        let pieces = ["ab", "a piece, 17 bytes", longest];
+        assert_eq!((pieces[1].len(), longest.len()), (17, 22));
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        let found = vocab.id_of_kind(longest, false, |text| (text == longest).then_some(2));
+        assert_eq!(found, Some(2));
+        assert_eq!(asks(&vocab, &"x".repeat(22), false), 1);
+        assert_eq!(asks(&vocab, &"x".repeat(23), false), 0);
+    }
+
     /// A vocabulary whose table refused a short piece answers a short text
     /// the table lacks from the map, not as no piece.
     #[test]
@@ -1352,6 +1526,7 @@ mod tests {
         let vocab = ShortVocab {
             table,
             took_every: false,
+            longest: Longest::SHORT,
         };
         assert_eq!(vocab.id("held", |_| panic!("the map asked")), Some(3));
         assert_eq!(
@@ -1375,7 +1550,10 @@ mod tests {
             .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
             .take(n)
             .collect();
-        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
         assert!(!vocab.took_every);
         assert_eq!(vocab.table.len(), PROBE_SLOTS - 1);
         let (taken, refused) = pieces.split_at(PROBE_SLOTS - 1);
@@ -1389,6 +1567,40 @@ mod tests {
             );
         }
         assert_eq!(vocab.id("no piece", |_| None), None);
+    }
+
+    /// The bound of each kind is never below [`SHORT_PIECE_MAX_BYTES`]: a
+    /// short prefixed piece the table refused is asked of the map in a
+    /// vocabulary whose only longer piece has 16 bytes and no prefix.
+    #[test]
+    fn a_refused_short_piece_is_asked_of_the_map_past_a_piece_of_16_bytes() {
+        use super::super::PROBE_SLOTS;
+        let n = PROBE_SLOTS + 10;
+        let slots = ShortPieceTable::slots_for(n);
+        let mut pieces: Vec<String> = (0u64..)
+            .map(|i| format!("##p{i}"))
+            .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
+            .take(n)
+            .collect();
+        let sixteen = "sixteen bytes ok";
+        assert_eq!(sixteen.len(), SHORT_PIECE_MAX_BYTES + 1);
+        pieces.push(sixteen.to_owned());
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
+        assert!(!vocab.took_every);
+        let refused = &pieces[PROBE_SLOTS - 1..n];
+        for (id, piece) in (PROBE_SLOTS as u32 - 1..).zip(refused) {
+            assert!(vocab.table.probe(key(piece.as_bytes())).is_err(), "{piece}");
+            let found =
+                vocab.id_of_kind(piece, true, |text| (text == piece.as_str()).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        let found = vocab.id_of_kind(sixteen, false, |text| (text == sixteen).then_some(n as u32));
+        assert_eq!(found, Some(n as u32));
+        assert_eq!(asks(&vocab, &"x".repeat(17), false), 0);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(14)), true), 0);
     }
 
     #[test]
