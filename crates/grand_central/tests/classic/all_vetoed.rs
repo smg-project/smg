@@ -110,7 +110,11 @@ impl Row {
         let mut overload = OverloadSpec::default();
         overload.shed_when_all_vetoed = self.shed;
         binding.overload = Some(overload);
-        if let Some(sessions) = binding.sessions.as_mut() {
+        if let Some(sessions) = binding
+            .sessions
+            .as_ref()
+            .and_then(|name| spec.sessions.get_mut(name))
+        {
             sessions.assignment = Assignment::MinLoad;
         }
         Ok(spec)

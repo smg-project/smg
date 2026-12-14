@@ -3,11 +3,12 @@
 
 use super::*;
 use crate::{
-    document::spec::{Override, SpecError},
+    document::spec::{Override, ProfileNames, SpecError},
     engine::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
     },
+    policies::consistent_hashing,
     tracking::lease::LeaseId,
 };
 
@@ -82,7 +83,7 @@ fn manual_allowed() -> PolicySpec {
 
 /// Whether `places` are the turns of one rotation over four workers: each
 /// the worker behind the one before it.
-fn rotates(places: &[usize]) -> bool {
+pub(super) fn rotates(places: &[usize]) -> bool {
     places.windows(2).all(|turn| turn[1] == (turn[0] + 1) % 4)
 }
 
@@ -163,7 +164,7 @@ fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     // A host that binds no rotation.
     let judge = |document: &PolicySpec| {
         let mut bound = document.bindings.iter().map(|binding| &binding.profile);
-        if bound.any(|profile| profile.as_deref() == Some("turns")) {
+        if bound.any(|profile| profile.as_ref().and_then(ProfileNames::one) == Some("turns")) {
             return Err(refusal());
         }
         Ok(())
@@ -249,8 +250,7 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
         document.profiles.insert("turns".to_owned(), turns);
         document.profiles.insert("whole".to_owned(), whole);
         let binding = &mut document.bindings[0];
-        binding.profile = Some(own.to_owned());
-        binding.profiles.clear();
+        binding.profile = Some(own.into());
         binding.profile_override = Override::Allowed;
         let engine = hosted(naming(&document));
         let first = |name: &[u8]| {
@@ -428,26 +428,34 @@ fn a_shadow_beside_a_named_profile_counts_for_the_binding() {
     assert_eq!(counted(), 8, "and one a request that named its profile");
 }
 
-/// A request that names its worker and its profile goes to the worker it
-/// names, under the profile it names.
+/// The profile that decides the request says whether its number holds it.
+/// The named ring takes the worker at that number. The named rotation
+/// takes a turn, and the binding's own profile takes the first worker.
 #[test]
-fn a_request_that_names_its_worker_too_goes_to_that_worker() {
+fn the_profile_a_request_names_decides_whether_its_number_holds_it() {
     let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    let ring = consistent_hashing::profile();
+    document.profiles.insert("ring".to_owned(), ring);
     target::names_target(&mut document);
     let engine = hosted(naming(&document));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    for at in [2, 0, 3] {
+    let mut turns = Vec::new();
+    for at in [2, 0, 3, 2] {
         let number = at.to_string();
         let headers = [(target::TARGET, number.as_str())];
         let request = PlaceRequest {
             headers: &headers,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         };
-        let named = went(&list, engine.place_overriding(&request, b"turns"));
-        assert_eq!(named, (at, "turns"));
-        assert_eq!(went(&list, engine.place(&request)), (at, "first"));
+        let named = went(&list, engine.place_overriding(&request, b"ring"));
+        assert_eq!(named, (at, "ring"));
+        let (turn, profile) = went(&list, engine.place_overriding(&request, b"turns"));
+        assert_eq!(profile, "turns");
+        turns.push(turn);
+        assert_eq!(went(&list, engine.place(&request)), (0, "first"));
     }
+    assert!(rotates(&turns), "{turns:?}");
 }
 
 /// A request that names a profile is decided by it under the one spec its
@@ -558,7 +566,7 @@ fn the_spec_in_force_says_what_a_named_request_reads() {
         let first = spec(r#"{ "profile": "first" }"#).profiles.remove("first");
         let first = first.expect("the profile that takes the first worker");
         document.profiles.insert("first".to_owned(), first);
-        document.bindings[0].profile = Some("first".to_owned());
+        document.bindings[0].profile = Some("first".into());
         document.bindings[0].profile_override = word;
         naming(&document)
     };

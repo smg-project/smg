@@ -865,9 +865,7 @@ impl WorkerSyncAdapter {
     }
 }
 
-/// A mesh record as the registry takes it: the six fields the registry
-/// reads, moved out of the record. The published load and the owner stay
-/// behind; the registry reads neither.
+/// The registry ignores the owner and any load sent by older peers.
 fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
     RemoteWorkerState {
         worker_id: state.worker_id,
@@ -898,7 +896,7 @@ fn worker_state_of(worker_id: &WorkerId, worker: &Arc<dyn Worker>, owner: &str) 
         model_id: worker.model_id().to_string(),
         url: worker.url().to_string(),
         health: worker.is_healthy(),
-        load: worker.load() as f64,
+        load: 0.0, // Bincode is positional. Older peers expect an f64 before `version`.
         version: worker.revision(),
         spec,
         owner: owner.to_string(),
@@ -910,8 +908,7 @@ fn is_gone(status: i32) -> bool {
 }
 
 /// Whether two states of one key are equivalent: the same specification at
-/// the same version and health. `load` is not compared (volatile and unread
-/// by importers).
+/// the same version and health. Load from older peers is ignored.
 fn states_match(stored: &WorkerState, state: &WorkerState) -> bool {
     stored.health == state.health
         && stored.version == state.version

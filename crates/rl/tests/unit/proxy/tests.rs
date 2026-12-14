@@ -193,15 +193,42 @@ async fn errors_404_422_400_405() {
     assert!(engine.seen().is_empty());
 }
 
-/// The transport SMG uses for data is irrelevant to control: a gRPC
-/// worker with a control endpoint is proxied exactly like an HTTP one.
 #[tokio::test]
-async fn grpc_worker_with_a_control_endpoint_is_proxied() {
+async fn a_keyed_grpc_worker_refuses_a_plain_control_url_or_dial_override() {
+    let control = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    for override_url in [false, true] {
+        let mut w = worker("g1", "grpc://engine:30000", RuntimeType::TokenSpeed);
+        w.connection_mode = ConnectionMode::Grpc;
+        w.api_key = Some("ts-secret".to_string());
+        if override_url {
+            w.control_url = Some("https://engine:40100".to_string());
+            w.control_dial_url = Some(control.url.clone());
+        } else {
+            w.control_url = Some(control.url.clone());
+        }
+        let app = router::<()>(state(vec![w], 5));
+        let resp = app
+            .oneshot(
+                Request::post("/workers/g1/engine/pause_generation")
+                    .body(Body::empty())
+                    .expect("control request"),
+            )
+            .await
+            .expect("control response");
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "no_control_endpoint");
+        assert!(!body.to_string().contains("ts-secret"));
+        assert!(control.seen().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unkeyed_grpc_worker_can_use_its_http_control_endpoint() {
     let control_app = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
     let mut w = worker("g1", "grpc://engine:30000", RuntimeType::TokenSpeed);
     w.connection_mode = ConnectionMode::Grpc;
     w.control_url = Some(control_app.url.clone());
-    w.api_key = Some("ts-secret".to_string());
     let app = router::<()>(state(vec![w], 5));
 
     let resp = app
@@ -218,7 +245,7 @@ async fn grpc_worker_with_a_control_endpoint_is_proxied() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/pause_generation");
     assert_eq!(&seen[0].body[..], br#"{"mode":"wait"}"#);
-    assert_eq!(seen[0].headers["authorization"], "Bearer ts-secret");
+    assert!(!seen[0].headers.contains_key("authorization"));
 }
 
 #[tokio::test]

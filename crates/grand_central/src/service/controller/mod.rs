@@ -1,4 +1,4 @@
-//! The standalone controller's run loop (design 2, 6, 8 and 10): the store,
+//! The standalone controller's run loop: the store,
 //! the load monitor's task, the election, the gRPC listeners with their
 //! scopes, the service and the health service on each, the admin listener,
 //! readiness and the drain. The service answers `Leader`, a gateway's
@@ -59,6 +59,7 @@ mod replication;
 mod run;
 mod service;
 mod session;
+mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
@@ -77,13 +78,13 @@ use tokio::{
     task::{JoinError, JoinSet},
     time::timeout,
 };
-use tonic::transport::{server::TcpIncoming, Server};
+use tonic::transport::{server::TcpIncoming, ClientTlsConfig, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
 pub(crate) use self::admin::VERSION;
 #[cfg(feature = "discovery")]
-use self::workers::{discovery, membership};
+use self::workers::discovery;
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
@@ -121,14 +122,11 @@ use crate::{
 /// The protobuf package of the controller's API.
 pub(crate) const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
 
-/// The gRPC service every scope is a part of (design 8: one service, four
+/// The gRPC service every scope is a part of (one service, three
 /// credentialed scopes), as the health service names it. Every listener
-/// reports it `NOT_SERVING` from its bind on, and no line reports it
-/// `SERVING` yet: `Session` being served moves no listener's word. The
-/// design's rule waits for the steps that serve a scope's work: `SERVING`
-/// while the listener's replica leads and its scope's work can be done
-/// there (on the gateway scope, a decision answered). `Leader` is every
-/// scope's and moves no listener's word.
+/// reports it `NOT_SERVING` from its bind on. A listener of the control
+/// scope whose layer places a principal reports it `SERVING` while its
+/// replica leads (`tell_role`). No other listener's word moves.
 pub const SERVICE_NAME: &str = "smg.policy.v1.GrandCentral";
 
 /// A controller with its listeners bound and nothing served yet.
@@ -221,10 +219,7 @@ struct Bound {
     addr: SocketAddr,
     listener: TcpIncoming,
     server: Server,
-    tls: bool,
-    /// Whether it verifies its callers against a client CA, as the bind
-    /// read its TLS material.
-    mutual: bool,
+    tls: Option<tls::Material>,
     /// How the listener's calls come by a principal.
     layer: Layer,
 }
@@ -376,12 +371,13 @@ impl Controller {
     /// request takes. So a plan of several sides stands through it
     /// beside a match on a fact of the request, as under every host.
     ///
-    /// It states each request's tenant and its priority band: a decision's
-    /// facts take both off the frame of the client that asks. The
-    /// controller checks no caller. A frame's tenant is as its client's own
-    /// check resolved it. A frame that states no tenant is of none, and one
-    /// that states no band is in band zero: a binding that matches by a
-    /// tenant takes no request of a client that states none.
+    /// It states each request's tenant: a decision's facts take it off the
+    /// frame of the client that asks. The controller checks no caller. A
+    /// frame's tenant is as its client's own check resolved it. A frame
+    /// that states no tenant is of none: a binding that matches by a
+    /// tenant takes no request of a client that states none. A frame's
+    /// priority band is the one that its client's engine read for the
+    /// request, uncut: the controller cuts it by its own document.
     ///
     /// It holds a binding's labels: every frame is decided through the
     /// engine over worker lists, which holds a labelled binding's request
@@ -395,16 +391,13 @@ impl Controller {
     /// (`InProcess::place_asked`): it makes the frame's request as the
     /// engine's own placing call does. A client of its own writing asks
     /// [`AppliedSpec::key_sources_of`](crate::document::AppliedSpec::key_sources_of).
-    /// One that reads the sources by the model states the key that the
-    /// bindings a model's requests can take name alike. Where they name
-    /// two keys it states none for a model whose first binding asks a
-    /// fact of the request: the controller pins no request of that model,
-    /// and says no word of it. A host that follows a controller and does
-    /// not say the word on its own catalog refuses a pushed document
-    /// whose bindings name two keys for one request, by the path of the
-    /// later binding's rule, and keeps the document it ran.
-    /// It refuses one that states a routing key beside a match on such
-    /// a fact too, by the key's path, with one key or with two.
+    /// A client that reads by model uses the sources its bindings read
+    /// alike. If their rules give them different sources and the first
+    /// binding asks a request fact, it states no key. The controller
+    /// then pins no request of that model. A host whose catalog leaves
+    /// out the word refuses a push if bindings that can take the same
+    /// request read different sources through their sessions rules.
+    /// It names the later binding's rule and keeps the running spec.
     ///
     /// It hands the engine the profile a request names, by its clients'
     /// word: a decision takes the name its client's frame states
@@ -461,6 +454,13 @@ impl Controller {
     /// So the validator holds through it each prefix depth to the view's
     /// blocks.
     ///
+    /// It takes a third word off: that the host answers a refused request
+    /// by the `refusal` block of the place that refused it. A controller
+    /// answers no request, and its answer to the gateway that asked
+    /// carries no status and no header. So the validator refuses through
+    /// it a written block of an admission that is on, at the block's
+    /// path, over whatever catalog it is handed.
+    ///
     /// It says of itself that its requests are made of frames. A frame
     /// states one list of ring places, by the word of the profile that
     /// decides its request (its binding's own, or the one the request
@@ -507,7 +507,6 @@ impl Controller {
         catalog
             .holding_requests()
             .stating_tenants()
-            .stating_priorities()
             .holding_labels()
             .keying_by_binding()
             .naming_profiles()
@@ -516,6 +515,7 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
+            .answering_no_refusal_blocks()
             .stating_places_by_frames()
     }
 
@@ -533,11 +533,12 @@ impl Controller {
     /// keeps a request from its profile is served too, a single request's
     /// and each side's of a pair: the controller tells a lease's words off
     /// its file, which keeps a word for each side. One that matches by a
-    /// request's tenant or its priority band is served as well: the
-    /// controller says of itself, over `catalog`, that it states both
-    /// facts. A decision takes them off the frame of the client that asks,
-    /// and the controller checks no caller. A frame that states no tenant
-    /// is of none, and one that states no band is in band zero. A `single`
+    /// request's tenant is served as well: the controller says of itself,
+    /// over `catalog`, that it states the tenant. A decision takes it off
+    /// the frame of the client that asks, and the controller checks no
+    /// caller. A frame that states no tenant is of none. One that matches
+    /// by a request's priority band is served over every catalog: the
+    /// band stands in the frame, as the client's engine read it. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
     /// a canary by tenants asks. A `pd-pair` or an `epd` binding's canary is
@@ -631,9 +632,7 @@ impl Controller {
         for listener in &config.listeners {
             let name = listener.name.clone();
             let mut server = Server::builder();
-            let mut mode = "off";
-            let mut mutual = false;
-            if let Some(tls) = &listener.tls {
+            let tls = if let Some(tls) = &listener.tls {
                 let material = tls::Material::read(tls)
                     .await
                     .map_err(|source| Error::Tls {
@@ -646,9 +645,15 @@ impl Controller {
                         name: name.clone(),
                         source,
                     })?;
-                mutual = material.mutual();
-                mode = if mutual { "mutual" } else { "server" };
-            }
+                Some(material)
+            } else {
+                None
+            };
+            let mode = match &tls {
+                Some(material) if material.mutual() => "mutual",
+                Some(_) => "server",
+                None => "off",
+            };
             let bind = |source| Error::Bind {
                 name: name.clone(),
                 addr: listener.addr,
@@ -670,8 +675,7 @@ impl Controller {
                 addr,
                 listener: TcpIncoming::from(socket).with_nodelay(Some(true)),
                 server,
-                tls: listener.tls.is_some(),
-                mutual,
+                tls,
                 layer: Layer::Off,
             });
         }
@@ -690,7 +694,7 @@ impl Controller {
             .ok_or(ConfigError::ScopeUnmounted(Scope::Gateway))?;
         let address = config.election.address(gateway)?;
         let identity = replication::election::identity(&config.controller_id, address.as_deref());
-        let elector = replication::election::elector(&config.election, identity.clone())
+        let mut elector = replication::election::elector(&config.election, identity.clone())
             .await
             .map_err(Error::Lease)?;
         let settings = elector.settings();
@@ -733,25 +737,25 @@ impl Controller {
         // lent it once, ahead of the first decision, and its one engine
         // holds it under every policy spec it applies.
         journal.0.lend_cache_indexes(workers.cache_indexes());
-        // The load monitor is built stopped, ahead of the deciding threads:
-        // each takes its channel at its start, and the serve runs its task.
-        let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
+        // Each listener reads the same stop and role as the monitor.
+        let (stop, stopped) = watch::channel(false);
+        let (role, led) = watch::channel(None);
+        let lead = worker_objects::ElectedLead::new(elector.fence(), led.clone());
+        let monitor =
+            worker_objects::LoadMonitor::new(&workers, config.load_poll_interval, Arc::new(lead));
         // The feed takes the monitor's two parts ahead of its first stream.
         // The load records on the workers' streams go to the monitor while
         // this replica leads. The monitor says whose loads are wanted, so a
         // gRPC worker that is not indexed streams its load records alone.
         // Every replica opens that stream: a take finds it open.
         monitor.fed_by(&kv_feed);
-        // The serve's two words, each said by one task of it: `Shared` holds
-        // their receivers, as every listener's instance hears them.
-        let (stop, stopped) = watch::channel(false);
-        let (role, led) = watch::channel(None);
         // The standby's lag, made once from the configured interval, with
         // its one writer: the serve hands the writer to the standby it
         // runs, and `Shared` and the readiness hold the lag to read it.
         let (lag_writer, lag) = Lag::new(replication::standby::synced_within(
             config.load_poll_interval,
         ));
+        replication::standby::elect_synced_first(&mut elector, &lag);
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
         let prober =
@@ -780,7 +784,7 @@ impl Controller {
             config.decide_shards,
         )
         .map_err(Error::DecisionThreads)?
-        .polling(config.load_poll_interval);
+        .configured(config.load_poll_interval, config.replica_flags());
         let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
@@ -790,12 +794,7 @@ impl Controller {
             .map(|settings| {
                 // The replica's own writes are admitted as a control call's
                 // are: under the term its store leads, read at each write.
-                let own = Service::new(Vec::new(), Arc::clone(&shared));
-                let door = membership::ReplicaMembershipWriter::new(
-                    Arc::clone(&shared.door),
-                    principal::Principal::replica(&config.controller_id),
-                    move || own.leading(std::time::Instant::now()),
-                );
+                let door = shared.replica_writer();
                 discovery::Discovery::registering(
                     settings,
                     &workers.holder(),
@@ -820,7 +819,7 @@ impl Controller {
             catalog,
             phase,
             readiness,
-            metrics: Arc::new(metrics::Metrics::new()),
+            metrics: Arc::new(shared.metrics()),
             fence: elector.fence(),
             elector,
             standing,
@@ -852,7 +851,7 @@ impl Controller {
                     name: bound.name.clone(),
                     scopes: bound.scopes.clone(),
                     addr: bound.addr,
-                    tls: bound.tls,
+                    tls: bound.tls.is_some(),
                 })
                 .collect(),
             admin: self.admin_addr,
@@ -861,11 +860,32 @@ impl Controller {
 
     /// Where this replica dials the leader it follows, or why it follows
     /// none: read once the listeners' layers stand, at the serve's start.
-    fn follows(&self) -> Result<u16, NoFollow> {
+    fn follows(&self) -> Result<(u16, Option<ClientTlsConfig>), NoFollow> {
         if !self.config.election.lease.is_shared() {
             return Err(NoFollow::Lease);
         }
-        following(&self.listeners)
+        following(&self.listeners, &self.config.controller_id)
+    }
+
+    /// Under a shared lease, a replica that cannot follow warns and sets
+    /// [`metrics::REPLICATION_OFF`] to `1`. A replica alone reads `0`.
+    fn tell_follows(&self) -> Option<(u16, Option<ClientTlsConfig>)> {
+        let follows = match self.follows() {
+            Ok(dial) => Some(dial),
+            // Nobody else leads under a lease of the replica's own.
+            Err(NoFollow::Lease) => None,
+            Err(why) => {
+                warn!(
+                    controller_id = %self.config.controller_id,
+                    why = why.as_str(),
+                    "this replica follows no leader: after a takeover it starts with no worker list and no spec generations from the old leader"
+                );
+                self.metrics.replication_off(true);
+                return None;
+            }
+        };
+        self.metrics.replication_off(false);
+        follows
     }
 
     /// Refuses a replica that follows a leader ([`Controller::follows`])
@@ -890,8 +910,7 @@ impl Controller {
     /// verified, so whoever reaches the listener acts as any principal of
     /// its scopes. It is for a listener only one trust domain reaches: a
     /// loopback, or a mesh that verifies in front of the process. No
-    /// listener is named by default, and one that is not named refuses
-    /// every call that needs a principal.
+    /// listener is named by default. Replicas can use mutual TLS instead.
     ///
     /// Called between [`Controller::bind`] and [`Controller::serve`]. This
     /// method is the setting's one home until the configuration is built
@@ -909,7 +928,7 @@ impl Controller {
             .ok_or_else(|| ConfigError::UnknownListener(listener.to_owned()))?;
         // The bind read whether the listener verifies its callers: that one
         // reading is asked here, not the configuration again.
-        if bound.mutual {
+        if bound.tls.as_ref().is_some_and(tls::Material::mutual) {
             return Err(ConfigError::AsToldBesideClientCa(listener.to_owned()));
         }
         bound.layer = Layer::AsTold;
@@ -929,7 +948,7 @@ impl Controller {
     ///
     /// It is the catalog the controller validates a document over, so it
     /// says what a controller does for a request too. Among its words: it
-    /// states each request's tenant and its priority band. A host that
+    /// states each request's tenant. A host that
     /// decides in its own process validates over a catalog of its own,
     /// which says what that host does.
     ///
@@ -939,10 +958,11 @@ impl Controller {
         &self.catalog
     }
 
-    /// Takes the controller's policy spec from the file at `path` (design
-    /// 4.6). A replica alone over its lease reads and applies the document
-    /// now, as generation 1 or under the number its `generation` line
-    /// writes, and the control scope answers `GetPolicySpec` with it.
+    /// Takes the controller's policy spec from the file at `path`
+    /// (`docs/guarantees.md`, "From a file"). A replica alone over its
+    /// lease reads and applies the document now, as generation 1 or under
+    /// the number its `generation` line writes, and the control scope
+    /// answers `GetPolicySpec` with it.
     /// [`Self::serve`] then watches the file: a changed one is applied as
     /// the next generation, or under the number it writes, and one that
     /// does not run is rejected whole, with the running generation kept.
@@ -997,15 +1017,16 @@ impl Controller {
         Ok(())
     }
 
-    /// Takes the controller's policy spec through the apply call, persisted
-    /// in the directory at `dir` (design 4.6): the newest generation on
-    /// file is applied now, under the number its name states, and the
-    /// control scope then takes `ApplyPolicySpec` in enforce mode where
-    /// this replica leads. A document is persisted in the directory, then
-    /// applied as the next generation; a rollback runs a generation on file
-    /// again as the next one, and the read call answers a generation on
-    /// file by its number. A directory with no generation on file starts
-    /// the controller with no document, until the first apply.
+    /// Takes the controller's policy spec through the apply call, persisted in
+    /// the directory at `dir` (`docs/guarantees.md`, "From a spec store"): the
+    /// newest generation on file that runs is applied now, under the number its
+    /// name states, a newer one counted as rejected, and the control scope then
+    /// takes `ApplyPolicySpec` in enforce mode where this replica leads. A
+    /// document is persisted in the directory, then applied as the next
+    /// generation; a rollback runs a generation on file again as the next one,
+    /// and the read call answers a generation on file by its number. A
+    /// directory with no generation on file starts the controller with no
+    /// document, until the first apply.
     ///
     /// One controller holds the directory, under a lock on a file it keeps
     /// there. A start beside another that holds it waits for that one to
@@ -1017,7 +1038,7 @@ impl Controller {
     /// the end of that wait, one renamed under that wait, a lock the system
     /// does not give, a directory with no lock file where the controller
     /// may make none, a directory that is not read, two files under one
-    /// number, a newest generation that does not run, a spec source taken
+    /// number, a store where no generation runs, a spec source taken
     /// before this one, and a lease another replica can take
     /// ([`LeasePlace`]). A standby follows a file's generations alone in
     /// this build: a store's directory is one replica's own, so a promoted
@@ -1102,7 +1123,7 @@ impl Controller {
         self.readiness.clone()
     }
 
-    /// The controller's one fence (design 5.3), valid across
+    /// The controller's one fence, valid across
     /// [`Self::serve`]: the term this replica leads under, or none past its
     /// renew deadline. A shard thread reads it before every decision it
     /// sends; readiness and the `Leader` call read the same one.
@@ -1171,7 +1192,10 @@ impl Controller {
         fault: impl Future<Output = Error>,
     ) -> Result<(), Error> {
         self.names_its_port()?;
-        let follows = self.follows();
+        // A replica under a shared lease follows its leader where it can,
+        // and says once why it cannot.
+        let dial = self.tell_follows();
+        let follows = dial.is_some();
         let Self {
             config,
             phase,
@@ -1195,22 +1219,6 @@ impl Controller {
             discovery,
             ..
         } = self;
-        // A replica under a shared lease follows its leader where it can,
-        // and says once why it cannot: it then behaves as before a standby
-        // existed.
-        let follows = match follows {
-            Ok(port) => Some(port),
-            // Nobody else leads under a lease of the replica's own.
-            Err(NoFollow::Lease) => None,
-            Err(why) => {
-                info!(
-                    controller_id = %config.controller_id,
-                    why = why.as_str(),
-                    "this replica follows no leader"
-                );
-                None
-            }
-        };
         let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
         let mut reporters = Vec::with_capacity(listeners.len());
         // The reporters of the listeners whose door a caller can pass: the
@@ -1260,7 +1268,11 @@ impl Controller {
                 totals
             })
         };
-        if let Some(port) = follows {
+        metrics.worker_loads(
+            Arc::clone(workers.holder().registry()),
+            shared.loads.clone(),
+        );
+        if let Some((port, tls)) = dial {
             info!(
                 controller_id = %config.controller_id,
                 port,
@@ -1269,7 +1281,14 @@ impl Controller {
             // From here this replica is ready as a follower only while
             // its standby is synced: the standby's build says so through
             // the lag's one writer, which it takes.
-            let standby = Standby::new(Arc::clone(&shared), port, lag);
+            let standby = Standby::new(Arc::clone(&shared), port, tls, lag);
+            // A sync can start at a frame or at the elector's read of the
+            // frame's take: the file is compared at each start.
+            let compares = Arc::clone(&shared.generations).compares_at_syncs(stop.subscribe());
+            tasks.spawn(async move {
+                compares.await;
+                Ok(())
+            });
             let standby_stop = stop.subscribe();
             tasks.spawn(async move {
                 standby.run(standby_stop).await;
@@ -1336,12 +1355,12 @@ impl Controller {
             Ok(())
         });
         if let Some(file) = spec_file {
-            let file_stop = stop.subscribe();
+            let (file_stop, led) = (stop.subscribe(), shared.role.clone());
             // A replica that follows applies its leader's generations from
             // the log: its own watch asks the door, and looks at the file
             // while its source writes there.
             tasks.spawn(async move {
-                file.run(file_stop)
+                file.run_with_role(file_stop, led)
                     .await
                     .map_err(|join| Error::Task(join.to_string()))
             });
@@ -1408,7 +1427,7 @@ impl Controller {
                 // standby is ready only while it is synced: its word is
                 // told at each turn.
                 let mut told = None;
-                if follows.is_none() {
+                if !follows {
                     for reporter in &reporters {
                         reporter
                             .set_service_status("", ServingStatus::Serving)
@@ -1421,7 +1440,7 @@ impl Controller {
                     readiness.clone(),
                     &reporters,
                     told,
-                    follows.is_some(),
+                    follows,
                     &config.controller_id,
                     &store,
                 ));
@@ -1604,9 +1623,8 @@ enum NoFollow {
     /// The replication listener places no principal: a leader's would
     /// refuse every standby.
     Principal,
-    /// The replication listener serves TLS: a standby's dial has no
-    /// credential yet.
-    Tls,
+    ClientCa,
+    CertificateName,
 }
 
 impl NoFollow {
@@ -1615,8 +1633,11 @@ impl NoFollow {
             Self::Lease => "the lease is this replica's own",
             Self::Listener => "no listener serves the replication scope",
             Self::Principal => "the replication listener places no principal",
-            Self::Tls => {
-                "the replication listener serves TLS, and a standby's dial has no credential yet"
+            Self::ClientCa => {
+                "the TLS replication listener has no client CA (--replication-client-ca)"
+            }
+            Self::CertificateName => {
+                "the replication certificate lacks an exact subject alternative name for this controller ID"
             }
         }
     }
@@ -1631,22 +1652,29 @@ fn unnamed_port(listeners: &[Listener]) -> Option<&str> {
         .map(|listener| listener.name.as_str())
 }
 
-/// The port a standby dials its leader at, on the leader's own host: the
-/// port of this replica's listener that serves the replication scope to a
-/// stated principal in the clear, since replicas are configured alike. Or
-/// why the replica follows no leader, by its last replication listener.
-fn following(listeners: &[Bound]) -> Result<u16, NoFollow> {
+fn following(
+    listeners: &[Bound],
+    controller_id: &str,
+) -> Result<(u16, Option<ClientTlsConfig>), NoFollow> {
     let mut why = NoFollow::Listener;
-    for bound in listeners {
-        if !bound.scopes.contains(&Scope::Replication) {
-            continue;
-        }
-        if bound.layer == Layer::Off {
-            why = NoFollow::Principal;
-        } else if bound.tls {
-            why = NoFollow::Tls;
+    for listener in listeners
+        .iter()
+        .filter(|bound| bound.scopes.contains(&Scope::Replication))
+    {
+        let port = listener.addr.port();
+        if let Some(material) = &listener.tls {
+            if let Some(tls) = material.client_config(controller_id) {
+                return Ok((port, Some(tls)));
+            }
+            why = if material.mutual() {
+                NoFollow::CertificateName
+            } else {
+                NoFollow::ClientCa
+            };
+        } else if listener.layer == Layer::AsTold {
+            return Ok((port, None));
         } else {
-            return Ok(bound.addr.port());
+            why = NoFollow::Principal;
         }
     }
     Err(why)

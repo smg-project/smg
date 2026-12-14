@@ -26,7 +26,7 @@ use engine_zmq_client::{
 use futures::StreamExt;
 
 mod common;
-use common::free_port;
+use common::{free_port, ipc_endpoints};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mock-worker");
 
@@ -242,19 +242,6 @@ fn a_worker_that_stops_leaves_the_others_serving() {
 /// Longer than the mock engine module's one read or wait.
 fn past_the_mock_deadline() -> Duration {
     MOCK_DEADLINE + Duration::from_secs(2)
-}
-
-/// A rank's three ipc endpoints (handshake, input, output) in a directory of
-/// their own, which lives as long as the returned handle.
-fn ipc_endpoints() -> anyhow::Result<(tempfile::TempDir, String, String, String)> {
-    let dir = tempfile::tempdir().context("a directory for the ipc endpoints")?;
-    let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
-    let (handshake, input, output) = (
-        endpoint("hs.sock"),
-        endpoint("in.sock"),
-        endpoint("out.sock"),
-    );
-    Ok((dir, handshake, input, output))
 }
 
 /// A request of four prompt tokens for four output tokens.

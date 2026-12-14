@@ -82,8 +82,8 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             pd_failure::{PdSide, SidePhase},
             placement::{
-                self, CandidateFilter, PairFailure, Placed, PlacementFailure, PlacementInputs,
-                RefusalSite, RequestEnd, SingleMiss,
+                self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
+                PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
@@ -1154,6 +1154,7 @@ impl PDRouter {
                     tried: &tried_before,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1166,7 +1167,7 @@ impl PDRouter {
                 // request: a retry's placement reads the first attempt's.
                 move || {
                     lease.with_view(|view| {
-                        stated_of_body(policies.callers(), view.request, sized, headers, caller)
+                        stated_of_body(policies.callers(), view.request, sized, caller)
                     })
                 },
                 // The body's own id, read where an engine stands and
@@ -1454,6 +1455,7 @@ impl PDRouter {
                     tried: &tried_before,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -2044,7 +2046,7 @@ impl PDRouter {
         let dispatch_start = Instant::now();
         // The prefill goes out with the join below, in a future that owns
         // its load: the prefill's send is said here.
-        let prefill_guard = prefill_ahead.sent();
+        let (prefill_guard, count) = prefill_ahead.sent();
         let prefill_fut = async {
             let resp = send_with_stale_conn_retry(prefill_request)
                 .await
@@ -2164,6 +2166,7 @@ impl PDRouter {
         };
         // Both sides go out here: the decode's send is said.
         let (decode, decode_guard) = decode.sent();
+        count.count();
         let pd_result = tokio::try_join!(prefill_fut, decode_fut);
 
         events::RequestReceivedEvent {}.emit();
@@ -2450,7 +2453,7 @@ impl PDRouter {
     /// `again` asks the pair's decode again once the prefill has answered
     /// ([`AskAgain`]): the decode side goes to the decode that answer names.
     /// Where the gateway's controller is asked, the dispatch waits for its
-    /// answer there, [`placement::CONTROLLER_WAIT`] at most. `None` where
+    /// answer there, `--grand-central-answer-wait-ms` at most. `None` where
     /// the decode the selection named stands whatever happens meanwhile.
     #[expect(
         clippy::too_many_arguments,
@@ -2487,6 +2490,10 @@ impl PDRouter {
         Metrics::record_pd_kv_connector_mode(mode.metrics_label());
 
         let dispatch_start = Instant::now();
+        // The count a pair placed in its controller's stead owes its first
+        // leg: the prefill's send makes it, or the decode's where no prefill
+        // goes out.
+        let mut decode_count = CountAtSend::default();
         let harvested = if relay {
             events::RequestPDSentEvent {
                 prefill_url: prefill.redacted_url(),
@@ -2506,11 +2513,11 @@ impl PDRouter {
                 dp_rank.or_else(|| prefill.dp_rank()),
             );
             // The prefill goes out here: its send is said.
-            let prefill_guard = prefill_ahead.sent();
+            let (prefill_guard, count) = prefill_ahead.sent();
             let prefill_bytes = match Self::prefill_side_bytes(
                 ledger,
                 prefill.as_ref(),
-                prefill_request,
+                (prefill_request, count),
                 self.max_payload_size,
             )
             .await
@@ -2549,6 +2556,8 @@ impl PDRouter {
             );
             // No prefill goes out: its load is let go as it was acquired,
             // unsent, and Grand Central hears the prefill's side released.
+            let mut prefill_ahead = prefill_ahead;
+            decode_count = prefill_ahead.take_count();
             drop(prefill_ahead);
             None
         };
@@ -2654,6 +2663,7 @@ impl PDRouter {
         // The decode side goes out here, behind its prefill's answer: its
         // send is said.
         let (decode, decode_guard) = decode.sent();
+        decode_count.count();
         let decode_response = match send_with_stale_conn_retry(decode_request).await {
             Ok(response) => response,
             Err(e) => {
@@ -2730,15 +2740,20 @@ impl PDRouter {
         );
         // Both sides go out here, one beside the other: each side's send is
         // said.
-        let prefill_guard = prefill_ahead.sent();
+        let (prefill_guard, mut count) = prefill_ahead.sent();
+        let decode_count = count.share();
         let prefill_side = Self::prefill_side_bytes(
             ledger,
             prefill.as_ref(),
-            prefill_request,
+            (prefill_request, count),
             self.max_payload_size,
         );
         let (decode, decode_guard) = decode.sent();
-        let decode_side = send_with_stale_conn_retry(decode_request);
+        // Either side may go out first: the first makes the count.
+        let decode_side = async move {
+            decode_count.count();
+            send_with_stale_conn_retry(decode_request).await
+        };
         tokio::pin!(decode_side);
 
         let mut decode_head = None;
@@ -2846,9 +2861,10 @@ impl PDRouter {
     async fn prefill_side_bytes(
         ledger: &AttemptLedger,
         prefill: &dyn Worker,
-        request: reqwest::RequestBuilder,
+        (request, count): (reqwest::RequestBuilder, CountAtSend),
         max_payload_size: usize,
     ) -> Result<Bytes, Response> {
+        count.count();
         let response = match send_with_stale_conn_retry(request).await {
             Ok(response) => response,
             Err(e) => return Err(Self::prefill_transport_failed(ledger, prefill, &e)),
@@ -3129,9 +3145,10 @@ impl PDRouter {
                 hold: lends.then_some(&hold),
                 ..inputs
             };
+            let mut ran = placement::Runs::default();
             let ask = match &decider {
                 placement::Decider::Controller(asking) => {
-                    self.ask_pd_pair(asking, model_id, inputs, stated())
+                    self.ask_pd_pair(asking, model_id, inputs.at_ask(&ran), stated())
                 }
                 placement::Decider::Here(_) => None,
             };
@@ -3139,7 +3156,6 @@ impl PDRouter {
                 Some(ask) => Some(ask.await),
                 None => None,
             };
-            let mut ran = false;
             let acquired = acquire_prefill(
                 self.prefill_admission.as_deref(),
                 sticky_key,
@@ -3158,8 +3174,8 @@ impl PDRouter {
                 // The prefill's worker goes on behind its load, and what its
                 // answer owes its send goes with that load.
                 |(prefill, decode)| {
-                    let (prefill, unsent) = prefill.unsent();
-                    ((prefill, decode), unsent)
+                    let (prefill, unsent, count) = prefill.unsent();
+                    ((prefill, decode), unsent, count)
                 },
             )
             .await;
@@ -3232,10 +3248,7 @@ impl PDRouter {
         }
     }
 
-    /// The first half of a pair's decode asked again of the controller this
-    /// gateway is under, behind its prefill's answer: this route's one call
-    /// of [`placement::Asking::ask_decode`]. `asking` is the gateway's side
-    /// of its controller, which the attempt keeps: the wait borrows it.
+    /// Ask for the decode after the prefill answers. The wait borrows `asking`.
     ///
     /// The frame's id is `own_id`, the body's own, as the pair's ask states
     /// it ([`Self::select_pd_pair_with_admission`]). The attempt's inputs
@@ -3253,7 +3266,8 @@ impl PDRouter {
             rid: own_id,
             ..call.inputs
         };
-        asking.ask_decode(placement::DecodeCall { inputs, ..call }, first)
+        let call = placement::DecodeCall { inputs, ..call };
+        asking.ask_decode(call, first, Default::default())
     }
 
     /// The pair index `model_id` routes within. Shared HTTP-transport
@@ -4273,10 +4287,10 @@ impl RouterTrait for PDRouter {
                     tried: &[],
                     hold: Some(&hold),
                     asked_again: false,
+                    missed: None,
                 },
                 placement::stating(
                     &self.policy_registry,
-                    headers,
                     Some(tenant_meta),
                     placement::Stated::nothing,
                 ),
@@ -4353,6 +4367,7 @@ impl RouterTrait for PDRouter {
             worker.api_key(),
         );
         WorkerMetrics::record_worker_request(worker.as_ref());
+        placed.take_count().count();
         let res = match send_with_stale_conn_retry(request).await {
             Ok(res) => res,
             Err(e) if is_request_timeout(&e) => {
@@ -8196,10 +8211,10 @@ mod tests {
         register_moriio_pair_with(router, prefill, decode, &[]);
     }
 
-    const CONCURRENT_WRITE: (&str, &str) = ("moriio_write_dispatch", "concurrent");
+    pub(super) const CONCURRENT_WRITE: (&str, &str) = ("moriio_write_dispatch", "concurrent");
 
     /// As [`register_moriio_pair`], with extra labels on the decode worker.
-    fn register_moriio_pair_with(
+    pub(super) fn register_moriio_pair_with(
         router: &PDRouter,
         (prefill_url, prefill_mode): (String, Option<&str>),
         (decode_url, decode_mode): (String, &str),
@@ -8233,7 +8248,7 @@ mod tests {
 
     /// Send a minimal request for `route`, with `extra` merged over its
     /// fields, carrying `kv_transfer_params` of the client's own.
-    async fn moriio_call(
+    pub(super) async fn moriio_call(
         router: &PDRouter,
         route: &str,
         headers: Option<&HeaderMap>,
@@ -8940,7 +8955,7 @@ mod tests {
         (spawn_stub(app).await, seen)
     }
 
-    fn single_attempt_router() -> PDRouter {
+    pub(super) fn single_attempt_router() -> PDRouter {
         PDRouter {
             retry_config: RetryConfig {
                 max_retries: 1,
@@ -13555,7 +13570,7 @@ mod tests {
         // The client's words name the model the request was routed under.
         assert_eq!(
             error_message(response).await,
-            format!("the policy spec in force binds no pair plan for model '{UNKNOWN_MODEL_ID}'")
+            format!("the policy spec in force binds no pair plan for model '{UNKNOWN_MODEL_ID}'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
         );
     }
 
@@ -13894,6 +13909,11 @@ mod own_binding;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
 mod kv_params_splice;
+
+// The count of a pair placed in its controller's stead, made at its send.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/counted_at_send.rs"]
+mod counted_at_send;
 
 // A token count and a pair that an admission of the policy spec holds.
 #[cfg(test)]

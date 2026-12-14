@@ -1,0 +1,19 @@
+# One budget of 3 requests a minute for the whole admission, enforced: one
+# more every 20 seconds. A request that finds its one worker overloaded is
+# shed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+    overload: { shed_when_all_vetoed: true }

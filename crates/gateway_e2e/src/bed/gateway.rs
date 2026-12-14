@@ -1,0 +1,160 @@
+//! The gateway of a bed: its command, the wait until it reads every worker
+//! as healthy, and what its worker list says of a worker's load.
+
+use std::{path::Path, time::Instant};
+
+use anyhow::{anyhow, ensure, Result};
+use reqwest::Client;
+use serde_json::Value;
+use tokio::process::Command;
+
+use super::{rows, topology::GatewayPlace, Bed, Worker, HOST};
+use crate::{
+    cell::{self, ATTEMPTS, SPEC_FILE},
+    http,
+};
+
+/// How often the gateway reads its workers' load reports, in milliseconds:
+/// a cell waits for a report to be read, so the read is frequent.
+const LOAD_READ_MS: &str = "100";
+
+/// One gateway of a bed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gateway {
+    pub(super) name: String,
+    pub(super) url: String,
+    /// The address of the gateway's metrics page.
+    pub(super) metrics: String,
+}
+
+/// What a load report counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The requests that run.
+    pub running: u64,
+    /// The requests that wait in the worker's own queue.
+    pub waiting: u64,
+}
+
+impl Bed {
+    /// Starts the gateway at `place` for `cell`, with its output in
+    /// `<name>.log` of the run folder, and waits by `deadline` until it
+    /// reads every worker that has started as healthy.
+    pub(super) async fn start_gateway(
+        &mut self,
+        place: &GatewayPlace,
+        cell: &cell::Cell,
+        deadline: Instant,
+    ) -> Result<()> {
+        // The list is this bed's own gateway's when it names this bed's
+        // workers: another process on the gateway's port would name others.
+        let urls: Vec<String> = self
+            .workers
+            .iter()
+            .map(|worker| worker.url.clone())
+            .collect();
+        ensure!(
+            !urls.is_empty(),
+            "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
+        );
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+        self.spawn(place.name.clone(), command, &dir)?;
+        let (port, metrics_port) = place.ports;
+        let url = format!("http://{HOST}:{port}");
+        let workers = format!("{url}/workers");
+        self.gateways.push(Gateway {
+            name: place.name.clone(),
+            url,
+            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+        });
+        self.until_ready(&client, &workers, deadline, |list| all_healthy(list, &urls))
+            .await
+    }
+
+    /// The address of the gateway `name`, or of the bed's first gateway
+    /// where none is named.
+    pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.url)
+    }
+
+    /// The address of the metrics page of the gateway `name`, or of the
+    /// bed's first gateway where none is named.
+    pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.metrics)
+    }
+
+    fn gateway_named(&self, name: Option<&str>) -> Result<&Gateway> {
+        let mut gateways = self.gateways.iter();
+        let found = gateways.find(|gateway| name.is_none_or(|name| gateway.name == name));
+        found.ok_or_else(|| match name {
+            Some(name) => anyhow!("the bed has no gateway `{name}`"),
+            None => anyhow!("the bed has no gateway"),
+        })
+    }
+
+    /// The command of the gateway `program` for a cell and this bed's
+    /// workers, on a port and a metrics port: the harness's own words, then
+    /// the cell's. The gateway of a cell that leaves requests to it open
+    /// gets one attempt a request: each request then reaches one worker,
+    /// once, and the wait for the workers' count is exact. The limit stands
+    /// among the harness's own words, ahead of the cell's: none of those can
+    /// take it for a value. Every other cell's gateway retries as the cell's
+    /// own words say.
+    fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
+        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
+        let mut command = Command::new(program);
+        command
+            .arg("launch")
+            .args(["--host", HOST, "--port", &ports.0.to_string()])
+            .args(["--prometheus-host", HOST])
+            .args(["--prometheus-port", &ports.1.to_string()])
+            .args(["--grand-central", "on", "--policy-spec"])
+            .arg(dir.join(SPEC_FILE))
+            .arg("--debug-headers")
+            .args(["--load-monitor-interval-ms", LOAD_READ_MS])
+            .args(one_attempt.into_iter().flatten())
+            .arg("--worker-urls")
+            .args(self.workers.iter().map(|worker| worker.url.as_str()))
+            .args(&cell.gateway.args);
+        command
+    }
+
+    /// What the gateway last read of a worker's load report, or `None`
+    /// where it has read none yet.
+    pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
+        let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
+        Ok(load_of(&list, &worker.url))
+    }
+}
+
+/// Whether the gateway's worker list names every one of `urls` as a healthy
+/// worker.
+fn all_healthy(list: &str, urls: &[String]) -> bool {
+    serde_json::from_str::<Value>(list).is_ok_and(|list| {
+        urls.iter().all(|url| {
+            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
+        })
+    })
+}
+
+/// The load the gateway's worker list states for the worker at `url`: the
+/// sum over the ranks of its last report.
+fn load_of(list: &Value, url: &str) -> Option<Load> {
+    let row = rows(list).find(|row| row["url"] == url)?;
+    let ranks = row["engine_load"]["loads"].as_array()?;
+    let sum = |field: &str| {
+        ranks
+            .iter()
+            .filter_map(|rank| rank[field].as_u64())
+            .sum::<u64>()
+    };
+    Some(Load {
+        running: sum("num_running_reqs"),
+        waiting: sum("num_waiting_reqs"),
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/bed/gateway/tests.rs"]
+mod tests;

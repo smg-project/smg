@@ -218,7 +218,7 @@ fn a_ticket_a_pushed_spec_holds_no_more_counts_as_a_turn_where_the_spec_is_appli
         },
     );
     let applied = now + Duration::from_secs(2);
-    tickets.applied(&after, applied);
+    tickets.pushing().applied(&after, applied);
     let waited = Duration::from_secs(2);
     let freed = |name: &str| (name.to_owned(), -100, TicketEnd::Turn, waited);
     assert_eq!(by_name(&after), [freed(ADMISSION), freed(gone)]);
@@ -273,7 +273,7 @@ fn a_ticket_that_leaves_ahead_of_the_push_counts_its_end_under_its_name() {
     assert_eq!(by_name(&after), counted);
     assert!(ended(before.pool()).is_empty(), "no room counts them");
 
-    tickets.applied(&after, late + DISPATCH_TTL);
+    tickets.pushing().applied(&after, late + DISPATCH_TTL);
     assert_eq!(by_name(&after), counted, "the push finds none on file");
 }
 
@@ -299,7 +299,7 @@ fn the_close_ahead_of_the_push_counts_a_ticket_under_its_name() {
     assert_eq!(by_name(&after), closed);
     assert!(ended(before.pool()).is_empty(), "no room counts it");
 
-    tickets.applied(&after, closed_at);
+    tickets.pushing().applied(&after, closed_at);
     tickets.give_up(waiting, &after, closed_at);
     assert_eq!(by_name(&after), closed, "counted once, at the close");
 }
@@ -333,7 +333,7 @@ fn a_turn_that_stood_counts_at_the_push_where_the_later_spec_holds_it_no_more() 
         },
     );
     let applied = now + Duration::from_secs(3);
-    tickets.applied(&after, applied);
+    tickets.pushing().applied(&after, applied);
     let turned = Duration::from_secs(1);
     let at_the_push = [(ADMISSION.to_owned(), -100, TicketEnd::Turn, turned)];
     assert_eq!(by_name(&after), at_the_push);

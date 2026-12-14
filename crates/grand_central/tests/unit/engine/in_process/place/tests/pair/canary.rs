@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, Override},
+    document::spec::{Bounds, CanarySpec, Override, ProfileNames},
     engine::in_process::with_shadow::tests::{Rule, Takes},
 };
 
@@ -80,7 +80,11 @@ pub(crate) fn canaried_under(
     document.generation = 1;
     document.view.headers.insert(0, "x-canary".to_owned());
     let ahead = document.bindings[0].canary.take();
-    let mut sides = ahead.map_or_else(BTreeMap::new, |canary| canary.profiles);
+    let mut sides = match ahead.map(|canary| canary.profile) {
+        Some(ProfileNames::Sides(sides)) => sides,
+        None => BTreeMap::new(),
+        _ => panic!("expected profiles by side"),
+    };
     for (at, side) in OWN.into_iter().enumerate() {
         let (own, next) = (["takes-prefill", "takes-decode"][at], NEXT[at]);
         for (name, place) in [(own, 0), (next, 1)] {
@@ -99,9 +103,12 @@ pub(crate) fn canaried_under(
         }
     }
     let sides = serde_json::to_string(&sides).expect("the sides");
-    let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
-    document.bindings[0].canary = serde_json::from_str(&canary).ok();
-    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let canary = format!(r#"{{ "profile": {sides}, {by} }}"#);
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
+    document.bindings[0].canary = Some(canary);
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("a valid document")))
 }
@@ -294,11 +301,13 @@ fn pairs_by_size(both: bool, short_own: &str) -> (PolicySpec, StageRegistry) {
         max: None,
     });
     document.bindings.insert(0, long);
-    let short = &mut document.bindings[1].profiles;
+    let Some(ProfileNames::Sides(short)) = &mut document.bindings[1].profile else {
+        panic!("expected profiles by side");
+    };
     short.insert("decode".to_owned(), short_own.to_owned());
     for (at, next) in ["long-next", "short-next"].into_iter().enumerate() {
         if at == 0 || both {
-            let canary = format!(r#"{{ "profiles": {{ "decode": "{next}" }}, "percent": 100 }}"#);
+            let canary = format!(r#"{{ "profile": {{ "decode": "{next}" }}, "percent": 100 }}"#);
             document.bindings[at].canary = serde_json::from_str(&canary).ok();
             assert!(document.bindings[at].canary.is_some(), "{canary}");
         }

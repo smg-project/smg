@@ -2,6 +2,11 @@
 //! ends by itself, a dropped wait and the call that give a ticket up, a
 //! ticket the engine never issued, and the close at a host's shutdown.
 
+use std::{
+    pin::pin,
+    task::{Context, Waker},
+};
+
 use super::*;
 
 /// An engine as its host holds it, under a stock document: one that keeps
@@ -182,6 +187,110 @@ fn a_wait_dropped_before_any_poll_gives_its_ticket_up() {
     assert_eq!(spec.pool().booked.get(), 1);
     drop(engine.turn(ticket(first)));
     assert_eq!(spec.pool().booked.get(), 1, "nothing is given up twice");
+}
+
+/// Whichever of four ways a ticket leaves, the next ticket takes its waiter as new.
+#[test]
+fn a_kept_waiter_serves_the_next_ticket_as_a_new_one() {
+    fn turn(engine: &InProcess, spec: &Spec, now: Instant) {
+        spec.pool().free.set(1);
+        wake(&engine.tickets, ADMISSION, MODEL, spec.pool(), now);
+    }
+    type Leave = fn(&InProcess, &Spec, u64, Instant);
+    let leaves: [(&str, Leave); 4] = [
+        ("given up waiting", |engine, spec, id, now| {
+            engine.tickets.give_up(id, spec, now);
+        }),
+        ("given up at its turn", |engine, spec, id, now| {
+            turn(engine, spec, now);
+            engine.tickets.give_up(id, spec, now);
+        }),
+        ("its turn taken up", |engine, spec, id, now| {
+            turn(engine, spec, now);
+            let back = Asked {
+                ticket: Some(id),
+                ..asked(-100, 1)
+            };
+            let passed = engine.tickets.admit(&back, spec.pool(), spec, now);
+            let booked = Some((PART, 1));
+            assert_eq!(passed, Admitted::Passed { booked });
+        }),
+        ("its turn swept", |engine, spec, _, now| {
+            turn(engine, spec, now);
+            engine.tickets.sweep(spec, now + DISPATCH_TTL);
+        }),
+    ];
+    let spares = |engine: &InProcess| engine.tickets.file.lock().spare_waiters.count();
+    for (how, leave) in leaves {
+        let engine = engine();
+        let spec = Spec::of(0).under(engine);
+        let now = Instant::now();
+        let first = held(
+            engine
+                .tickets
+                .admit(&asked(-100, 1), spec.pool(), &spec, now),
+        );
+        let left = Arc::as_ptr(&engine.tickets.waiter(first).expect("on file"));
+        leave(engine, &spec, first, now);
+        assert_eq!(spares(engine), 1, "{how}");
+
+        spec.pool().free.set(0);
+        let next = Asked {
+            wait_left: Some(Duration::from_secs(3)),
+            ..asked(-100, 2)
+        };
+        let next = held(engine.tickets.admit(&next, spec.pool(), &spec, now));
+        let taken = engine.tickets.waiter(next).expect("on file");
+        assert_eq!(spares(engine), 0, "{how}");
+        assert_eq!(Arc::as_ptr(&taken), left, "{how}");
+        assert_eq!(taken.read(), None, "{how}");
+        assert_eq!(taken.deadline, now + Duration::from_secs(3), "{how}");
+        assert_eq!(taken.hint(), 4, "{how}: by the next ticket's own seed");
+        let woken = pin!(taken.wake.notified());
+        let polled = woken.poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending(), "{how}: no wake stored");
+    }
+}
+
+/// A later ticket's turn never reaches a host still waiting on one that left.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_a_host_still_holds_serves_no_later_ticket() {
+    let engine = engine();
+    let spec = Spec::of(0).under(engine);
+    let first = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 1), spec.pool(), &spec, Instant::now()),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and awaits the task"
+    )]
+    let wait = tokio::spawn(engine.turn(ticket(first)));
+    tokio::task::yield_now().await;
+    engine.give_up(ticket(first), ReleaseReason::ClientGone);
+
+    let next = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 2), spec.pool(), &spec, Instant::now()),
+    );
+    spec.pool().free.set(1);
+    wake(
+        &engine.tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        Instant::now(),
+    );
+    assert_eq!(stands(&engine.tickets, next), Some(Wait::Now));
+    assert_eq!(
+        wait.await.expect("the wait's task"),
+        Turn::Waited {
+            retry_after_secs: 3
+        },
+        "the first ticket's own end and hint"
+    );
 }
 
 /// The close is written to the log once, by the call that closes the

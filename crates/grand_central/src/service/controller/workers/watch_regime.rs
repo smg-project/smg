@@ -1,5 +1,5 @@
 //! `WatchRegime`: the overload word of each model and zone, told to an
-//! autoscaler at an interval (design 5.2).
+//! autoscaler at an interval.
 //!
 //! A frame is one pair, a model and a zone, as this leader holds it: the
 //! word, and the numbers beside it. The word counts the overload verdicts
@@ -198,15 +198,13 @@ struct Pair {
 }
 
 impl Pair {
-    /// Counts one member: whether the overload veto refuses it, the
-    /// requests this controller decided onto it that have not ended, and
-    /// its report as a record states it with the report's age, where the
-    /// monitor holds one.
-    fn count(&mut self, overloaded: bool, in_flight: u32, report: Option<&(LoadRow, u32)>) {
+    /// Count the overload veto and this controller's in-flight requests
+    /// even when the monitor has no report for the member.
+    fn count(&mut self, overloaded: bool, in_flight: u32, report: Option<&LoadRow>) {
         self.counted = self.counted.saturating_add(1);
         self.refused = self.refused.saturating_add(u32::from(overloaded));
         self.in_flight = self.in_flight.saturating_add(in_flight);
-        let Some((row, age)) = report else {
+        let Some(row) = report else {
             return;
         };
         self.queued = self.queued.saturating_add(row.queued);
@@ -215,7 +213,7 @@ impl Pair {
             let free = row.max_running.saturating_sub(row.running);
             self.free = self.free.saturating_add(u64::from(free));
         }
-        self.ages.push(*age);
+        self.ages.push(row.report_age_ms);
     }
 
     /// The pair's frame. Every counted member refused, or none counted,
@@ -289,9 +287,7 @@ pub(crate) fn read(
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
-                let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-                let age = now.saturating_duration_since(sampled_at).as_millis();
-                (row, u32::try_from(age).unwrap_or(u32::MAX))
+                load_row(report, role, now, sampled_at, SignalSource::Poll)
             })
         });
         let zone = zone.unwrap_or_default();
@@ -436,11 +432,8 @@ impl Stream for Regimes {
                 this.ended = true;
                 return Poll::Ready(Some(Err(Status::aborted(LOST))));
             }
-            // The load monitor's snapshot is taken off its channel as a
-            // deciding thread takes it, and held for the one pass.
-            let loads = Arc::clone(&this.shared.loads.borrow());
             let generation = this.shared.generations.generation();
-            let frames = read(&this.shared.objects, &loads, &this.models, generation, now);
+            let frames = this.shared.regimes(&this.models, generation, now);
             this.frames = frames.into_iter();
         }
     }

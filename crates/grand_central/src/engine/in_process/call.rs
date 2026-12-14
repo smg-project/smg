@@ -16,6 +16,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, BUDGET, MAX_TARGETS},
         prompt_hashes::PromptHashes,
+        records::HeldPlaces,
         view::WorkerId,
     },
     tracking::Placement,
@@ -75,19 +76,23 @@ pub(super) enum Named {
     /// two workers.
     Both,
     /// The workers its route's rule takes of both lists: the call of a
-    /// pair or of an encode request that names no worker, where a picker
-    /// that may decide a side of its pair takes turns, whose rule was asked
+    /// pair or of an encode request that names no worker, where a profile
+    /// that may decide a side of its pair holds it, whose rule was asked
     /// of each list ahead of its first ask and takes a worker of each
     /// (`pair::Ahead`). Every decision of such a call judges the rule's
     /// workers alone. So an ask's shed or wait answers the call: the
-    /// routine behind an ask returns a shed as it is, and asks the rule
-    /// of no list again (`pair::again`).
+    /// routine behind an ask returns a shed as it is (`pair::again`).
     ByRule,
 }
 
 /// What one ask of a call hands on to the next.
+///
+/// A call is one placing call's own: made in it, and gone at its end. So
+/// it may borrow of the list that call is lent, for `'l`: the places a
+/// list's records lend it stand in no list of its own
+/// ([`Self::admitted`]).
 #[derive(Default)]
-pub(super) struct Call {
+pub(super) struct Call<'l> {
     /// The workers the call's asks named that could not be sent to, each
     /// once, by the id the list's records name it by: a single request's
     /// targets, and each side of a pair's by its own. The next ask's
@@ -185,9 +190,14 @@ pub(super) struct Call {
     /// single request's alone: the places of a pair's two lists stand
     /// beside its later asks (`pair`).
     ///
+    /// They are a list of the call's own, or one kind's places lent by the
+    /// list's records where that kind alone meets a held request's demand
+    /// ([`HeldPlaces`]): such a hold allocates nothing, copies no place
+    /// and writes nothing of the list's.
+    ///
     /// [`target`]: super::place::target
     /// [`Constraints::places`]: crate::engine::view::Constraints::places
-    pub(super) admitted: Option<Vec<u32>>,
+    pub(super) admitted: Option<HeldPlaces<'l>>,
     /// Whether [`Self::admitted`] stands by the hold of the crate's own
     /// rotation, ahead of the call's first ask (`hold_ahead` for a rule's
     /// workers, `held_to_demand` for the ones that meet a demand). That
@@ -237,20 +247,22 @@ pub(super) struct Call {
     /// [`target`]: super::place::target
     /// [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
     pub(super) named_decode: Option<u32>,
-    /// The instant of the call's first ask, or of the hold ahead of it
-    /// ([`Call::begin`]), for a request that states a budget: the budget
-    /// is counted from it ([`Call::left`]). `None` for a request that
-    /// states no budget: no clock is read for its budget.
+    /// The instant of the call's first ask, or of what the call does
+    /// ahead of it ([`Call::begin`]), for a request that states a budget:
+    /// the budget is counted from it ([`Call::left`]). `None` for a
+    /// request that states no budget: no clock is read for its budget.
     pub(super) began: Option<Instant>,
 }
 
-impl Call {
+impl Call<'_> {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
     /// list there spends the request's time (`hold_ahead`), and so does
-    /// one asked of a pair's two lists (`pair::Ahead::of`). The first
-    /// decision is then given what is left ([`Self::left`]). No clock is
-    /// read for a request that states no budget.
+    /// one asked of a pair's two lists (`pair::Ahead::of`), and the
+    /// facts that find a ruled request's binding where its model names
+    /// none (`hold_by_request`). The first decision is then given what is
+    /// left ([`Self::left`]), and a second start keeps the first one's
+    /// instant. No clock is read for a request that states no budget.
     pub(super) fn begin(&mut self, request: &PlaceRequest<'_>) {
         if request.budget_micros != 0 && self.began.is_none() {
             self.began = Some(Instant::now());

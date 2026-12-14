@@ -176,7 +176,7 @@ fn test_yaml_class_name_serializes_as_lowercase() {
 
 // ── SchedulerSettings::from_cli_and_yaml ─────────────────────────
 
-use crate::tenant::TenantKey;
+use crate::tenant::{TenantKey, MAX_TENANT_ID_LEN};
 
 #[test]
 fn test_settings_no_yaml_uses_builtin_defaults() {
@@ -226,6 +226,46 @@ fn test_settings_yaml_tenant_policy_propagates() {
     assert_eq!(s.tenant_policies.len(), 1);
     let key = TenantKey::new("auth:acme");
     assert_eq!(s.tenant_policies[&key].max_class, Class::Interactive);
+}
+
+fn settings_for_tenant(key: &str) -> Result<SchedulerSettings, SettingsValidationError> {
+    let text = format!("tenant_policies:\n  {key:?}:\n    max_class: interactive\n");
+    let yaml = serde_yaml::from_str(&text).expect("valid scheduler YAML");
+    SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, Some(&yaml))
+}
+
+#[test]
+fn tenant_policies_require_exact_caller_keys() {
+    for key in ["auth:acme", "auth:*", "header:a:b", "ip:::1", "anonymous"] {
+        let settings = settings_for_tenant(key).expect(key);
+        let policy = settings.tenant_policies[&TenantKey::new(key)];
+        assert_eq!(policy.max_class, Class::Interactive, "{key}");
+    }
+    for key in ["*", "acme", "auth: acme", "header:é", "ip:2001:0db8::1"] {
+        let error = settings_for_tenant(key).expect_err(key).to_string();
+        assert!(error.contains(&format!("{key:?}")), "{error}");
+        assert!(error.contains("tenant_policies"), "{error}");
+        let forms = "auth:<id>, header:<value>, ip:<address>, or anonymous";
+        assert!(error.contains(forms), "{error}");
+    }
+}
+
+#[test]
+fn tenant_policies_count_id_bytes_after_the_prefix() {
+    for (prefix, letter) in [("auth:", "é"), ("header:", "a")] {
+        let longest = format!(
+            "{prefix}{}",
+            letter.repeat(MAX_TENANT_ID_LEN / letter.len())
+        );
+        settings_for_tenant(&longest).expect("the longest allowed id");
+        let longer = format!("{longest}a");
+        let error = settings_for_tenant(&longer).expect_err(prefix).to_string();
+        assert!(error.contains(&longer), "{error}");
+        assert!(
+            error.contains(&format!("{MAX_TENANT_ID_LEN} bytes")),
+            "{error}"
+        );
+    }
 }
 
 #[test]

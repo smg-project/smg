@@ -476,7 +476,7 @@ fn the_rule_is_asked_among_the_places_a_pairs_caller_states() {
 
     // The places kept for a list are the caller's that the rule takes.
     let older = [1, 2, 9];
-    let mut kept = None;
+    let mut kept: Option<Vec<u32>> = None;
     let held = hold_to_rule(&request, Some(pair.prefill), Some(&older), &mut kept);
     held.expect("the rule takes a stated prefill");
     assert_eq!(kept.as_deref(), Some(&[2][..]));
@@ -522,7 +522,7 @@ fn a_pair_that_states_no_rule_keeps_no_places() {
     let classes = lists.every();
     let pair = lists.under(&classes, &Open);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    let (mut prefills, mut decodes) = (None, None);
+    let (mut prefills, mut decodes) = (None::<Vec<u32>>, None::<Vec<u32>>);
     let asked = hold_to_rule(&request, Some(pair.prefill), None, &mut prefills);
     asked.expect("no rule sheds nothing");
     let asked = hold_to_rule(&request, Some(pair.decode), None, &mut decodes);

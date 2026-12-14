@@ -63,21 +63,23 @@ impl From<smg_worker::worker::WorkerType> for Role {
 }
 
 impl crate::engine::Demands {
-    /// What a worker of `role`'s pool is held to: the request's demands,
-    /// less its completion's bound and the way its constraint was decided
-    /// for a prefill worker. A prefill runs the input: the decode beside it
-    /// holds the budget and generates the tokens a constraint holds. The
-    /// door reads a request's demands through this where it judges rows:
-    /// the role is the door's to know.
+    /// The demands on this role. A prefill runs the input, leaving the
+    /// completion budget and constraint to the decode, and alone is held to
+    /// the prefill's vision.
     #[must_use]
     pub const fn held_by(self, role: Role) -> Self {
         match role {
             Role::Prefill => Self {
                 output_window: 0,
                 decoding: 0,
+                vision: self.vision || self.prefill_vision,
+                prefill_vision: false,
                 ..self
             },
-            Role::Single | Role::Decode | Role::Encode => self,
+            Role::Single | Role::Decode | Role::Encode => Self {
+                prefill_vision: false,
+                ..self
+            },
         }
     }
 }
@@ -764,11 +766,11 @@ impl<'a> AffinityRows<'a> {
     /// ([`Cap::Filled`]). A draw that keeps none of the holders named
     /// then makes no decision. It answers a pick of no target that names
     /// its profile
-    /// ([`Decision::again_under`](super::Decision::again_under)): the
+    /// (`Decision::again_under`): the
     /// profile's filters refused each holder. Every other road answers a
     /// pick of no target before it reads a row
-    /// ([`Decision::again`](super::Decision::again)). The host names past
-    /// the holders refused and asks once more ([`Self::asked_again`]).
+    /// (`Decision::again`). The host names past
+    /// the holders refused and asks once more (`Self::asked_again`).
     ///
     /// A decision whose host is not ready for that answer is handed no
     /// word of the cap: the host holds such a naming to the pass's test
@@ -1225,6 +1227,12 @@ pub struct RequestFacts<'a> {
     pub tenant: Identity<'a>,
     /// Priority as a signed band; `0` where the request's host states
     /// none; negative is sheddable.
+    ///
+    /// Under a document that states a priority or reads one, a request
+    /// that its host makes states its band whole here: the engine reads no
+    /// header and no tenant's own priority for it, and cuts the band to its
+    /// tenant's cap. A request that the engine makes of a placing call
+    /// bears the band that the request asks, cut the same way.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
@@ -1369,7 +1377,7 @@ pub struct RequestFacts<'a> {
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
     /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
+    /// of the spec's `view.routing_key` block, and no header. The prefix
     /// form of a ring places no request by such a key. It names the
     /// session alone: a sessions rule pins it, and the ring places the
     /// request by its prompt, as one that carries no routing key. The
@@ -1810,8 +1818,7 @@ pub struct Constraints<'a> {
     pub target_worker: Option<u32>,
     /// Whether a decode's number counts ([`Self::target_worker`]) more
     /// places than the side may take: the places the decision's scratch
-    /// keeps for the count
-    /// ([`Scratch::count_among`](crate::engine::Scratch::count_among)),
+    /// keeps for the count (`Scratch::count_among`),
     /// ascending, each once, with every place of [`Self::places`] among
     /// them. The number then counts the rows at those places that the
     /// side's classes keep, and reaches a row only at a place the side may

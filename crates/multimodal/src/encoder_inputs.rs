@@ -1025,39 +1025,68 @@ fn write_u8(
     }
 }
 
-/// Normalized floats (rows of `row` elements) written as `dtype`: their own
-/// bytes for `Float32`, rounded to nearest even for the half widths, the
-/// rounded and clamped value for `Uint8`.
+/// Normalized floats (rows of `row` elements) written as `dtype` through
+/// [`write_floats`], in bands of rows for the float widths.
 fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: &mut [u8]) {
     let standard = array.as_standard_layout();
     let src = standard.as_slice().unwrap_or(&[]);
     match dtype {
-        EncoderDtype::Float32 => {
-            fill_rows_bytes(out, src, row, 4, |dst, src| {
-                for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                    *d = v.to_le_bytes();
-                }
-            });
-        }
-        EncoderDtype::BFloat16 => write_f32_halves(out, src, row, f32_to_bf16_bits),
-        EncoderDtype::Float16 => write_f32_halves(out, src, row, f32_to_f16_bits),
-        EncoderDtype::Uint8 => {
-            for (d, &v) in out.iter_mut().zip(src) {
-                *d = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        EncoderDtype::Uint8 => write_floats(out, src, dtype),
+        float => fill_rows_bytes(out, src, row, float.element_size(), |dst, src| {
+            write_floats(dst, src, float);
+        }),
     }
 }
 
-/// Floats (rows of `row` elements) written as a half width, `convert` fixed
-/// at compile time so the conversion inlines into the row loop whichever
-/// half it is.
-fn write_f32_halves(out: &mut [u8], src: &[f32], row: usize, convert: impl Fn(f32) -> u16 + Sync) {
-    fill_rows_bytes(out, src, row, 2, |dst, src| {
-        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            *d = convert(v).to_le_bytes();
+/// Floats written as `dtype`: their own bytes for `Float32`, rounded to
+/// nearest even for the half widths, the rounded and clamped value for
+/// `Uint8`. The dtype is matched once outside the loop, so the conversion
+/// inlines into it, except for a `BFloat16` run of
+/// [`BF16_WORDS_OUT_OF_LINE`] values or more, which goes to the out-of-line
+/// [`write_bf16_words`]. A processor that writes its floats straight into a
+/// wire calls this too, so a value's word is the one the two-pass write
+/// gives it.
+pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
+    debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
+    match dtype {
+        EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
+        EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
+            write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
         }
-    });
+        EncoderDtype::BFloat16 => write_bf16_words(dst, src),
+        EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
+        EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
+    }
+}
+
+/// The shortest `bfloat16` run [`write_floats`] sends to [`write_bf16_words`].
+/// A shorter run takes the inline loop and pays no call through the dispatch
+/// pointer; from here on the out-of-line function costs no more than the
+/// inline loop, by count.
+const BF16_WORDS_OUT_OF_LINE: usize = 32;
+
+/// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
+/// words of `dst`. The rounding is integer steps on each value alone, which
+/// the compiler runs on several values at once where the target has 256-bit
+/// integer vectors: `multiversion` compiles the function with AVX2 and
+/// without and selects the clone at the first call. Every call goes through
+/// the pointer that choice sets, so [`write_floats`] hands it only runs of
+/// [`BF16_WORDS_OUT_OF_LINE`] values or more.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
+    for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        *d = f32_to_bf16_bits(v).to_le_bytes();
+    }
+}
+
+/// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
+fn write_words<const N: usize>(dst: &mut [u8], src: &[f32], word: impl Fn(f32) -> [u8; N]) {
+    for (d, &v) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
+        *d = word(v);
+    }
 }
 
 /// A wire's values as `f32`: exact from a `float32` wire, the rounded values
@@ -1721,6 +1750,67 @@ mod tests {
     use ndarray::Array4;
 
     use super::*;
+
+    /// Floats on the `bfloat16` wire take the word `f32_to_bf16_bits` gives
+    /// each one alone, from whichever clone the dispatch selects: every
+    /// exponent of both signs with the mantissas around the rounding point
+    /// (ties to even either way, a carry into the exponent, the infinities
+    /// and NaN bit patterns), then pseudo-random bit patterns, written at
+    /// every length from 0 to twice `BF16_WORDS_OUT_OF_LINE` and eight more
+    /// at starts 61 apart across the whole list (61 is odd, so every offset
+    /// in a vector step comes up), so the inline loop and every remainder of
+    /// the out-of-line function write negative values, high exponents,
+    /// infinities, NaN bit patterns and random patterns too. The test holds
+    /// the bytes, not which form wrote them: both forms give
+    /// `f32_to_bf16_bits` of each value. That function does not keep every
+    /// NaN a NaN (some payloads round to an infinity or a zero); the words
+    /// here are its words, as on the inline loop.
+    #[test]
+    fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
+        let mut values = Vec::new();
+        for sign in [0_u32, 1 << 31] {
+            for exponent in 0_u32..=255 {
+                for mantissa in [
+                    0, 1, 0x7fff, 0x8000, 0x8001, 0xffff, 0x1_0000, 0x1_7fff, 0x1_8000, 0x1_8001,
+                    0x40_0000, 0x7f_7fff, 0x7f_8000, 0x7f_ffff,
+                ] {
+                    values.push(f32::from_bits(sign | exponent << 23 | mantissa));
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_u32;
+        values.extend((0..20_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from_bits(state)
+        }));
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let mut wire = vec![0_u8; 2 * values.len()];
+        write_floats(&mut wire, &values, EncoderDtype::BFloat16);
+        assert_eq!(wire, expected, "the whole run");
+        const {
+            assert!(
+                BF16_WORDS_OUT_OF_LINE > 0,
+                "the lengths below reach the inline loop too"
+            );
+        };
+        for start in (0..values.len() - (2 * BF16_WORDS_OUT_OF_LINE + 8)).step_by(61) {
+            for len in 0..=2 * BF16_WORDS_OUT_OF_LINE + 8 {
+                let src = &values[start..start + len];
+                let mut wire = vec![0_u8; 2 * len];
+                write_floats(&mut wire, src, EncoderDtype::BFloat16);
+                assert_eq!(
+                    wire,
+                    expected[2 * start..2 * (start + len)],
+                    "{start}+{len}"
+                );
+            }
+        }
+    }
 
     /// A span names the rows a slice copies, with the shape and the error a
     /// slice has, and none for a value with no first dimension.
