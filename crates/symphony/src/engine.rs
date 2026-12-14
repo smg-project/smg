@@ -1020,15 +1020,18 @@ impl Engine {
         }
     }
 
-    /// Takes a delta that is text whole ([`Scanner::reads_as_text`]) where [`Self::place`] would
-    /// take it as one text piece, without the piece: the common delta of a content or reasoning
-    /// stay, and of a call's arguments, is one. A content or reasoning delta's events borrow the
-    /// delta, which comes borrowed; an arguments delta's go to the assembler, whose events own
-    /// their text; a scan's one piece comes as the scan gives it.
+    /// Places text in the current state. A scanned piece advances the origin cursor in
+    /// [`Self::step`], after it has been placed.
     fn place_text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
-        let length = text.len();
         self.open_turn(&Piece::Text("".into()), out);
         self.text(text, out);
+    }
+
+    /// Places a whole text piece directly from the scanner and advances the origin cursor
+    /// here because it bypasses [`Self::step`].
+    fn place_whole_text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
+        let length = text.len();
+        self.place_text(text, out);
         if let Some(provenance) = &mut self.provenance {
             provenance.cursor += length;
         }
@@ -2320,7 +2323,7 @@ impl Parser for Engine {
                 // the scan would make of it, without the scan and the piece.
                 if self.pending.is_none() && self.scanner.reads_as_text(text) {
                     if !text.is_empty() {
-                        self.place_text(Cow::Borrowed(text), out);
+                        self.place_whole_text(Cow::Borrowed(text), out);
                     }
                     return Ok(());
                 }
@@ -2328,7 +2331,7 @@ impl Parser for Engine {
                 // One piece of text (after a held byte, or before one held now) is taken as
                 // [`Self::place`] would take it, without the piece, like a delta read as text.
                 match scanned.whole_text() {
-                    Some(whole) if self.pending.is_none() => self.place_text(whole, out),
+                    Some(whole) if self.pending.is_none() => self.place_whole_text(whole, out),
                     _ => self.run(&scanned, None, out),
                 }
                 self.scanner.reclaim(scanned);
