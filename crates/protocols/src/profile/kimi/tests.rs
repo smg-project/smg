@@ -288,6 +288,22 @@ fn relative_references_share_the_cost_of_resolving_the_same_path() {
     }
 }
 
+/// A reference costs its bytes, so a walk read again pays for it again.
+#[test]
+fn a_reference_costs_its_length() {
+    let spent = |name: &str| {
+        let schema = json!({"type": "object", "required": ["next"],
+                            "properties": {"next": {"$ref": format!("#/$defs/{name}")}},
+                            "$defs": {(name): {"$ref": "#"}}});
+        let mut graph = SchemaGraph::new(Resources::new(&schema).into());
+        let used = graph.read(PHASES, WORK_PER_REQUEST);
+        assert!(graph.has_endless_schema());
+        used
+    };
+    let long = "a".repeat(100 * BYTES_PER_STEP);
+    assert!(spent(&long) >= spent("a") + 100);
+}
+
 #[test]
 fn disjoint_match_counts_force_the_tail_before_expanding_choices() {
     for (size, endless) in [(2, true), (3, false)] {
@@ -689,15 +705,24 @@ fn an_abandoned_reread_declares_nothing() {
     assert_eq!(endless_schemas(&[&finite]), [false]);
 }
 
-/// A walk read again from its start keeps the index its first reading built.
+/// A walk restarted in its first phase pays for indexing again: a step per value
+/// read and per 64 bytes of identifier.
 #[test]
-fn a_walk_read_again_keeps_its_index() {
-    let schema = json!({"type": "object", "allOf": vec![json!({}); 4_096]});
-    let mut graph = SchemaGraph::new(Resources::new(&schema).into());
-    let start = graph.clone();
-    assert_eq!(graph.read(0, 2), 2);
-    assert!(graph.stopped);
-    assert!(Rc::ptr_eq(&start.resources, &graph.resources));
+fn indexing_costs_each_value_and_identifier() {
+    let long = "a".repeat(100 * BYTES_PER_STEP);
+    let cases = [
+        (json!({}), 1),
+        (json!({"allOf": vec![json!({}); 4_096]}), 4_097),
+        (json!({"$id": format!("urn:{long}")}), 101),
+        (json!({"$anchor": long}), 101),
+        (
+            json!({"$defs": {"a": {"$id": "urn:a", "allOf": [{}, {}]}}}),
+            7,
+        ),
+    ];
+    for (schema, steps) in cases {
+        assert_eq!(Resources::new(&schema).indexing, steps, "{schema}");
+    }
 }
 
 /// Each match clause alone bounds the tail before any clauses combine: its

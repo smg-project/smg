@@ -309,7 +309,9 @@ fn validate_strict_tool_schemas(
 /// grant and reads the phase again from its start in the next round, so it
 /// stays unchecked only when no round can add to its grant. Each step a walk
 /// runs is charged once, to the request or, when read again, to one more
-/// request's work, where each restart also costs a step so rounds end.
+/// request's work, where each restart also costs a step so rounds end. A walk
+/// stopped in its first phase keeps nothing, so its restart also pays for
+/// indexing its schema again.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     fn finish(graph: &mut Option<Box<SchemaGraph>>, verdict: &mut Option<bool>) {
         if let Some(graph) = graph.take_if(|graph| graph.stopped || !graph.has_work(PHASES)) {
@@ -321,7 +323,6 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
         .map(|schema| WORK_PER_VALUE * values_in(schema).count())
         .collect();
     let mut graphs: Vec<Option<Box<SchemaGraph>>> = schemas.iter().map(|_| None).collect();
-    let mut indexes: Vec<Option<Rc<Resources>>> = schemas.iter().map(|_| None).collect();
     let mut verdicts = vec![None; schemas.len()];
     let mut spent = vec![0; schemas.len()];
     let mut left = WORK_PER_REQUEST;
@@ -334,21 +335,23 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                     .as_ref()
                     .is_none_or(|graph| graph.has_work(phases))
             })
-            .map(|at| (demands[at] - spent[at], at, 0, 0))
+            .map(|at| (demands[at] - spent[at], at, 0, 0, 0))
             .collect();
         waiting.sort_unstable();
         while !waiting.is_empty() {
             let mut cut = Vec::new();
             let mut count = waiting.len();
             for equal in waiting.chunk_by(|a, b| (a.0, a.2) == (b.0, b.2)) {
-                let (demand, _, granted, _) = equal[0];
+                let (demand, _, granted, ..) = equal[0];
                 let budget = demand.min(granted + left / count);
-                let reread: usize = equal.iter().map(|&(.., used)| used + 1).sum();
+                let reread: usize = equal
+                    .iter()
+                    .map(|&(.., used, indexing)| used + indexing + 1)
+                    .sum();
                 count -= equal.len();
                 if budget == granted || (granted > 0 && reread > rereads) {
-                    for &(_, at, granted, used) in equal {
+                    for &(_, at, granted, used, _) in equal {
                         left += granted - used;
-                        indexes[at] = None;
                         let graph = graphs[at].take();
                         verdicts[at] = Some(graph.is_some_and(|graph| graph.has_endless_schema()));
                     }
@@ -357,7 +360,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                 if granted > 0 {
                     rereads -= reread;
                 }
-                for &(_, at, granted, _) in equal {
+                for &(_, at, granted, ..) in equal {
                     left += granted;
                     let start = if budget < demand {
                         graphs[at].clone()
@@ -365,17 +368,19 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                         None
                     };
                     let graph = graphs[at].get_or_insert_with(|| {
-                        let index =
-                            indexes[at].get_or_insert_with(|| Resources::new(schemas[at]).into());
-                        Box::new(SchemaGraph::new(Rc::clone(index)))
+                        Box::new(SchemaGraph::new(Resources::new(schemas[at]).into()))
                     });
                     let used = graph.read(phases, budget);
                     if budget < demand && graph.stopped && !graph.has_endless_schema() {
+                        let indexing = if start.is_none() {
+                            graph.resources.indexing
+                        } else {
+                            0
+                        };
                         graphs[at] = start;
                         left -= budget;
-                        cut.push((demand, at, budget, used));
+                        cut.push((demand, at, budget, used, indexing));
                     } else {
-                        indexes[at] = None;
                         spent[at] += used;
                         left -= used;
                         finish(&mut graphs[at], &mut verdicts[at]);
@@ -492,7 +497,6 @@ const BYTES_PER_STEP: usize = 64;
 #[derive(Clone, Default)]
 struct SchemaGraph<'a> {
     root: &'a Value,
-    root_id: Option<Url>,
     local_bases: HashMap<&'a str, bool>,
     dialect: Dialect,
     resources: Rc<Resources<'a>>,
@@ -513,11 +517,14 @@ struct SchemaGraph<'a> {
     stopped: bool,
 }
 
-/// Where a root's schemas, embedded resources and anchors sit. Built once per
-/// tool, so a walk read again from its start shares it instead of indexing again.
+/// Where a root's schemas, embedded resources and anchors sit, and its base
+/// URI. Clones of a walk share it.
 #[derive(Default)]
 struct Resources<'a> {
     root: &'a Value,
+    root_id: Option<Url>,
+    /// Steps building it took: one per value read, one per 64 bytes of identifier.
+    indexing: usize,
     dialect: Dialect,
     anchors: IndexMap<&'a str, Option<&'a Value>>,
     schema_objects: HashSet<*const Value>,
@@ -529,20 +536,28 @@ impl<'a> Resources<'a> {
     /// to the engine without losing the rest of the root resource.
     fn new(root: &'a Value) -> Self {
         let dialect = Dialect::declared(root);
+        let id = root.as_object().and_then(|map| dialect.resource_id(map));
         let mut resources = Self {
             root,
+            root_id: id.and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
+            indexing: id.map_or(0, str::len) / BYTES_PER_STEP,
             dialect,
             ..Self::default()
         };
         let modern = !dialect.ignores_ref_siblings();
         let mut pending = vec![root];
         while let Some(value) = pending.pop() {
+            resources.indexing += 1;
             let Value::Object(schema) = value else {
                 continue;
             };
             if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
-                let nested = values_in(value).filter(|v| v.is_object());
-                resources.embedded.extend(nested.map(from_ref));
+                for nested in values_in(value) {
+                    resources.indexing += 1;
+                    if nested.is_object() {
+                        resources.embedded.insert(from_ref(nested));
+                    }
+                }
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
@@ -554,6 +569,7 @@ impl<'a> Resources<'a> {
                     "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
                     "$anchor" | "$dynamicAnchor" if modern => {
                         if let Some(name) = child.as_str() {
+                            resources.indexing += name.len() / BYTES_PER_STEP;
                             let entry = resources.anchors.entry(name);
                             entry.and_modify(|slot| *slot = None).or_insert(Some(value));
                         }
@@ -734,10 +750,6 @@ impl<'a> SchemaGraph<'a> {
         let (root, dialect) = (resources.root, resources.dialect);
         Self {
             root,
-            root_id: root
-                .as_object()
-                .and_then(|map| dialect.resource_id(map))
-                .and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
             dialect,
             resources,
             ..Self::default()
@@ -1682,6 +1694,7 @@ impl<'a> SchemaGraph<'a> {
         if let Some(&target) = self.targets.get(&key) {
             return Ok(target);
         }
+        self.spend(reference.len() / BYTES_PER_STEP)?;
         let (base, fragment) = reference.split_once('#').unwrap_or((reference, ""));
         let local = self.resolves_to_root(base)?;
         let fragment = local.then(|| percent_decoded(fragment)).flatten();
@@ -1702,8 +1715,14 @@ impl<'a> SchemaGraph<'a> {
         if let Some(&local) = self.local_bases.get(base) {
             return Ok(local);
         }
-        self.spend(self.root_id.as_ref().map_or(0, |root| root.as_str().len()) / BYTES_PER_STEP)?;
+        let bytes = self
+            .resources
+            .root_id
+            .as_ref()
+            .map_or(0, |id| id.as_str().len());
+        self.spend(bytes / BYTES_PER_STEP)?;
         let local = self
+            .resources
             .root_id
             .as_ref()
             .is_some_and(|root| root.join(base).is_ok_and(|resolved| resolved == *root));
