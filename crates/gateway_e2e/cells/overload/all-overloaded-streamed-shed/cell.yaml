@@ -1,7 +1,8 @@
 shows: An open circuit neither causes nor hides overload. A streamed request is shed once, only where a worker the breaker allows is overloaded.
 
+# One attempt a request: the gateway streams each body unread.
 gateway:
-  args: [--request-timeout-secs, "5", --cb-failure-threshold, "1"]
+  args: [--request-timeout-secs, "5", --cb-failure-threshold, "1", --retry-max-retries, "1"]
 
 workers:
   - name: slow

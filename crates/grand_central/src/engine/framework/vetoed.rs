@@ -405,7 +405,14 @@ pub(super) fn emptied(
     }
     let doubts = set.vetoed == AllVetoed::Shed;
     let pass = lifted_cx(cx, true, doubts);
-    match undoubted_pass(doubts && own(), profile, facts, &pass, buf, set) {
+    let stage = buf.with_undoubted(doubts && own(), candidates, |buf, rows| {
+        let lifted = Set {
+            candidates: rows,
+            ..set.shedding()
+        };
+        filter(profile, facts, &pass, buf, lifted)
+    });
+    match stage {
         Some(stage) => stage,
         None => {
             buf.keep_none();
@@ -464,35 +471,20 @@ fn doubted(
         ..*facts
     };
     let pass = lifted_cx(cx, set.vetoed == AllVetoed::Steer, true);
-    match undoubted_pass(own, profile, &whole, &pass, buf, set) {
+    let stage = buf.with_undoubted(own, set.candidates, |buf, rows| {
+        let lifted = Set {
+            candidates: rows,
+            ..set.shedding()
+        };
+        filter(profile, &whole, &pass, buf, lifted)
+    });
+    match stage {
         None => {
             buf.lift_liveness();
             emptied_by
         }
         Some(stage) => stage,
     }
-}
-
-/// The profile's filters under `pass` over `set` put to no rule, over its
-/// rows with no doubt ([`undoubted`]) where a row's own bit is set (`own`).
-fn undoubted_pass(
-    own: bool,
-    profile: &Profile,
-    facts: &RequestFacts<'_>,
-    pass: &Constraints<'_>,
-    buf: &mut Buffers,
-    set: Set<'_>,
-) -> Option<&'static str> {
-    if !own {
-        return filter(profile, facts, pass, buf, set.shedding());
-    }
-    buf.with_undoubted(set.candidates, |buf, rows| {
-        let lifted = Set {
-            candidates: rows,
-            ..set.shedding()
-        };
-        filter(profile, facts, pass, buf, lifted)
-    })
 }
 
 /// The constraints of a pass that lifts a veto: the overload veto where the
@@ -517,15 +509,20 @@ fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
 }
 
 impl Buffers {
-    /// Runs `pass` on these buffers and the rows of `candidates` with no doubt
-    /// ([`undoubted`]), and returns its answer. The rows' buffer is taken out for
-    /// the pass and put back behind it, so the pass writes every other buffer
-    /// freely and the next such pass finds the room this one sized.
+    /// Runs `pass` on these buffers and the rows of `candidates`, read with no
+    /// doubt ([`undoubted`]) where a row carries its own (`own`), and returns its
+    /// answer. The rows' buffer is taken out for the pass and put back behind
+    /// it, so the pass writes every other buffer freely and the next such pass
+    /// finds the room this one sized.
     fn with_undoubted<R>(
         &mut self,
+        own: bool,
         candidates: &[Candidate],
         pass: impl FnOnce(&mut Self, &[Candidate]) -> R,
     ) -> R {
+        if !own {
+            return pass(self, candidates);
+        }
         let mut rows = std::mem::take(&mut self.undoubted);
         undoubted(candidates, &mut rows);
         let answer = pass(self, &rows);
@@ -850,14 +847,9 @@ impl<'a> Half<'a> {
         // The rows are written again only where one carries a doubt.
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         // The mark is left with the rows the pass keeps.
-        let keep = |buf: &mut Buffers, read: &[Candidate]| {
+        buf.with_undoubted(own, self.rows, |buf, read| {
             buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
-        };
-        if own {
-            buf.with_undoubted(self.rows, keep);
-        } else {
-            keep(buf, self.rows);
-        }
+        });
     }
 
     /// The side's row that `at` names: an index of the side's rows, as a
