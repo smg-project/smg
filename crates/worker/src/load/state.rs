@@ -5,9 +5,8 @@
 //! this is the one feed the load-aware policies score on, next to the
 //! dispatch credit they book themselves. The publication contract:
 //!
-//! - **Readers** grab the current snapshot as one `Arc` clone and scan
-//!   immutable data: no channel lock is held while scanning, and no map is
-//!   copied per request.
+//! - **Readers** clone one `Arc` and look up a worker by URL and identity.
+//!   The lookup holds no channel lock and copies no map per request.
 //! - **Publishers** rebuild by copy-on-write. The copy is shallow — `Arc`
 //!   pointer bumps for keys and values, never a deep `WorkerLoadResponse` or
 //!   `String` clone — so a full-fleet rebuild is O(fleet) pointer work at
@@ -28,26 +27,17 @@
 //!   engine's state behind it was sampled (the report's own instant, else
 //!   the publish instant), so a policy that books dispatches locally can
 //!   release the ones a report already reflects when it reads the report.
-//! - **A failed fetch keeps a report beside the entries.** A tick prunes
-//!   the entry of a worker whose load fetch failed, as of one that answered
-//!   with no row. That entry is kept in a side table, with its own sample
-//!   instant, until the worker answers again or leaves. Grand Central's
-//!   admission reads it whatever it states and judges its age itself
-//!   ([`LoadSnapshot::report_for`]). The scoring read
-//!   ([`LoadSnapshot::report_or_kept`]) takes it only while it states a
-//!   running or waiting request, and no further than the first tick of its
-//!   group that finds the sample 30 seconds old.
-//! - **A worker starts idle.** A worker that joins a group whose loads are
-//!   wanted gets a starting record in the side table, sampled at the join:
-//!   no request running or waiting, no KV cache in use. Like a kept report,
-//!   only [`LoadSnapshot::report_for`] reads it, and it ends at the
-//!   worker's first answer or its leave. A failed fetch keeps it, and so
-//!   does a rebuild from the registry, which drops every report and starts
-//!   idle each other `Ready` worker. It comes before every report in
-//!   publication order, and states no send its engine has seen.
+//! - **Admission reads the latest publication per registration.** A start
+//!   fills only an empty history. Reports and withdrawals supersede it.
+//!   A failed fetch or registry rebuild preserves the publication and
+//!   sample time. A stop clears them for the next run.
+//! - **A failed fetch retires the live row.** Admission judges the retained
+//!   report's age itself. Scoring ([`LoadSnapshot::report_or_kept`]) keeps
+//!   it only for running or waiting work, until the worker answers or
+//!   leaves, a rebuild resets scoring or a tick finds it 30 seconds old.
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::HashMap,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -57,7 +47,6 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::{watch, Notify};
 
 use super::monitor::KEPT_REPORT_LIFE;
@@ -83,42 +72,75 @@ pub(crate) type Evicted = (Arc<dyn Worker>, Option<Arc<WorkerLoadResponse>>);
 /// at the URL behind it, with that worker.
 pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
 
-/// One worker's published load and the incarnation that produced it.
-#[derive(Clone)]
-struct LoadEntry {
-    load: Arc<WorkerLoadResponse>,
-    publication: u64,
-    /// When the engine's state behind the report was sampled, on this
-    /// process's clock: the report's own instant, else the publish instant
-    /// (the latest the sample can have been taken).
-    sampled_at: Instant,
-    /// The exact worker the report came from, so an eviction removes only
-    /// its own incarnation's entry and never a same-URL replacement's fresh
-    /// one.
-    source: Weak<dyn Worker>,
+#[cfg_attr(test, derive(Clone, Debug))]
+pub(super) enum LoadOutcome {
+    Start,
+    Report(Arc<WorkerLoadResponse>),
+    Empty,
+    Failed,
 }
 
-impl LoadEntry {
-    fn new(
-        source: Weak<dyn Worker>,
-        load: Arc<WorkerLoadResponse>,
-        published_at: Instant,
-        publication: u64,
-    ) -> Self {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleState {
+    Starting,
+    Live,
+    KeptForScoring,
+    AdmissionOnly,
+}
+
+#[derive(Clone)]
+struct Reading {
+    load: Arc<WorkerLoadResponse>,
+    sampled_at: Instant,
+    state: SampleState,
+}
+
+impl Reading {
+    fn new(load: Arc<WorkerLoadResponse>, published_at: Instant, state: SampleState) -> Self {
         Self {
             sampled_at: load.sampled_at.unwrap_or(published_at),
             load,
-            source,
-            publication,
+            state,
         }
     }
 
+    fn scored(&self) -> bool {
+        matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
+    }
+
+    // Rebuilds stop scoring every report. A failed poll keeps recent busy
+    // reports eligible, but cannot bring back a report already set aside.
+    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+        if !self.scored() {
+            return false;
+        }
+        let recent = failed_at
+            .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
+        let busy =
+            |row: &SchedulerLoadSnapshot| row.num_running_reqs > 0 || row.num_waiting_reqs > 0;
+        let next = if recent && self.load.loads.iter().any(busy) {
+            SampleState::KeptForScoring
+        } else {
+            SampleState::AdmissionOnly
+        };
+        std::mem::replace(&mut self.state, next) != next
+    }
+}
+
+/// One publication per URL. A withdrawal keeps its owner and sequence
+/// number so an older snapshot cannot restore the withdrawn sample.
+#[derive(Clone)]
+struct LoadEntry {
+    source: Weak<dyn Worker>,
+    publication: u64,
+    sample: Option<Reading>,
+}
+
+impl LoadEntry {
     fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
     }
 
-    /// Whether the entry is `worker`'s own, or a test's that names no worker
-    /// and so stands for any at its URL.
     fn stands_for(&self, worker: &Arc<dyn Worker>) -> bool {
         #[cfg(any(test, feature = "test-util"))]
         if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
@@ -127,35 +149,63 @@ impl LoadEntry {
         self.came_from(worker)
     }
 
-    fn is_starting(&self) -> bool {
-        self.publication == STARTING_PUBLICATION
+    fn update(&self) -> LoadUpdate<'_> {
+        let Some(sample) = &self.sample else {
+            return LoadUpdate::Withdrawn(self.publication);
+        };
+        LoadUpdate::Sample(LoadSample {
+            load: &sample.load,
+            sampled_at: sample.sampled_at,
+            publication: self.publication,
+            starting: sample.state == SampleState::Starting,
+        })
+    }
+
+    fn live(&self) -> Option<&Reading> {
+        self.sample
+            .as_ref()
+            .filter(|s| s.state == SampleState::Live)
+    }
+
+    // Engine series can outlive a report's use for scoring.
+    fn engine_load(&self) -> Option<&Arc<WorkerLoadResponse>> {
+        self.sample
+            .as_ref()
+            .filter(|s| s.state != SampleState::Starting)
+            .map(|s| &s.load)
+    }
+
+    fn engine_row(&self) -> Option<Replaced> {
+        let load = self.engine_load()?;
+        Some((self.source.upgrade()?, Arc::clone(load)))
     }
 }
 
-/// The publication of every starting record, ahead of every report's: a
-/// reader that has read a report never goes back to a start.
-const STARTING_PUBLICATION: u64 = 1;
-
 // A late rank can move the sample time back. Keep publication order across monitor changes.
 fn next_publication() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(STARTING_PUBLICATION + 1);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone)]
-struct Retained {
-    entry: LoadEntry,
-    for_scoring: bool,
+/// An empty answer withdraws a sample even for readers holding an older snapshot.
+#[derive(Clone, Copy, Debug)]
+pub enum LoadUpdate<'a> {
+    Sample(LoadSample<'a>),
+    Withdrawn(u64),
 }
 
-impl Retained {
-    /// An idle starting record of `worker`, sampled at `at`.
-    fn starting(worker: &Arc<dyn Worker>, at: Instant) -> Self {
-        let load = Arc::new(idle_load(worker.as_ref()));
-        let entry = LoadEntry::new(Arc::downgrade(worker), load, at, STARTING_PUBLICATION);
-        Self {
-            entry,
-            for_scoring: false,
+impl<'a> LoadUpdate<'a> {
+    pub fn publication(&self) -> u64 {
+        match self {
+            Self::Sample(sample) => sample.publication,
+            Self::Withdrawn(publication) => *publication,
+        }
+    }
+
+    pub fn sample(self) -> Option<LoadSample<'a>> {
+        match self {
+            Self::Sample(sample) => Some(sample),
+            Self::Withdrawn(_) => None,
         }
     }
 }
@@ -165,8 +215,7 @@ impl Retained {
 pub struct LoadSample<'a> {
     pub load: &'a WorkerLoadResponse,
     pub sampled_at: Instant,
-    /// Orders one worker's samples across snapshots: a retained sample keeps
-    /// its number, and a starting record comes before every report.
+    /// Orders samples across monitor runs. A retained sample keeps its number.
     pub publication: u64,
     /// A starting record, which no engine stated: it says the worker is idle,
     /// but not which sends its engine has seen.
@@ -177,8 +226,6 @@ pub struct LoadSample<'a> {
 #[derive(Default)]
 pub struct LoadSnapshot {
     entries: HashMap<Arc<str>, LoadEntry>,
-    /// The last report of each worker whose load fetch fails.
-    kept: FxHashMap<Arc<str>, Retained>,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -191,72 +238,64 @@ impl std::fmt::Debug for LoadSnapshot {
 
 impl LoadSnapshot {
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {
-        self.entries.get(url).map(|entry| &*entry.load)
+        Some(self.entries.get(url)?.live()?.load.as_ref())
     }
 
     /// A worker's report with the instant its sample was taken.
     pub fn report(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
-        self.entries
-            .get(url)
-            .map(|entry| (&*entry.load, entry.sampled_at))
+        let sample = self.entries.get(url)?.live()?;
+        Some((sample.load.as_ref(), sample.sampled_at))
     }
 
     /// The live or retained report of `worker`, with its sample instant, only
     /// if `worker` produced it. A failed poll retains any report, idle or not.
-    /// A worker that joined holds an idle starting record until it answers.
+    /// A worker joining without a report starts idle until it answers.
     pub fn report_for(&self, worker: &Arc<dyn Worker>) -> Option<(&WorkerLoadResponse, Instant)> {
         self.sample_for(worker)
             .map(|sample| (sample.load, sample.sampled_at))
     }
 
-    /// A worker's report as [`Self::report`] gives it, and where the
-    /// snapshot holds none, the last report of a worker whose load fetch
-    /// fails, with the instant of that report's own sample. The monitor
-    /// keeps such a report while it states a running or waiting request,
-    /// until the worker answers again or leaves, and no further than the
-    /// first poll tick of its group that finds the sample 30 seconds old:
-    /// the age is judged at the ticks, not at this read. Grand
-    /// Central's read: its stages age a report by its sample.
-    /// [`Self::report`] and [`Self::get`] give no kept report.
+    /// The report available for scoring, with its sample time. After a failed
+    /// poll, only a report with running or waiting work remains eligible.
+    /// It leaves on an answer, departure, rebuild or the first poll that
+    /// finds it 30 seconds old. Stages judge age from the original sample.
+    /// [`Self::report`] and [`Self::get`] expose only live rows.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
-        self.entry_or_kept(url)
-            .map(|entry| (&*entry.load, entry.sampled_at))
+        let sample = self.entries.get(url)?.sample.as_ref()?;
+        sample
+            .scored()
+            .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
     /// can replace a worker at the same URL before its report is evicted.
     pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
-        self.entry_or_kept(worker.url())
-            .filter(|entry| entry.came_from(worker))
-            .map(|entry| entry.load.as_ref())
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|e| e.came_from(worker))?;
+        let sample = entry.sample.as_ref()?;
+        sample.scored().then_some(sample.load.as_ref())
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
-        let url = worker.url();
-        // A same-URL predecessor's entry can stand until its eviction.
-        let own = |entry: &&LoadEntry| entry.stands_for(worker);
-        let entry = self.entries.get(url).filter(own);
-        let entry = entry.or_else(|| self.kept.get(url).map(|kept| &kept.entry).filter(own))?;
-        Some(LoadSample {
-            load: &entry.load,
-            sampled_at: entry.sampled_at,
-            publication: entry.publication,
-            starting: entry.is_starting(),
-        })
+        self.update_for(worker)?.sample()
     }
 
-    fn entry_or_kept(&self, url: &str) -> Option<&LoadEntry> {
-        let kept = self.kept.get(url).filter(|kept| kept.for_scoring);
+    /// The latest publication for this registration, including a successful
+    /// answer that omitted its rank. An unrelated snapshot has no update.
+    pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
         self.entries
-            .get(url)
-            .or_else(|| kept.map(|kept| &kept.entry))
+            .get(worker.url())
+            .filter(|entry| entry.stands_for(worker))
+            .map(LoadEntry::update)
     }
 
     #[cfg(test)]
     pub(crate) fn contains(&self, url: &str) -> bool {
-        self.entries.contains_key(url)
+        self.get(url).is_some()
     }
 
     #[cfg(test)]
@@ -296,14 +335,16 @@ impl LoadSnapshot {
                     Some(worker) => Arc::downgrade(&worker),
                     None => Self::no_source(),
                 };
-                let entry = LoadEntry::new(source, Arc::new(load), published_at, publication);
+                let sample = Reading::new(Arc::new(load), published_at, SampleState::Live);
+                let entry = LoadEntry {
+                    source,
+                    publication,
+                    sample: Some(sample),
+                };
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        Arc::new(Self {
-            entries,
-            kept: FxHashMap::default(),
-        })
+        Arc::new(Self { entries })
     }
 }
 
@@ -426,185 +467,78 @@ impl<G: Generation> LoadState<G> {
         self.tx.borrow().clone()
     }
 
-    /// [`Self::publish`] where no fetch failed.
-    #[cfg(test)]
-    pub(crate) fn publish_group(
-        &self,
-        group_urls: &[String],
-        fresh: Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)>,
-    ) -> Vec<Replaced> {
-        self.publish(group_urls, fresh, &[])
-    }
-
-    /// Publish one group's polling tick: prune every entry for the group's
-    /// URLs, then insert the fresh reports that pass the incarnation fence.
-    ///
-    /// A failed poll retains the last sample while the worker stays current
-    /// and ready. A successful poll, even one with no row, ends that retention.
-    ///
-    /// The fence admits a report only while the registry still holds the
-    /// exact worker (`Arc` identity) that produced it, and holds it Ready. A
-    /// report from a worker that was removed, replaced, or marked unready
-    /// between poll start and publish is dropped; entries that were already
-    /// published stay the eviction path's responsibility, which always runs
-    /// after the registry mutation and therefore after this fence would have
-    /// started failing.
-    ///
-    /// Returns each row the publish took away where no fresh row of the
-    /// same worker stands at the URL behind it, with that worker while it
-    /// lives: a row that went under its successor's, and a row pruned with
-    /// no fresh one. Whether such a row's worker has left is the caller's
-    /// to ask the registry: the read here is by pointer alone.
+    /// Only the current Ready registration may change a URL's load. Check
+    /// every outcome under the writer lock, including a poll with no row.
+    /// Return displaced rows so the monitor can end their engine series.
     #[must_use = "a returned row's series end only where the caller ends them"]
-    pub(crate) fn publish(
-        &self,
-        group_urls: &[String],
-        fresh: Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)>,
-        failed: &[Arc<dyn Worker>],
-    ) -> Vec<Replaced> {
-        let published_at = Instant::now();
-        let admitted: Vec<_> = fresh
-            .into_iter()
-            .filter(|(worker, _)| self.is_current_incarnation(worker))
-            .map(|(worker, load)| {
-                (
-                    Arc::<str>::from(worker.url()),
-                    Arc::downgrade(&worker),
-                    load,
-                )
-            })
-            .collect();
-
+    pub(super) fn publish(&self, outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> Vec<Replaced> {
         let mut replaced = Vec::new();
-        let ended = &mut replaced;
-        self.rebuild(move |entries, kept| {
-            let mut changed = false;
-            {
-                // Whether the entry a URL loses, or the one kept of it at
-                // an earlier tick, is kept past this tick.
-                let failed: FxHashMap<&str, &Arc<dyn Worker>> =
-                    failed.iter().map(|worker| (worker.url(), worker)).collect();
-                let keeps = |url: &str, entry: &LoadEntry| {
-                    failed.get(url).is_some_and(|worker| {
-                        Weak::ptr_eq(&entry.source, &Arc::downgrade(worker))
-                            && self.is_current_incarnation(worker)
-                    })
-                };
-                let recent = |entry: &LoadEntry| {
-                    published_at.saturating_duration_since(entry.sampled_at) < KEPT_REPORT_LIFE
-                };
-                // A URL with a fresh row keeps its entry for the insert
-                // below, which reads whose row it replaces. The fresh rows
-                // come in the URLs' order, less the ones that failed, so
-                // one cursor finds a URL's. Where the cursor misses, the
-                // set of the fresh URLs says whether the rows are out of
-                // that order (an engine's ranks are gathered) or the URL
-                // has none.
-                let mut next = 0;
-                let mut out_of_order: Option<FxHashSet<&str>> = None;
-                for url in group_urls {
-                    if admitted
-                        .get(next)
-                        .is_some_and(|(fresh, ..)| **fresh == **url)
-                    {
-                        next += 1;
-                        continue;
-                    }
-                    let fresh_urls = out_of_order.get_or_insert_with(|| {
-                        admitted.iter().map(|(fresh, ..)| &**fresh).collect()
-                    });
-                    if fresh_urls.contains(url.as_str()) {
-                        continue;
-                    }
-                    if let Some((url, old)) = entries.remove_entry(url.as_str()) {
-                        changed = true;
-                        ended.extend(
-                            old.source
-                                .upgrade()
-                                .map(|worker| (worker, Arc::clone(&old.load))),
-                        );
-                        if keeps(&url, &old) {
-                            let for_scoring = recent(&old)
-                                && old.load.loads.iter().any(|rank| {
-                                    rank.num_running_reqs > 0 || rank.num_waiting_reqs > 0
-                                });
-                            kept.insert(
-                                url,
-                                Retained {
-                                    entry: old,
-                                    for_scoring,
-                                },
-                            );
-                            continue;
-                        }
-                    }
-                    // The entry removed can be a same-URL predecessor's.
-                    if let Some(old) = kept.get_mut(url.as_str()) {
-                        if !keeps(url, &old.entry) {
-                            kept.remove(url.as_str());
-                            changed = true;
-                        } else if old.for_scoring && !recent(&old.entry) {
-                            old.for_scoring = false;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            let publication = next_publication();
-            for (url, source, load) in admitted {
-                let entry = LoadEntry::new(source, load, published_at, publication);
-                // No look-up of a fresh row's URL while nothing is kept.
-                if !kept.is_empty() {
-                    kept.remove(&url);
-                }
-                match entries.entry(url) {
-                    Entry::Occupied(mut slot) => {
-                        let old = slot.insert(entry);
-                        if !Weak::ptr_eq(&old.source, &slot.get().source) {
-                            ended.extend(old.source.upgrade().map(|worker| (worker, old.load)));
-                        }
-                    }
-                    Entry::Vacant(slot) => {
-                        slot.insert(entry);
-                    }
-                }
-                changed = true;
-            }
-            changed
-        });
+        self.rebuild(|snapshot| self.apply(snapshot, outcomes, &mut replaced));
         replaced
     }
 
-    /// Keep an idle starting record of `worker`, which joined a group, beside
-    /// the entries, where the snapshot holds no sample of it yet and it is
-    /// the registry's `Ready` worker at its URL.
-    pub(crate) fn start_idle(&self, worker: &Arc<dyn Worker>) {
-        let joined_at = Instant::now();
-        self.rebuild(|entries, kept| {
-            let url = worker.url();
-            let sampled = entries
-                .get(url)
-                .is_some_and(|entry| entry.came_from(worker))
-                || kept.get(url).is_some_and(|old| old.entry.came_from(worker));
-            if sampled || !self.is_current_incarnation(worker) {
-                return false;
+    fn apply(
+        &self,
+        snapshot: &mut LoadSnapshot,
+        outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+        replaced: &mut Vec<Replaced>,
+    ) -> bool {
+        let now = Instant::now();
+        let publication = next_publication();
+        let mut changed = false;
+        for (worker, outcome) in outcomes {
+            if !self.is_current_incarnation(&worker) {
+                continue;
             }
-            kept.insert(Arc::from(url), Retained::starting(worker, joined_at));
-            true
-        });
+            let url = worker.url();
+            let sample = match outcome {
+                LoadOutcome::Start => {
+                    if snapshot.update_for(&worker).is_some() {
+                        continue;
+                    }
+                    let idle = Arc::new(idle_load(worker.as_ref()));
+                    Some(Reading::new(idle, now, SampleState::Starting))
+                }
+                LoadOutcome::Report(load) => Some(Reading::new(load, now, SampleState::Live)),
+                LoadOutcome::Empty => {
+                    if matches!(snapshot.update_for(&worker), Some(LoadUpdate::Withdrawn(_))) {
+                        continue;
+                    }
+                    None
+                }
+                LoadOutcome::Failed => {
+                    let Some(old) = snapshot.entries.get_mut(url) else {
+                        continue;
+                    };
+                    if old.came_from(&worker) {
+                        changed |= old.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
+                    } else {
+                        replaced.extend(old.engine_row());
+                        snapshot.entries.remove(url);
+                        changed = true;
+                    }
+                    continue;
+                }
+            };
+            let withdrawn = sample.is_none();
+            let entry = LoadEntry {
+                source: Arc::downgrade(&worker),
+                publication,
+                sample,
+            };
+            let old = snapshot.entries.insert(Arc::from(url), entry);
+            if let Some(old) = old.filter(|old| withdrawn || !old.came_from(&worker)) {
+                replaced.extend(old.engine_row());
+            }
+            changed = true;
+        }
+        changed
     }
 
-    /// Whether `worker` is the `Ready` worker the registry holds at its URL
-    /// now, by pointer. One test for every place that asks it: the publish
-    /// fence and a tick's series, the pushers a reset keeps, the eviction
-    /// batch, the leave a status event tells, a held report's flush and
-    /// the sentinel's guard.
+    /// Replacement can preserve a URL and runtime. Only the registered
+    /// `Ready` handle owns its rows and series.
     pub(crate) fn is_current_incarnation(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.registry
-            .get_by_url(worker.url())
-            .is_some_and(|current| {
-                Arc::ptr_eq(&current, worker) && current.status() == WorkerStatus::Ready
-            })
+        self.registry.is_current_handle(worker) && worker.status() == WorkerStatus::Ready
     }
 
     /// The row at `worker`'s URL, where it came from another worker that
@@ -616,15 +550,7 @@ impl<G: Generation> LoadState<G> {
         &self,
         worker: &Arc<dyn Worker>,
     ) -> Option<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> {
-        let (source, load) = self
-            .tx
-            .borrow()
-            .entries
-            .get(worker.url())
-            .and_then(|entry| {
-                let source = entry.source.upgrade()?;
-                Some((source, Arc::clone(&entry.load)))
-            })?;
+        let (source, load) = self.tx.borrow().entries.get(worker.url())?.engine_row()?;
         (!Arc::ptr_eq(&source, worker) && self.is_current_incarnation(&source))
             .then_some((source, load))
     }
@@ -660,69 +586,65 @@ impl<G: Generation> LoadState<G> {
         }
 
         let mut ended = Vec::new();
-        self.rebuild(|entries, kept| {
+        self.rebuild(|snapshot| {
             let mut changed = false;
             for worker in &pending {
-                // Read under the publishers' lock. A worker that leaves
-                // behind this read queues an eviction of its own.
+                // A worker back in Ready before this batch keeps its rows.
                 if self.is_current_incarnation(worker) {
                     continue;
                 }
-                // A kept report ends with its own worker's leave.
-                if kept
-                    .get(worker.url())
-                    .is_some_and(|old| Weak::ptr_eq(&old.entry.source, &Arc::downgrade(worker)))
-                {
-                    kept.remove(worker.url());
-                    changed = true;
-                }
-                let own = entries.get(worker.url()).map(|entry| {
-                    match entry.source.upgrade() {
-                        // The entry belongs to the evicted incarnation.
-                        Some(source) => Arc::ptr_eq(&source, worker),
-                        // The producer is gone entirely; nothing live owns
-                        // this entry.
-                        None => true,
+                let url = worker.url();
+                let Some(entry) = snapshot.entries.get(url) else {
+                    continue;
+                };
+                if !entry.came_from(worker) && entry.source.strong_count() != 0 {
+                    if entry.engine_load().is_some() {
+                        ended.push((Arc::clone(worker), None));
                     }
-                });
-                match own {
-                    Some(true) => {
-                        let row = entries.remove(worker.url()).map(|entry| entry.load);
-                        ended.push((Arc::clone(worker), row));
-                        changed = true;
-                    }
-                    // Another worker's entry stands at the URL: this
-                    // worker's own went under it. The entry stays, and
-                    // the worker joins the sentinel set.
-                    Some(false) => ended.push((Arc::clone(worker), None)),
-                    None => {}
+                    continue;
                 }
+                if let Some(load) = entry.engine_load() {
+                    ended.push((Arc::clone(worker), Some(Arc::clone(load))));
+                }
+                snapshot.entries.remove(url);
+                changed = true;
             }
             changed
         });
         ended
     }
 
-    /// Drop every report and any queued evictions. A rebuild from the
-    /// registry (bootstrap and lag recovery) names the `Ready` workers whose
-    /// loads are wanted: each keeps its starting record as it was, or starts
-    /// idle now. A stop names none.
-    pub(crate) fn clear(&self, ready: &[Arc<dyn Worker>]) {
+    /// The registry read can precede a replacement's first publication.
+    /// Use that list only for starts. Check ownership again under the writer lock.
+    #[must_use = "a displaced report can still have engine series"]
+    pub(super) fn recover(&self, starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> Vec<Replaced> {
+        let mut replaced = Vec::new();
+        self.rebuild(|snapshot| {
+            let mut changed = false;
+            snapshot.entries.retain(|_, entry| {
+                let current = entry
+                    .source
+                    .upgrade()
+                    .is_some_and(|w| self.is_current_incarnation(&w));
+                if current {
+                    changed |= entry.sample.as_mut().is_some_and(|s| s.retain(None));
+                } else {
+                    replaced.extend(entry.engine_row());
+                    changed = true;
+                }
+                current
+            });
+            changed |= self.apply(snapshot, starts, &mut replaced);
+            changed
+        });
+        replaced
+    }
+
+    pub(super) fn clear(&self) {
         self.pending_evictions.lock().clear();
-        let now = Instant::now();
-        self.rebuild(|entries, kept| {
-            let mut starts = FxHashMap::default();
-            for worker in ready.iter().filter(|w| self.is_current_incarnation(w)) {
-                let own = kept
-                    .remove_entry(worker.url())
-                    .filter(|(_, old)| old.entry.is_starting() && old.entry.came_from(worker));
-                let (url, start) = own
-                    .unwrap_or_else(|| (Arc::from(worker.url()), Retained::starting(worker, now)));
-                starts.insert(url, start);
-            }
-            let changed = !entries.is_empty() || !kept.is_empty() || !starts.is_empty();
-            entries.clear();
-            *kept = starts;
+        self.rebuild(|snapshot| {
+            let changed = !snapshot.entries.is_empty();
+            *snapshot = LoadSnapshot::default();
             changed
         });
     }
@@ -734,27 +656,22 @@ impl<G: Generation> LoadState<G> {
         self.publishes.load(Ordering::Relaxed)
     }
 
-    /// Let `mutate` edit the entry maps and publish only when something
+    /// Let `mutate` edit the entries and publish only when something
     /// changed. A snapshot no reader holds is edited in place; one a reader
     /// holds is copied (pointer bumps) and a fresh `Arc` is published, so
     /// the reader's `Arc` reads as it did. Publishers serialize on the watch
     /// channel's internal lock.
-    fn rebuild(
-        &self,
-        mutate: impl FnOnce(
-            &mut HashMap<Arc<str>, LoadEntry>,
-            &mut FxHashMap<Arc<str>, Retained>,
-        ) -> bool,
-    ) {
+    fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot) -> bool) {
         self.tx.send_if_modified(|snapshot| {
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
-                mutate(&mut alone.entries, &mut alone.kept)
+                mutate(alone)
             } else {
-                let mut entries = snapshot.entries.clone();
-                let mut kept = snapshot.kept.clone();
-                let changed = mutate(&mut entries, &mut kept);
+                let mut next = LoadSnapshot {
+                    entries: snapshot.entries.clone(),
+                };
+                let changed = mutate(&mut next);
                 if changed {
-                    *snapshot = Arc::new(LoadSnapshot { entries, kept });
+                    *snapshot = Arc::new(next);
                 }
                 changed
             };
@@ -770,7 +687,10 @@ impl<G: Generation> LoadState<G> {
 mod tests {
     use std::sync::Barrier;
 
-    use super::*;
+    use super::{
+        LoadOutcome::{Empty, Failed, Report, Start},
+        *,
+    };
     use crate::test_support::{
         no_health_check, ready_worker, BasicWorkerBuilder, Members, WorkerRegistry,
     };
@@ -778,15 +698,20 @@ mod tests {
     /// The load state over the gateway's registry.
     type LoadState = super::LoadState<Members>;
 
+    fn start_idle(state: &LoadState, worker: &Arc<dyn Worker>) {
+        let displaced = state.publish(vec![(Arc::clone(worker), Start)]);
+        assert!(displaced.iter().all(|(old, _)| !Arc::ptr_eq(old, worker)));
+    }
+
     /// A load report distinguishable by its waiting-token count.
-    fn load(waiting: i32) -> Arc<WorkerLoadResponse> {
-        Arc::new(WorkerLoadResponse {
+    fn load(waiting: i32) -> LoadOutcome {
+        Report(Arc::new(WorkerLoadResponse {
             loads: vec![SchedulerLoadSnapshot {
                 num_waiting_uncached_tokens: waiting,
                 ..Default::default()
             }],
             ..Default::default()
-        })
+        }))
     }
 
     fn waiting_of(snapshot: &LoadSnapshot, url: &str) -> Option<i64> {
@@ -804,25 +729,24 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).expect("registered");
-        let urls = [worker.url().to_owned()];
         for usage in [0.0, 0.8] {
             let mut report = one_rank_load_reqs_only(0, usage, 0.0);
             report.loads[0].num_running_reqs = 0;
-            let sample = Arc::new(report);
-            let _ = state.publish_group(&[], vec![(Arc::clone(&worker), sample)]);
+            let sample = Report(Arc::new(report));
+            let _ = state.publish(vec![(Arc::clone(&worker), sample)]);
             let fresh = state.snapshot();
             let at = fresh.report_for(&worker).expect("published").1;
             let replacement = ready_worker(worker.url(), "m");
             assert!(fresh.report_for(&replacement).is_none());
             for _ in 0..2 {
-                let _ = state.publish(&urls, vec![], std::slice::from_ref(&worker));
+                let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
                 let snapshot = state.snapshot();
                 assert!(snapshot.report_or_kept(worker.url()).is_none());
                 let (report, time) = snapshot.report_for(&worker).expect("same worker");
                 assert_eq!((report.loads[0].token_usage, time), (usage, at));
                 assert!(snapshot.report_for(&replacement).is_none());
             }
-            let _ = state.publish(&urls, vec![], &[]);
+            let _ = state.publish(vec![(Arc::clone(&worker), Empty)]);
             assert!(state.snapshot().report_for(&worker).is_none());
         }
     }
@@ -839,64 +763,70 @@ mod tests {
             && load.loads.iter().all(|rank| rank.token_usage == 0.0)
     }
 
-    /// With or without a same-URL predecessor's row standing until its
-    /// eviction: a failed fetch and a second start keep the record as it
-    /// was, and an answer or a leave ends it.
     #[test]
     fn a_starting_record_stands_until_its_engine_answers_or_it_leaves() {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Debug)]
         enum Then {
-            FetchFails,
+            Poll(LoadOutcome),
             StartsAgain,
-            Reports,
-            AnswersEmpty,
             Leaves,
         }
-        let urls = ["http://w1:8080".to_string()];
-        for predecessor in [true, false] {
+        let url = "http://w1:8080";
+        for (history, had_report) in [
+            (vec![], false),
+            (vec![Start], false),
+            (vec![load(7)], true),
+            (vec![load(7), Failed], true),
+            (
+                vec![Report(Arc::new(one_rank_load(7, 0.0, 0.0))), Failed],
+                true,
+            ),
+            (vec![Empty], false),
+        ] {
             for (then, waiting) in [
-                (Then::FetchFails, Some(0)),
+                (Then::Poll(Failed), Some(0)),
                 (Then::StartsAgain, Some(0)),
-                (Then::Reports, Some(3)),
-                (Then::AnswersEmpty, None),
+                (Then::Poll(load(3)), Some(3)),
+                (Then::Poll(Empty), None),
                 (Then::Leaves, None),
             ] {
-                let case = format!("{then:?}, predecessor: {predecessor}");
+                let case = format!("{then:?}, predecessor: {history:?}");
                 let (registry, state) = setup();
-                let (old, worker) = (ready_worker(&urls[0], "m"), ready_worker(&urls[0], "m"));
-                if predecessor {
+                let (old, worker) = (ready_worker(url, "m"), ready_worker(url, "m"));
+                if history.is_empty() {
+                    registry.register(Arc::clone(&worker)).expect("registered");
+                } else {
                     let id = registry.register(Arc::clone(&old)).expect("registered");
-                    let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(7))]);
+                    for outcome in &history {
+                        let _ = state.publish(vec![(Arc::clone(&old), outcome.clone())]);
+                    }
+                    assert!(state.snapshot().update_for(&old).is_some(), "{case}");
                     assert!(registry.replace(&id, Arc::clone(&worker)));
                     state.enqueue_eviction(Arc::clone(&old));
-                } else {
-                    registry.register(Arc::clone(&worker)).expect("registered");
                 }
-                state.start_idle(&worker);
+                let displaced = state.publish(vec![(Arc::clone(&worker), Start)]);
                 let joined = state.snapshot();
                 let start = joined.sample_for(&worker).expect(&case);
                 assert!(starts_idle(&start), "{case}");
                 assert!(joined.report_or_kept_for(&worker).is_none(), "{case}");
-                if !predecessor {
-                    let url = &urls[0];
-                    assert!(joined.get(url).is_none() && joined.report_or_kept(url).is_none());
+                assert!(joined.report(url).is_none(), "{case}");
+                assert!(joined.report_or_kept(url).is_none(), "{case}");
+                assert!(joined.update_for(&old).is_none(), "{case}");
+                assert_eq!(displaced.len(), usize::from(had_report), "{case}");
+                if let Some((owner, row)) = displaced.first() {
+                    assert!(Arc::ptr_eq(owner, &old), "{case}");
+                    assert_eq!(row.total_waiting_uncached_tokens(), 7, "{case}");
                 }
 
-                let one = std::slice::from_ref(&worker);
+                let leaves = matches!(then, Then::Leaves);
                 match then {
-                    Then::FetchFails => {
-                        let _ = state.publish(&urls, vec![], one);
-                    }
-                    Then::StartsAgain => state.start_idle(&worker),
-                    Then::Reports => {
-                        let _ = state.publish_group(&urls, vec![(Arc::clone(&worker), load(3))]);
-                    }
-                    Then::AnswersEmpty => {
-                        let _ = state.publish_group(&urls, vec![]);
-                    }
+                    Then::StartsAgain => start_idle(&state, &worker),
                     Then::Leaves => {
                         worker.set_status(WorkerStatus::NotReady);
                         state.enqueue_eviction(Arc::clone(&worker));
+                    }
+                    Then::Poll(outcome) => {
+                        let _ = state.publish(vec![(Arc::clone(&worker), outcome)]);
                     }
                 }
                 let _ = state.apply_pending_evictions();
@@ -909,33 +839,128 @@ mod tests {
                     assert!(starts_idle(&kept) && at(kept) == at(start), "{case}");
                 }
                 assert!(after.sample_for(&old).is_none(), "{case}");
-                assert_eq!(after.len(), usize::from(waiting == Some(3)), "{case}");
-                if matches!(then, Then::Leaves) {
-                    state.start_idle(&worker);
+                assert_eq!(after.get(url).is_some(), waiting == Some(3), "{case}");
+                if leaves {
+                    start_idle(&state, &worker);
                     assert!(state.snapshot().sample_for(&worker).is_none(), "not Ready");
                 }
             }
         }
     }
 
-    /// One started behind a report comes before it in publication order too,
-    /// so a reader that has read a report never goes back to a start.
     #[test]
-    fn a_starting_record_comes_before_every_report() {
-        let (registry, state) = setup();
-        let worker = ready_worker("http://w1:8080", "m");
-        registry.register(Arc::clone(&worker)).expect("registered");
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(3))]);
-        let report = state
-            .snapshot()
-            .sample_for(&worker)
-            .expect("a report")
-            .publication;
-        let _ = state.publish_group(&[worker.url().to_owned()], vec![]);
-        state.start_idle(&worker);
-        let snapshot = state.snapshot();
-        let start = snapshot.sample_for(&worker).expect("a starting record");
-        assert!(start.starting && start.publication < report);
+    fn a_late_poll_cannot_change_its_successors_sample() {
+        for polls in [vec![], vec![load(3)], vec![load(3), Failed], vec![Empty]] {
+            for late in [Failed, Empty, load(8)] {
+                let (registry, state) = setup();
+                let old = ready_worker("http://w1:8080", "m");
+                let id = registry.register(Arc::clone(&old)).expect("registered");
+                let _ = state.publish(vec![(Arc::clone(&old), load(7))]);
+                let next = ready_worker(old.url(), "m");
+                assert!(registry.replace(&id, Arc::clone(&next)));
+                state.enqueue_eviction(Arc::clone(&old));
+                start_idle(&state, &next);
+                for poll in &polls {
+                    let _ = state.publish(vec![(Arc::clone(&next), poll.clone())]);
+                }
+                let before = state.snapshot();
+                let original = before.update_for(&next).expect("successor's publication");
+                let _ = state.publish(vec![(Arc::clone(&old), late)]);
+                assert!(
+                    Arc::ptr_eq(&state.snapshot(), &before),
+                    "late poll after {polls:?}"
+                );
+                let _ = state.apply_pending_evictions();
+                let after = state.snapshot();
+                let kept = after
+                    .update_for(&next)
+                    .expect("successor survives eviction");
+                assert_eq!(kept.publication(), original.publication());
+                let writer = state.another_live_workers_row(&old);
+                assert_eq!(
+                    writer.is_some_and(|(w, _)| Arc::ptr_eq(&w, &next)),
+                    kept.sample().is_some_and(|s| !s.starting),
+                    "protect a successor's metrics after {polls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rebuild_keeps_publications_made_after_the_registry_read() {
+        for polls in [vec![load(7)], vec![load(7), Failed], vec![Empty], vec![]] {
+            let (registry, state) = setup();
+            let old = ready_worker("http://w1:8080", "m");
+            let id = registry.register(Arc::clone(&old)).expect("registered");
+            let _ = state.publish(vec![(Arc::clone(&old), load(2))]);
+            let ready = registry.get_all();
+            let next = ready_worker(old.url(), "m");
+            assert!(registry.replace(&id, Arc::clone(&next)));
+            start_idle(&state, &next);
+            for poll in &polls {
+                let _ = state.publish(vec![(Arc::clone(&next), poll.clone())]);
+            }
+            let before = state.snapshot();
+            let last = before.update_for(&next).expect("successor's publication");
+            assert!(state
+                .recover(ready.into_iter().map(|w| (w, Start)).collect())
+                .is_empty());
+            start_idle(&state, &next);
+            let after = state.snapshot();
+            let kept = after.update_for(&next).expect("still registered");
+            assert_eq!(
+                kept.sample()
+                    .map(|s| (s.sampled_at, s.load.total_waiting_uncached_tokens())),
+                last.sample()
+                    .map(|s| (s.sampled_at, s.load.total_waiting_uncached_tokens())),
+                "{polls:?}"
+            );
+            assert_eq!(kept.publication(), last.publication(), "{polls:?}");
+            assert!(after.update_for(&old).is_none());
+            assert!(after.report_or_kept(next.url()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_repeat_join_or_rebuild_preserves_the_last_poll_outcome() {
+        for (polls, expected) in [
+            (vec![], Some((true, 0))),
+            (vec![Failed], Some((true, 0))),
+            (vec![load(0)], Some((false, 0))),
+            (vec![load(3)], Some((false, 3))),
+            (vec![load(3), Failed], Some((false, 3))),
+            (vec![Empty], None),
+            (vec![Empty, Failed], None),
+            (vec![Empty, Empty], None),
+            (vec![load(3), Empty, Failed], None),
+            (vec![load(3), Failed, Empty], None),
+            (vec![Empty, load(5)], Some((false, 5))),
+        ] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w1:8080", "m");
+            registry.register(Arc::clone(&worker)).expect("registered");
+            start_idle(&state, &worker);
+            for poll in &polls {
+                let _ = state.publish(vec![(Arc::clone(&worker), poll.clone())]);
+            }
+            let read = || {
+                let snapshot = state.snapshot();
+                let update = snapshot.update_for(&worker).expect("last publication");
+                let sample = update.sample().map(|s| {
+                    let waiting = s.load.total_waiting_uncached_tokens();
+                    ((s.starting, waiting), s.sampled_at)
+                });
+                (update.publication(), sample)
+            };
+            let before = read();
+            assert_eq!(before.1.map(|s| s.0), expected, "{polls:?}");
+            start_idle(&state, &worker);
+            assert_eq!(read(), before, "repeat join after {polls:?}");
+            assert!(state.recover(vec![(Arc::clone(&worker), Start)]).is_empty());
+            assert_eq!(read(), before, "rebuild after {polls:?}");
+            let other = ready_worker(worker.url(), "m");
+            assert!(state.snapshot().update_for(&other).is_none(), "{polls:?}");
+        }
     }
 
     /// The ranks a starting record lists: the pinned rank alone, else each
@@ -959,7 +984,7 @@ mod tests {
             let worker: Arc<dyn Worker> = Arc::new(builder.build());
             worker.set_status(WorkerStatus::Ready);
             registry.register(Arc::clone(&worker)).expect("registered");
-            state.start_idle(&worker);
+            start_idle(&state, &worker);
             let snapshot = state.snapshot();
             let start = snapshot.sample_for(&worker).expect("a starting record");
             let listed: Vec<i32> = start.load.loads.iter().map(|rank| rank.dp_rank).collect();
@@ -974,10 +999,10 @@ mod tests {
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
         let held = state.snapshot();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(2))]);
 
         // The held snapshot is immutable and stays scannable as-is...
         assert_eq!(waiting_of(&held, "http://w1:8080"), Some(1));
@@ -990,12 +1015,12 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
         let mut rx = state.subscribe();
         rx.borrow_and_update();
         let published = Arc::as_ptr(&state.snapshot());
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(2))]);
 
         // No reader held the snapshot, so it was edited, not copied...
         assert_eq!(Arc::as_ptr(&state.snapshot()), published);
@@ -1021,11 +1046,9 @@ mod tests {
                 let state = Arc::clone(&state);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    let group_urls = vec![worker.url().to_string()];
                     barrier.wait();
                     for round in 0..100 {
-                        let _ = state
-                            .publish_group(&group_urls, vec![(Arc::clone(&worker), load(round))]);
+                        let _ = state.publish(vec![(Arc::clone(&worker), load(round))]);
                     }
                 })
             })
@@ -1045,7 +1068,7 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
 
         worker.set_status(WorkerStatus::NotReady);
         state.enqueue_eviction(Arc::clone(&worker));
@@ -1062,7 +1085,7 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         let id = registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
 
         registry.remove(&id);
         state.enqueue_eviction(Arc::clone(&worker));
@@ -1073,7 +1096,7 @@ mod tests {
         // incarnation fence drops it instead of re-inserting the dead worker
         // (which the pre-snapshot code did, permanently — the group's next
         // tick no longer listed the URL to prune).
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(2))]);
         assert!(state.snapshot().is_empty());
     }
 
@@ -1084,7 +1107,7 @@ mod tests {
         registry.register(Arc::clone(&worker)).unwrap();
 
         worker.set_status(WorkerStatus::NotReady);
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
 
         assert!(state.snapshot().is_empty());
     }
@@ -1094,7 +1117,7 @@ mod tests {
         let (registry, state) = setup();
         let old = ready_worker("http://w1:8080", "m");
         let old_id = registry.register(Arc::clone(&old)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&old), load(1))]);
         let before = state.snapshot();
 
         // Replace: same URL, new incarnation.
@@ -1110,7 +1133,7 @@ mod tests {
 
         // ...and once the replacement has republished, a LATE flush of the
         // old incarnation's eviction must not tear down the fresh entry.
-        let _ = state.publish_group(&[], vec![(Arc::clone(&new), load(2))]);
+        let _ = state.publish(vec![(Arc::clone(&new), load(2))]);
         state.enqueue_eviction(Arc::clone(&old));
         let ended = state.apply_pending_evictions();
         assert!(
@@ -1142,63 +1165,57 @@ mod tests {
         let new = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&new)).unwrap();
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&old), load(1))]);
         assert!(state.snapshot().is_empty(), "the old worker's poll is late");
 
-        let _ = state.publish_group(&[], vec![(Arc::clone(&new), load(2))]);
+        let _ = state.publish(vec![(Arc::clone(&new), load(2))]);
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
     }
 
-    /// A publish hands back the row it took from a worker whose fresh row
-    /// does not stand at the URL behind it: one a successor's row replaced,
-    /// by a publish that prunes or by one that prunes nothing, and one
-    /// pruned with no fresh row. A worker's own row, refreshed, is not
-    /// handed back.
+    /// Only a displaced or withdrawn row needs its series ended.
     #[test]
     fn a_publish_hands_back_the_rows_it_took_from_other_workers() {
         let (registry, state) = setup();
-        let urls = ["http://w1:8080".to_string()];
         let old = ready_worker("http://w1:8080", "m");
         let old_id = registry.register(Arc::clone(&old)).unwrap();
-        assert!(state
-            .publish_group(&urls, vec![(Arc::clone(&old), load(1))])
-            .is_empty());
+        assert!(state.publish(vec![(Arc::clone(&old), load(1))]).is_empty());
         assert!(
-            state
-                .publish_group(&urls, vec![(Arc::clone(&old), load(2))])
-                .is_empty(),
+            state.publish(vec![(Arc::clone(&old), load(2))]).is_empty(),
             "its own row, refreshed"
         );
 
         registry.remove(&old_id);
         let new = ready_worker("http://w1:8080", "m");
         let new_id = registry.register(Arc::clone(&new)).unwrap();
-        let replaced = state.publish_group(&urls, vec![(Arc::clone(&new), load(3))]);
+        let replaced = state.publish(vec![(Arc::clone(&new), load(3))]);
         assert!(replaced.len() == 1 && Arc::ptr_eq(&replaced[0].0, &old));
         assert_eq!(replaced[0].1.total_waiting_uncached_tokens(), 2);
 
         registry.remove(&new_id);
         let third = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&third)).unwrap();
-        let replaced = state.publish_group(&[], vec![(Arc::clone(&third), load(4))]);
+        let replaced = state.publish(vec![(Arc::clone(&third), load(4))]);
         assert!(
             replaced.len() == 1 && Arc::ptr_eq(&replaced[0].0, &new),
             "a publish that prunes nothing overwrote it"
         );
 
-        let pruned = state.publish_group(&urls, Vec::new());
+        let pruned = state.publish(vec![(Arc::clone(&third), Empty)]);
         assert!(
             pruned.len() == 1 && Arc::ptr_eq(&pruned[0].0, &third),
             "pruned with no fresh row"
         );
-        assert!(state.snapshot().is_empty());
+        let snapshot = state.snapshot();
+        assert!(snapshot.get(third.url()).is_none());
+        assert!(matches!(
+            snapshot.update_for(&third),
+            Some(LoadUpdate::Withdrawn(_))
+        ));
     }
 
-    /// The fresh rows can come out of the order of the group's URLs: the
-    /// ranks of one engine are gathered. Each worker's own row is still its
-    /// own, and a URL with no fresh row is still pruned.
+    /// A batch can mix ranks from several engines in any order.
     #[test]
-    fn fresh_rows_out_of_the_urls_order_hand_back_no_row_of_their_own() {
+    fn a_mixed_batch_prunes_only_the_worker_that_answered_empty() {
         let (registry, state) = setup();
         let workers: Vec<Arc<dyn Worker>> = (0..4)
             .map(|i| {
@@ -1207,22 +1224,22 @@ mod tests {
                 worker
             })
             .collect();
-        let urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
-        let rows = |order: &[usize]| -> Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> {
-            order
-                .iter()
-                .map(|&i| (Arc::clone(&workers[i]), load(1)))
-                .collect()
-        };
-        assert!(state.publish_group(&urls, rows(&[0, 1, 2, 3])).is_empty());
-        assert!(state.publish_group(&urls, rows(&[2, 0, 3, 1])).is_empty());
+        let row = |i: usize| (Arc::clone(&workers[i]), load(1));
+        assert!(state
+            .publish(vec![row(0), row(1), row(2), row(3)])
+            .is_empty());
+        assert!(state
+            .publish(vec![row(2), row(0), row(3), row(1)])
+            .is_empty());
 
-        let pruned = state.publish_group(&urls, rows(&[3, 0, 1]));
+        let empty = (Arc::clone(&workers[2]), Empty);
+        let pruned = state.publish(vec![row(3), empty, row(0), row(1)]);
         assert!(
             pruned.len() == 1 && Arc::ptr_eq(&pruned[0].0, &workers[2]),
             "the one URL with no fresh row"
         );
-        for (i, url) in urls.iter().enumerate() {
+        for (i, worker) in workers.iter().enumerate() {
+            let url = worker.url();
             let waiting = waiting_of(&state.snapshot(), url);
             assert_eq!(waiting, (i != 2).then_some(1), "{url}");
         }
@@ -1242,7 +1259,7 @@ mod tests {
             .iter()
             .map(|w| (Arc::clone(w), load(1)))
             .collect::<Vec<_>>();
-        let _ = state.publish_group(&[], fresh);
+        let _ = state.publish(fresh);
         assert_eq!(state.snapshot().len(), 50);
 
         for worker in &workers {
@@ -1266,10 +1283,10 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
         state.enqueue_eviction(Arc::clone(&worker));
 
-        state.clear(&[]);
+        state.clear();
 
         assert!(state.snapshot().is_empty());
         assert!(state.apply_pending_evictions().is_empty());
@@ -1283,7 +1300,7 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let _ = state.publish(vec![(Arc::clone(&worker), load(1))]);
         worker.set_status(WorkerStatus::NotReady);
         state.enqueue_eviction(Arc::clone(&worker));
         worker.set_status(WorkerStatus::Ready);

@@ -584,8 +584,7 @@ impl LoadLimitRule {
             let mut row = Candidate {
                 id,
                 load: stated.map(|(row, _)| *row),
-                load_sampled_at_micros: stated
-                    .map_or(0, |(_, sampled_at_micros)| *sampled_at_micros),
+                load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
@@ -1435,13 +1434,12 @@ impl Held {
 
     fn forget_report(&mut self) {
         self.report = None;
+        self.samples.clear();
         self.cells = SignalCells::default();
         self.valid_through = 0;
     }
 
-    /// Reads each new report of this worker and its named values as a
-    /// decision does. A publication that holds none changes nothing: the
-    /// report kept ages out by its sample.
+    /// Only an explicit withdrawal clears the report. A gap leaves it to age.
     fn read(
         &mut self,
         given: Option<&LoadSnapshot>,
@@ -1449,26 +1447,25 @@ impl Held {
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let newest = [given, published]
-            .into_iter()
-            .flatten()
-            .filter_map(|loads| loads.sample_for(&self.worker))
-            .max_by_key(|sample| sample.publication);
-        let Some(sample) = newest else {
+        let snapshots = [given, published].into_iter().flatten();
+        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
+        let newest = updates.max_by_key(|update| update.publication());
+        let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
             return false;
         };
-        if sample.publication <= self.publication {
-            return false;
-        }
-        self.publication = sample.publication;
+        self.publication = update.publication();
+        let Some(sample) = update.sample() else {
+            self.forget_report();
+            return true;
+        };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
-        // A start comes before every report, so no report repeats it.
         if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
         if sample.starting {
-            // No engine stated it, so it ends no send (`LoadLimitRule::part`).
+            // A start supersedes previous rank samples and acknowledges no sends.
+            self.samples.clear();
             row.source = SignalSource::None;
         }
         self.report = Some((row, at));
@@ -2352,17 +2349,13 @@ impl Admitted {
         Some(load_limits)
     }
 
-    /// A list of `load_limits`' pool `pool` was asked first: its workers, known
-    /// to decisions by the ids beside them, stand in the pool from here
-    /// on, beside those of every other list of the pool that still stands.
-    /// Each is read its report of `loads` and restated, so the request
-    /// that asked first is judged over the pool it reads.
+    /// A list's first request adds its workers and ids beside the pool's
+    /// other standing lists. It sees each worker's latest publication across
+    /// the request, the admission task and the pool.
     ///
-    /// `cut` are the places of the list that stand in the pool, ascending,
-    /// where the admission's bindings hold their workers to labels: the
-    /// workers a decision of theirs can take. No other worker of the list
-    /// is a member, so no report and no send of one moves a load limit. `None`
-    /// is the whole list.
+    /// Only workers matching the binding's labels contribute reports and
+    /// sends. `cut` gives their positions in ascending order, or `None`
+    /// for the whole list.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -2412,7 +2405,7 @@ impl Admitted {
         self.restated(&mut kept, Update::Join(loads), clock, now);
     }
 
-    /// A publication updates workers with a new sample or a measurement that expired.
+    /// A new sample, a withdrawal or an expired measurement changes the count.
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
@@ -2556,17 +2549,14 @@ impl Admitted {
         }
     }
 
-    /// A whole pass settles membership first. Otherwise only new reports change a sum.
+    /// A whole pass settles membership first. Other passes apply updates and expiries.
     fn restated(&self, kept: &mut Kept, update: Update<'_>, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
-        let Kept {
-            known,
-            workers,
-            latest,
-        } = kept;
+        let (known, workers) = (&mut kept.known, &mut kept.workers);
+        let latest = kept.latest.as_deref();
         let (whole, given, published) = match update {
-            Update::Join(loads) => (true, loads, latest.as_deref()),
-            Update::Publication => (false, None, latest.as_deref()),
+            Update::Join(loads) => (true, loads, latest),
+            Update::Publication => (false, None, latest),
             Update::Refresh => (false, None, None),
             Update::Sweep => (true, None, None),
         };

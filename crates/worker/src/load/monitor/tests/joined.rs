@@ -1,4 +1,6 @@
-//! A worker that joins starts idle in the snapshot.
+//! The first publication of a registration and the answers that can replace it.
+
+use tokio::time;
 
 use super::*;
 use crate::test_support::RefusedAddress;
@@ -22,9 +24,7 @@ async fn a_worker_that_joins_starts_idle_until_its_engine_answers() {
     assert!(snapshot.report_or_kept(worker.url()).is_none());
 }
 
-/// A start and a rebuild from the registry leave each `Ready` worker a
-/// sample: a starting record kept as it was, else one started there. A
-/// stop leaves none.
+/// Lag recovery preserves samples. Only a stop ends the monitor's run.
 #[tokio::test]
 async fn each_ready_worker_holds_a_sample_after_a_start_or_a_rebuild() {
     let (registry, monitor) = build_monitor();
@@ -45,17 +45,475 @@ async fn each_ready_worker_holds_a_sample_after_a_start_or_a_rebuild() {
     assert!(started.0 && sample(&reported).is_some_and(|(starting, ..)| starting));
     assert_eq!(sample(&pending), None);
 
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&reported), Arc::new(answer_of(0, 7)))],
-    );
+    polled(&monitor, &reported, answer_of(0, 7));
     let report = sample(&reported).expect("its report");
     monitor.reconcile_from_registry();
     assert_eq!(sample(&early), Some(started), "kept as it was");
-    let restarted = sample(&reported).expect("started at the rebuild");
-    assert!(restarted.0 && restarted.2 < report.2, "behind its report");
+    let snapshot = monitor.load_snapshot();
+    let (load, _) = snapshot.report_for(&reported).expect("the busy worker");
+    assert_eq!(load.total_running_reqs(), 7, "still busy after lag");
+    assert_eq!(sample(&reported), Some(report), "same time and publication");
+    assert!(
+        snapshot.report_or_kept_for(&reported).is_none(),
+        "scoring reset"
+    );
     assert_eq!(sample(&pending), None);
 
     monitor.stop().await;
     assert_eq!((sample(&early), sample(&reported)), (None, None));
+    monitor.start_event_loop();
+    for (worker, previous) in [(&early, started), (&reported, report)] {
+        let (idle, _, publication) = sample(worker).expect("a new start");
+        assert!(idle && publication > previous.2);
+    }
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_push_is_the_first_publication_at_join_or_startup() {
+    enum Arrival {
+        Pending,
+        PendingAcrossRebuild,
+        Ready,
+    }
+    for arrival in [
+        Arrival::Pending,
+        Arrival::PendingAcrossRebuild,
+        Arrival::Ready,
+    ] {
+        for bootstrap in [false, true] {
+            let (registry, monitor) = build_monitor();
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://worker:8000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            );
+            let id = registry.register(Arc::clone(&worker)).expect("registered");
+            if matches!(arrival, Arrival::Ready) {
+                registry.transition_status(&id, WorkerStatus::Ready);
+            }
+            let at = time::Instant::now().into_std();
+            monitor.apply_pushed_load(&worker, 0, &pushed(7), at);
+            if !matches!(arrival, Arrival::Ready) {
+                monitor.flush_pushed();
+                if matches!(arrival, Arrival::PendingAcrossRebuild) {
+                    monitor.reconcile_from_registry();
+                }
+                assert!(monitor.load_snapshot().update_for(&worker).is_none());
+                registry.transition_status(&id, WorkerStatus::Ready);
+            }
+            let before = monitor.load_state.publish_count();
+            if bootstrap {
+                monitor.start_event_loop();
+            } else {
+                monitor.ask_joined(&worker);
+            }
+            let snapshot = monitor.load_snapshot();
+            let first = snapshot.sample_for(&worker).expect("first publication");
+            assert_eq!(
+                (first.starting, first.load.total_running_reqs()),
+                (false, 7)
+            );
+            assert_eq!(first.sampled_at, at - PUSHED_ONE_WAY_MARGIN);
+            monitor.flush_pushed();
+            assert_eq!(monitor.load_state.publish_count(), before + 1);
+            monitor.stop().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_join_takes_only_its_own_queued_push_at_a_reused_url() {
+    for pushes in [false, true] {
+        let (monitor, old, next) = a_replaced_pusher_ahead_of_its_event();
+        if pushes {
+            monitor.apply_pushed_load(&next, 0, &pushed(9), time::Instant::now().into_std());
+        }
+        monitor.ask_joined(&next);
+        let snapshot = monitor.load_snapshot();
+        let first = snapshot
+            .sample_for(&next)
+            .expect("successor's first record");
+        assert_eq!(first.starting, !pushes);
+        assert_eq!(rows(first.load), vec![(0, if pushes { 9 } else { 0 })]);
+        monitor.evict_worker_loads(&old);
+        monitor.stop().await;
+        assert_eq!(monitor.pending_pushed_len(), 0, "the displaced pusher");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_ends_the_predecessors_engine_series_before_eviction() {
+    for recovery in [false, true] {
+        for failed in [false, true] {
+            let rendered = render_with_recorder(|| {
+                let (registry, monitor) = build_monitor();
+                let old = ready_worker("http://w:1", "m");
+                let id = registry.register(Arc::clone(&old)).expect("registered");
+                polled(&monitor, &old, answer_of(5, 7));
+                if failed {
+                    let at = time::Instant::now().into_std();
+                    let failure = PollAnswer::new(at, None, vec![(Arc::clone(&old), None)]);
+                    let run = monitor.polls.lock().run;
+                    monitor.publish_polled(run, "m", std::slice::from_ref(&old), vec![failure]);
+                }
+                let next = ready_worker(old.url(), "m");
+                assert!(registry.replace(&id, Arc::clone(&next)));
+                if recovery {
+                    monitor.reconcile_from_registry();
+                } else {
+                    monitor.evict_worker_loads(&old);
+                    monitor.ask_joined(&next);
+                }
+                let snapshot = monitor.load_snapshot();
+                assert!(snapshot.sample_for(&next).expect("replacement").starting);
+                assert!(snapshot.report_or_kept(next.url()).is_none());
+            });
+            assert!(
+                running_series_of(&rendered, 5).ends_with(" -1"),
+                "{rendered}"
+            );
+        }
+    }
+}
+
+fn open_poll(
+    monitor: &WorkerMonitor,
+    members: &[Arc<dyn Worker>],
+    asked: Instant,
+    load: Option<WorkerLoadResponse>,
+) -> OpenFetches {
+    let mut open = OpenFetches::new(monitor);
+    open.asked.push(Arc::clone(&members[0]));
+    let mut answers = Vec::new();
+    if let Some(load) = load {
+        WorkerMonitor::scope_to_members(&mut answers, members, load);
+    } else {
+        answers.resize(members.len(), None);
+    }
+    let engine = members.iter().cloned().zip(answers).collect();
+    let completed = PollAnswer::new(asked, None, engine);
+    open.answers.push(Box::pin(async move { completed }));
+    open
+}
+
+async fn finish_poll(monitor: &Arc<WorkerMonitor>, open: OpenFetches) {
+    let group = group_keys_for_worker(&open.asked[0]).pop().expect("group");
+    finish_group(monitor, &group, open).await;
+}
+
+async fn finish_group(monitor: &Arc<WorkerMonitor>, group: &WorkerGroupKey, mut open: OpenFetches) {
+    let now = time::Instant::now().into_std();
+    poll_group(
+        monitor,
+        group,
+        monitor.interval(),
+        now,
+        &mut open,
+        None,
+        None,
+    )
+    .await;
+}
+
+fn assert_pushed(report: &WorkerLoadResponse) {
+    assert_eq!(report.version, "pushed");
+    assert!(chrono::DateTime::parse_from_rfc3339(&report.timestamp).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_omitted_rank_keeps_only_a_push_received_since_the_poll_began() {
+    let now = time::Instant::now().into_std();
+    let before = now - Duration::from_millis(1);
+    for shared in [true, false] {
+        for flushed in [true, false] {
+            for (asked, at, keep) in [(before, now, true), (now, now, true), (now, before, false)] {
+                let (registry, monitor) = build_monitor();
+                let [zero, one] =
+                    [0, 1].map(|rank| overload_member("http://engine:8000", Some(rank)));
+                let mut members = Vec::new();
+                if shared {
+                    members.push(zero);
+                }
+                members.push(Arc::clone(&one));
+                for member in &members {
+                    registry.register(Arc::clone(member)).expect("registered");
+                }
+                let open = open_poll(&monitor, &members, asked, Some(answer_of(0, 2)));
+                monitor.apply_pushed_load(&one, 1, &pushed(7), at);
+                if flushed {
+                    monitor.flush_pushed();
+                }
+                let before_poll = monitor.load_snapshot();
+                finish_poll(&monitor, open).await;
+                let result = || {
+                    let snapshot = monitor.load_snapshot();
+                    let update = snapshot.update_for(&one).expect("rank 1 outcome");
+                    update.sample().map(|s| {
+                        assert_pushed(s.load);
+                        if flushed {
+                            let previous = before_poll.get(one.url()).expect("flushed");
+                            assert_eq!(s.load.timestamp, previous.timestamp);
+                        }
+                        (rows(s.load), s.sampled_at)
+                    })
+                };
+                let case =
+                    format!("shared={shared}, flushed={flushed}, asked={asked:?}, received={at:?}");
+                let expected = keep.then(|| (vec![(1, 7)], at - PUSHED_ONE_WAY_MARGIN));
+                assert_eq!(result(), expected, "{case}");
+                monitor.flush_pushed();
+                assert_eq!(result(), expected, "after flush, {case}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
+    let ranks = PolledRanks {
+        newer: vec![1],
+        leaving: vec![0],
+    };
+    let (registry, monitor, sink) = build_recording(PollMode::Poll, ranks, true, false);
+    let worker = ready_worker("http://engine:8000", "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let at = time::Instant::now().into_std();
+    let asked = at - Duration::from_millis(1);
+    monitor.apply_pushed_load(&worker, 0, &pushed(3), asked - Duration::from_millis(1));
+    let open = open_poll(
+        &monitor,
+        std::slice::from_ref(&worker),
+        asked,
+        Some(WorkerLoadResponse::default()),
+    );
+    monitor.apply_pushed_load(&worker, 1, &pushed(7), at);
+    monitor.flush_pushed();
+    finish_poll(&monitor, open).await;
+    assert!(sink
+        .said
+        .lock()
+        .iter()
+        .any(|event| matches!(event, Said::ReportEmpty(_, true))));
+    let snapshot = monitor.load_snapshot();
+    let (report, sampled_at) = snapshot.report_for(&worker).expect("rank 1 survived");
+    assert_pushed(report);
+    assert_eq!(rows(report), vec![(1, 7)]);
+    assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaying_a_push_preserves_the_engines_wedged_veto() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    for (answered_rank, asked, wedged) in [(0, now, true), (1, now, true), (1, later, false)] {
+        let (registry, monitor) = build_monitor();
+        let worker = overload_member("http://engine:8000", Some(1));
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let mut record = pushed(7);
+        record.engine_silence = Some(Duration::from_secs(5));
+        record.reports_every_step = true;
+        monitor.apply_pushed_load(&worker, 1, &record, now);
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        let members = std::slice::from_ref(&worker);
+        let poll = open_poll(&monitor, members, asked, Some(answer_of(answered_rank, 2)));
+        finish_poll(&monitor, poll).await;
+        assert_eq!(worker.stall_reason(), wedged.then_some(StallReason::Wedged));
+        let snapshot = monitor.load_snapshot();
+        let report = snapshot.get(worker.url()).expect("rank 1");
+        assert_eq!(rows(report), vec![(1, if wedged { 7 } else { 2 })]);
+        if wedged {
+            assert_pushed(report);
+        }
+        monitor.flush_pushed();
+        assert!(Arc::ptr_eq(&monitor.load_snapshot(), &snapshot));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_buffered_poll_cannot_overwrite_a_later_completion() {
+    for (buffered, newer, expected) in [
+        (Some(answer_of(0, 2)), answer_of(1, 7), Some(7)),
+        (Some(answer_of(1, 2)), answer_of(0, 7), None),
+        (Some(answer_of(1, 2)), answer_of(1, 7), Some(7)),
+        (None, answer_of(1, 7), Some(7)),
+    ] {
+        let (registry, monitor, sink) =
+            build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://engine:8000")
+                .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+                .dp_config(1, 2)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let members = std::slice::from_ref(&worker);
+        let now = time::Instant::now().into_std();
+        let first = open_poll(&monitor, members, now, buffered);
+        let second = open_poll(&monitor, members, now - Duration::from_secs(1), Some(newer));
+        time::advance(POLLED_PUBLISH_WINDOW).await;
+        let groups = group_keys_for_worker(&worker);
+        finish_group(&monitor, &groups[1], second).await;
+        let latest = monitor.load_snapshot();
+        let running = |snapshot: &LoadSnapshot| {
+            snapshot
+                .sample_for(&worker)
+                .map(|s| s.load.total_running_reqs())
+        };
+        assert_eq!(running(&latest), expected);
+        if let Some(sample) = latest.sample_for(&worker) {
+            assert_eq!(
+                sample.sampled_at, now,
+                "the batch cannot date a report later"
+            );
+        }
+        sink.said.lock().clear();
+        finish_group(&monitor, &groups[0], first).await;
+        let after = monitor.load_snapshot();
+        assert_eq!(running(&after), expected);
+        assert!(Arc::ptr_eq(&after, &latest));
+        assert_eq!(*sink.said.lock(), [Said::Tick(1, vec![])]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_answer_still_updates_ranks_without_a_later_completion() {
+    let (registry, monitor, sink) =
+        build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
+    let members = [0, 1].map(|rank| overload_member("http://engine:8000", Some(rank)));
+    for member in &members {
+        registry.register(Arc::clone(member)).expect("registered");
+    }
+    let now = time::Instant::now().into_std();
+    let first = open_poll(&monitor, &members, now, Some(answer_of(0, 2)));
+    let second = open_poll(&monitor, &members[1..], now, Some(answer_of(1, 7)));
+    finish_poll(&monitor, second).await;
+    let latest = monitor.load_snapshot();
+    let publication =
+        |snapshot: &LoadSnapshot| snapshot.sample_for(&members[1]).unwrap().publication;
+    sink.said.lock().clear();
+    finish_poll(&monitor, first).await;
+    let after = monitor.load_snapshot();
+    assert_eq!(publication(&after), publication(&latest));
+    for (member, running) in members.iter().zip([2, 7]) {
+        assert_eq!(
+            after.get(member.url()).unwrap().total_running_reqs(),
+            running
+        );
+    }
+    let rank_zero = members[0].url().to_string();
+    assert_eq!(
+        *sink.said.lock(),
+        [
+            Said::Report(vec![(rank_zero.clone(), Some(1), None)], true),
+            Said::Tick(2, vec![(rank_zero, 1, false)]),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_at_the_end_of_a_tick_outlasts_every_poll_outcome() {
+    for answer in [Some(answer_of(1, 3)), Some(answer_of(0, 2)), None] {
+        let (registry, monitor, sink) =
+            build_recording(PollMode::Poll, PolledRanks::default(), true, false);
+        let worker = overload_member("http://engine:8000", Some(1));
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let at = time::Instant::now().into_std();
+        let open = open_poll(&monitor, std::slice::from_ref(&worker), at, answer);
+        let publisher = Arc::clone(&monitor);
+        let pusher = Arc::clone(&worker);
+        *sink.on_tick.lock() = Some(Box::new(move || {
+            publisher.apply_pushed_load(&pusher, 1, &pushed(7), at);
+            publisher.flush_pushed();
+        }));
+        finish_poll(&monitor, open).await;
+        let snapshot = monitor.load_snapshot();
+        assert_eq!(snapshot.get(worker.url()).map(rows), Some(vec![(1, 7)]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_follows_the_last_callback_of_the_run() {
+    enum During {
+        Tick(Option<WorkerLoadResponse>),
+        Failure,
+        NoFetch,
+    }
+    for during in [
+        During::Tick(Some(answer_of(1, 7))),
+        During::Tick(Some(answer_of(0, 2))),
+        During::Tick(None),
+        During::Failure,
+        During::NoFetch,
+    ] {
+        let (registry, monitor, sink) =
+            build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
+        let worker = overload_member("http://engine:8000", Some(1));
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let now = time::Instant::now().into_std();
+        let poll = |answer| open_poll(&monitor, std::slice::from_ref(&worker), now, answer);
+        let (hook, open) = match during {
+            During::Tick(answer) => (&sink.on_tick, poll(answer)),
+            During::Failure => (&sink.on_failure, poll(None)),
+            During::NoFetch => (&sink.on_tick, OpenFetches::new(&monitor)),
+        };
+        let (entered, inside) = mpsc::channel();
+        let observer = Arc::clone(&monitor);
+        let run = open.run;
+        *hook.lock() = Some(Box::new(move || {
+            entered.send(()).expect("callback started");
+            let mut order = observer.polls.lock();
+            observer.delivered.wait_while(&mut order, |o| o.run == run);
+            assert!(order.delivering);
+        }));
+        let control = Arc::clone(&monitor);
+        let reset = std::thread::spawn(move || {
+            inside.recv().expect("inside the callback");
+            control.stop_all_groups();
+        });
+        finish_group(&monitor, &group_keys_for_worker(&worker)[0], open).await;
+        assert!(hook.lock().take().is_none(), "callback did not run");
+        reset.join().expect("reset completed");
+        let said = sink.said.lock();
+        assert_eq!(said.last(), Some(&Said::Reset), "{said:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
+    for restart_first in [false, true] {
+        for answer in [Some(answer_of(1, 7)), Some(answer_of(0, 2)), None] {
+            let (registry, monitor, sink) =
+                build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
+            let worker = overload_member("http://engine:8000", Some(1));
+            registry.register(Arc::clone(&worker)).expect("registered");
+            monitor.start_event_loop();
+            let at = time::Instant::now().into_std();
+            let open = open_poll(&monitor, std::slice::from_ref(&worker), at, answer);
+            monitor.stop().await;
+            if restart_first {
+                monitor.start_event_loop();
+                monitor.apply_pushed_load(&worker, 1, &pushed(4), at);
+                monitor.flush_pushed();
+            }
+            let before = monitor.load_snapshot();
+            finish_poll(&monitor, open).await;
+            assert!(
+                Arc::ptr_eq(&before, &monitor.load_snapshot()),
+                "old poll published"
+            );
+            assert!(
+                sink.failed_at.lock().is_none(),
+                "old failure reached the sink"
+            );
+            if !restart_first {
+                monitor.start_event_loop();
+                let snapshot = monitor.load_snapshot();
+                assert!(snapshot.sample_for(&worker).expect("restart").starting);
+            }
+            monitor.stop().await;
+        }
+    }
 }

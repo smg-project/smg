@@ -1,7 +1,14 @@
 //! A worker starts idle: counted until that record is stale, with each send
 //! counted until an engine report states it.
 
-use smg_worker::test_support::{LoadReaders, RefusedAddress, WorkerMonitor, WorkerRegistry};
+use axum::{routing::get, Json, Router};
+use smg_worker::{
+    common_proto::EngineLoad,
+    identity::basic::ConnectionMode,
+    model_card::ModelCard,
+    test_support::{LoadReaders, RefusedAddress, WorkerMonitor, WorkerRegistry},
+};
+use tokio::{net::TcpListener, task::JoinSet};
 
 use super::*;
 
@@ -14,6 +21,98 @@ fn monitor(registry: &Arc<WorkerRegistry>) -> Arc<WorkerMonitor> {
         false,
         false,
     ))
+}
+
+fn counting(worker: &Arc<dyn Worker>) -> Room {
+    let mut room = room(vec![queued_and_sent(4.0)], 0);
+    room.workers = [Arc::clone(worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+    room
+}
+
+#[tokio::test]
+async fn a_restart_supersedes_the_previous_runs_report_in_a_standing_pool() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let built = <BasicWorkerBuilder>::new("grpc://worker:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .build();
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = monitor(&registry);
+    monitor.start_event_loop();
+    let (_, at) = monitor.load_snapshot().report_for(&worker).expect("start");
+    let push = || {
+        let load = EngineLoad {
+            waiting_requests: 7,
+            ..EngineLoad::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &load, at);
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
+    };
+    let busy = push();
+    let room = counting(&worker);
+    room.staffed(&busy, at);
+    assert_eq!(room.first(), (7.0, 4.0, 1));
+    monitor.stop().await;
+    monitor.start_event_loop();
+    let restart = monitor.load_snapshot();
+    room.admitted.reported(&restart, &room.clock, at);
+    assert_eq!(room.first(), (0.0, 4.0, 1), "new run");
+    room.staffed(&busy, at);
+    assert_eq!(room.first(), (0.0, 4.0, 1), "old request snapshot");
+    room.admitted.reported(&push(), &room.clock, at);
+    assert_eq!(room.first(), (7.0, 4.0, 1), "same sample in the new run");
+    room.admitted.reported(&restart, &room.clock, at);
+    assert_eq!(room.first(), (7.0, 4.0, 1), "old start");
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_omitting_a_pinned_rank_withdraws_its_start_from_every_pool() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+    let builder = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL));
+    let worker: Arc<dyn Worker> = Arc::new(builder.dp_config(1, 2).build());
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = monitor(&registry);
+    monitor.start_event_loop();
+    let mut feed = monitor.subscribe();
+    let start = monitor.load_snapshot();
+    let (_, now) = start.report_for(&worker).expect("rank 1 starts idle");
+    let room = counting(&worker);
+    room.staffed(&start, now);
+    assert_eq!(room.first(), (0.0, 4.0, 1));
+
+    feed.changed().await.expect("rank 0 alone answered");
+    let empty = feed.borrow().clone();
+    assert!(empty.report_for(&worker).is_none());
+    room.admitted.reported(&empty, &room.clock, now);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "withdrawn");
+    room.admitted.reported(&start, &room.clock, now);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "old start delivered again");
+    for (published, given) in [(&empty, &start), (&start, &empty)] {
+        let joining = counting(&worker);
+        joining.admitted.reported(published, &joining.clock, now);
+        joining.staffed(given, now);
+        assert_eq!(joining.first(), (0.0, 0.0, 0), "joining list");
+    }
+    let mut report = one_rank_load_reqs_only(2, 0.0, 0.0);
+    report.loads[0].dp_rank = 1;
+    report.sampled_at = Some(now);
+    let rows = vec![(worker.url().to_owned(), report)];
+    let later = LoadSnapshot::from_loads_with_sources_for_test(rows, |_| Some(Arc::clone(&worker)));
+    room.admitted.reported(&later, &room.clock, now);
+    room.admitted.reported(&empty, &room.clock, now);
+    assert_eq!(room.first(), (2.0, 4.0, 1), "rank 1 answered since");
+    monitor.stop().await;
 }
 
 /// Ready before the monitor starts or after, the worker is counted idle by

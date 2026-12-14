@@ -47,7 +47,6 @@ mod shared;
 mod signals;
 mod starting;
 mod window;
-
 pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";
