@@ -1,20 +1,11 @@
-//! A forced call's stream and its assignment: a chat request whose
-//! `tool_choice` names a function or requires a call, read under the JSON
-//! schema the gateway constrains such a call with, by the reader the gateway
-//! assigns the request. One row per way the call is written (the arguments
-//! of the named function, the list a required call writes) and per shape of
-//! table: one that reads a thought, where the output is the thought and then
-//! the JSON, and one that reads none, where it is the JSON alone. A stream
-//! is 300 single-token chunks and a completion, as nanoseconds per chunk
-//! (criterion, `Throughput::Elements`) and as the allocation calls and bytes
-//! of one stream (a counting allocator over the binary's jemalloc, printed
-//! once per row). The assignment rows time what a request pays before its
-//! stream to be given its reader.
+//! Time reader assignment separately from streaming under the gateway's forced-call JSON schema.
+//! A named `tool_choice` emits arguments and a required call emits a list. On a thought table,
+//! a thought precedes the JSON. Plain tables get JSON alone.
+//! Criterion counts 300 single-token chunks plus completion for per-chunk timing (ns).
+//! Each row prints allocation calls and bytes per stream or per reader assignment.
 //!
-//! A bench target of its own, beside `stream_state_machines`, whose seam it
-//! drives: that binary's rows are gated
-//! (`.github/bench-gates/stream-state-machines.toml`) and its sources stay
-//! as they are.
+//! This target shares the harness with `stream_state_machines` but keeps its gated rows separate
+//! (`.github/bench-gates/stream-state-machines.toml`).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -26,13 +17,9 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use smg::routers::grpc::{EngineScript, ForcedChat, StreamBench};
 
-/// The tokens of one stream: the chunks before the completion.
 const TOKENS: usize = 300;
 
-/// The gateway binary runs on jemalloc with its own run-time options (see
-/// `src/main.rs`); the benchmark links the same allocator under the same
-/// options, counting every allocation it is asked for and its bytes, as
-/// `stream_state_machines` counts the calls.
+/// Match the gateway's jemalloc options in `src/main.rs`.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 mod counting {
     use std::{
@@ -43,8 +30,6 @@ mod counting {
     use smg::observability::metrics::SERVER_MALLOC_CONF;
     use tikv_jemallocator::Jemalloc;
 
-    /// The gateway's jemalloc options, exported as `src/main.rs` exports
-    /// them.
     #[expect(
         unsafe_code,
         reason = "jemalloc reads its options from this exported symbol, as src/main.rs exports it"
@@ -52,10 +37,7 @@ mod counting {
     #[export_name = "_rjem_malloc_conf"]
     pub static MALLOC_CONF: &[u8; 100] = SERVER_MALLOC_CONF;
 
-    /// Allocations since the process started (allocations and reallocations;
-    /// frees are not counted).
     pub(super) static CALLS: AtomicU64 = AtomicU64::new(0);
-    /// The bytes those allocations asked for (a reallocation's new size).
     pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
 
     struct CountingJemalloc;
@@ -94,8 +76,8 @@ mod counting {
     static GLOBAL_ALLOCATOR: CountingJemalloc = CountingJemalloc;
 }
 
-/// The allocation calls since the process started and the bytes they asked
-/// for; zeros where the counting allocator is not linked.
+/// Process totals for allocation and reallocation calls and requested bytes. Count the new size
+/// on reallocation and ignore frees. Both totals are zero without the counting allocator.
 fn allocated() -> (u64, u64) {
     #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
     {
@@ -111,9 +93,7 @@ fn allocated() -> (u64, u64) {
     }
 }
 
-/// `TOKENS` characters of a forced call's output: the thought a table reads
-/// first when `thought`, then the JSON, the named function's arguments when
-/// `named` and a required call's list otherwise, around one long string.
+/// `EngineScript::single_tokens` treats each character as one token.
 fn output(thought: bool, named: bool) -> String {
     const THOUGHT: &str = "<think>The question asks for a lookup; one call will do.</think>";
     const SENTENCE: &str = "The gateway streams each token as the engine produces it. ";
@@ -157,8 +137,7 @@ fn bench_forced_calls(c: &mut Criterion) {
         let forced = request(thought, named);
         let script = EngineScript::single_tokens(&output(thought, named));
         let run = || runtime.block_on(bench.chat_forced(&forced, &script));
-        // The first stream pays for what is built lazily; the second is the
-        // steady state the counts describe.
+        // Warm up lazy initialization before counting a steady-state stream.
         run();
         let before = allocated();
         let written = run();

@@ -1,30 +1,11 @@
-//! End-to-end concurrent **load** benchmark for the priority scheduler.
-//!
-//! Unlike `scheduler_admission.rs` (a single-threaded micro-benchmark of one
-//! `admit()` call), this drives the *real* [`PriorityScheduler`] — with its
-//! dispatcher running so queued waiters are actually admitted on slot release —
-//! under genuine multi-threaded concurrency, modeling a realistic request
-//! lifecycle:
+//! Priority scheduler throughput in requests/s with a dispatcher to admit waiters on slot
+//! release. During simulated service, a successful first-byte mark protects the request.
 //!
 //! ```text
 //!   admit() ──▶ pre-TTFT window (preemptible) ──▶ first byte ──▶ service ──▶ release
 //!                     │ preempted (cancel fires)                  │
 //!                     └──────────── release ───────────────────────
 //! ```
-//!
-//! Two views:
-//!
-//! - **contended_throughput** — capacity is ample so every request is admitted;
-//!   `K` concurrent tasks loop `admit → release` with no service hold. This is
-//!   the scheduler's sustained ops/sec under real lock/atomic contention (the
-//!   slot-pool CAS, the per-class queue mutex, the inflight-registry rwlock) as
-//!   `K` rises. Answers "is the scheduler itself fast under concurrency?".
-//!
-//! - **saturated_load** — capacity is fixed and offered concurrency
-//!   oversubscribes it, with a modeled per-request service time so queues
-//!   actually form. Prints a per-class admit-latency (p50/p99) + outcome report
-//!   (admitted / 429 queue-full / 503 preempted), then times sustained
-//!   throughput. Shows the scheduler *doing its job* under load.
 
 #![expect(
     clippy::unwrap_used,
@@ -51,9 +32,7 @@ use smg_auth::RequestId;
 use tokio::{runtime::Runtime, sync::watch};
 use tokio_util::sync::CancellationToken;
 
-/// Realistic settings: built-in per-class defaults (reservations,
-/// preemption, queue depths) left intact, so the load test exercises the
-/// real reservation + preemption behavior — not a flattened config.
+/// Keep the built-in reservations, preemption rules and queue depths for each class.
 fn settings() -> SchedulerSettings {
     use std::collections::HashMap;
 
@@ -68,8 +47,8 @@ fn settings() -> SchedulerSettings {
     SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, Some(&yaml)).unwrap()
 }
 
-/// Build a scheduler with its dispatcher running at a fixed capacity. The
-/// returned `watch::Sender` must be kept alive for the dispatcher to live.
+/// Enter the runtime for `spawn_dispatcher` and drop the guard before `block_on`.
+/// Keep the sender alive to keep the dispatcher's capacity watch open.
 fn build_running(capacity: u16) -> (Arc<PriorityScheduler>, watch::Sender<u16>) {
     let scheduler = PriorityScheduler::new(&settings(), capacity).expect("valid settings");
     let (cap_tx, cap_rx) = watch::channel(capacity);
@@ -77,8 +56,7 @@ fn build_running(capacity: u16) -> (Arc<PriorityScheduler>, watch::Sender<u16>) 
     (scheduler, cap_tx)
 }
 
-/// Weighted request class mix, ~ a real gateway: mostly `default`, a strong
-/// `interactive` minority, a little `bulk` and `system`.
+/// Approximate a gateway's request mix.
 fn pick_class(seq: u64) -> Class {
     match seq % 20 {
         0..=11 => Class::Default,      // 60%
@@ -120,10 +98,8 @@ fn pct(sorted: &[u32], p: f64) -> u32 {
     sorted[idx]
 }
 
-/// Run `total` requests across `concurrency` concurrent client tasks against a
-/// shared running scheduler. Each admitted request models a `service`-long hold
-/// with a `ttft`-long preemptible head; if `service` is zero it releases
-/// immediately (pure-contention throughput mode).
+/// Zero service time releases the permit immediately, with no preemption window.
+/// Otherwise `ttft` is the preemptible part of `service`.
 async fn run_load(
     scheduler: &Arc<PriorityScheduler>,
     seq: &Arc<AtomicU64>,
@@ -154,24 +130,18 @@ async fn run_load(
 
                 match outcome {
                     AdmitOutcome::Admitted(permit) => {
-                        // `admitted` and `preempted` are kept mutually exclusive: a
-                        // request bumped during its pre-TTFT window counts ONLY as
-                        // preempted (and its latency is not recorded as a successful
-                        // admit), so the outcome totals and per-class latencies stay
-                        // accurate under saturation.
+                        // The scheduler may win the first-byte race even if the TTFT timer
+                        // fires first. Count either form of preemption once, without a
+                        // successful admission or latency sample.
                         if service.is_zero() {
-                            // pure-contention mode: no preemption window.
                             st.admitted += 1;
                             st.lat[class as usize].push(lat);
                             drop(permit);
                         } else {
-                            // Pre-TTFT window: preemptible. Race reaching the
-                            // first byte against the scheduler preempting us.
                             let cancel = permit.cancel_token();
                             tokio::select! {
                                 () = tokio::time::sleep(ttft) => {
                                     if permit.try_mark_first_byte() {
-                                        // Reached first byte → protected; runs to completion.
                                         st.admitted += 1;
                                         st.lat[class as usize].push(lat);
                                         let rest = service.saturating_sub(ttft);
@@ -179,7 +149,6 @@ async fn run_load(
                                             tokio::time::sleep(rest).await;
                                         }
                                     } else {
-                                        // Scheduler won the preemption race right at the wire.
                                         st.preempted += 1;
                                     }
                                 }
@@ -214,7 +183,6 @@ fn multi_thread_rt() -> Runtime {
         .unwrap()
 }
 
-/// Print a one-shot saturated-load report (latency percentiles + outcomes).
 fn print_report(label: &str, st: &mut Stats) {
     let total = st.admitted + st.queue_full + st.queue_timeout + st.preempted + st.cancelled;
     eprintln!("\n=== scheduler load report: {label} ===");
@@ -244,13 +212,10 @@ fn print_report(label: &str, st: &mut Stats) {
     eprintln!();
 }
 
-/// contended_throughput: ample capacity (everything admits), K concurrent
-/// tasks loop admit→release with no hold. Pure scheduler ops/sec under
-/// real K-way contention on the slot pool, queue locks, and registry.
+/// With ample slots and immediate release, measure contention on the slot CAS and registry
+/// write lock as task count rises. The dispatcher can also take the per-class queue locks.
 fn bench_contended_throughput(c: &mut Criterion) {
     let rt = multi_thread_rt();
-    // spawn_dispatcher uses tokio::spawn → build inside the runtime context,
-    // but drop the enter guard before block_on (block_on can't nest in enter).
     let (scheduler, _cap_tx) = {
         let _enter = rt.enter();
         build_running(8192)
@@ -277,9 +242,8 @@ fn bench_contended_throughput(c: &mut Criterion) {
     group.finish();
 }
 
-/// saturated_load: fixed capacity, offered concurrency oversubscribes it, with
-/// a modeled service time so queues form and preemption can fire. Prints a
-/// per-class latency + outcome report once, then times sustained throughput.
+/// Oversubscription and service time let queues form and preemption fire. The one-off report
+/// samples outcomes and per-class admission latency separately from timed throughput.
 fn bench_saturated_load(c: &mut Criterion) {
     const CAPACITY: u16 = 256;
     const OFFERED: usize = 1024; // 4x oversubscription
@@ -293,7 +257,6 @@ fn bench_saturated_load(c: &mut Criterion) {
     };
     let seq = Arc::new(AtomicU64::new(0));
 
-    // One-shot instrumented run → human-readable report (printed once).
     static REPORT: Once = Once::new();
     REPORT.call_once(|| {
         let mut st = rt.block_on(run_load(&scheduler, &seq, OFFERED, 16_384, service, ttft));
