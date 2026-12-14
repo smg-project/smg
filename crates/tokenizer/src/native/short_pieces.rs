@@ -871,8 +871,9 @@ impl ShortPieceTable {
 /// a candidate text that short before the model's map. Where the seed took
 /// every such piece, a short text the table lacks is no piece of the
 /// vocabulary and the map is not asked; where the table refused one, the map
-/// answers every short text the table lacks. About 2 MiB for a vocabulary of
-/// 30,000 short pieces.
+/// answers every short text the table lacks. A text longer than the longest
+/// piece of its kind is no piece either, and [`Self::id_of_kind`] does not
+/// ask the map for it. About 2 MiB for a vocabulary of 30,000 short pieces.
 pub(crate) struct ShortVocab {
     table: ShortPieceTable,
     /// Whether the table took every piece of 1 to
