@@ -95,6 +95,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
     },
+    thread::ThreadId,
     time::{Duration, Instant},
 };
 
@@ -668,6 +669,8 @@ impl PushedFile {
 #[derive(Clone, Copy, Default)]
 struct RankSample {
     version: Option<(u64, u64)>,
+    /// The receipt of the rank's last push. A row a poll laid has none.
+    received: Option<Instant>,
     used: Option<Instant>,
     total: Option<Instant>,
 }
@@ -686,6 +689,7 @@ impl RankSample {
     fn polled(at: Instant, version: Option<(u64, u64)>) -> Self {
         Self {
             version,
+            received: None,
             used: Some(at),
             total: Some(at),
         }
@@ -694,10 +698,11 @@ impl RankSample {
     fn date(
         &mut self,
         entry: &mut SchedulerLoadSnapshot,
-        at: Instant,
+        (at, received): (Instant, Instant),
         version: Option<(u64, u64)>,
     ) {
         self.version = version;
+        self.received = Some(received);
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
@@ -851,7 +856,7 @@ type MemberAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>);
 type EngineAnswer = Vec<MemberAnswer>;
 
 struct HostRanks {
-    // An empty answer names only departures. All remaining pushes stand.
+    // An empty answer names only departures: each rank's receipt says whether it is newer.
     newer: Option<FxHashSet<i32>>,
     leaving: FxHashSet<i32>,
 }
@@ -1139,7 +1144,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         if let Some(stated) = file.samples.get_mut(at) {
-            stated.date(&mut report.loads[at], sampled_at, version);
+            stated.date(&mut report.loads[at], (sampled_at, received_at), version);
         }
         report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
@@ -1253,15 +1258,16 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut left_out = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
                 Some(host) => {
                     let leaves = host.leaving.contains(rank);
-                    let newer = host
-                        .newer
-                        .as_ref()
-                        .map_or(!leaves, |set| set.contains(rank));
+                    let newer = host.newer.as_ref().map_or_else(
+                        || !leaves && sample.received.is_some_and(|at| at >= asked),
+                        |set| set.contains(rank),
+                    );
                     (newer, leaves)
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
@@ -1275,6 +1281,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     return true;
                 }
                 if !newer {
+                    left_out |= !leaving;
                     return !leaving;
                 }
             }
@@ -1288,6 +1295,11 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed += 1;
             true
         });
+        // A queued push this report leaves out is published by the flush.
+        if file.queued && !left_out {
+            self.unqueue(file);
+            file.queued = false;
+        }
         let report = &mut file.report;
         if report.loads.len() < on_file {
             report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
@@ -1341,7 +1353,7 @@ impl<G: Generation> WorkerMonitor<G> {
     ) -> Option<PollDelivery<'_>> {
         let mut order = self.polls.lock();
         self.delivered
-            .wait_while(&mut order, |o| o.delivering && o.run == run);
+            .wait_while(&mut order, |o| o.delivering.is_some() && o.run == run);
         if run != order.run {
             return None;
         }
@@ -1370,8 +1382,8 @@ impl<G: Generation> WorkerMonitor<G> {
             });
             !answer.engine.is_empty()
         });
-        order.delivering = true;
-        Some(PollDelivery(&self.polls, &self.delivered))
+        order.delivering = Some(std::thread::current().id());
+        Some(PollDelivery(&self.polls, &self.delivered, None))
     }
 
     fn publish_polled(
@@ -1389,8 +1401,13 @@ impl<G: Generation> WorkerMonitor<G> {
             self.end_tick::<WorkerLoadResponse>(workers, &[]);
             return true;
         }
+        let mut told = false;
         for answer in &engines {
-            self.tell_failure(&answer.engine, answer.asked);
+            told |= self.tell_failure(&answer.engine, answer.asked);
+        }
+        // A sink that restarts the monitor from that call ends this run.
+        if told && self.polls.lock().run != run {
+            return false;
         }
         // A push between merge and publication could be withdrawn by the older poll.
         let mut reports = self.pushed_reports.lock();
@@ -1494,17 +1511,18 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
-    fn tell_failure(&self, engine: &[MemberAnswer], at: Instant) {
-        if self.classic.is_none()
+    fn tell_failure(&self, engine: &[MemberAnswer], at: Instant) -> bool {
+        let told = self.classic.is_none()
             && !engine.is_empty()
-            && engine.iter().all(|(_, response)| response.is_none())
-        {
+            && engine.iter().all(|(_, response)| response.is_none());
+        if told {
             let members: Vec<_> = engine
                 .iter()
                 .map(|(worker, _)| Arc::clone(worker))
                 .collect();
             self.sink.fetch_failed(&members, at);
         }
+        told
     }
 
     fn merge_poll(
@@ -1560,10 +1578,6 @@ impl<G: Generation> WorkerMonitor<G> {
                     pushed = self.lay_polled(file, load, host.as_ref(), (asked, received), version);
                     if pushed > 0 && pushed == load.loads.len() {
                         file.stamp(load, &mut timestamp);
-                    }
-                    if file.queued && (!load.loads.is_empty() || file.report.loads.is_empty()) {
-                        self.unqueue(file);
-                        file.queued = false;
                     }
                 }
             } else {
@@ -1917,16 +1931,18 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
 
-        // Invalidate open fetches. A batch already in the sink finishes before reset.
-        {
+        // Invalidate open fetches. Another thread's batch in the sink finishes first.
+        let caller = std::thread::current().id();
+        let resumed = {
             let mut order = self.polls.lock();
             order.run += 1;
             order.last.clear();
             self.delivered.notify_all();
-            self.delivered.wait_while(&mut order, |o| o.delivering);
-            order.delivering = true;
-        }
-        let _reset = PollDelivery(&self.polls, &self.delivered);
+            self.delivered
+                .wait_while(&mut order, |o| o.delivering.is_some_and(|by| by != caller));
+            order.delivering.replace(caller)
+        };
+        let _reset = PollDelivery(&self.polls, &self.delivered, resumed);
         self.evict_lost_pushers();
         self.flush_pending_evictions();
 
@@ -2069,7 +2085,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// that stays registered, and the stop alone takes the mark off
     /// ([`Self::stop`]).
     fn evict_worker_loads(&self, worker: &Arc<dyn Worker>) {
-        self.polls.lock().last.remove(&Arc::as_ptr(worker).addr());
+        // A worker that stays registered keeps the order of its answers.
+        if !self.worker_registry.is_current_handle(worker) {
+            self.polls.lock().last.remove(&Arc::as_ptr(worker).addr());
+        }
         let url = worker.url();
         self.native_loads_memo
             .remove_if(url, |_, file| file.is_of(worker));
@@ -3360,15 +3379,17 @@ struct PollCompletions {
 struct PollOrder {
     run: u64,
     last: FxHashMap<usize, PollCompletions>,
-    delivering: bool,
+    /// The thread whose delivery or reset holds the turn.
+    delivering: Option<ThreadId>,
 }
 
-// Failure and tick callbacks can reenter the collector. Hold no locks there.
-struct PollDelivery<'a>(&'a Mutex<PollOrder>, &'a Condvar);
+// Callbacks can reenter the collector, a restart included: hold no locks there.
+// Dropping hands the turn back to the delivery a reset interrupted, if any.
+struct PollDelivery<'a>(&'a Mutex<PollOrder>, &'a Condvar, Option<ThreadId>);
 
 impl Drop for PollDelivery<'_> {
     fn drop(&mut self) {
-        self.0.lock().delivering = false;
+        self.0.lock().delivering = self.2;
         self.1.notify_all();
     }
 }
@@ -3428,6 +3449,21 @@ impl OpenFetches {
             answers: FuturesUnordered::new(),
             asked: Vec::new(),
         }
+    }
+
+    /// A loop whose run ended drops what it holds open and polls on in the current run.
+    fn publish<G: Generation>(
+        &mut self,
+        monitor: &WorkerMonitor<G>,
+        model_id: &str,
+        workers: &[Arc<dyn Worker>],
+        engines: Vec<PollAnswer>,
+    ) -> bool {
+        let published = monitor.publish_polled(self.run, model_id, workers, engines);
+        if !published {
+            *self = Self::new(monitor);
+        }
+        published
     }
 
     /// Asks the engines of `workers` at `now`: the poll decision per worker,
@@ -3638,7 +3674,7 @@ async fn poll_group<G: Generation>(
                 .retain(|asked| !answered.contains(&engine_of(asked.as_ref())));
         }
 
-        if !monitor.publish_polled(open.run, &group_key.model_id, &workers, engines) {
+        if !open.publish(monitor, &group_key.model_id, &workers, engines) {
             return;
         }
         told = true;
@@ -3659,7 +3695,7 @@ async fn poll_group<G: Generation>(
     }
 
     if asks && !told {
-        monitor.publish_polled(open.run, &group_key.model_id, &workers, Vec::new());
+        open.publish(monitor, &group_key.model_id, &workers, Vec::new());
     }
 }
 

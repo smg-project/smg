@@ -204,17 +204,12 @@ async fn finish_poll(monitor: &Arc<WorkerMonitor>, open: OpenFetches) {
 }
 
 async fn finish_group(monitor: &Arc<WorkerMonitor>, group: &WorkerGroupKey, mut open: OpenFetches) {
+    tick(monitor, group, &mut open).await;
+}
+
+async fn tick(monitor: &Arc<WorkerMonitor>, group: &WorkerGroupKey, open: &mut OpenFetches) {
     let now = time::Instant::now().into_std();
-    poll_group(
-        monitor,
-        group,
-        monitor.interval(),
-        now,
-        &mut open,
-        None,
-        None,
-    )
-    .await;
+    poll_group(monitor, group, monitor.interval(), now, open, None, None).await;
 }
 
 fn assert_pushed(report: &WorkerLoadResponse) {
@@ -345,6 +340,58 @@ async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
     assert_pushed(report);
     assert_eq!(rows(report), vec![(1, 7)]);
     assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
+}
+
+/// The sink says which omitted rows are newer for an answer with rows, the receipt for one without.
+#[tokio::test(start_paused = true)]
+async fn a_poll_carries_only_newer_pushes_and_leaves_queued_ones_to_the_flush() {
+    let now = time::Instant::now().into_std();
+    let before = now - Duration::from_millis(1);
+    let mut partial = answer_of(0, 0);
+    partial.dp_rank_count = 2;
+    let empty = WorkerLoadResponse::default();
+    let polled = Some(vec![(0, 0), (1, 7)]);
+    let filed = Some(vec![(0, 3), (1, 7)]);
+    // The host's sink, the answer, rank 1's receipt, what the poll publishes and the flush then.
+    let cases = [
+        (false, &partial, before, Some(vec![(0, 0)]), polled.clone()),
+        (false, &partial, now, polled.clone(), polled.clone()),
+        (false, &empty, before, None, None),
+        (false, &empty, now, Some(vec![(1, 7)]), Some(vec![(1, 7)])),
+        (true, &partial, before, Some(vec![(0, 0)]), polled.clone()),
+        (true, &partial, now, Some(vec![(0, 0)]), polled.clone()),
+        (true, &empty, before, None, filed.clone()),
+        (true, &empty, now, Some(vec![(1, 7)]), filed.clone()),
+    ];
+    for (host, answer, received, published, flushed) in cases {
+        let (registry, monitor) = if host {
+            let registry = Arc::new(WorkerRegistry::new());
+            let sink = Arc::new(BareSink);
+            let monitor = WorkerMonitor::with_sink(Arc::clone(&registry), sink, 5, false, false);
+            (registry, Arc::new(monitor))
+        } else {
+            build_monitor()
+        };
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        monitor.apply_pushed_load(&worker, 0, &pushed(3), before - Duration::from_millis(1));
+        monitor.flush_pushed();
+        monitor.apply_pushed_load(&worker, 1, &pushed(7), received);
+        let members = std::slice::from_ref(&worker);
+        finish_poll(
+            &monitor,
+            open_poll(&monitor, members, now, Some(answer.clone())),
+        )
+        .await;
+        let read = || monitor.load_snapshot().get(worker.url()).map(rows);
+        let case = format!(
+            "host={host}, rows={}, received={received:?}",
+            answer.loads.len()
+        );
+        assert_eq!(read(), published, "{case}");
+        monitor.flush_pushed();
+        assert_eq!(read(), flushed, "after the flush, {case}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -594,6 +641,38 @@ async fn a_buffered_poll_cannot_overwrite_a_later_completion() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_turn_out_of_ready_and_back_keeps_the_order_of_the_answers() {
+    let stale = [
+        ("empty", Some(WorkerLoadResponse::default())),
+        ("idle", Some(answer_of(0, 2))),
+        ("failed", None),
+    ];
+    for turned in [false, true] {
+        for (kind, older) in stale.clone() {
+            let (registry, monitor) = build_monitor();
+            let worker = serving_two_models();
+            let id = registry.register(Arc::clone(&worker)).expect("registered");
+            let now = time::Instant::now().into_std();
+            let poll = |load| PollAnswer::new(now, None, vec![(Arc::clone(&worker), load)]);
+            let (older, newer) = (poll(older), poll(Some(answer_of(0, 7))));
+            let run = monitor.polls.lock().run;
+            let members = std::slice::from_ref(&worker);
+            assert!(monitor.publish_polled(run, "b", members, vec![newer]));
+            if turned {
+                registry.transition_status(&id, WorkerStatus::NotReady);
+                monitor.evict_worker_loads(&worker);
+                registry.transition_status(&id, WorkerStatus::Ready);
+            }
+            assert!(monitor.publish_polled(run, "a", members, vec![older]));
+            monitor.flush_pending_evictions();
+            let snapshot = monitor.load_snapshot();
+            let read = snapshot.get(worker.url()).map(rows);
+            assert_eq!(read, Some(vec![(0, 7)]), "turned={turned}, {kind}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_shared_answer_still_updates_ranks_without_a_later_completion() {
     let (registry, monitor, sink) =
         build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
@@ -649,50 +728,69 @@ async fn a_push_at_the_end_of_a_tick_outlasts_every_poll_outcome() {
     }
 }
 
+/// The reset comes from another thread, or from the callback itself as a restart.
 #[tokio::test(start_paused = true)]
-async fn a_reset_follows_the_last_callback_of_the_run() {
+async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_next() {
     enum During {
         Tick(Option<WorkerLoadResponse>),
         Failure,
         NoFetch,
     }
-    for during in [
-        During::Tick(Some(answer_of(1, 7))),
-        During::Tick(Some(answer_of(0, 2))),
-        During::Tick(None),
-        During::Failure,
-        During::NoFetch,
-    ] {
-        let (registry, monitor, sink) =
-            build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
-        let worker = overload_member("http://engine:8000", Some(1));
-        registry.register(Arc::clone(&worker)).expect("registered");
-        let now = time::Instant::now().into_std();
-        let poll = |answer| open_poll(&monitor, std::slice::from_ref(&worker), now, answer);
-        let (hook, open) = match during {
-            During::Tick(answer) => (&sink.on_tick, poll(answer)),
-            During::Failure => (&sink.on_failure, poll(None)),
-            During::NoFetch => (&sink.on_tick, OpenFetches::new(&monitor)),
-        };
-        let (entered, inside) = mpsc::channel();
-        let observer = Arc::clone(&monitor);
-        let run = open.run;
-        *hook.lock() = Some(Box::new(move || {
-            entered.send(()).expect("callback started");
-            let mut order = observer.polls.lock();
-            observer.delivered.wait_while(&mut order, |o| o.run == run);
-            assert!(order.delivering);
-        }));
-        let control = Arc::clone(&monitor);
-        let reset = std::thread::spawn(move || {
-            inside.recv().expect("inside the callback");
-            control.stop_all_groups();
-        });
-        finish_group(&monitor, &group_keys_for_worker(&worker)[0], open).await;
-        assert!(hook.lock().take().is_none(), "callback did not run");
-        reset.join().expect("reset completed");
-        let said = sink.said.lock();
-        assert_eq!(said.last(), Some(&Said::Reset), "{said:?}");
+    for from_callback in [false, true] {
+        for during in [
+            During::Tick(Some(answer_of(1, 7))),
+            During::Tick(Some(answer_of(0, 2))),
+            During::Tick(None),
+            During::Failure,
+            During::NoFetch,
+        ] {
+            let (registry, monitor, sink) =
+                build_recording(PollMode::Suppressed, PolledRanks::default(), true, false);
+            let worker = overload_member("http://engine:8000", Some(1));
+            registry.register(Arc::clone(&worker)).expect("registered");
+            let group = group_keys_for_worker(&worker).pop().expect("group");
+            let now = time::Instant::now().into_std();
+            let poll = |answer| open_poll(&monitor, std::slice::from_ref(&worker), now, answer);
+            let (hook, mut open) = match during {
+                During::Tick(answer) => (&sink.on_tick, poll(answer)),
+                During::Failure => (&sink.on_failure, poll(None)),
+                During::NoFetch => (&sink.on_tick, OpenFetches::new(&monitor)),
+            };
+            let mut reset = None;
+            if from_callback {
+                let restarted = Arc::clone(&monitor);
+                *hook.lock() = Some(Box::new(move || restarted.start_event_loop()));
+            } else {
+                let (entered, inside) = mpsc::channel();
+                let observer = Arc::clone(&monitor);
+                let run = open.run;
+                *hook.lock() = Some(Box::new(move || {
+                    entered.send(()).expect("callback started");
+                    let mut order = observer.polls.lock();
+                    observer.delivered.wait_while(&mut order, |o| o.run == run);
+                    assert!(order.delivering.is_some());
+                }));
+                let control = Arc::clone(&monitor);
+                reset = Some(std::thread::spawn(move || {
+                    inside.recv().expect("inside the callback");
+                    control.stop_all_groups();
+                }));
+            }
+            tick(&monitor, &group, &mut open).await;
+            assert!(hook.lock().take().is_none(), "callback did not run");
+            if let Some(reset) = reset {
+                reset.join().expect("reset completed");
+            }
+            let said = std::mem::take(&mut *sink.said.lock());
+            let behind = said.iter().rev().position(|s| *s == Said::Reset);
+            // Behind the reset, a restart's own callback alone finishes.
+            assert_eq!(behind, Some(usize::from(from_callback)), "{said:?}");
+            tick(&monitor, &group, &mut open).await;
+            tick(&monitor, &group, &mut open).await;
+            let said = sink.said.lock().clone();
+            assert_eq!(said.last(), Some(&Said::Tick(1, Vec::new())), "{said:?}");
+            monitor.stop().await;
+        }
     }
 }
 
