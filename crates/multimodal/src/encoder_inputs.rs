@@ -1041,7 +1041,8 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
 /// Floats written as `dtype`: their own bytes for `Float32`, rounded to
 /// nearest even for the half widths, the rounded and clamped value for
 /// `Uint8`. The dtype is matched once outside the loop, so the conversion
-/// inlines into it, except for `BFloat16`, whose loop is the out-of-line
+/// inlines into it, except for a `BFloat16` run of
+/// [`BF16_WORDS_OUT_OF_LINE`] values or more, which goes to the out-of-line
 /// [`write_bf16_words`]. A processor that writes its floats straight into a
 /// wire calls this too, so a value's word is the one the two-pass write
 /// gives it.
@@ -1049,19 +1050,27 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
         EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
+        EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
+            write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
+        }
         EncoderDtype::BFloat16 => write_bf16_words(dst, src),
         EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
         EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
     }
 }
 
+/// The shortest `bfloat16` run [`write_floats`] sends to [`write_bf16_words`],
+/// four of its eight-value steps. A shorter run takes the inline loop and
+/// pays no call through the dispatch pointer.
+const BF16_WORDS_OUT_OF_LINE: usize = 32;
+
 /// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
 /// words of `dst`. The rounding is integer steps on each value alone, which
 /// the compiler runs on eight values at once where the target has 256-bit
 /// integer vectors: `multiversion` compiles the function with AVX2 and
 /// without and selects the clone at the first call. Every call goes through
-/// the pointer that choice sets, which a run of a few values does not repay;
-/// the callers hand it whole tile rows, patches and bands of rows.
+/// the pointer that choice sets, so [`write_floats`] hands it only runs of
+/// [`BF16_WORDS_OUT_OF_LINE`] values or more.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
@@ -1746,8 +1755,10 @@ mod tests {
     /// exponent of both signs with the mantissas around the rounding point
     /// (ties to even either way, a carry into the exponent, the infinities
     /// and NaN payloads), then pseudo-random bit patterns, written at every
-    /// length from 0 to 40 and at every start from 0 to 7, which on the AVX2
-    /// clone puts a value in every lane of an eight-value step and its tail.
+    /// length from 0 to 40 and at every start from 0 to 7: the inline loop
+    /// below `BF16_WORDS_OUT_OF_LINE` values, the out-of-line function from
+    /// there, where on the AVX2 clone a value falls in every lane of an
+    /// eight-value step and in each length of its tail.
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
@@ -1775,6 +1786,12 @@ mod tests {
         let mut wire = vec![0_u8; 2 * values.len()];
         write_floats(&mut wire, &values, EncoderDtype::BFloat16);
         assert_eq!(wire, expected, "the whole run");
+        const {
+            assert!(
+                BF16_WORDS_OUT_OF_LINE + 8 <= 40,
+                "the lengths below reach both forms and a whole tail past the bound"
+            );
+        };
         for start in 0..8 {
             for len in 0..=40 {
                 let src = &values[start..start + len];
