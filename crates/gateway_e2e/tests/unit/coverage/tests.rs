@@ -262,7 +262,10 @@ fn every_kind_has_a_row_that_counts_each_cell_once() -> Result<()> {
         cell::load(&root, &root.join("fewest-sessions"))?,
         cell::load(&root, &root.join("least-cost"))?,
     ];
+    let empty = Coverage::of(&schema(), "", &[])?;
     let coverage = Coverage::read(&cells)?;
+    assert!(empty.cells_by_kind.values().all(Vec::is_empty));
+    assert!(empty.cells_by_kind.keys().eq(coverage.cells_by_kind.keys()));
     let all = &["basic", "fewest-sessions", "least-cost"];
     let scorers = &["fewest-sessions", "least-cost"];
     let rows: &[(&str, &[&str])] = &[
@@ -270,26 +273,47 @@ fn every_kind_has_a_row_that_counts_each_cell_once() -> Result<()> {
         ("script[].wait", &["basic"]),
         ("script[].until", &["least-cost"]),
         ("script[].state_load", &["least-cost"]),
-        ("script[].mark", &[]),
-        ("script[].join", &[]),
-        ("script[].leave", &[]),
-        ("script[].restart", &[]),
-        ("script[].pause", &[]),
-        ("script[].resume", &[]),
-        ("script[].kill", &[]),
-        ("script[].health", &[]),
-        ("script[].reports", &[]),
-        ("script[].spec", &[]),
-        ("script[].load", &[]),
-        ("script[].load_rate", &[]),
-        ("script[].end_load", &[]),
-        ("script[].together", &[]),
         ("expect[].answers", all),
         ("expect[].received", scorers),
-        ("expect[].peak", &[]),
         ("expect[].metric", scorers),
     ];
-    assert_eq!(coverage.cells_by_kind.len(), rows.len());
+    let unsupported: Cell = serde_yaml::from_str(
+        "
+shows: Kinds the harness can read but cannot run.
+workers: [{ name: a }]
+script:
+  - mark: start
+  - join: a
+  - leave: a
+  - restart: a
+  - pause: a
+  - resume: a
+  - kill: a
+  - health: { worker: a, serving: false }
+  - reports: { worker: a, muted: true }
+  - spec: { file: other.yaml }
+  - load: { as: traffic, rate: 1 }
+  - load_rate: { of: traffic, rate: 2 }
+  - end_load: traffic
+  - together: [{ send: { as: one } }]
+expect: [{ peak: { a: 1 } }]
+",
+    )?;
+    let steps = unsupported
+        .script
+        .iter()
+        .map(|step| format!("script[].{}", step.word()));
+    let expectations = unsupported
+        .expect
+        .iter()
+        .map(|entry| format!("expect[].{}", entry.word()));
+    assert_eq!(
+        coverage.cells_by_kind.len(),
+        rows.len() + unsupported.script.len() + unsupported.expect.len()
+    );
+    for kind in steps.chain(expectations) {
+        assert!(coverage.cells_by_kind[&kind].is_empty(), "{kind}");
+    }
     for &(kind, names) in rows {
         assert_eq!(coverage.cells_by_kind[kind].as_slice(), names, "{kind}");
     }

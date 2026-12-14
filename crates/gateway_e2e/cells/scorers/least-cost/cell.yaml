@@ -1,35 +1,38 @@
-shows: Under a least-cost profile the gateway sends each request to the worker whose weighted sum of reported values is the least, where round robin would take the workers in turn.
+shows: The least-cost scorer needs queue depth, total KV usage and requests in flight to pick b for every probe.
 
 workers:
   - name: a
   - name: b
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
   - name: c
 
 script:
-  # `a` costs 900: no queue, and 900 permille of its cache in use, 100 of
-  # it active. `b` costs 500: four queued at 100 each, and 100 permille in
-  # use. `c` costs 650: six queued, and 50 permille in use. The queue alone,
-  # or the queue and the active use, would pick `a`, and the cache alone `c`.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9, active_token_usage: 0.1 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, token_usage: 0.1 } }
   - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.05 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 0 }
   - until:
-      gateway_reads: { worker: b, running: 1, waiting: 4 }
-  - until:
       gateway_reads: { worker: c, running: 1, waiting: 6 }
+  # Set b's queue last so every snapshot that prices it also prices a and c.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 5, token_usage: 0.2 } }
+  - until:
+      gateway_reads: { worker: b, running: 1, waiting: 5 }
+  - send:
+      as: local
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Active KV or no KV picks a. Dropping the queue or the credit picks c.
   - send: { as: burst, count: 10 }
 
 expect:
-  # Round robin would send three or four of the ten to each worker.
   - answers:
       of: burst
       status: 200
       worker: { b: 10 }
-  - received: { a: 0, b: 10, c: 0 }
-  # No request to the gateway stays open, so it reads every body whole.
+  - received: { a: 0, b: 11, c: 0 }
+  # An open request turns off retries, so the gateway streams each body.
   - metric:
       name: smg_router_request_body_path_total
-      labels: { path: buffered }
-      is: 10
+      labels: { path: streamed }
+      is: 11

@@ -104,7 +104,6 @@ profiles.{}.score[].kv-pressure.weight
 profiles.{}.score[].least-cost.margin
 profiles.{}.score[].least-cost.margin.absolute
 profiles.{}.score[].least-cost.margin.relative
-profiles.{}.score[].least-cost.terms.{candidate.in_flight}
 profiles.{}.score[].least-cost.terms.{load.active_kv_permille}
 profiles.{}.score[].least-cost.terms.{load.resident_tokens}
 profiles.{}.score[].least-cost.terms.{load.running}
@@ -113,7 +112,6 @@ profiles.{}.score[].least-cost.terms.{sent.requests}
 profiles.{}.score[].least-cost.terms.{sent.tokens}
 profiles.{}.score[].least-cost.unreported.over-least
 profiles.{}.score[].least-cost.unreported.over-least.request_cost
-profiles.{}.score[].least-cost.weight
 profiles.{}.score[].least-load
 profiles.{}.score[].least-load.default_throughput
 profiles.{}.score[].least-load.kv_pressure_weight
