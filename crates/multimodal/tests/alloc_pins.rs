@@ -1844,7 +1844,7 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
 /// `float32`, and as the frames of a clip (576x448, 28x36 patches), its call makes fewer
 /// allocations than the same call on an image one row shorter, which the plan takes to the
 /// same grid by a resize that keeps the width. A caller that resized the kept image would
-/// make as many: both resizes keep the width, so they differ in no allocation.
+/// make at least as many (the one-pass wire makes one more).
 /// Each call runs on a thread of its own with nothing idle in the pool, as the pins above.
 #[test]
 fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
