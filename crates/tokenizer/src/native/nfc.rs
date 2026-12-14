@@ -76,7 +76,8 @@ enum Stop {
     /// A mark below the class of the mark before it: the library's No.
     /// Both marks lie in the stretch (`super::stretches`) that holds
     /// `at`: the order starts anew at every character of class 0, and a
-    /// stretch starts and ends at one.
+    /// stretch ends at one and starts at one or at the start of the
+    /// walked text.
     OutOfOrder(Unplaced),
 }
 
@@ -550,7 +551,7 @@ mod tests {
         UnicodeNormalization,
     };
 
-    use super::{ascii_end, NfcQuick, Unplaced};
+    use super::{ascii_end, NfcQuick, Stop, Unplaced};
 
     #[test]
     fn the_tables_are_the_librarys_answers_for_every_character_of_the_plane() {
@@ -704,8 +705,17 @@ mod tests {
     }
 
     /// That the quick normalizer gives the library's NFC of `text`, borrowed
-    /// exactly when nothing changed; returns whether it changed.
+    /// exactly when nothing changed, and that its walk answers as the check
+    /// does (Yes, No, or Maybe at the same character; the cuts may differ,
+    /// the walk has more of them); returns whether the text changed.
     fn assert_normalizes_as_the_library(quick: &NfcQuick, text: &str) -> bool {
+        let (check, walk) = (quick.check(text), quick.walk(text));
+        let agree = match (check, walk) {
+            (Ok(true), Ok(())) | (Ok(false), Err(Stop::OutOfOrder(_))) => true,
+            (Err(check), Err(Stop::Unplaced(walk))) => check.at == walk.at,
+            _ => false,
+        };
+        assert!(agree, "{text:?}: check {check:?}, walk {walk:?}");
         let expected: String = text.nfc().map(|(ch, _)| ch).collect();
         let normalized = quick.normalize(text);
         assert_eq!(normalized.as_ref(), expected, "{text:?}");

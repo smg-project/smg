@@ -3400,7 +3400,7 @@ fn text_that_leaves_nfc_after_raw_tokens_encodes_as_the_reference() {
         if !native.in_form(&text) {
             refused += 1;
             let first = raw.iter().filter_map(|token| text.find(token)).min();
-            if first.is_some_and(|first| library_is_nfc(&text[..first])) {
+            if first.is_some_and(|first| first > 0 && library_is_nfc(&text[..first])) {
                 first_gap_in_nfc += 1;
             }
         }
