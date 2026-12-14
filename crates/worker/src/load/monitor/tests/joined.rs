@@ -342,28 +342,37 @@ async fn an_empty_poll_publishes_only_the_ranks_the_sink_keeps() {
     assert_eq!(sampled_at, at - PUSHED_ONE_WAY_MARGIN);
 }
 
-/// The sink says which omitted rows are newer for an answer with rows, the receipt for one without.
+/// The sink says which omitted rows are newer for an answer with rows, the
+/// receipt for one without. A queued push publishes with the poll.
 #[tokio::test(start_paused = true)]
-async fn a_poll_carries_only_newer_pushes_and_leaves_queued_ones_to_the_flush() {
+async fn a_poll_publishes_a_queued_push_with_its_own_rows() {
     let now = time::Instant::now().into_std();
     let before = now - Duration::from_millis(1);
     let mut partial = answer_of(0, 0);
     partial.dp_rank_count = 2;
+    let mut short = answer_of(1, 0);
+    short.loads.push(answer_of(2, 7).loads.remove(0));
+    short.dp_rank_count = 3;
     let empty = WorkerLoadResponse::default();
     let polled = Some(vec![(0, 0), (1, 7)]);
     let filed = Some(vec![(0, 3), (1, 7)]);
-    // The host's sink, the answer, rank 1's receipt, what the poll publishes and the flush then.
+    let beside = Some(vec![(0, 3), (1, 0), (2, 7)]);
+    // The host's sink, the answer, rank 1's receipt and what the poll publishes.
     let cases = [
-        (false, &partial, before, Some(vec![(0, 0)]), polled.clone()),
-        (false, &partial, now, polled.clone(), polled.clone()),
-        (false, &empty, before, None, None),
-        (false, &empty, now, Some(vec![(1, 7)]), Some(vec![(1, 7)])),
-        (true, &partial, before, Some(vec![(0, 0)]), polled.clone()),
-        (true, &partial, now, Some(vec![(0, 0)]), polled.clone()),
-        (true, &empty, before, None, filed.clone()),
-        (true, &empty, now, Some(vec![(1, 7)]), filed.clone()),
+        (false, &partial, before, polled.clone()),
+        (false, &partial, now, polled.clone()),
+        (false, &short, before, beside.clone()),
+        (false, &short, now, Some(vec![(0, 3), (1, 7), (2, 7)])),
+        (false, &empty, before, None),
+        (false, &empty, now, Some(vec![(1, 7)])),
+        (true, &partial, before, polled.clone()),
+        (true, &partial, now, polled.clone()),
+        (true, &short, before, beside.clone()),
+        (true, &short, now, beside.clone()),
+        (true, &empty, before, filed.clone()),
+        (true, &empty, now, filed.clone()),
     ];
-    for (host, answer, received, published, flushed) in cases {
+    for (host, answer, received, published) in cases {
         let (registry, monitor) = if host {
             let registry = Arc::new(WorkerRegistry::new());
             let sink = Arc::new(BareSink);
@@ -383,14 +392,15 @@ async fn a_poll_carries_only_newer_pushes_and_leaves_queued_ones_to_the_flush() 
             open_poll(&monitor, members, now, Some(answer.clone())),
         )
         .await;
-        let read = || monitor.load_snapshot().get(worker.url()).map(rows);
+        let snapshot = monitor.load_snapshot();
         let case = format!(
             "host={host}, rows={}, received={received:?}",
             answer.loads.len()
         );
-        assert_eq!(read(), published, "{case}");
+        assert_eq!(snapshot.get(worker.url()).map(rows), published, "{case}");
+        assert_eq!(monitor.pending_pushed_len(), 0, "{case}");
         monitor.flush_pushed();
-        assert_eq!(read(), flushed, "after the flush, {case}");
+        assert!(Arc::ptr_eq(&snapshot, &monitor.load_snapshot()), "{case}");
     }
 }
 
@@ -734,6 +744,7 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
     enum During {
         Tick(Option<WorkerLoadResponse>),
         Failure,
+        TwoFailures,
         NoFetch,
     }
     for from_callback in [false, true] {
@@ -742,6 +753,7 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
             During::Tick(Some(answer_of(0, 2))),
             During::Tick(None),
             During::Failure,
+            During::TwoFailures,
             During::NoFetch,
         ] {
             let (registry, monitor, sink) =
@@ -751,9 +763,19 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
             let group = group_keys_for_worker(&worker).pop().expect("group");
             let now = time::Instant::now().into_std();
             let poll = |answer| open_poll(&monitor, std::slice::from_ref(&worker), now, answer);
+            let mut members = 1;
             let (hook, mut open) = match during {
                 During::Tick(answer) => (&sink.on_tick, poll(answer)),
                 During::Failure => (&sink.on_failure, poll(None)),
+                During::TwoFailures => {
+                    let other = overload_member("http://other:8000", Some(1));
+                    registry.register(Arc::clone(&other)).expect("registered");
+                    members = 2;
+                    let mut open = poll(None);
+                    let second = open_poll(&monitor, std::slice::from_ref(&other), now, None);
+                    open.answers.extend(second.answers);
+                    (&sink.on_failure, open)
+                }
                 During::NoFetch => (&sink.on_tick, OpenFetches::new(&monitor)),
             };
             let mut reset = None;
@@ -783,15 +805,83 @@ async fn a_reset_follows_the_runs_last_callback_and_its_loop_polls_on_in_the_nex
             }
             let said = std::mem::take(&mut *sink.said.lock());
             let behind = said.iter().rev().position(|s| *s == Said::Reset);
-            // Behind the reset, a restart's own callback alone finishes.
-            assert_eq!(behind, Some(usize::from(from_callback)), "{said:?}");
+            assert_eq!(behind, Some(0), "{said:?}");
             tick(&monitor, &group, &mut open).await;
             tick(&monitor, &group, &mut open).await;
             let said = sink.said.lock().clone();
-            assert_eq!(said.last(), Some(&Said::Tick(1, Vec::new())), "{said:?}");
+            assert_eq!(
+                said.last(),
+                Some(&Said::Tick(members, Vec::new())),
+                "{said:?}"
+            );
             monitor.stop().await;
         }
     }
+}
+
+/// A routing side whose first trim restarts the monitor.
+#[derive(Default)]
+struct RestartsAtTrim(Mutex<Option<Weak<WorkerMonitor>>>);
+
+impl LoadConsumer for RestartsAtTrim {
+    fn needs_loads(&self) -> bool {
+        true
+    }
+
+    fn reconcile_in_flight(&self, _: &dyn Worker) {
+        let monitor = self.0.lock().take().and_then(|monitor| monitor.upgrade());
+        if let Some(monitor) = monitor {
+            monitor.start_event_loop();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_from_a_trim_leaves_no_rank_load_of_the_run_it_ended() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let consumer = Arc::new(RestartsAtTrim::default());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::clone(&consumer),
+        5,
+        false,
+        false,
+    ));
+    *consumer.0.lock() = Some(Arc::downgrade(&monitor));
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let mut answer = answer_of(0, 2);
+    answer.loads[0].max_total_num_tokens = 100;
+    let now = time::Instant::now().into_std();
+    let poll = PollAnswer::new(now, None, vec![(Arc::clone(&worker), Some(answer))]);
+    let run = monitor.polls.lock().run;
+    assert!(monitor.publish_polled(run, "m", std::slice::from_ref(&worker), vec![poll]));
+    assert!(consumer.0.lock().is_none(), "the trim restarted nothing");
+    assert!(monitor
+        .worker_load_manager
+        .dp_cached_loads
+        .read()
+        .is_empty());
+    monitor.stop().await;
+}
+
+/// A worker of two models stands in two groups, and only one asks it at a time.
+#[tokio::test(start_paused = true)]
+async fn a_group_asks_no_worker_whose_fetch_another_group_holds_open() {
+    let (registry, monitor) = build_monitor();
+    let worker = serving_two_models();
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let groups = group_keys_for_worker(&worker);
+    let workers = std::slice::from_ref(&worker);
+    let (interval, now) = (monitor.interval(), time::Instant::now().into_std());
+    let mut first = OpenFetches::new(&monitor);
+    first.ask(&monitor, &groups[0], interval, now, workers);
+    let mut second = OpenFetches::new(&monitor);
+    second.ask(&monitor, &groups[1], interval, now, workers);
+    assert_eq!((first.answers.len(), second.answers.len()), (1, 0));
+    drop(first);
+    second.ask(&monitor, &groups[1], interval, now, workers);
+    assert_eq!(second.answers.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -50,9 +50,9 @@
 //!    protection on a group member needs the data (the original
 //!    conditional gate — never "never poll").
 //! 2. Fetch loads concurrently from each of them that its load stream
-//!    does not serve and whose last fetch has answered.
+//!    does not serve and whose last fetch, in any group, is delivered.
 //! 3. Batch answers within `POLLED_PUBLISH_WINDOW` of the first. Merge
-//!    newer pushes and publish each outcome for the registration asked.
+//!    newer and queued pushes and publish each outcome for the registration asked.
 //! 4. Pass the merged reports to load-aware policies and the DP cache.
 //!
 //! A group's interval is the smallest its workers state for themselves, in
@@ -823,6 +823,8 @@ pub struct WorkerMonitor<G> {
     group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
     polls: Mutex<PollOrder>,
     delivered: Condvar,
+    /// The workers with a fetch open in a loop ([`FetchClaims`]).
+    fetching: Arc<Mutex<FxHashSet<usize>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     eviction_flush_task: Mutex<Option<JoinHandle<()>>>,
     liveness_sweep_task: Mutex<Option<JoinHandle<()>>>,
@@ -996,6 +998,7 @@ impl<G: Generation> WorkerMonitor<G> {
             group_handles: Mutex::new(HashMap::new()),
             polls: Mutex::new(PollOrder::default()),
             delivered: Condvar::new(),
+            fetching: Arc::new(Mutex::new(FxHashSet::default())),
             event_task: Mutex::new(None),
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
@@ -1242,6 +1245,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Merge each rank once for both the file and the poll. A complete answer
     /// can retract a rank, but never one that pushed since the poll began.
+    /// A file with a queued push publishes with the poll: no flush of it follows.
     fn lay_polled(
         &self,
         file: &mut PushedFile,
@@ -1258,7 +1262,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
-        let mut left_out = false;
+        let queued = file.queued;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1280,8 +1284,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     *sample = RankSample::polled(received, version);
                     return true;
                 }
-                if !newer {
-                    left_out |= !leaving;
+                if !newer && (leaving || !queued) {
                     return !leaving;
                 }
             }
@@ -1295,8 +1298,7 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed += 1;
             true
         });
-        // A queued push this report leaves out is published by the flush.
-        if file.queued && !left_out {
+        if queued {
             self.unqueue(file);
             file.queued = false;
         }
@@ -1350,7 +1352,7 @@ impl<G: Generation> WorkerMonitor<G> {
         run: u64,
         engines: &mut Vec<PollAnswer>,
         failures: &mut FxHashMap<usize, u64>,
-    ) -> Option<PollDelivery<'_>> {
+    ) -> Option<PollTurn<'_, G>> {
         let mut order = self.polls.lock();
         self.delivered
             .wait_while(&mut order, |o| o.delivering.is_some() && o.run == run);
@@ -1383,7 +1385,7 @@ impl<G: Generation> WorkerMonitor<G> {
             !answer.engine.is_empty()
         });
         order.delivering = Some(std::thread::current().id());
-        Some(PollDelivery(&self.polls, &self.delivered, None))
+        Some(PollTurn(self))
     }
 
     fn publish_polled(
@@ -1754,7 +1756,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// told to end and the new task's handle takes the slot. The groups'
     /// loops end at the rebuild from the registry. An eviction flusher
     /// that still stands is kept: it may have taken the wakeup of an
-    /// eviction it has not applied yet.
+    /// eviction it has not applied yet. A start from a sink's callback
+    /// resets the snapshot and the sink as that callback's delivery ends.
     pub fn start_event_loop(self: &Arc<Self>) {
         // Capture the receiver before reconciling so events that fire
         // during reconcile are buffered, not lost.
@@ -1931,18 +1934,28 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
 
-        // Invalidate open fetches. Another thread's batch in the sink finishes first.
+        // Invalidate open fetches. Another thread's batch in the sink finishes
+        // first; a callback of this thread's batch resets as its turn ends.
         let caller = std::thread::current().id();
-        let resumed = {
+        {
             let mut order = self.polls.lock();
             order.run += 1;
             order.last.clear();
             self.delivered.notify_all();
             self.delivered
                 .wait_while(&mut order, |o| o.delivering.is_some_and(|by| by != caller));
-            order.delivering.replace(caller)
-        };
-        let _reset = PollDelivery(&self.polls, &self.delivered, resumed);
+            if order.delivering.is_some() {
+                order.resets_behind.push(ready);
+                return;
+            }
+            order.delivering = Some(caller);
+        }
+        let _turn = PollTurn(self);
+        self.reset_state(ready);
+    }
+
+    /// Clear what the run left, behind its last delivery.
+    fn reset_state(&self, ready: Option<Vec<Arc<dyn Worker>>>) {
         self.evict_lost_pushers();
         self.flush_pending_evictions();
 
@@ -3381,16 +3394,29 @@ struct PollOrder {
     last: FxHashMap<usize, PollCompletions>,
     /// The thread whose delivery or reset holds the turn.
     delivering: Option<ThreadId>,
+    /// Resets that callbacks in the turn asked for, each with the workers it seeds.
+    resets_behind: Vec<Option<Vec<Arc<dyn Worker>>>>,
 }
 
-// Callbacks can reenter the collector, a restart included: hold no locks there.
-// Dropping hands the turn back to the delivery a reset interrupted, if any.
-struct PollDelivery<'a>(&'a Mutex<PollOrder>, &'a Condvar, Option<ThreadId>);
+/// The turn of one delivery or reset. Callbacks can reenter the collector,
+/// a restart included: hold no locks there. The sink hears nothing of a run
+/// after its reset, so a reset asked for in the turn runs as the turn ends.
+struct PollTurn<'a, G: Generation>(&'a WorkerMonitor<G>);
 
-impl Drop for PollDelivery<'_> {
+impl<G: Generation> Drop for PollTurn<'_, G> {
     fn drop(&mut self) {
-        self.0.lock().delivering = self.2;
-        self.1.notify_all();
+        let monitor = self.0;
+        let mut order = monitor.polls.lock();
+        while !order.resets_behind.is_empty() {
+            let resets = std::mem::take(&mut order.resets_behind);
+            drop(order);
+            for ready in resets {
+                monitor.reset_state(ready);
+            }
+            order = monitor.polls.lock();
+        }
+        order.delivering = None;
+        monitor.delivered.notify_all();
     }
 }
 
@@ -3401,6 +3427,45 @@ struct OpenFetches {
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
     asked: Vec<Arc<dyn Worker>>,
+    claims: FetchClaims,
+}
+
+/// A worker of two models stands in two groups. One fetch of it is open at
+/// a time, from the ask to the delivery of its answer, so its answers and
+/// the overload readings they carry are delivered in the order they complete.
+struct FetchClaims {
+    fetching: Arc<Mutex<FxHashSet<usize>>>,
+    /// Each claimed worker by its address, held so no other takes that address.
+    own: FxHashMap<usize, Arc<dyn Worker>>,
+}
+
+impl FetchClaims {
+    fn claim(&mut self, worker: &Arc<dyn Worker>) -> bool {
+        let key = Arc::as_ptr(worker).addr();
+        let claimed = self.fetching.lock().insert(key);
+        if claimed {
+            self.own.insert(key, Arc::clone(worker));
+        }
+        claimed
+    }
+
+    fn release(&mut self, workers: impl IntoIterator<Item = usize>) {
+        let mut fetching = self.fetching.lock();
+        for key in workers {
+            if self.own.remove(&key).is_some() {
+                fetching.remove(&key);
+            }
+        }
+    }
+}
+
+impl Drop for FetchClaims {
+    fn drop(&mut self) {
+        let mut fetching = self.fetching.lock();
+        for (key, _worker) in self.own.drain() {
+            fetching.remove(&key);
+        }
+    }
 }
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
@@ -3448,6 +3513,10 @@ impl OpenFetches {
             run: monitor.polls.lock().run,
             answers: FuturesUnordered::new(),
             asked: Vec::new(),
+            claims: FetchClaims {
+                fetching: Arc::clone(&monitor.fetching),
+                own: FxHashMap::default(),
+            },
         }
     }
 
@@ -3480,6 +3549,10 @@ impl OpenFetches {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
         let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
         for worker in workers {
+            // Asked in another group: this one asks behind that answer.
+            if !self.claims.claim(worker) {
+                continue;
+            }
             let mut mode = monitor.sink.poll_mode(worker, now, interval);
             // A replacement can be polled before eviction drops its predecessor's receipts.
             if mode != PollMode::Poll && monitor.classic.is_some() {
@@ -3494,7 +3567,9 @@ impl OpenFetches {
             monitor
                 .poll_counts
                 .decided(worker.url(), mode, on_connection);
-            if mode != PollMode::Suppressed {
+            if mode == PollMode::Suppressed {
+                self.claims.release([Arc::as_ptr(worker).addr()]);
+            } else {
                 polled.push(Arc::clone(worker));
             }
         }
@@ -3674,9 +3749,15 @@ async fn poll_group<G: Generation>(
                 .retain(|asked| !answered.contains(&engine_of(asked.as_ref())));
         }
 
+        let delivered: Vec<usize> = engines
+            .iter()
+            .flat_map(|answer| &answer.engine)
+            .map(|(worker, _)| Arc::as_ptr(worker).addr())
+            .collect();
         if !open.publish(monitor, &group_key.model_id, &workers, engines) {
             return;
         }
+        open.claims.release(delivered);
         told = true;
 
         // An engine whose answer came behind the tick that asked it is
