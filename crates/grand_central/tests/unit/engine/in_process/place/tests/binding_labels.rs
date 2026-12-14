@@ -671,6 +671,45 @@ fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_sat
     assert_eq!(engine.place(&request).err(), Some(saturated));
 }
 
+/// A saturated shed judged over the whole list is judged again among the workers the request's
+/// rule takes, under a picker that asks the rule only of its pick. A rule that takes every worker
+/// keeps the first shed, and one that takes none sheds under its own name.
+#[test]
+fn a_ruled_requests_saturated_shed_is_judged_again_among_its_rules_workers() {
+    const SATURATED: Unplaced = Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "not-overloaded",
+        retry_after_secs: 1,
+        side: None,
+    };
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"random"}},
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
+                     "overload":{"shed_when_all_vetoed":true}}]}"#;
+    let engine = holding(&serde_json::from_str(text).expect("a well-formed document"));
+    // `tier=gold` stands at 0, 1 and 4: the one at 0 is not ready, the other two are over.
+    let list = six();
+    list[0].set_status(WorkerStatus::NotReady);
+    for over in [1, 4] {
+        assert!(list[over].set_overloaded(true));
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let shed = |taken: &[usize]| {
+        let taken = Vec::from_iter(taken.iter().map(|&at| worker_id(list[at].as_ref())));
+        let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).err()
+    };
+    assert_eq!(shed(&[0, 1, 2, 3, 4, 5]), Some(SATURATED));
+    assert_eq!(shed(&[1, 2]), Some(SATURATED));
+    assert_eq!(shed(&[0, 2, 3, 5]), Some(shed_under("healthy")));
+    assert_eq!(shed(&[]), Some(shed_under("admits")));
+}
+
 /// What the decision declines ahead of a request's rows stands ahead of the labels' shed: a
 /// labelled request that states a subset hint, or wires its list does not hold, is declined under
 /// that stage's name over lists with and without labelled workers. Over a list of no worker it
