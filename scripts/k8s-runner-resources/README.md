@@ -185,7 +185,7 @@ the init containers, the volumes, the node selector and tolerations); each
 `runner-values-<set>.yaml` is an overlay with the scale-set name, the runner bounds and the
 runner container, and Helm reads the base first, then the overlay. Helm replaces lists whole
 when it merges values files, which is why the whole runner container sits in the overlay.
-`check-runner-values.sh --against <rev>` renders the SMG repository and organization sets.
+`check-runner-values.sh --against <rev>` renders SMG sets with known pod templates.
 It compares existing sets byte for byte with `<rev>` and reports new sets separately.
 Set `CHART=<path>` to render from a local chart archive.
 
@@ -281,16 +281,20 @@ beside their repository sets. They share the existing `smg-cpu` runner group wit
 `smg-org-runner-cpu`. Jobs from `smg` ran on both `smg-org-ci-cpu` and `smg-org-review`,
 confirming that the group admits this repository.
 
-Leave `smg-org-runner-cpu` alone. Its overlay records the observed registration and
-bounds (2 / 10) over `runner-values-cpu.yaml`. Its original pod settings are unverified.
+The `smg-org-runner-cpu` overlay records the observed registration and bounds (2 / 10).
+The render check skips it because its live pod template is unverified.
 
 ### Check runner group access
 
-A runner group must exist before you install a set that names it. Check which
-repositories the group admits and whether it allows public repositories.
-Separate groups per runner kind are optional. An organization owner can create them
-under **smg-project → Settings → Actions → Runner groups**, grant access, then
-change `runnerGroup` in the corresponding overlays.
+A runner group must exist before you install a set that names it.
+A group serving the public `smg` repository must allow public repositories.
+See [GitHub's runner group access policies](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access).
+
+Repository access covers every set in the group. Check which repositories
+`smg-cpu` admits before granting access to its CPU, review and GPU sets.
+Use separate groups when repositories should reach different sets. An organization
+owner can create them under **smg-project → Settings → Actions → Runner groups**.
+Grant access there, then change `runnerGroup` in the corresponding overlays.
 
 ### Install idle alongside the repository sets
 
@@ -381,8 +385,8 @@ After publishing a new runner image, update the three GPU overlays, the GPU base
 and the CPU, review and recording values. The organization overlays inherit the image.
 [Reconcile live values](#reconcile-live-values-before-upgrading) before upgrading an
 installed release. Use the [repository files](#repository-releases) in order and
-append the matching overlay for an organization set. Verify the deployed pod settings
-before upgrading `smg-org-runner-cpu` from its reconstructed values.
+append the matching overlay for an organization set. For `smg-org-runner-cpu`,
+use verified live values as the base.
 
 If runners report `Runner version ... is deprecated and cannot receive messages`,
 refresh the image and redeploy the scale sets. If GPU pods remain pending despite
@@ -438,9 +442,8 @@ It never deletes or patches runner records. A clean snapshot can close the issue
 90 minutes after the last failure if it covers every affected pool.
 
 During the rollout, the old trigger still reports the three repository GPU pools
-and `k8s-runner-cpu`. It can only clear failures in those four pools. If another
-pool already has an alert, the issue stays open. Updates mark that pool as unchecked
-until a snapshot covers it again.
+and `k8s-runner-cpu`. A clean legacy snapshot drops recovered pools after 90 minutes
+and keeps unchecked pools in the issue. The job summary lists every unchecked pool.
 
 The trigger has a dedicated service account with only `list` permission on
 `EphemeralRunners` in `actions-runner-system`. Each repository example contains a name,

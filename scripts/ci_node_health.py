@@ -344,6 +344,10 @@ def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
 CheckCoverage = Set[str | tuple[str, str]]
 
 
+def _was_checked(coverage: CheckCoverage | None, key: str, scope: str | None = None) -> bool:
+    return coverage is None or key in coverage or (scope is not None and (key, scope) in coverage)
+
+
 def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding], CheckCoverage]:
     """Missing/error/stale data cannot clear a previously reported runner failure."""
     if not snapshot:
@@ -708,7 +712,8 @@ def plan_ops(
     """Diff active findings against open issues and return the issue operations.
 
     ``evaluated`` contains a check key for a complete check or (key, scope)
-    pairs for partial coverage. Only checked scopes can clear.
+    pairs for partial coverage. Unchecked scopes stay open. Checked, clear scopes
+    drop out when a finding fires or after CLOSE_AFTER. Only findings advance last_seen.
     ``recently_closed`` maps a check key to the scopes of its closed issues
     and when each was closed. An event finding for
     a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
@@ -718,8 +723,12 @@ def plan_ops(
     by_key = {s.key: s for s in open_states}
     recently_closed = recently_closed or {}
 
-    for key, findings in active.items():
-        check = CHECKS[key]
+    candidates = [(by_key.get(key), key, findings) for key, findings in active.items()]
+    candidates.extend((state, state.key, []) for state in open_states if state.key not in active)
+    for state, key, findings in candidates:
+        check = CHECKS.get(key)
+        if check is None:
+            continue
         if check.event:
             closed = recently_closed.get(key, {})
             findings = [
@@ -729,7 +738,6 @@ def plan_ops(
             ]
             if not findings:
                 continue
-        state = by_key.get(key)
         if state is None:
             nodes = {scope: now for scope in _scopes(findings)}
             fresh = IssueState(0, key, now, now, now if check.event else None, nodes)
@@ -743,13 +751,28 @@ def plan_ops(
                 )
             )
             continue
-        if key == "runner_failed" and evaluated is not None and key not in evaluated:
-            findings = findings + [
-                Finding(check, pool, "Previously failed. This snapshot did not check the pool.")
-                for pool in state.nodes
-                if (key, pool) not in evaluated
-            ]
-        state.last_seen = now
+        unchecked = set()
+        if not _was_checked(evaluated, key):
+            unchecked = {scope for scope in state.nodes if not _was_checked(evaluated, key, scope)}
+            if not findings and unchecked == state.nodes.keys():
+                continue
+        if findings:
+            state.last_seen = now
+        elif now - state.last_seen < CLOSE_AFTER:
+            continue
+        elif not unchecked:
+            body = (
+                f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
+                f"([run]({run_url})).\n\n"
+                f"{MARKER_PREFIX}{json.dumps({'key': key, 'closed': now.isoformat()})}"
+                f"{MARKER_SUFFIX}\n"
+            )
+            ops.append(Op("close", state.number, key, "", body))
+            continue
+        findings = findings + [
+            Finding(check, scope, "Previously failed. This snapshot did not check the pool.")
+            for scope in unchecked
+        ]
         state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(findings)}
         comment = check.event and (
             state.last_comment is None or now - state.last_comment >= COMMENT_EVERY
@@ -777,21 +800,6 @@ def plan_ops(
                 )
             )
 
-    for state in open_states:
-        check = CHECKS.get(state.key)
-        if state.key in active or check is None or check.event:
-            continue
-        if evaluated is not None and state.key not in evaluated:
-            if not state.nodes or any((state.key, scope) not in evaluated for scope in state.nodes):
-                continue
-        if now - state.last_seen >= CLOSE_AFTER:
-            body = (
-                f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
-                f"([run]({run_url})).\n\n"
-                f"{MARKER_PREFIX}{json.dumps({'key': state.key, 'closed': now.isoformat()})}"
-                f"{MARKER_SUFFIX}\n"
-            )
-            ops.append(Op("close", state.number, state.key, "", body))
     return ops
 
 
@@ -924,7 +932,11 @@ def _p95(values: list[float]) -> float:
 
 
 def render_summary(
-    rows: list[dict], stats: QueueStats, findings: list[Finding], now: datetime
+    rows: list[dict],
+    stats: QueueStats,
+    findings: list[Finding],
+    now: datetime,
+    runner_evaluated: CheckCoverage,
 ) -> str:
     """Markdown for the job summary: fleet table, queue numbers, active findings."""
     lines = [
@@ -955,6 +967,11 @@ def render_summary(
         f"{stats.active_runs} queued or in-progress runs scanned for starvation."
     )
     lines.append("")
+    unchecked = sorted(
+        pool for pool in RUNNER_POOLS if not _was_checked(runner_evaluated, "runner_failed", pool)
+    )
+    if unchecked:
+        lines.extend([f"Runner failure checks skipped for {', '.join(unchecked)}.", ""])
     if findings:
         lines.append("### Active findings")
         for f in sorted(findings, key=lambda f: (f.check.severity, f.check.key, f.scope)):
@@ -1043,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::{exc}")
         return 2
 
-    _write_summary(render_summary(rows, stats, findings, now))
+    _write_summary(render_summary(rows, stats, findings, now, runner_evaluated))
     return 0 if prom_ok and runner_ok else 1
 
 

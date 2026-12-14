@@ -688,7 +688,7 @@ def test_render_summary_mentions_findings_and_queue(mod):
     ]
     stats = mod.QueueStats(waits_min=[5.0, 70.0], queued_h100=1, sampled_runs=3, active_runs=2)
     findings = [_finding(mod, "node_cordoned", "10.0.98.28", "unschedulable for over 2h")]
-    text = mod.render_summary(rows, stats, findings, NOW)
+    text = mod.render_summary(rows, stats, findings, NOW, mod.RUNNER_FAILURE_CHECKS)
     assert "| 10.0.98.28 |" in text
     assert "p50 38 min" in text and "p95 " in text
     assert "3 recent runs" in text and "2 queued or in-progress runs" in text
@@ -762,36 +762,104 @@ def test_clean_runner_snapshot_evaluates_both_checks_without_alerting(mod):
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
 
 
-def test_clean_legacy_snapshot_can_only_close_failures_in_the_pools_it_checked(mod):
-    old = NOW - timedelta(hours=2)
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(), NOW)
-    assert not findings
-    for pool in sorted(mod.RUNNER_POOLS):
-        issue = mod.IssueState(7, "runner_failed", old, old, None, {pool: old})
-        ops = mod.plan_ops([issue], {}, NOW, "run", evaluated=evaluated)
-        expected = ["close"] if pool in mod.LEGACY_POOLS else []
-        assert [op.kind for op in ops] == expected, pool
+REPO_CPU = "k8s-runner-cpu"
+ORG_REVIEW = "smg-org-review"
 
 
-def test_legacy_failure_keeps_unchecked_pools_in_the_issue_until_a_full_snapshot(mod):
-    old = NOW - timedelta(hours=2)
-    unchecked = mod.RUNNER_POOLS - mod.LEGACY_POOLS
-    issue = mod.IssueState(7, "runner_failed", old, old, None, dict.fromkeys(unchecked, old))
-    pools = json.loads(_runner_snapshot())["pools"]
-    pools[3].update(failed=1, examples=[{"name": "cpu", "reason": "InvalidPod", "message": ""}])
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+@pytest.mark.parametrize(
+    "coverage,previous,failing,minutes,operation,remaining",
+    [
+        ("legacy", [REPO_CPU], [], 90, ["close"], []),
+        ("legacy", [ORG_REVIEW], [], 90, [], []),
+        ("legacy", [REPO_CPU, ORG_REVIEW], [], 89, [], []),
+        ("legacy", [REPO_CPU, ORG_REVIEW], [], 90, ["update"], [ORG_REVIEW]),
+        ("legacy", [ORG_REVIEW], [REPO_CPU], 30, ["update"], [REPO_CPU, ORG_REVIEW]),
+        (
+            "legacy",
+            [REPO_CPU, ORG_REVIEW],
+            ["1-gpu-h100"],
+            30,
+            ["update"],
+            ["1-gpu-h100", ORG_REVIEW],
+        ),
+        ("full", [REPO_CPU, ORG_REVIEW], [REPO_CPU], 30, ["update"], [REPO_CPU]),
+        ("full", [REPO_CPU, ORG_REVIEW], [], 90, ["close"], []),
+        ("missing", [REPO_CPU, ORG_REVIEW], [], 90, [], []),
+    ],
+)
+def test_runner_issue_reconciles_checked_pools_and_preserves_unchecked_pools(
+    mod, coverage, previous, failing, minutes, operation, remaining
+):
+    last_seen = NOW - timedelta(minutes=minutes)
+    first_seen = last_seen - timedelta(hours=1)
+    issue = mod.IssueState(
+        7, "runner_failed", first_seen, last_seen, None, dict.fromkeys(previous, first_seen)
+    )
+    names = mod.RUNNER_POOLS if coverage == "full" else mod.LEGACY_POOLS
+    pools = [
+        {
+            "name": name,
+            "failed": int(name in failing),
+            "examples": [{"name": "runner", "reason": "InvalidPod", "message": ""}]
+            if name in failing
+            else [],
+        }
+        for name in sorted(names)
+    ]
+    snapshot = "" if coverage == "missing" else _runner_snapshot(pools)
+    findings, evaluated = mod.runner_failure_findings(snapshot, NOW)
     ops = mod.plan_ops([issue], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
-    assert [op.kind for op in ops] == ["update"]
-    updated = mod.parse_issue({"number": 7, "body": ops[0].body})
-    assert updated.nodes == {**dict.fromkeys(unchecked, old), "k8s-runner-cpu": NOW}
-    for pool in unchecked:
-        assert pool in ops[0].title and f"| {pool} | Previously failed." in ops[0].body
-    assert "| k8s-runner-cpu | 1 Failed runner" in ops[0].body
+    assert [op.kind for op in ops] == operation
+    if remaining:
+        updated = mod.parse_issue({"number": 7, "body": ops[0].body})
+        assert updated.first_seen == first_seen
+        assert updated.last_seen == (NOW if failing else last_seen)
+        assert updated.nodes == {
+            pool: first_seen if pool in previous else NOW for pool in remaining
+        }
+        assert ops[0].title.endswith(", ".join(sorted(remaining)))
+        for pool in remaining:
+            detail = "1 Failed runner" if pool in failing else "Previously failed."
+            assert f"| {pool} | {detail}" in ops[0].body
+        for pool in set(previous) - set(remaining):
+            assert f"| {pool} |" not in ops[0].body
 
-    pools.extend({"name": name, "failed": 0, "examples": []} for name in unchecked)
-    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
-    ops = mod.plan_ops([updated], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
-    assert mod.parse_issue({"number": 7, "body": ops[0].body}).nodes == {"k8s-runner-cpu": NOW}
+
+@pytest.mark.parametrize("coverage", ["full", "legacy", "missing", "invalid"])
+def test_job_summary_identifies_pools_without_a_failure_check(mod, monkeypatch, tmp_path, coverage):
+    full = [{"name": name, "failed": 0, "examples": []} for name in sorted(mod.RUNNER_POOLS)]
+    snapshots = {
+        "full": (_runner_snapshot(full), set()),
+        "legacy": (_runner_snapshot(), mod.RUNNER_POOLS - mod.LEGACY_POOLS),
+        "missing": ("", mod.RUNNER_POOLS),
+        "invalid": ("{}", mod.RUNNER_POOLS),
+    }
+    snapshot, unchecked = snapshots[coverage]
+    runner_failure_findings = mod.runner_failure_findings
+    monkeypatch.setattr(
+        mod, "runner_failure_findings", lambda snapshot, _: runner_failure_findings(snapshot, NOW)
+    )
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {"actions/runs": {"workflow_runs": []}, **NO_ACTIVE_RUNS, **NO_ISSUES}
+        ),
+    )
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", snapshot)
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == int(coverage == "invalid")
+    coverage_lines = [
+        line
+        for line in summary.read_text().splitlines()
+        if line.startswith("Runner failure checks skipped for")
+    ]
+    expected = (
+        [f"Runner failure checks skipped for {', '.join(sorted(unchecked))}."] if unchecked else []
+    )
+    assert coverage_lines == expected
 
 
 def test_incomplete_shared_snapshot_or_private_error_text_cannot_clear_alerts(mod):
