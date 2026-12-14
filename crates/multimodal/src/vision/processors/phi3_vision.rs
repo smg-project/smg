@@ -554,8 +554,9 @@ impl Phi3VisionProcessor {
         } else {
             // No white rows: the plain walk, apart from the banded one above
             // on purpose. Called with every row as an image row, that one
-            // writes these bytes through a clamp of each tile's rows and two
-            // empty fills a tile; a canvas with no band takes neither here.
+            // writes these bytes through a clamp of each tile's rows and six
+            // empty fills a tile, two for each channel plane; a canvas with
+            // no band takes neither here.
             let run_bytes = tile * dtype.element_size();
             let mut runs = tile_slot.chunks_exact_mut(run_bytes);
             for index in 0..tiles {
