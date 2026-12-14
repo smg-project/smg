@@ -432,7 +432,7 @@ class Repo:
         return self.git("diff", "--name-status", "-M", f"{tag}..HEAD", "--", *paths).splitlines()
 
     def diff_since(self, tag: str, paths: Sequence[str]) -> str:
-        return self.git("diff", "--no-color", "-M", f"{tag}..HEAD", "--", *paths)
+        return self.git("diff", "--no-color", "--text", "-M", f"{tag}..HEAD", "--", *paths)
 
     def commits_since(self, tag: str, paths: Sequence[str]) -> list[tuple[str, str]]:
         """(subject, body) of every non-merge commit since the tag touching the paths."""

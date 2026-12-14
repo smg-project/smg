@@ -919,7 +919,7 @@ commits_changing() { # <ref> <path> <manifest> <publish time or empty>
   changed=$(git rev-list "$@" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
   touched=$(git rev-list "$@" -- "$locks") || return 1
   for commit in $touched; do
-    diff=$(git show --no-color --format= -U0 "$commit" -- "$locks") || return 1
+    diff=$(git show --no-color --text --format= -U0 "$commit" -- "$locks") || return 1
     changed+=$'\n'$(awk -v commit="$commit" '
       /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { print commit; exit }
     ' <<< "$diff") || return 1

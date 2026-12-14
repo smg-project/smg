@@ -800,13 +800,16 @@ def test_the_fix_names_the_refresh_of_a_lock_file_its_own_edits_leave_behind(mod
     assert "  ✗ bench/harness/Cargo.lock — beta v1.0.0, expected v1.0.1" in out
 
 
-def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(mod, tmp_path):
+@pytest.mark.parametrize("key,value", [("color.ui", "always"), ("core.bigFileThreshold", "64")])
+def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(
+    mod, tmp_path, key, value
+):
     """A bump's refresh of a lock file inside a crate's directory, stale at the tag, moves versions
     alone: the crate is unchanged. A lock file that moves more is a change."""
     root = tmp_path / "harness"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
-    git(root, "config", "color.ui", "always")  # a forced colour hides no line of the diff
+    git(root, "config", key, value)
     put(root, "Cargo.toml", root_manifest({"tok": "3.0.0"}))
     put(root, "crates/tok/Cargo.toml", manifest("tok", "3.0.0"))
     put(root, "crates/tok/src/lib.rs", "// tok\n")
