@@ -1059,14 +1059,15 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     }
 }
 
-/// The shortest `bfloat16` run [`write_floats`] sends to [`write_bf16_words`],
-/// four of its eight-value steps. A shorter run takes the inline loop and
-/// pays no call through the dispatch pointer.
+/// The shortest `bfloat16` run [`write_floats`] sends to [`write_bf16_words`].
+/// A shorter run takes the inline loop and pays no call through the dispatch
+/// pointer; from here on the out-of-line function costs no more than the
+/// inline loop, by count.
 const BF16_WORDS_OUT_OF_LINE: usize = 32;
 
 /// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
 /// words of `dst`. The rounding is integer steps on each value alone, which
-/// the compiler runs on eight values at once where the target has 256-bit
+/// the compiler runs on several values at once where the target has 256-bit
 /// integer vectors: `multiversion` compiles the function with AVX2 and
 /// without and selects the clone at the first call. Every call goes through
 /// the pointer that choice sets, so [`write_floats`] hands it only runs of
@@ -1754,11 +1755,14 @@ mod tests {
     /// each one alone, from whichever clone the dispatch selects: every
     /// exponent of both signs with the mantissas around the rounding point
     /// (ties to even either way, a carry into the exponent, the infinities
-    /// and NaN payloads), then pseudo-random bit patterns, written at every
-    /// length from 0 to 40 and at every start from 0 to 7: the inline loop
-    /// below `BF16_WORDS_OUT_OF_LINE` values, the out-of-line function from
-    /// there, where on the AVX2 clone a value falls in every lane of an
-    /// eight-value step and in each length of its tail.
+    /// and NaN bit patterns), then pseudo-random bit patterns, written at
+    /// every length from 0 to twice `BF16_WORDS_OUT_OF_LINE` and eight more
+    /// and at every start from 0 to 7, so the out-of-line function also
+    /// writes every remainder under the bound. The test holds the bytes, not
+    /// which form wrote them: both forms give `f32_to_bf16_bits` of each
+    /// value. That function does not keep every NaN a NaN (some payloads
+    /// round to an infinity or a zero); the words here are its words, as on
+    /// the inline loop.
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
@@ -1788,12 +1792,12 @@ mod tests {
         assert_eq!(wire, expected, "the whole run");
         const {
             assert!(
-                BF16_WORDS_OUT_OF_LINE + 8 <= 40,
-                "the lengths below reach both forms and a whole tail past the bound"
+                BF16_WORDS_OUT_OF_LINE > 0,
+                "the lengths below reach the inline loop too"
             );
         };
         for start in 0..8 {
-            for len in 0..=40 {
+            for len in 0..=2 * BF16_WORDS_OUT_OF_LINE + 8 {
                 let src = &values[start..start + len];
                 let mut wire = vec![0_u8; 2 * len];
                 write_floats(&mut wire, src, EncoderDtype::BFloat16);
