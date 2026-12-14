@@ -52,10 +52,10 @@ pub use self::document as spec;
 
 /// SplitMix64 is a stage's only randomness, so the trace seed replays the decision.
 /// Give each new draw site a distinct stream. See [`Draw::new`] for the picker's stream
-/// and [`Draw::for_stage`] for registered filters and scorers. Other masks separate these draws.
+/// and [`Draw::for_stage`] for registered filters and scorers.
 /// - `warmup-slice` has its own mask. When `prefix-affinity` draws among holders under
 ///   temperature, it mixes each worker ID into its masked seed for one draw per holder.
-/// - The alternates mask orders equal counts among workers the count-first picker passed over.
+/// - `count-first` uses the warming-row mask to order alternates with equal counts.
 /// - A canary share masks the session key's fingerprint or, without a key, the request seed.
 /// - Naming uses separate masks for holders, warming rows and the second read.
 #[derive(Clone, Copy, Debug)]
