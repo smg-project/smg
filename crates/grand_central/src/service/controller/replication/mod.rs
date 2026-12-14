@@ -969,7 +969,17 @@ fn said(floors: &Floors, standby: &str, seen: u64, term: u64) {
             reach = FLOOR_REACH,
             "the term a standby has seen is past the terms a word may move the lease to; it moves nothing, also after a restart"
         ),
-        Told::Kept | Told::Spent { first: false } | Told::Past { first: false } => {}
+        Told::Ahead { first: true, retry_second } => warn!(
+            standby,
+            seen,
+            term,
+            retry_second,
+            "the controller's clock has not passed the standby's term"
+        ),
+        Told::Kept
+        | Told::Spent { first: false }
+        | Told::Past { first: false }
+        | Told::Ahead { first: false, .. } => {}
     }
 }
 

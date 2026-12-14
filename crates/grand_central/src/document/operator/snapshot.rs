@@ -1,9 +1,5 @@
-//! The worker rows an operator reads, in registration key order.
-//!
-//! A caller can ask for the workers serving particular models and cap the
-//! row count. A page also has a byte bound. Each row's registration and
-//! engine addresses, and its provider's key, are told without their
-//! userinfo; the store keeps the originals.
+//! Operator snapshots page workers in registration key order. They redact userinfo from
+//! registration and engine addresses and provider keys, leaving the stored values intact.
 
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
@@ -12,28 +8,22 @@ use crate::{
     store::{membership::blank, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow},
 };
 
-/// The byte bound for one page of rows.
 pub(crate) const PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// The most model ids a snapshot or a watch names.
 pub(crate) const MODELS: usize = 128;
 
-/// What a snapshot caller asks of the worker rows.
 #[derive(Debug)]
 pub(crate) struct WorkerRowsQuery {
     /// The model ids to include. An empty list includes every model.
     pub(crate) models: Vec<String>,
-    /// The maximum number of rows to return. `usize::MAX` uses only the
-    /// byte bound.
+    /// `usize::MAX` leaves only the byte limit.
     pub(crate) limit: usize,
 }
 
 impl WorkerRowsQuery {
-    /// Why a snapshot may not name `models`, and `None` where it may. The
-    /// list is read at each row, so it keeps a row's own rules: at most 128
-    /// ids, each of at most 256 bytes, none empty, none with a blank or a
-    /// control character. Every host of a snapshot refuses by this, under
-    /// the key `models`.
+    /// Every snapshot host reports this check's errors under `models`. The list is read per
+    /// row, so it allows at most [`MODELS`] IDs, each subject to the row's rules ([`unnamed`]).
     #[must_use]
     pub(crate) fn refused(models: &[String]) -> Option<&'static str> {
         if models.len() > MODELS {
@@ -47,8 +37,7 @@ impl WorkerRowsQuery {
     }
 }
 
-/// Why a list read at each row may not hold one of `models`, by a row's own
-/// rules of a model id, and `None` where it may hold each.
+/// Match worker row rules. Each ID takes 1–256 bytes and contains no blanks or controls.
 pub(crate) fn unnamed(models: &[String]) -> Option<&'static str> {
     if models
         .iter()
@@ -62,32 +51,26 @@ pub(crate) fn unnamed(models: &[String]) -> Option<&'static str> {
     None
 }
 
-/// Whether a row serves any named model. An empty list includes every row.
-/// A controller's lone read of a few rows matches by the same rule,
-/// searched in a sorted list (the `rows_serving` of its worker objects'
-/// holder): the two change together.
+/// Match any requested model, or every row for an empty list. Keep this in sync with the
+/// controller's sorted lookup in `rows_serving`.
 pub(crate) fn serves(models: &[String], row: &WorkerRow) -> bool {
     serves_models(models, &row.facts.models)
 }
 
-/// The rule of [`serves`] over the models a row serves, `served`: the one
-/// fact of a row the rule reads. A status entry of the membership log holds
-/// that list in its row's place, and a watch reads it by this rule.
+/// A watch applies [`serves`] to the model list alone because status entries omit the full row.
 pub(crate) fn serves_models(models: &[String], served: &[String]) -> bool {
     models.is_empty() || served.iter().any(|model| models.contains(model))
 }
 
-/// The store rows read for a snapshot.
 pub(crate) enum Rows {
     /// A shared cut, ordered by registration key, before model filtering.
     Shared(Arc<StoreCheckpoint>),
-    /// The first serving rows in key order and the total that serve, as
-    /// a host's lone read of a few rows returns them.
+    /// First matching rows in key order and the total number of matches.
     Told(Vec<WorkerRow>, usize),
 }
 
-/// The redacted rows `asked` serves out of `read`, paged by `map`'s measure
-/// of each row in its host's answer. A first row passes at any size.
+/// `map` measures each redacted row in bytes as the host returns it. The first row within
+/// the row limit passes at any size. The flag indicates truncation.
 pub(crate) fn worker_rows_page_with<T>(
     asked: &WorkerRowsQuery,
     read: Rows,
@@ -114,9 +97,7 @@ pub(crate) fn worker_rows_page_with<T>(
     }
 }
 
-/// A single pass over the serving rows, stopping at the first bound.
-/// The store supplies the serving count when it has already selected a
-/// prefix. A shared cut needs just one more matching row to say it was cut.
+/// Use the total for a preselected prefix. For a shared cut, one extra match proves truncation.
 fn page<'a, T>(
     limit: usize,
     mut rows: impl Iterator<Item = Cow<'a, WorkerRow>>,
@@ -138,9 +119,7 @@ fn page<'a, T>(
     (page, truncated)
 }
 
-/// Only copy a shared row here if an address or timestamp needs changing.
-/// A provider's row tells its maker's key too, the provider's own text,
-/// which may hold an address with a credential ([`key_without_userinfo`]).
+/// Copy a shared row only to change an address, provider key or timestamp.
 fn redacted(mut row: Cow<'_, WorkerRow>, now: Instant) -> Cow<'_, WorkerRow> {
     if let Some(key) = without_userinfo(&row.facts.key) {
         row.to_mut().facts.key = key;
@@ -163,22 +142,15 @@ fn redacted(mut row: Cow<'_, WorkerRow>, now: Instant) -> Cow<'_, WorkerRow> {
     row
 }
 
-/// The maker a row tells in place of one whose key is not told as it
-/// stands: the provider's name with the key a snapshot tells
-/// ([`key_without_userinfo`]). That key is inside a key's rule
-/// ([`Registrant::provider`]), never empty and never past the bound, so the
-/// last arm is never told.
+/// The redacted key stays nonempty and within [`Registrant::provider`]'s limit,
+/// so the fallback is unreachable for a valid maker.
 fn told_maker(provider: &str, key: String) -> Registrant {
     Registrant::provider(provider, key).unwrap_or_default()
 }
 
-/// A provider's key as a snapshot tells it, or `None` where it is told as
-/// it stands. The key is the provider's own text and need be no address,
-/// so no part is cut off a key that is none: that would tell a key the
-/// provider never wrote. A key with a scheme is read as a URL and loses
-/// its userinfo. Any other key that holds an `@` may hide a credential
-/// before it, and reads as [`UNPARSABLE`], which says so. A key with no
-/// `@` holds no userinfo and is told whole.
+/// Provider keys can be arbitrary text. Trimming a non-URL could invent a key.
+/// Leave keys without `@` intact (`None`). Strip userinfo only if [`split`] finds a scheme
+/// and an unambiguous authority. Otherwise `@` may hide credentials, so use [`UNPARSABLE`].
 fn key_without_userinfo(key: &str) -> Option<String> {
     match split(key) {
         Some(Address {
@@ -194,16 +166,9 @@ fn key_without_userinfo(key: &str) -> Option<String> {
     }
 }
 
-/// `address` without its userinfo, or `None` where it carries none: the
-/// userinfo goes, and every other byte stays as registered. The crate's one
-/// split tells the userinfo from the address ([`split`]): an address it
-/// cannot split is told as [`UNPARSABLE`], the marker a log line writes for
-/// it. The scheme is told beside the host, and the split reads one by its
-/// form alone: any other text before a `://` is the address's own, read
-/// for its userinfo with the rest.
-///
-/// The userinfo is the one credential a URL carries by its form. A secret a
-/// registrant wrote into a path or a query is not known as one here.
+/// Strip userinfo and preserve all other bytes. Return `None` if absent and [`UNPARSABLE`]
+/// if [`split`] cannot separate it, as in logs. An invalid scheme before `://` leaves the
+/// authority starting at byte zero. Secrets in paths or queries are not recognized.
 pub(crate) fn without_userinfo(address: &str) -> Option<String> {
     let Some(Address {
         scheme,
