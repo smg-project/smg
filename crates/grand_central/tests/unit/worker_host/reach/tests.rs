@@ -101,7 +101,7 @@ impl Replica {
     /// holder lends them, with the reach lent at the worker's place.
     fn lent<'a>(&self, generation: &'a Members, role: Role) -> Vec<(&'a str, Reach)> {
         let list = self.objects.lent(generation, role);
-        let reach = self.objects.reach(generation, role).workers();
+        let reach = &self.objects.reach(generation, role).workers;
         assert_eq!(reach.len(), list.workers.len(), "one reach a worker");
         let urls = list.workers.iter().map(|worker| worker.url());
         urls.zip(reach.iter().copied()).collect()
@@ -142,7 +142,7 @@ fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     assert!(silent.whole(None));
     assert!(!silent.whole(Some(HTTP)));
     assert!(!silent.whole(Some(all)));
-    assert_eq!(silent.workers().len(), 2);
+    assert_eq!(silent.worker_count(), 2);
 }
 
 /// One host-local worker ends the list's wholeness for every gateway,
@@ -222,7 +222,7 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     // The reach is asked first, once the first worker's row left.
     replica.remove(SINGLE_0);
     let reach = replica.objects.reach(&before, Role::Single);
-    assert_eq!(reach.workers(), [local(3, HTTP)]);
+    assert_eq!(reach.workers.as_ref(), [local(3, HTTP)]);
     assert_eq!(replica.objects.unstated(), 1);
     // The list asked behind it is of the same pass.
     let stood = [(SINGLE_1, local(3, HTTP))];
@@ -236,7 +236,7 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert!(matches!(&**list.workers, [one] if one.url() == SINGLE_1));
     replica.remove(SINGLE_1);
     let reach = replica.objects.reach(&next, Role::Single);
-    assert_eq!(reach.workers(), [local(3, HTTP)]);
+    assert_eq!(reach.workers.as_ref(), [local(3, HTTP)]);
     assert_eq!(replica.objects.unstated(), 1, "one read of its rows");
 }
 
@@ -280,11 +280,11 @@ fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
         if reach_first {
             let reach = replica.objects.reach(&generation, Role::Single);
             let list = replica.objects.lent(&generation, Role::Single);
-            (reach.workers().len(), list.workers.len())
+            (reach.worker_count(), list.workers.len())
         } else {
             let list = replica.objects.lent(&generation, Role::Single);
             let reach = replica.objects.reach(&generation, Role::Single);
-            (reach.workers().len(), list.workers.len())
+            (reach.worker_count(), list.workers.len())
         }
     };
     let lengths: Vec<(usize, usize)> = thread::scope(|scope| {
