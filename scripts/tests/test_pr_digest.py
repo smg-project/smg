@@ -80,10 +80,11 @@ def test_required_checks_include_status_contexts_and_ignore_optional_failures():
         assert entry(contexts=checks)["group"] is None
 
 
-def test_a_required_job_that_has_not_reported_yet_is_not_a_pass():
-    def rule(name):
-        return {"parameters": {"requiredStatusChecks": [{"context": name}]}}
+def rule(name):
+    return {"parameters": {"requiredStatusChecks": [{"context": name}]}}
 
+
+def test_a_required_job_that_has_not_reported_yet_is_not_a_pass():
     assert entry(rules=[rule("finish")])["group"] == READY
     assert entry(rules=[rule("build")])["group"] is None
     assert entry(refUpdateRule={"requiredStatusCheckContexts": ["build"]})["group"] is None
@@ -252,17 +253,39 @@ def test_the_line_limit_counts_headers_and_footer_and_keeps_critical_rows_first(
     assert "1 other" in slack.splitlines()[-1] and "27 more" in slack.splitlines()[-1]
 
 
+def lists(outside, ready):
+    """Outside rows count from 1 and ready rows from 101, critical rows first in each list."""
+    rows = []
+    for (critical, ordinary), start, association in ((outside, 1, "NONE"), (ready, 101, "MEMBER")):
+        titles = ["fix!: urgent"] * critical + ["Tidy"] * ordinary
+        rows += [
+            entry(number=number, title=title, authorAssociation=association)
+            for number, title in enumerate(titles, start)
+        ]
+    return rows
+
+
 @pytest.mark.parametrize(
-    ("outside", "ready", "shown"),
-    [(36, 6, (31, 6)), (36, 36, (19, 18)), (6, 36, (6, 31))],
+    ("outside", "ready", "unranked", "ranked"),
+    [
+        ((0, 36), (0, 6), (31, 6), (36, 1)),
+        ((0, 36), (0, 36), (19, 18), (36, 1)),
+        ((0, 6), (0, 36), (6, 31), (6, 31)),
+        ((0, 30), (5, 30), (19, 18), (30, 7)),
+        ((0, 19), (19, 0), (18, 19), (18, 19)),
+        ((0, 5), (40, 0), (1, 36), (1, 36)),
+    ],
 )
-def test_unranked_lists_take_turns_until_the_line_limit(outside, ready, shown):
-    rows = [entry(number=n, authorAssociation="NONE") for n in range(1, outside + 1)]
-    rows += [entry(number=100 + n, createdAt=DATA["now"]) for n in range(ready)]
-    for text in digest.render(rows, {}):
-        assert len(text.splitlines()) == 40
-        assert tuple(section.count("/pull/") for section in text.split(READY)) == shown
-        assert f"{outside + ready - sum(shown)} more omitted" in text
+def test_each_list_shows_its_first_row_then_critical_rows_then_the_rest(
+    outside, ready, unranked, ranked
+):
+    """Lists hold (critical, ordinary) rows. Unranked lists take turns; ranked rows keep order."""
+    rows = lists(outside, ready)
+    for ranking, shown in (({}, unranked), ({row["number"]: "Tidy" for row in rows}, ranked)):
+        for text in digest.render(rows, ranking):
+            assert len(text.splitlines()) == 40
+            assert tuple(section.count("/pull/") for section in text.split(READY)) == shown
+            assert f"{len(rows) - sum(shown)} more omitted" in text
 
 
 def page(nodes, cursor=None):
@@ -296,7 +319,7 @@ def test_collection_pages_open_pulls_and_each_nested_connection(monkeypatch):
 
     monkeypatch.setattr(digest, "graphql", github)
     assert list(digest.collect()) == [DATA["pull"] | {"reviews": [BOT]}]
-    assert len(calls) == 4
+    assert len(calls) == 6
 
 
 def details(path, cursor=None, *, change_type="MODIFIED", **changes):
@@ -306,43 +329,6 @@ def details(path, cursor=None, *, change_type="MODIFIED", **changes):
     pr["statusCheckRollup"] = {"contexts": page(pr.pop("contexts"))}
     pr["baseRef"] = {"rules": page(pr.pop("rules")), "refUpdateRule": pr.pop("refUpdateRule")}
     return {"pullRequest": pr}
-
-
-@pytest.mark.parametrize(
-    ("latest", "group"),
-    [
-        ({"reviews": [BOT]}, WAITING),
-        ({"reviews": [OWNER | {"state": "CHANGES_REQUESTED"}]}, WAITING),
-        ({"reviews": [OWNER]}, None),
-        ({"contexts": []}, None),
-        ({"rules": [{"parameters": {"requiredStatusChecks": [{"context": "build"}]}}]}, None),
-    ],
-)
-def test_same_head_uses_the_latest_reviews_checks_and_rules(monkeypatch, latest, group):
-    first = details("a", "next", changedFiles=2)
-    last = details("b", changedFiles=2, **latest)
-    api = Mock(side_effect=[first, last])
-    monkeypatch.setattr(digest, "graphql", api)
-    row = entry(**digest.pull_details(41))
-    assert row["group"] == group
-    assert row["paths"] == ["a", "b"]
-
-
-def test_paged_reviews_keep_their_prefix_when_the_final_check_passes(monkeypatch):
-    run, status, optional = DATA["pull"]["contexts"]
-    first, middle = details("a"), details("a")
-    first["pullRequest"]["reviews"] = page([OWNER], "reviews")
-    first["pullRequest"]["statusCheckRollup"]["contexts"] = page([run], "second")
-    middle["pullRequest"]["statusCheckRollup"]["contexts"] = page([optional], "third")
-    required = {"requiredStatusCheckContexts": ["finish", "DCO"]}
-    last = details("a", reviews=[BOT], contexts=[status], refUpdateRule=required)
-    api = Mock(side_effect=[first, middle, last])
-    monkeypatch.setattr(digest, "graphql", api)
-    pr = digest.pull_details(41)
-    assert pr["reviews"] == [OWNER, BOT]
-    assert pr["contexts"] == [run, optional, status]
-    assert api.call_args.kwargs["reviews"] == "reviews"
-    assert digest.checks_pass(pr) and entry(**pr)["group"] == WAITING
 
 
 @pytest.mark.parametrize(
@@ -366,36 +352,145 @@ def test_incomplete_file_pages_retry_before_classifying(monkeypatch, last_page):
     assert api.call_args.kwargs.get("files") is None
 
 
-def test_persistently_short_file_listing_reports_the_pull(monkeypatch):
-    api = Mock(side_effect=[details("a", changedFiles=2) for _ in range(2)])
-    monkeypatch.setattr(digest, "graphql", api)
-    with pytest.raises(RuntimeError, match=r"Incomplete files.*#41"):
-        digest.pull_details(41)
+def files(*paths):
+    return [{"path": path, "changeType": "MODIFIED"} for path in paths]
+
+
+FINISH, DCO, OPTIONAL = DATA["pull"]["contexts"]
+ONE_PAGE = {"contexts": [FINISH, DCO]}
+RETARGET = {
+    "baseRefName": "release/1.16",
+    "baseRefOid": "release123",
+    "files": files("first"),
+    "rules": [rule("release")],
+}
+
+
+def github_over_time(*moments):
+    """The nth query sees the nth moment, then the last. Pages hold two nodes, and like GitHub
+    it lists at most 3,000 files."""
+    queries = []
+
+    def graphql(query, number, **cursors):
+        moment = moments[min(len(queries), len(moments) - 1)]
+        queries.append(cursors)
+        pr = DATA["pull"] | moment
+        changed = moment.get("changedFiles", len(pr["files"]))
+        pr |= {"changedFiles": changed, "files": pr["files"][:3000]}
+        for name in ("files", "reviews", "contexts", "rules"):
+            start = int(cursors.get(name) or 0)
+            end = start + 2
+            pr[name] = page(pr[name][start:end], str(end) if end < len(pr[name]) else None)
+        pr["statusCheckRollup"] = {"contexts": pr.pop("contexts")}
+        pr["baseRef"] = {"rules": pr.pop("rules"), "refUpdateRule": pr.pop("refUpdateRule")}
+        return {"pullRequest": pr}
+
+    return graphql, queries
 
 
 @pytest.mark.parametrize(
-    "revision", [{"headRefOid": "new"}, {"baseRefName": "release/1.16"}, {"baseRefOid": "new"}]
+    ("moments", "group", "critical", "queries"),
+    [
+        pytest.param([ONE_PAGE], READY, False, 1, id="one query"),
+        pytest.param([{}], READY, False, 4, id="pages a second read confirms"),
+        pytest.param(
+            [
+                {"contexts": [FINISH, OPTIONAL, DCO | {"state": "PENDING"}]},
+                {"contexts": [FINISH | {"status": "IN_PROGRESS"}, OPTIONAL, DCO]},
+            ],
+            None,
+            False,
+            6,
+            id="a check reruns between pages",
+        ),
+        pytest.param(
+            [
+                {"contexts": [FINISH | {"status": "IN_PROGRESS"}, OPTIONAL | {"name": n}, DCO]}
+                for n in range(20)
+            ],
+            None,
+            False,
+            4,
+            id="checks still running",
+        ),
+        pytest.param(
+            [{"updatedAt": f"2026-12-13T15:{n:02}:00Z"} for n in range(20)],
+            READY,
+            False,
+            4,
+            id="comments during the reads",
+        ),
+        pytest.param([{}, {"reviews": [BOT]}], WAITING, False, 4, id="a review between pages"),
+        pytest.param([{"reviews": [BOT, OWNER, OWNER]}], WAITING, False, 4, id="paged reviews"),
+        pytest.param([{}, {"rules": [rule("build")]}], None, False, 4, id="a rule between pages"),
+        pytest.param(
+            [
+                {"files": files("a", "b", "c")},
+                {"headRefOid": "new", "files": files("x.proto", "a")},
+            ],
+            READY,
+            True,
+            6,
+            id="a push between pages",
+        ),
+        pytest.param(
+            [{"files": files("a", "b", "c")}, RETARGET],
+            None,
+            True,
+            6,
+            id="a retarget between pages",
+        ),
+        pytest.param(
+            [ONE_PAGE | {"changedFiles": 2}, ONE_PAGE | {"files": files("a", "crates/auth/b")}],
+            READY,
+            True,
+            2,
+            id="a short file listing",
+        ),
+        pytest.param(
+            [{"files": files(*(f"docs/{n}.md" for n in range(3001))), "reviews": [OWNER]}],
+            READY,
+            True,
+            3000,
+            id="files GitHub does not list",
+        ),
+    ],
 )
-def test_a_push_or_retarget_restarts_files_and_required_checks(monkeypatch, revision):
-    checks = [{"parameters": {"requiredStatusChecks": [{"context": "release"}]}}]
-    api = Mock(
-        side_effect=[
-            {"pullRequests": page([{"number": 41, "isDraft": False}])},
-            details("old.proto", "next"),
-            details("second", rules=checks, **revision),
-            details("first", rules=checks, **revision),
-        ]
-    )
-    monkeypatch.setattr(digest, "graphql", api)
-    (pr,) = digest.collect()
-    assert [f["path"] for f in pr["files"]] == ["first"]
-    assert not digest.checks_pass(pr)
-    assert api.call_args.kwargs.get("files") is None
+def test_a_pull_request_is_classified_from_one_settled_read(
+    monkeypatch, moments, group, critical, queries
+):
+    """A read over several queries counts only when the next read agrees with it."""
+    graphql, sent = github_over_time(*moments)
+    monkeypatch.setattr(digest, "graphql", graphql)
+    row = entry(**digest.pull_details(41))
+    assert (row["group"], row["critical"], len(sent)) == (group, critical, queries)
+
+
+@pytest.mark.parametrize(
+    ("moments", "reason"),
+    [
+        pytest.param([{"changedFiles": 2}], r"Incomplete files \(1 of 2\)", id="stays short"),
+        pytest.param(
+            [{"files": files(f"docs/{n}.md")} for n in range(20)],
+            "Changed",
+            id="pushed during every read",
+        ),
+    ],
+)
+def test_a_read_that_never_settles_stops_the_digest(monkeypatch, moments, reason):
+    monkeypatch.setattr(digest, "graphql", github_over_time(*moments)[0])
+    with pytest.raises(RuntimeError, match=reason) as error:
+        digest.pull_details(41)
+    assert "#41" in str(error.value)
 
 
 def test_rename_checks_both_owners_and_both_paths_for_critical_changes(monkeypatch):
     rename = DATA["rename"]
-    api = Mock(return_value=details(rename["filename"], change_type="RENAMED", reviews=[OWNER]))
+    api = Mock(
+        side_effect=lambda *_, **__: details(
+            rename["filename"], change_type="RENAMED", reviews=[OWNER]
+        )
+    )
     monkeypatch.setattr(digest, "graphql", api)
     rest = Mock(return_value=json.dumps([rename["filename"], rename["previous_filename"]]).encode())
     monkeypatch.setattr(digest.subprocess, "check_output", rest)
@@ -408,18 +503,18 @@ def test_rename_checks_both_owners_and_both_paths_for_critical_changes(monkeypat
     assert "--paginate" in args and "previous_filename" in args[args.index("--jq") + 1]
 
 
-def test_retarget_during_rename_lookup_discards_the_old_paths(monkeypatch):
+@pytest.mark.parametrize(
+    "renames", [b'["moved.rs","x.proto"]', b'["other.rs","x.proto"]'], ids=["listed", "missing"]
+)
+def test_retarget_during_rename_lookup_discards_the_old_paths(monkeypatch, renames):
     api = Mock(
         side_effect=[
             details("moved.rs", change_type="RENAMED"),
             details("new.rs", baseRefOid="release123"),
-            details("new.rs", baseRefOid="release123"),
         ]
     )
     monkeypatch.setattr(digest, "graphql", api)
-    monkeypatch.setattr(
-        digest.subprocess, "check_output", Mock(return_value=b'["moved.rs","x.proto"]')
-    )
+    monkeypatch.setattr(digest.subprocess, "check_output", Mock(return_value=renames))
     row = entry(**digest.pull_details(41))
     assert row["paths"] == ["new.rs"] and not row["critical"]
 

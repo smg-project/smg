@@ -13,7 +13,6 @@ from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from itertools import zip_longest
-from operator import itemgetter
 from urllib.error import HTTPError
 
 OUTSIDE = "From outside contributors"
@@ -25,6 +24,8 @@ CRITICAL_PATHS = ("crates/protocols/", ".github/workflows/", "deploy/helm/", "cr
 REVIEW_BOTS = {"smg-codex-review", "claude"}
 CLAUSE_LIMIT = 120
 LINE_LIMIT = 40
+FILE_LIMIT = 3000  # GitHub lists at most this many files of a pull request
+READS = 4  # of one pull request before the digest stops
 
 OPEN_PULLS = """
 query($cursor: String) {
@@ -69,14 +70,6 @@ query($number: Int!, $files: String, $reviews: String, $contexts: String, $rules
 }
 """
 
-PULL_REFS = """
-query($number: Int!) {
-  repository(owner: "smg-project", name: "smg") {
-    pullRequest(number: $number) { state isDraft headRefOid baseRefName baseRefOid }
-  }
-}
-"""
-
 CODEOWNERS = """
 query($expression: String!) {
   repository(owner: "smg-project", name: "smg") {
@@ -109,24 +102,42 @@ def collect() -> Iterator[dict]:
         cursor = page["pageInfo"]["endCursor"]
 
 
-def pull_details(number: int, *, retry: bool = True) -> dict | None:
-    def restart(reason: str = "Head or base changed") -> dict | None:
-        if retry:
-            return pull_details(number, retry=False)
-        raise RuntimeError(f"{reason} while paging through #{number}")
+class IncompleteRead(Exception):
+    """GitHub's pages did not add up to the pull request it described."""
 
+
+def pull_details(number: int) -> dict | None:
+    """A read over several queries may straddle a push, a review or a rerun check, so it counts
+    only when the next read agrees on the lists read page by page. Running checks change
+    between any two reads, so checks agree by their verdict."""
+    earlier, reason = None, ""
+    for _ in range(READS):
+        try:
+            pr, queries = read_pull(number)
+        except IncompleteRead as error:
+            earlier, reason = None, str(error)
+            continue
+        if pr is None or queries == 1:
+            return pr
+        facts = pr["files"], pr["reviews"], pr["rules"], checks_pass(pr)
+        if facts == earlier:
+            return pr
+        earlier, reason = facts, "Changed between reads"
+    raise RuntimeError(f"#{number} did not settle in {READS} reads: {reason}")
+
+
+def read_pull(number: int) -> tuple[dict | None, int]:
+    """Follows every connection to its last page. Returns None for a closed or draft pull
+    request, and the number of queries the read took."""
     fields = ("files", "reviews", "contexts", "rules")
     earlier_pages: dict[str, list] = {name: [] for name in fields}
     cursors = {}
-    refs = itemgetter("headRefOid", "baseRefName", "baseRefOid")
-    revision = None
+    queries = 0
     while True:
         pr = graphql(PULL, number=number, **cursors)["pullRequest"]
+        queries += 1
         if pr["isDraft"] or pr["state"] != "OPEN":
-            return None
-        if revision and refs(pr) != revision:
-            return restart()
-        revision = refs(pr)
+            return None, queries
         pr["contexts"] = (pr.pop("statusCheckRollup") or {}).get("contexts")
         base = pr.pop("baseRef") or {}
         pr["rules"] = base.get("rules")
@@ -136,13 +147,13 @@ def pull_details(number: int, *, retry: bool = True) -> dict | None:
             page = pr[name]
             if page is None:
                 if name == "files" or name in cursors:
-                    return restart(f"Incomplete {name}")
+                    raise IncompleteRead(f"Incomplete {name}")
                 continue
             if not page["pageInfo"]["hasNextPage"]:
                 continue
             cursor = page["pageInfo"]["endCursor"]
             if not cursor or cursor == cursors.get(name):
-                return restart(f"Incomplete {name}")
+                raise IncompleteRead(f"Incomplete {name}")
             earlier_pages[name].extend(page["nodes"])
             cursors[name] = cursor
             more = True
@@ -152,10 +163,10 @@ def pull_details(number: int, *, retry: bool = True) -> dict | None:
     for name in fields:
         pr[name] = earlier_pages[name] + (pr[name]["nodes"] if pr[name] else [])
     found = len({file["path"] for file in pr["files"]})
-    if found != pr["changedFiles"]:
-        return restart(f"Incomplete files ({found} of {pr['changedFiles']})")
+    if found != min(pr["changedFiles"], FILE_LIMIT):
+        raise IncompleteRead(f"Incomplete files ({found} of {pr['changedFiles']})")
 
-    # Only REST supplies the old names. Check the refs again after its last page.
+    # Only REST supplies the old names.
     renamed = [file for file in pr["files"] if file["changeType"] == "RENAMED"]
     if renamed:
         output = github(
@@ -164,15 +175,13 @@ def pull_details(number: int, *, retry: bool = True) -> dict | None:
             "--jq",
             ".[] | select(.previous_filename) | [.filename, .previous_filename] | @json",
         )
-        latest = graphql(PULL_REFS, number=number)["pullRequest"]
-        if latest["isDraft"] or latest["state"] != "OPEN":
-            return None
-        if refs(latest) != revision:
-            return restart()
+        queries += 1
         previous = dict(json.loads(line) for line in output.splitlines())
+        if any(file["path"] not in previous for file in renamed):
+            raise IncompleteRead("Incomplete renames")
         for file in renamed:
             file["previous_filename"] = previous[file["path"]]
-    return pr
+    return pr, queries
 
 
 def codeowners(text: str) -> list[tuple[str, set[str]]]:
@@ -252,9 +261,12 @@ def entry(pr: dict, rules: list[tuple[str, set[str]]], now: datetime) -> dict:
     """Only the fields in this record may reach the model."""
     paths = [file["path"] for file in pr["files"]]
     paths.extend(file["previous_filename"] for file in pr["files"] if file.get("previous_filename"))
+    # A file GitHub does not list may be critical and may need any owner.
+    unlisted = pr["changedFiles"] > len(pr["files"])
     humans, bots = verdicts(pr)
     approvals = {login for login, state in humans.items() if state == "APPROVED"}
     area, missing = ownership(paths, rules, approvals)
+    missing = missing or unlisted
     passed = checks_pass(pr)
     bot_changes = "CHANGES_REQUESTED" in bots.values()
     human_changes = "CHANGES_REQUESTED" in humans.values()
@@ -284,7 +296,8 @@ def entry(pr: dict, rules: list[tuple[str, set[str]]], now: datetime) -> dict:
         "human_changes": human_changes,
         "bot_changes": bot_changes,
         "group": group,
-        "critical": re.match(r"[a-z]+(?:\([^)]+\))?!:", pr["title"]) is not None
+        "critical": unlisted
+        or re.match(r"[a-z]+(?:\([^)]+\))?!:", pr["title"]) is not None
         or pr["baseRefName"].startswith("release/")
         or any(path.startswith(CRITICAL_PATHS) or path.endswith(".proto") for path in paths),
     }
@@ -426,12 +439,13 @@ def render(entries: list[dict], ranking: dict[int, str]) -> tuple[str, str]:
         key=lambda e: (not e["critical"], positions.get(e["number"], 0), -e["age"], e["number"]),
     )
     groups = {group: [e for e in listed if e["group"] == group] for group in GROUPS}
-    # Reserve a header and at least one row for each group, plus the closing count.
+    # Reserve a header and at least one row for each group, plus the closing count. Critical rows
+    # take the other lines first; without a ranking, the lists take turns.
     visible = {rows[0]["number"] for rows in groups.values() if rows}
     capacity = LINE_LIMIT - len(visible) - 1
     if not ranking:
         listed = [row for turn in zip_longest(*groups.values()) for row in turn if row]
-    for row in listed:
+    for row in sorted(listed, key=lambda row: not row["critical"]):
         if len(visible) >= capacity:
             break
         visible.add(row["number"])
