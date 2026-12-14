@@ -254,6 +254,33 @@ fn a_row_names_the_cells_that_use_it_and_a_kind_no_cell_writes_names_none() {
 }
 
 #[test]
+fn each_cell_counts_once_for_each_kind_of_step_and_expectation() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells/scorers");
+    let cells = [
+        cell_with("basic", "{}"),
+        cell::load(&root, &root.join("fewest-sessions"))?,
+        cell::load(&root, &root.join("least-cost"))?,
+    ];
+    let coverage = Coverage::read(&cells)?;
+    let all = &["basic", "fewest-sessions", "least-cost"];
+    let scorers = &["fewest-sessions", "least-cost"];
+    let rows: [(&str, &[&str]); 7] = [
+        ("script[].send", all),
+        ("script[].wait", &["basic"]),
+        ("script[].until", &["least-cost"]),
+        ("script[].state_load", &["least-cost"]),
+        ("expect[].answers", all),
+        ("expect[].received", scorers),
+        ("expect[].metric", scorers),
+    ];
+    assert_eq!(coverage.cells_by_kind.len(), rows.len());
+    for (kind, names) in rows {
+        assert_eq!(coverage.cells_by_kind[kind].as_slice(), names, "{kind}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_table_row_counts_the_cells_and_names_the_first_three() {
     let cells = ["a", "b", "c", "d", "e"].map(|name| cell_with(name, "mode: enforce"));
     let tables = Coverage::of(&schema(), "", &cells).unwrap().tables();

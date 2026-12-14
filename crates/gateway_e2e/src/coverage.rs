@@ -261,10 +261,25 @@ fn kinds_of(cell: &Cell) -> BTreeSet<&'static str> {
         Step::Wait(_) => "script[].wait",
         Step::Until(_) => "script[].until",
         Step::StateLoad(_) => "script[].state_load",
+        Step::Mark(_) => "script[].mark",
+        Step::Join(_) => "script[].join",
+        Step::Leave(_) => "script[].leave",
+        Step::Restart(_) => "script[].restart",
+        Step::Pause(_) => "script[].pause",
+        Step::Resume(_) => "script[].resume",
+        Step::Kill(_) => "script[].kill",
+        Step::Health(_) => "script[].health",
+        Step::Reports(_) => "script[].reports",
+        Step::Spec(_) => "script[].spec",
+        Step::Load(_) => "script[].load",
+        Step::LoadRate(_) => "script[].load_rate",
+        Step::EndLoad(_) => "script[].end_load",
+        Step::Together(_) => "script[].together",
     });
-    let expectations = cell.expect.iter().map(|expectation| match expectation {
+    let expectations = cell.expect.iter().map(|entry| match &entry.expectation {
         Expectation::Answers(_) => "expect[].answers",
         Expectation::Received(_) => "expect[].received",
+        Expectation::Peak(_) => "expect[].peak",
         Expectation::Metric(_) => "expect[].metric",
     });
     steps.chain(expectations).collect()
