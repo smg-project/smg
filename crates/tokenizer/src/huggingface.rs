@@ -2036,32 +2036,17 @@ impl HuggingFaceTokenizer {
     /// text, `emitted` the ids before them) are a character the end cut
     /// short, by the bytes `ByteFallback` reads through the stages ahead of
     /// it ([`Self::bytes_through_stages`]) rather than by the table, which
-    /// reads each id's content. `None`, and the table reads, where the
+    /// reads each id's content. `None`, and the table reads, where an id in
+    /// `held` has no token (the decode joins bytes across it), or where the
     /// trailing run reaches the start of `held` and may go on before it (the
     /// last emitted id is a byte, a skipped special token or an id with no
-    /// token, or nothing was emitted). Where an id in `held` has no token (the
-    /// decode joins bytes across it), only a zero cut is read: the ids after
-    /// the last such id, read through the stages, end in text; else the table
-    /// reads.
+    /// token, or nothing was emitted).
     fn cut_tail_through_stages(
         &self,
         held: &[TokenIdType],
         emitted: &[TokenIdType],
         skip_special_tokens: bool,
     ) -> Option<usize> {
-        let pipeline = self.core.pipeline();
-        if let Some(gap) = held
-            .iter()
-            .rposition(|&id| pipeline.id_to_token(id).is_none())
-        {
-            let after = self.bytes_through_stages(&held[gap + 1..], skip_special_tokens)?;
-            let ends_in_text = after
-                .iter()
-                .rev()
-                .find(|entry| entry.is_some())
-                .is_some_and(|entry| matches!(entry, Some(None)));
-            return ends_in_text.then_some(0);
-        }
         let view = self.bytes_through_stages(held, skip_special_tokens)?;
         let start = view
             .iter()

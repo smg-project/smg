@@ -22,10 +22,6 @@ pub struct DecodeStream {
 
     prefix_offset: usize,
     read_offset: usize,
-
-    /// Whether the stream began with no prompt ids: its ids are then all
-    /// generated, and it ends through `Decoder::finish_unseeded_decode`.
-    unprompted: bool,
 }
 
 impl DecodeStream {
@@ -43,7 +39,6 @@ impl DecodeStream {
             prefix_offset: num_input_tokens
                 .saturating_sub(INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET),
             read_offset: num_input_tokens,
-            unprompted: num_input_tokens == 0,
         }
     }
 
@@ -102,15 +97,15 @@ impl DecodeStream {
             let mut token_ids = self.all_token_ids[self.read_offset..].to_vec();
             let mut prefix = String::new();
             let mut prefix_index = 0;
-            let (ids, skip) = (&mut token_ids, self.skip_special_tokens);
-            let step = if self.unprompted {
-                self.tokenizer
-                    .finish_unseeded_decode(ids, &mut prefix, &mut prefix_index, skip)?
-            } else {
-                self.tokenizer
-                    .finish_decode(ids, &mut prefix, &mut prefix_index, skip)?
-            };
-            let remaining = step.into_text();
+            let remaining = self
+                .tokenizer
+                .finish_decode(
+                    &mut token_ids,
+                    &mut prefix,
+                    &mut prefix_index,
+                    self.skip_special_tokens,
+                )?
+                .into_text();
 
             self.read_offset = self.all_token_ids.len();
 
