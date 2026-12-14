@@ -156,6 +156,37 @@ impl Bed {
             .await
             .expect("a TCP connection")
     }
+
+    /// The listener's own answer to a call of `method` by the client of
+    /// `connector`, read over HTTP/2 by hand. The gateway's client hands
+    /// on a refusal with words of its own, in case a worker repeats an API
+    /// key in its answer: the listener's words are read past it.
+    async fn answer_to(&self, connector: &Connector, method: &str) -> Status {
+        let (stream, _live) = connector
+            .connect(self.tcp().await)
+            .await
+            .expect("the handshake passes");
+        let (requests, mut connection) = h2::client::handshake(stream)
+            .await
+            .expect("the HTTP/2 preface");
+        let request = http::Request::post(format!("https://{}{method}", self.server.address()))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("a request");
+        let call = async {
+            let mut requests = requests.ready().await.expect("the connection takes a call");
+            let (answer, _body) = requests
+                .send_request(request, true)
+                .expect("the call is sent");
+            answer.await.expect("an answer")
+        };
+        let head = tokio::select! {
+            ended = &mut connection => panic!("the connection ended under the call: {ended:?}"),
+            head = call.bounded() => head,
+        };
+        Status::from_header_map(head.headers()).expect("the answer is a gRPC status")
+    }
 }
 
 fn config(dir: &std::path::Path, handshake: &str, tls: ServicerTls) -> VllmServicerConfig {
@@ -359,8 +390,12 @@ async fn a_router_call_to_a_method_outside_the_list_is_refused() {
         .await
         .expect_err("a flush by a router");
     assert_eq!(refused.code(), Code::PermissionDenied);
+    let said = bed
+        .answer_to(&bed.pair.connector(&[ENGINE]), FLUSH_CACHE)
+        .await;
+    assert_eq!(said.code(), Code::PermissionDenied);
     assert_eq!(
-        refused.message(),
+        said.message(),
         format!("{ROUTER} may not call {FLUSH_CACHE}")
     );
     for outside in [
@@ -399,7 +434,8 @@ async fn a_router_call_to_a_method_outside_the_list_is_refused() {
     // The operator's list is its own: the same flush reaches the handler,
     // which asks the engine, and a generation is what the operator may not
     // call. The flush is left there: the mock engine does not answer it.
-    let mut operator = VllmEngineClient::new(bed.channel(&operator.connector()).await);
+    let by_operator = operator.connector();
+    let mut operator = VllmEngineClient::new(bed.channel(&by_operator).await);
     {
         let flush = operator.flush_cache(common::FlushCacheRequest::default());
         tokio::pin!(flush);
@@ -417,8 +453,10 @@ async fn a_router_call_to_a_method_outside_the_list_is_refused() {
         .await
         .expect_err("a generation by an operator");
     assert_eq!(refused.code(), Code::PermissionDenied);
+    let said = bed.answer_to(&by_operator, GENERATE).await;
+    assert_eq!(said.code(), Code::PermissionDenied);
     assert_eq!(
-        refused.message(),
+        said.message(),
         format!("{OPERATOR} may not call {GENERATE}")
     );
 
