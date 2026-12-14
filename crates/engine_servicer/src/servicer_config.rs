@@ -206,7 +206,8 @@ impl ServicerConfig {
     /// from any other, and no error would say so. Nor is it an `ipc://`
     /// path for several data-parallel ranks, which reaches the first rank
     /// alone ([`Publisher::ranks`]). Nor an IPv6 address for a publisher
-    /// that binds none ([`Publisher::binds_ipv6`]).
+    /// that binds none ([`Publisher::binds_ipv6`]). Nor `localhost`: the
+    /// publisher binds the address, and a bind may resolve no name.
     pub(crate) fn validate_with_publisher(
         &self,
         publisher: &Publisher<'_>,
@@ -357,15 +358,15 @@ impl Publisher<'_> {
                  {instead}"
             ));
         }
+        let engine = match self.one_address {
+            OneAddress::Binds => "the engine",
+            OneAddress::Connects(engine) => engine,
+            OneAddress::BindsWhenTold { .. } => "SGLang",
+        };
         // The loopback address of IPv6 stays on this host, and a publisher
         // that turns no IPv6 on binds nothing there: the engine would end
         // at that bind.
         if !self.binds_ipv6 {
-            let engine = match self.one_address {
-                OneAddress::Binds => "the engine",
-                OneAddress::Connects(engine) => engine,
-                OneAddress::BindsWhenTold { .. } => "SGLang",
-            };
             for (field, address, one, several) in addresses {
                 if names_an_ipv6_host(address) {
                     return Err(refusal(
@@ -411,6 +412,30 @@ impl Publisher<'_> {
                      servicer"
                 ),
             ));
+        }
+        // A publisher binds its replay address whatever that names, and
+        // the `endpoint` that came this far. A bind may resolve no host
+        // name: libzmq 4.3.4 and older resolve none, and end the bind of
+        // `tcp://localhost:5557` in "No such device". The engine would end
+        // there, after it loaded the model, and its error names no flag.
+        for (field, address, one, several) in addresses {
+            if names_localhost(address) {
+                return Err(refusal(
+                    field,
+                    one,
+                    several,
+                    &format!(
+                        "{engine}'s publisher binds this address, and a bind may resolve no \
+                         host name (libzmq 4.3.4 and older resolve none): write its \
+                         loopback address as {loopback}",
+                        loopback = if self.binds_ipv6 {
+                            "127.0.0.1 or [::1]"
+                        } else {
+                            "127.0.0.1"
+                        }
+                    ),
+                ));
+            }
         }
         if self.ranks < 2 {
             return Ok(());
@@ -458,17 +483,35 @@ fn names_an_ipv6_host(address: &str) -> bool {
 /// Whether an engine address is one this host alone reaches: an `ipc://`
 /// path, or a `tcp://` address on the loopback interface.
 fn stays_on_this_host(address: &str) -> bool {
-    let Some(authority) = address.strip_prefix("tcp://") else {
-        return address.starts_with("ipc://");
-    };
+    match tcp_host(address) {
+        Some(host) => host == LOCALHOST || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        None => address.starts_with("ipc://"),
+    }
+}
+
+/// The name of this host's loopback interface. It stays on this host
+/// ([`stays_on_this_host`]), and is no address for a publisher to bind
+/// ([`names_localhost`]).
+const LOCALHOST: &str = "localhost";
+
+/// Whether a `tcp://` address names its host as `localhost`, where an IP
+/// address such as `127.0.0.1` would stand.
+fn names_localhost(address: &str) -> bool {
+    tcp_host(address) == Some(LOCALHOST)
+}
+
+/// The host of a `tcp://` address, without the brackets of an IPv6
+/// address. `None` for an address of another transport.
+fn tcp_host(address: &str) -> Option<&str> {
+    let authority = address.strip_prefix("tcp://")?;
     let host = authority
         .rsplit_once(':')
         .map_or(authority, |(host, _port)| host);
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    Some(
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host),
+    )
 }
 
 /// The engine-silence bound of a connected engine: the window its silence may

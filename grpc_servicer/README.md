@@ -1913,7 +1913,10 @@ Under TLS:
   whatever it names: an `ipc://` path or a loopback `tcp://` address.
   The loopback address is `127.0.0.1` for vLLM and SGLang: their publishers
   turn no IPv6 on for an address they are given, so `tcp://[::1]:5557` is
-  refused for both addresses.
+  refused for both addresses. Write it as an IP address:
+  `tcp://localhost:5557` is refused for an address a publisher binds. A
+  bind may resolve no host name (libzmq 4.3.4 and older resolve none), and
+  the engine would end there.
 - With several data-parallel ranks, each rank has a publisher of its own,
   and an `ipc://` path reaches the first rank's alone: it is refused, for
   the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later

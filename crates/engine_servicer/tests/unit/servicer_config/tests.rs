@@ -208,7 +208,6 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
         ("", ""),
         ("ipc:///tmp/kv-events.sock", ""),
         ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558"),
-        ("tcp://localhost:5557", ""),
         ("tcp://[::1]:5557", "ipc:///tmp/kv-replay.sock"),
     ] {
         config
@@ -805,7 +804,6 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
         ("tcp://[::1]:5557", "", OneAddress::Connects("TokenSpeed")),
         ("ipc:///tmp/kv-events.sock", "", not_told),
         ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558", told),
-        ("tcp://localhost:5557", "", told),
     ] {
         check(&config, endpoint, replay_endpoint, one_address).unwrap_or_else(|error| {
             panic!("{endpoint} with {replay_endpoint} of {one_address:?} is refused: {error}")
@@ -867,6 +865,139 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
 
     config.tls = None;
     check(&config, "tcp://127.0.0.1:5557", "", vllm).unwrap();
+}
+
+/// A publisher binds its replay address, and its `endpoint` where the
+/// engine binds one. A bind may resolve no host name: libzmq 4.3.4 and
+/// older resolve none. An engine given `tcp://localhost:5557` there would
+/// end at its publisher's bind, after it loaded the model, with an error
+/// that names no flag. Under TLS, where a loopback address is the one
+/// `tcp://` address left, the name is refused for such an address, and the
+/// refusal says how to write it. An engine that only connects to its
+/// `endpoint` is told that first. Without TLS nothing changes.
+#[test]
+fn a_servicer_under_tls_refuses_localhost_for_an_address_a_publisher_binds() {
+    const NO_NAME: &str = "publisher binds this address, and a bind may resolve no host name \
+                           (libzmq 4.3.4 and older resolve none): write its loopback address \
+                           as 127.0.0.1";
+    const ON_THIS_HOST: &str = "ipc://<path> or a loopback tcp:// address";
+    const UNDER_TLS: &str = "when the servicer serves under TLS";
+    let vllm = OneAddress::Connects("vLLM");
+    let tokenspeed = OneAddress::Connects("TokenSpeed");
+    let told = OneAddress::BindsWhenTold { told: Some(true) };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |config: &ServicerConfig, endpoint, replay_endpoint, ranks, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks,
+            one_address,
+            binds_ipv6: binds_ipv6(one_address),
+        })
+    };
+
+    for (endpoint, replay_endpoint, ranks, one_address, said) in [
+        // SGLang, told to bind its endpoint.
+        (
+            "tcp://localhost:5557",
+            "",
+            1,
+            told,
+            format!(
+                "kv_events_endpoint must be ipc://<path>, or a loopback tcp:// address with \
+                 \"bind\": true, {UNDER_TLS}: SGLang's {NO_NAME}"
+            ),
+        ),
+        (
+            "tcp://localhost:5557",
+            "",
+            2,
+            told,
+            format!(
+                "kv_events_endpoint must be a loopback tcp:// address with \"bind\": true \
+                 {UNDER_TLS} with 2 data-parallel ranks: SGLang's {NO_NAME}"
+            ),
+        ),
+        // The replay address, which every engine binds.
+        (
+            "ipc:///tmp/kv-events.sock",
+            "tcp://localhost:5558",
+            1,
+            vllm,
+            format!(
+                "kv_events_replay_endpoint must be {ON_THIS_HOST} {UNDER_TLS}: vLLM's {NO_NAME}"
+            ),
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            "tcp://localhost:5558",
+            1,
+            told,
+            format!(
+                "kv_events_replay_endpoint must be {ON_THIS_HOST} {UNDER_TLS}: SGLang's {NO_NAME}"
+            ),
+        ),
+        // A publisher that binds IPv6 has two loopback addresses.
+        (
+            "",
+            "tcp://localhost:5558",
+            1,
+            tokenspeed,
+            format!(
+                "kv_events_replay_endpoint must be {ON_THIS_HOST} {UNDER_TLS}: TokenSpeed's \
+                 {NO_NAME} or [::1]"
+            ),
+        ),
+        (
+            "tcp://localhost:5557",
+            "",
+            1,
+            OneAddress::Binds,
+            format!(
+                "kv_events_endpoint must be {ON_THIS_HOST} {UNDER_TLS}: the engine's {NO_NAME} \
+                 or [::1]"
+            ),
+        ),
+    ] {
+        match check(&config, endpoint, replay_endpoint, ranks, one_address) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
+            other => panic!("{endpoint} with {replay_endpoint} of {one_address:?}: {other:?}"),
+        }
+    }
+
+    // vLLM connects to such an endpoint, and is told so.
+    match check(&config, "tcp://localhost:5557", "", 1, vllm) {
+        Err(ServicerError::InvalidConfig(message)) => assert!(
+            message.contains("vLLM's publisher connects to a tcp:// address of one host"),
+            "{message}"
+        ),
+        other => panic!("vLLM at localhost: {other:?}"),
+    }
+
+    // The address itself passes.
+    check(
+        &config,
+        "tcp://127.0.0.1:5557",
+        "tcp://127.0.0.1:5558",
+        1,
+        told,
+    )
+    .unwrap();
+    check(&config, "", "tcp://[::1]:5558", 1, tokenspeed).unwrap();
+
+    config.tls = None;
+    check(
+        &config,
+        "tcp://localhost:5557",
+        "tcp://localhost:5558",
+        1,
+        told,
+    )
+    .unwrap();
 }
 
 /// Under TLS the engine's wire stays on the servicer's host: it carries the
