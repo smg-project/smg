@@ -4395,8 +4395,6 @@ impl ResampleKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
-        #[cfg(test)]
-        kept_test::resampling();
         match (&self.width, &self.height) {
             (None, None) => out.copy_from_slice(data),
             (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
@@ -4576,7 +4574,10 @@ impl KeptKernels {
     /// in place of waiting for another request's. Nothing that can panic
     /// runs while they are held (compares, moves of slots, an `Arc` clone):
     /// should a holder panic all the same, every slot is still whole, so a
-    /// poisoned lock is read as it stands.
+    /// poisoned lock is read as it stands. Its callers, `find` and `keep`,
+    /// end the guard's scope before they return, and what they return
+    /// (`Found`, the pushed-out sets) owns no guard, so nothing that runs
+    /// over the kernels holds the lock.
     fn try_state(&self) -> Option<MutexGuard<'_, KeptState>> {
         match self.state.try_lock() {
             Ok(state) => Some(state),
@@ -7037,35 +7038,6 @@ pub(crate) fn resize_bicubic_torch_f32(
     torch_cubic_passes(tensor, &x_axis, &y_axis)
 }
 
-/// What the tests of the kept kernels see of a set's resample: a check a
-/// test runs on this thread as a set starts to resample.
-#[cfg(test)]
-mod kept_test {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static DURING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
-    }
-
-    /// A set starts to resample on this thread.
-    pub(super) fn resampling() {
-        let check = DURING.take();
-        if let Some(mut check) = check {
-            check();
-            DURING.set(Some(check));
-        }
-    }
-
-    /// `run` with `check` called each time a set starts to resample on
-    /// this thread.
-    pub(super) fn during<T>(check: impl FnMut() + 'static, run: impl FnOnce() -> T) -> T {
-        DURING.set(Some(Box::new(check)));
-        let out = run();
-        DURING.set(None);
-        out
-    }
-}
-
 /// What the tests of the torch-style passes see of them: which body ran, a
 /// processor without fused multiply-add on one that has it, and the window
 /// around each band's fill of a kept width.
@@ -8236,9 +8208,9 @@ mod tests {
     /// A window of the resample computed alone equals the crop of the whole,
     /// under both tap quantizations, on each of three calls through the
     /// process's store (which other tests use at the same time, so the test
-    /// asserts the bytes and not what the store kept): the LLaVA 1.5 shapes (a 16:9 and a
-    /// 9:16 source to a 336 short side, the center crop's window), small
-    /// windows at the edges, an axis kept, both axes kept.
+    /// asserts the bytes and not what the store kept): the LLaVA 1.5 shapes
+    /// (a 16:9 and a 9:16 source to a 336 short side, the center crop's
+    /// window), small windows at the edges, an axis kept, both axes kept.
     #[test]
     fn a_window_of_the_resample_equals_the_crop_of_the_whole() {
         let cases = [
@@ -9073,20 +9045,19 @@ mod tests {
         assert_eq!(kept_keys(&kept), []);
     }
 
-    /// No lock is held while a set's resample runs: for 1, 3 and 4
-    /// channels, through the store's own entry (`KeptKernels::resample_into`)
-    /// over a kept set, a set met again (kept by this call) and a set met
-    /// once, another thread's `try_lock` succeeds as the set starts to
-    /// resample, and that thread's own look-up of the kept key finds the kept
-    /// set; each call writes a fresh set's bytes.
+    /// The store's lock is free when the kernels are handed over: for 1, 3
+    /// and 4 channels, over a kept set, a set met again (kept by this call)
+    /// and a set met once, the closure `with_kernels` hands the kernels to
+    /// (here the test's own) finds another thread's `try_lock` succeeding and
+    /// that thread's look-up of the kept key finding the kept set, then runs
+    /// `ResampleKernels::resample_into` itself, as the store's entry does,
+    /// and writes a fresh set's bytes.
     #[test]
-    fn no_lock_is_held_while_a_set_resamples() {
+    fn the_lock_is_free_when_the_kernels_are_handed_over() {
         fn check<const C: usize>(seed: usize) {
-            use std::{cell::RefCell, rc::Rc};
-
             let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
             let key_of_width = |width| KernelKey::of::<C>(((width, 29), (23, 17)), kernel);
-            let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+            let kept = KeptKernels::new(KEPT_BYTES);
             let image = gradient_of::<C>(43, 29, seed);
             let kept_key = key_of_width(41);
             for _ in 0..2 {
@@ -9098,44 +9069,28 @@ mod tests {
                 let key = key_of_width(width);
                 let data = crop_bytes::<C>(&image, 43, (0, 0, width as usize, 29));
                 let expected = fresh_resample::<C>(&data, &key);
-                let seen = Rc::new(RefCell::new(Vec::new()));
-                let look = {
-                    let (kept, kept_kernels, seen) = (
-                        Arc::clone(&kept),
-                        Arc::clone(&kept_kernels),
-                        Rc::clone(&seen),
-                    );
-                    move || {
-                        let other = std::thread::scope(|scope| {
-                            scope
-                                .spawn(|| {
-                                    let free = kept.state.try_lock().is_ok();
-                                    let found = match kept.find(&kept_key) {
-                                        Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
-                                        Found::Again | Found::Not => false,
-                                    };
-                                    (free, found)
-                                })
-                                .join()
-                                .unwrap()
-                        });
-                        seen.borrow_mut().push(other);
-                    }
-                };
                 let (source, target) = key.sides();
                 let mut out = vec![0_u8; target.0 * target.1 * C];
-                kept_test::during(look, || {
-                    kept.resample_into::<C>(
-                        &key,
-                        &data,
-                        (source, target),
-                        Buffers::Fresh,
-                        &mut out,
-                    );
+                let other = kept.with_kernels::<C, _>(&key, |kernels| {
+                    let other = std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let free = kept.state.try_lock().is_ok();
+                                let found = match kept.find(&kept_key) {
+                                    Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
+                                    Found::Again | Found::Not => false,
+                                };
+                                (free, found)
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                    kernels.resample_into::<C>(&data, source, target, Buffers::Fresh, &mut out);
+                    other
                 });
                 assert_eq!(
-                    *seen.borrow(),
-                    [(true, true)],
+                    other,
+                    (true, true),
                     "{C} channels, {what}: the lock is free, the kept set found"
                 );
                 assert_same_bytes(&out, &expected, &format!("{C} channels, {what}"));
