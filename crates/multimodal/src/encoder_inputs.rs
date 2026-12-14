@@ -1757,12 +1757,14 @@ mod tests {
     /// (ties to even either way, a carry into the exponent, the infinities
     /// and NaN bit patterns), then pseudo-random bit patterns, written at
     /// every length from 0 to twice `BF16_WORDS_OUT_OF_LINE` and eight more
-    /// and at every start from 0 to 7, so the out-of-line function also
-    /// writes every remainder under the bound. The test holds the bytes, not
-    /// which form wrote them: both forms give `f32_to_bf16_bits` of each
-    /// value. That function does not keep every NaN a NaN (some payloads
-    /// round to an infinity or a zero); the words here are its words, as on
-    /// the inline loop.
+    /// at starts 61 apart across the whole list (61 is odd, so every offset
+    /// in a vector step comes up), so the inline loop and every remainder of
+    /// the out-of-line function write negative values, high exponents,
+    /// infinities, NaN bit patterns and random patterns too. The test holds
+    /// the bytes, not which form wrote them: both forms give
+    /// `f32_to_bf16_bits` of each value. That function does not keep every
+    /// NaN a NaN (some payloads round to an infinity or a zero); the words
+    /// here are its words, as on the inline loop.
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
@@ -1796,7 +1798,7 @@ mod tests {
                 "the lengths below reach the inline loop too"
             );
         };
-        for start in 0..8 {
+        for start in (0..values.len() - (2 * BF16_WORDS_OUT_OF_LINE + 8)).step_by(61) {
             for len in 0..=2 * BF16_WORDS_OUT_OF_LINE + 8 {
                 let src = &values[start..start + len];
                 let mut wire = vec![0_u8; 2 * len];
