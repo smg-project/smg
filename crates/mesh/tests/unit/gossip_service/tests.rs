@@ -1358,6 +1358,45 @@ mod membership_rule {
         }
     }
 
+    #[test]
+    fn a_pods_end_leaves_the_replies_of_probes_at_other_sockets() {
+        type End = fn(&MemberTable);
+        let deleted: End = |members| drop(members.pod_deleted("r2"));
+        let replaced: End = |members| members.pod_replaced("r2");
+        for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
+            for join in [false, true] {
+                let (state, members, pod) = watched_pod();
+                members.pod_ready("r2", ELSEWHERE.into());
+                let pending = if join {
+                    Probe::join(&pod, &state.read())
+                } else {
+                    Probe::start(&pod, &state.read(), "m")
+                };
+                end(&members);
+                let reply = answer("r1", POD, NodeStatus::Alive);
+                let late = GossipController::record_in_table(&state, "m", &pending, &reply);
+                assert!(late.is_some(), "r2 {ending}, join: {join}");
+            }
+        }
+    }
+
+    /// A peer's suspicion of the old pod's member, at that version, stays a verdict.
+    #[test]
+    fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
+        let (state, members, _) = watched_pod();
+        members.pod_replaced("r1");
+        members.pod_not_ready("r1");
+        members.pod_deleted("r1");
+        let down = state.read()["r1"].clone();
+        assert_eq!(down.status(), NodeStatus::Down);
+        let suspected = NodeState {
+            version: down.version,
+            ..entry("r1", POD, NodeStatus::Suspected, None)
+        };
+        gossip(&state, "m").merge_state(vec![suspected]);
+        assert_eq!(state.read()["r1"], down);
+    }
+
     /// Whatever the new pod shows, no late reply of the old pod ends the member.
     #[test]
     fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {

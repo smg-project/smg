@@ -28,7 +28,7 @@ fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &
 fn probe_reports(own: &NodeState) -> NodeState {
     let mut own = own.clone();
     own.metadata
-        .retain(|key, _| !key.starts_with("pod-seen:") && key != "pod-ends");
+        .retain(|key, _| !key.starts_with("pod-seen:") && !key.starts_with("pod-end"));
     own
 }
 

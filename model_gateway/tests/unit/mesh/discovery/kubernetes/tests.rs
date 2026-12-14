@@ -555,12 +555,13 @@ fn only_a_completed_list_withdraws_missing_pods_from_the_mesh() {
         assert_eq!(state.read()["r1"], peer, "listed again");
         assert_eq!(status_of(&state.read()["r2"]), Down, "absent from the list");
 
+        let listed = state.read()[&own.name].clone();
         apply(Event::Init);
-        assert_ne!(state.read()[&own.name], own, "list still open");
+        assert_eq!(state.read()[&own.name], listed, "list still open");
         apply(Event::InitDone);
         assert_eq!(status_of(&state.read()["r1"]), after);
         let mut left = state.read()[&own.name].clone();
-        left.metadata.remove("pod-ends");
+        left.metadata.retain(|key, _| !key.starts_with("pod-end"));
         assert_eq!(left, own, "no remaining pod sockets");
     }
 }

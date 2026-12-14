@@ -447,15 +447,41 @@ const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
 // after a byte for Ready still. A failed probe consumes the pod's report,
 // never this mark, so a later step from Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
-// How many pod ends this node has seen. No reply to a probe sent before one
-// counts, a join's included, and no gossiped version has to move for it.
+// How many pod ends at a known socket this node has seen, and the sockets of the
+// latest ones. No reply to a probe sent to a socket before its pod's end counts,
+// a join's included, and no gossiped version has to move for it.
 const POD_ENDS: &str = "pod-ends";
+const POD_ENDED: &str = "pod-ended:";
+// A probe lasts about a round: one that outlives more pod ends than this is refused.
+const RECENT_POD_ENDS: u64 = 64;
 
 fn pod_ends(own: &NodeState) -> u64 {
     own.metadata
         .get(POD_ENDS)
         .and_then(|ends| ends.as_slice().try_into().ok())
         .map_or(0, u64::from_le_bytes)
+}
+
+fn note_pod_end(own: &mut NodeState, socket: &str) {
+    let ends = pod_ends(own);
+    let slot = format!("{POD_ENDED}{}", ends % RECENT_POD_ENDS);
+    own.metadata.insert(slot, socket.as_bytes().to_vec());
+    own.metadata.insert(
+        POD_ENDS.to_owned(),
+        ends.wrapping_add(1).to_le_bytes().to_vec(),
+    );
+}
+
+/// Whether a pod at `socket` ended after this node had seen `ends_at_dial` pod ends.
+fn pod_ended_since(own: &NodeState, ends_at_dial: u64, socket: &str) -> bool {
+    let since = pod_ends(own).wrapping_sub(ends_at_dial);
+    since > RECENT_POD_ENDS
+        || (0..since).any(|end| {
+            let slot = ends_at_dial.wrapping_add(end) % RECENT_POD_ENDS;
+            own.metadata
+                .get(&format!("{POD_ENDED}{slot}"))
+                .is_some_and(|ended| ended == socket.as_bytes())
+        })
 }
 
 /// The pod `name`'s socket: where this node last saw it Ready, else its discovery's.
@@ -617,11 +643,13 @@ fn note_probe_address(
         }
         // Every deletion counts: the watcher reports a pod deleted when it starts to
         // terminate and again when it is gone, and a reply sent in between proves
-        // nothing. A new pod always counts. Either voids every probe of the pod's socket.
+        // nothing. A new pod always counts. Either voids the reply to every probe of
+        // the pod's socket sent before it, and restarts the pod's peer report and
+        // every report at its socket, so an earlier probe's failure consumes none.
         Write::Deleted(_) | Write::Replaced(_) => {
-            let ends = pod_ends(own).wrapping_add(1);
-            own.metadata
-                .insert(POD_ENDS.to_owned(), ends.to_le_bytes().to_vec());
+            if let Some(socket) = &ended_at {
+                note_pod_end(own, socket);
+            }
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             own.metadata.remove(&format!("{POD_SEEN}{name}"));
             let member = format!("{PEER_PROBE}{name}");
@@ -700,7 +728,7 @@ fn advertised(mut entry: NodeState) -> NodeState {
     entry.metadata.retain(|key, _| {
         !PROBE_SOURCES
             .iter()
-            .chain([&POD_SEEN, &POD_ENDS])
+            .chain([&POD_SEEN, &POD_ENDS, &POD_ENDED])
             .any(|&prefix| key.starts_with(prefix))
     });
     entry
@@ -804,8 +832,11 @@ impl<'a> Probe<'a> {
         answer: &NodeUpdate,
     ) -> bool {
         let target = self.target;
-        let ends_at_dial = self.members.get(self_name).map(|own| own.pod_ends);
-        if ends_at_dial != table.get(self_name).map(pod_ends) {
+        let ends_at_dial = self.members.get(self_name).map_or(0, |own| own.pod_ends);
+        if table
+            .get(self_name)
+            .is_some_and(|own| pod_ended_since(own, ends_at_dial, &target.address))
+        {
             return false;
         }
         if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
@@ -1182,7 +1213,12 @@ fn replaces(
     let same = incoming.version == held.version;
     let leave =
         status_of(incoming) == NodeStatus::Leaving && status_of(held) == NodeStatus::Suspected;
-    let word = is_discovered(held) && !is_discovered(incoming);
+    // A member's own word, not a verdict on it, outranks a discovery at one version.
+    let verdict = matches!(
+        status_of(incoming),
+        NodeStatus::Suspected | NodeStatus::Down
+    );
+    let word = is_discovered(held) && !is_discovered(incoming) && !verdict;
     later || (same && (leave || word))
 }
 
