@@ -528,6 +528,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // Keyed arguments, each family under its own markers; the prompt opens the thought, Hy4's
     // whatever the request says.
+    ("hy4", GenerationPrompt::AlwaysOpensTheThought),
+    ("hy4-flash", GenerationPrompt::AlwaysOpensTheThought),
     ("hy4-preview", GenerationPrompt::AlwaysOpensTheThought),
     // Hy V3 (Hy-Memory) writes Hy4's grammar under the plain markers, with K2-Horizon's newlines
     // and `<tool_sep>` after the name; its prompt closes the thought unless the request's
