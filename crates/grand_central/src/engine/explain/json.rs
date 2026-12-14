@@ -60,8 +60,8 @@ impl DecisionRecord {
     /// scores are numbers. A nonfinite score leaves its row intact without `score`. Time is in
     /// wall-clock microseconds since the Unix epoch.
     ///
-    /// The trace writes `shadow_target` as `shadow_pick`. JSON omits the unsampled decode
-    /// shadow fields, `request_id` and `gateway_id`. Extra fields are the binding's `shadow`,
+    /// The trace writes `shadow_target` as `shadow_pick`. JSON omits the decode shadow fields
+    /// (no kept record sets them), `request_id` and `gateway_id`. It adds the binding's `shadow`,
     /// a shed's `side` when named (`prefill` or `decode`) and host addresses when available
     /// (`url` for targets and top rows, `decode_url` for a pair's decode worker).
     #[must_use]
