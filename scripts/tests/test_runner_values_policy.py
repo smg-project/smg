@@ -44,7 +44,7 @@ def test_only_a_dind_sidecar_may_be_privileged(path):
         assert not privileged or container["name"] == "dind", f"{path.name}: {container['name']}"
 
 
-def test_the_cpu_set_the_reviews_run_on_has_an_empty_runner_and_a_localhost_key_proxy():
+def test_the_cpu_fallback_for_reviews_has_a_docker_runner_and_a_localhost_key_proxy():
     values = yaml.safe_load(CPU.read_text())
     assert values["runnerScaleSetName"] == "k8s-runner-cpu"
     spec = values["template"]["spec"]
@@ -250,6 +250,28 @@ def test_the_review_set_runs_the_cpu_sets_key_proxy_without_the_xai_key():
     assert volume == next(v for v in cpu["volumes"] if v["name"] == "codex-github-app")
 
 
+ORGANIZATION_SETS = {
+    "smg-org-1-gpu-h100": ("1-gpu-h100", {"minRunners": 0}),
+    "smg-org-2-gpu-h100": ("2-gpu-h100", {"minRunners": 0}),
+    "smg-org-4-gpu-h100": ("4-gpu-h100", {"minRunners": 0, "maxRunners": 5}),
+    "smg-org-ci-cpu": ("k8s-runner-cpu", {"minRunners": 0}),
+    "smg-org-review": ("k8s-runner-review", {"minRunners": 4}),
+    "smg-org-runner-cpu": ("k8s-runner-cpu", {"minRunners": 2, "maxRunners": 10}),
+}
+
+
+@pytest.mark.parametrize("name", ORGANIZATION_SETS)
+def test_organization_overlays_only_change_registration_and_scaling(name):
+    _, bounds = ORGANIZATION_SETS[name]
+    overlay = RESOURCES / f"runner-values-{name}.yaml"
+    assert yaml.safe_load(overlay.read_text()) == {
+        "githubConfigUrl": "https://github.com/smg-project",
+        "runnerGroup": "smg-cpu",
+        "runnerScaleSetName": name,
+        **bounds,
+    }
+
+
 def test_render_layers_for_every_set_against_an_empty_tree(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -269,31 +291,17 @@ def test_render_layers_for_every_set_against_an_empty_tree(tmp_path, monkeypatch
     layers = {
         "k8s-runner-cpu": ["cpu"],
         "k8s-runner-review": ["review"],
-        "smg-org-ci-cpu": ["cpu", "smg-org-ci-cpu"],
-        "smg-org-runner-cpu": ["cpu", "smg-org-runner-cpu"],
-        "smg-org-review": ["review", "smg-org-review"],
-    }
-    overrides = {
-        "smg-org-ci-cpu": {"runnerGroup": "smg-ci-cpu"},
-        "smg-org-runner-cpu": {"runnerGroup": "smg-cpu", "minRunners": 2, "maxRunners": 10},
-        "smg-org-review": {"runnerGroup": "smg-review"},
     }
     for size in (1, 2, 4):
         name = f"{size}-gpu-h100"
         layers[name] = ["gpu-base", name]
-        layers[f"smg-org-{name}"] = [*layers[name], f"smg-org-{name}"]
-        overrides[f"smg-org-{name}"] = {"runnerGroup": "smg-gpu"}
-    overrides["smg-org-4-gpu-h100"]["maxRunners"] = 5
+    for name, (repository_set, _) in ORGANIZATION_SETS.items():
+        layers[name] = [*layers[repository_set], name]
     assert set(output.splitlines()) == {f"{name}: rendered (new since {empty})" for name in layers}
     for name, files in layers.items():
         args = (tmp_path / f"helm.{name}").read_text().splitlines()
+        assert not any(arg.startswith("--set") for arg in args)
         paths = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-f"]
         assert paths == [RESOURCES / f"runner-values-{file}.yaml" for file in files]
         values = yaml.safe_load(paths[-1].read_text())
         assert values["runnerScaleSetName"] == name
-        if name in overrides:
-            assert values == {
-                "githubConfigUrl": "https://github.com/smg-project",
-                "runnerScaleSetName": name,
-                **overrides[name],
-            }

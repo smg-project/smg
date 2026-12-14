@@ -41,9 +41,10 @@ for the authoritative permission list.
 
 ## 1a. No API keys in the runner container
 
-The runner container of every scale set carries no API key, and none may be added: every job of
-every workflow runs in that container, so a key in its environment is readable by any pull request
-that reaches a runner. The keys the automated reviews and the scheduled Claude workflows use stay in
+Keep API keys out of every runner container. Any pull request that reaches a
+runner can read keys in its environment.
+
+The keys the automated reviews and the scheduled Claude workflows use stay in
 the Kubernetes secrets (`openai-api-key`, `anthropic-api-key`) and are mounted only into the
 `ai-key-proxy` sidecar of `runner-values-cpu.yaml` and `runner-values-review.yaml`: an nginx container that listens on
 `127.0.0.1:8787`, pod-local, and puts the real key on each request it forwards to
@@ -53,7 +54,8 @@ environment and memory are unreadable from the runner container, so nothing a jo
 key; what a job can do is spend through the proxy, which the keys' spend caps bound. Rotating a key is
 `kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -` on the secret and a roll of the
 runner pods. A live set whose runner container carries a key, or runs privileged (only the `dind`
-sidecar may), has drifted from these values; `helm upgrade` from the files here removes both.
+sidecar may), has drifted from these values. [Reconcile the live values](#reconcile-live-values-before-upgrading)
+before applying a correction.
 
 Vendor E2E uses the same pod-local proxy with public placeholder keys. Its gateway worker roots are
 `http://127.0.0.1:8787/openai`, `/anthropic`, or `/xai` without a trailing slash or `/v1`;
@@ -157,8 +159,26 @@ kubectl patch crd ephemeralrunnersets.actions.github.com \
 
 ## 4. Install or upgrade runner scale sets
 
-Each set uses the shared controller service account in
-`org-actions-runner`. Install the required scale sets into `actions-runner-system`:
+### Reconcile live values before upgrading
+
+Each [organization overlay](#install-idle-alongside-the-repository-sets) changes only
+registration and scaling. The five installs used the matching repository release's
+live values to preserve its pod template.
+
+Before running `helm upgrade` from these files, compare the target release's
+`helm get values` output with the proposed values. Reconcile these differences from
+`main` first.
+
+- The live `k8s-runner-cpu` and `k8s-runner-review` releases include `nodeAffinity`.
+  The files omit it and specify different `cpu` and `memory` settings.
+- For `4-gpu-h100`, check three `env` entries read from Secrets via
+  `valueFrom.secretKeyRef`, one literal `env` entry, `dnsConfig.options` and a
+  different `maxRunners`.
+
+### Repository releases
+
+Each set uses the shared controller service account in `org-actions-runner`.
+Install the required scale sets into `actions-runner-system`.
 
 The three accelerator scale sets share `runner-values-gpu-base.yaml` (the pod template:
 the init containers, the volumes, the node selector and tolerations); each
@@ -202,15 +222,13 @@ helm upgrade --install 4-gpu-h100 \
   oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
 ```
 
-`k8s-runner-review` runs the automated code reviews, apart from the test jobs: on the shared CPU
-set a review job waited 52 minutes for a runner and then worked for three, and the next push
-cancelled the reviews that never got one (2026-11-12). The review workflows select the set through
-the repository variable `SMG_RUNNER_REVIEW` and fall back to `k8s-runner-cpu` while it is unset, so
-install the set first and set the variable second; deleting the variable sends the reviews back.
-Its pods request 2 CPU and 4 GiB, carry no docker and so no privileged container, and four stay
-warm so a review's status note appears within seconds. They run the key proxy of the CPU set
-without the xAI key; change the proxy in both values files together, which
-`scripts/tests/test_runner_values_policy.py` enforces.
+`k8s-runner-review` separates reviews from test jobs. On 2026-11-12 a review waited
+52 minutes for a CPU runner and worked for three. The next push cancelled reviews
+still in the queue. Both review workflows now [use the organization set](#switch-workflows).
+
+`runner-values-review.yaml` keeps four runners warm. Its pods use neither Docker nor
+privileged containers. They run the CPU set's key proxy without the xAI key.
+`scripts/tests/test_runner_values_policy.py` checks that both proxies stay in sync.
 
 ```bash
 helm upgrade --install k8s-runner-review \
@@ -219,8 +237,6 @@ helm upgrade --install k8s-runner-review \
   --version 0.14.2 \
   -f scripts/k8s-runner-resources/runner-values-review.yaml \
   oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
-
-gh variable set SMG_RUNNER_REVIEW --repo smg-project/smg --body k8s-runner-review
 ```
 
 `bellwether-record` runs bellwether's `record` workflow, one job per checkpoint group. It is registered to the
@@ -260,69 +276,83 @@ If a group admits public and private repositories, one pool serves both.
 repository's job.** GPU jobs share the host network and model cache and inherit the
 model download credential. CPU and review jobs can use the local API proxy.
 
-| Repository set | New release and `runs-on` label | Runner group | Repository variable | Min / max |
-|---|---|---|---|---|
-| `1-gpu-h100` | `smg-org-1-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_1` | 4 / 20 |
-| `2-gpu-h100` | `smg-org-2-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_2` | 4 / 8 |
-| `4-gpu-h100` | `smg-org-4-gpu-h100` | `smg-gpu` | `SMG_RUNNER_GPU_4` | 2 / 5 |
-| `k8s-runner-cpu` | `smg-org-ci-cpu` | `smg-ci-cpu` | `SMG_RUNNER_CPU` | 4 / 80 |
-| `k8s-runner-review` | `smg-org-review` | `smg-review` | `SMG_RUNNER_REVIEW` | 4 / 32 |
+As of 2026-12-13, all five [organization releases](#switch-workflows) are installed
+beside their repository sets. They share the existing `smg-cpu` runner group with
+`smg-org-runner-cpu`. Jobs from `smg` ran on both `smg-org-ci-cpu` and `smg-org-review`,
+confirming that the group admits this repository.
 
-The four-GPU overlay keeps the live cap of 5 observed on 2026-12-13. The repository file still sets 8.
-Leave the existing `smg-org-runner-cpu` release in `smg-cpu` alone. Its overlay records the
-observed registration and bounds (2 / 10) over `runner-values-cpu.yaml`. Its original pod settings are unverified.
+Leave `smg-org-runner-cpu` alone. Its overlay records the observed registration and
+bounds (2 / 10) over `runner-values-cpu.yaml`. Its original pod settings are unverified.
 
-1. **Create the groups.** In `smg-project` under **Settings → Actions → Runner groups**,
-   create `smg-gpu`, `smg-ci-cpu` and `smg-review`. For each, choose **All repositories**
-   or **Selected repositories** and include `smg` and any other approved repositories.
-   Decide separately whether to **Allow public repositories**. Confirm that `smg` has
-   access. To roll back, delete only the new empty groups.
+### Check runner group access
 
-2. **Install beside the old sets.** Check capacity for 20 additional H100s, four CPU
-   runners and four review runners at the new minimums. From the repository root,
-   pass the organization overlay last.
+A runner group must exist before you install a set that names it. Check which
+repositories the group admits and whether it allows public repositories.
+Separate groups per runner kind are optional. An organization owner can create them
+under **smg-project → Settings → Actions → Runner groups**, grant access, then
+change `runnerGroup` in the corresponding overlays.
 
-   ```bash
-   values=scripts/k8s-runner-resources
-   chart=oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
-   for n in 1 2 4; do
-     helm install "smg-org-$n-gpu-h100" "$chart" --namespace actions-runner-system --version 0.14.2 \
-       -f "$values/runner-values-gpu-base.yaml" -f "$values/runner-values-$n-gpu-h100.yaml" \
-       -f "$values/runner-values-smg-org-$n-gpu-h100.yaml"
-   done
-   helm install smg-org-ci-cpu "$chart" --namespace actions-runner-system --version 0.14.2 \
-     -f "$values/runner-values-cpu.yaml" -f "$values/runner-values-smg-org-ci-cpu.yaml"
-   helm install smg-org-review "$chart" --namespace actions-runner-system --version 0.14.2 \
-     -f "$values/runner-values-review.yaml" -f "$values/runner-values-smg-org-review.yaml"
-   ```
+### Install idle alongside the repository sets
 
-   Verify all five new listeners as in [step 5](#5-verify). The old trigger misses
-   failures on the new sets. Once `WORKFLOW_REF` includes the updated `scripts/ci_node_health.py`,
-   [deploy and test the hourly trigger](#deploy-the-hourly-trigger). Check that its
-   snapshot lists all ten sets in the table and the health workflow succeeds.
+All five sets started with `minRunners: 0`. Each had a listener and held no runner
+pod or GPU while idle. For a fresh installation, use a copy of the overlay with
+that minimum, including for reviews.
 
-   To roll back, run `helm uninstall <new-release> --namespace actions-runner-system`
-   only for the new releases. The updated trigger still covers the old sets.
-   If the trigger itself fails, restore the previous manifest.
+Use the live values of the matching repository release as the base. For example,
+the two-GPU installation used this order from the repository root.
 
-3. **Try one workflow.** In `smg`, record the current value of the repository variable
-   `SMG_RUNNER_GPU_2`, then set it to `smg-org-2-gpu-h100`. Only `pr-test-rust.yml` uses it.
-   In Actions, watch a new two-GPU job such as `e2e-2gpu-pd` leave the queue, confirm
-   the runner name and check that the job passes. To roll back, restore the value
-   or delete the variable if previously unset. Keep both sets available for queued and running jobs.
+```bash
+chart=oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
+helm get values 2-gpu-h100 --namespace actions-runner-system -o yaml \
+  | helm install smg-org-2-gpu-h100 "$chart" --namespace actions-runner-system --version 0.14.2 \
+      -f - -f scripts/k8s-runner-resources/runner-values-smg-org-2-gpu-h100.yaml
+```
 
-4. **Switch remaining variables** individually, saving each value and checking each run.
-   `SMG_RUNNER_REVIEW` moves both reviews and defaults to `k8s-runner-cpu`.
-   Check the health workflow after changing `SMG_RUNNER_CPU`. Before switching
-   `SMG_RUNNER_GPU_4`, update the two nightly matrices in a separate change.
-   `nightly-bfcl.yml` and `nightly-tau2.yml` must read that variable with `4-gpu-h100`
-   as the fallback. To roll back, restore each variable's previous value or unset state.
+Supply `githubConfigUrl`, `runnerGroup`, `runnerScaleSetName` and `minRunners` in a
+YAML values file. Keep any `maxRunners` override there too. Chart `0.14.2` compares
+the bounds and rejects an integer from `--set` paired with a number from YAML.
 
-5. **Remove the old sets last.** Once nothing selects the old names, let queued and
-   running jobs finish. Uninstall only the five repository releases in the table.
-   To roll back, use the [Helm commands in step 4](#4-install-or-upgrade-runner-scale-sets)
-   with the previous bounds (`--set maxRunners=5` for `4-gpu-h100`). Verify the
-   listeners before restoring the variables.
+[Verify the listeners](#5-verify). Once `WORKFLOW_REF` includes the updated
+`scripts/ci_node_health.py`, [deploy and test the hourly trigger](#deploy-the-hourly-trigger).
+Check that the snapshot lists all ten sets below and that the health workflow succeeds.
+If the trigger fails, restore its previous manifest.
+
+### Switch workflows
+
+| Repository release | Organization release and `runs-on` label | Repository variable | Workflow examples |
+|---|---|---|---|
+| `k8s-runner-review` | `smg-org-review` | `SMG_RUNNER_REVIEW` | `claude-code-review.yml`, `codex-code-review.yml` |
+| `k8s-runner-cpu` | `smg-org-ci-cpu` | `SMG_RUNNER_CPU` | `ci-node-health.yml`, `pr-test-rust.yml` |
+| `1-gpu-h100` | `smg-org-1-gpu-h100` | `SMG_RUNNER_GPU_1` | `pr-test-rust.yml` |
+| `2-gpu-h100` | `smg-org-2-gpu-h100` | `SMG_RUNNER_GPU_2` | `pr-test-rust.yml` |
+| `4-gpu-h100` | `smg-org-4-gpu-h100` | `SMG_RUNNER_GPU_4` | `pr-test-rust.yml`, `nightly-pd.yml` |
+
+Reviews have switched. `SMG_RUNNER_REVIEW` now selects `smg-org-review` with
+`minRunners: 4`. Unsetting it sends reviews to `k8s-runner-cpu`.
+
+Switch one set at a time. Record the previous variable value or its absence.
+At the switch, raise `minRunners` in the overlay and apply it over the organization
+release's own [reconciled values](#reconcile-live-values-before-upgrading).
+Verify the runners, then set the repository variable to the organization label.
+
+Check that a new job leaves the queue, runs on the expected set and passes.
+For `SMG_RUNNER_GPU_2`, check `e2e-2gpu-pd` in `pr-test-rust.yml`.
+For `SMG_RUNNER_CPU`, check the health workflow.
+
+`nightly-bfcl.yml` and `nightly-tau2.yml` select `matrix.runner`. Both matrices
+still name `4-gpu-h100` directly. Before retiring that set, update their H100
+entries to read `SMG_RUNNER_GPU_4` with `4-gpu-h100` as the fallback.
+Leave the `blackwell` entries unchanged.
+
+### Roll back or retire a set
+
+To roll back, restore the previous variable value or delete it if previously unset.
+Keep both sets available until queued and running jobs finish. Only then return the
+unused organization set to zero or uninstall it.
+
+Retire a repository release only when nothing selects it and its jobs have drained.
+Save its live values securely before uninstalling. To restore it, reinstall with
+the saved YAML via `-f` and verify the listener before restoring the variable.
 
 ## Maintaining the runner image
 
@@ -349,10 +379,10 @@ docker push fra.ocir.io/idqj093njucb/action-runner:2.337.0
 
 After publishing a new runner image, update the three GPU overlays, the GPU base
 and the CPU, review and recording values. The organization overlays inherit the image.
-Upgrade only installed releases. Use the values order in [step 4](#4-install-or-upgrade-runner-scale-sets)
-for repository sets and in the [migration](#move-to-organization-level-runner-scale-sets)
-for their organization counterparts. Verify the deployed pod settings before upgrading
-`smg-org-runner-cpu` from its reconstructed values.
+[Reconcile live values](#reconcile-live-values-before-upgrading) before upgrading an
+installed release. Use the [repository files](#repository-releases) in order and
+append the matching overlay for an organization set. Verify the deployed pod settings
+before upgrading `smg-org-runner-cpu` from its reconstructed values.
 
 If runners report `Runner version ... is deprecated and cannot receive messages`,
 refresh the image and redeploy the scale sets. If GPU pods remain pending despite
@@ -399,7 +429,7 @@ issue per active problem** under the `ci-node-health` label. The workflow itself
 kubeconfig and no secret beyond `GITHUB_TOKEN`. Queue waits and starvation cover both
 sets of H100 labels for jobs in `smg`.
 
-The [migration table](#move-to-organization-level-runner-scale-sets) lists the five
+The [migration table](#switch-workflows) lists the five
 repository pools and their organization counterparts. The trigger counts Failed
 runners in all ten pools. It includes up to three examples per repository pool.
 Shared pools report counts only, so private job errors stay out of public issues.
@@ -528,15 +558,13 @@ with the set's floor at zero.
     --type=merge -p '{"spec":{"minRunners":1}}'
   ```
 
-- Prevent it: keep a floor on every scale set (`minRunners` at least 1; the
-  overlays in this directory carry 4 for the 1- and 2-set overlays and the CPU
-  set, 2 for the 4-set overlay and the record set). The floor is what makes the
-  shape impossible, and it also removes the cold-start minute of a wave's first
-  jobs. Check the live floor and the stored release against the overlay the
-  install command in section 4 names: the live object first (a patch applied by
-  the unstick step is visible only here; Helm does not record it), then the
-  stored values; the floor was found at zero live while the file said 4. At a
-  quiet moment the runner list shows the floor's runners idle.
+- Keep `minRunners` at least 1 on sets receiving jobs. This prevents a drain to
+  zero and avoids a cold start. An idle organization set can stay at zero until
+  the [switch](#switch-workflows).
+
+  Compare the live minimum and Helm's stored values with the overlay. A temporary
+  patch changes only the live object. One set had a live minimum of zero while
+  its file specified four.
 
   ```bash
   kubectl get autoscalingrunnerset <set> -n actions-runner-system \

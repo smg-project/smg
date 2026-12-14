@@ -1,3 +1,4 @@
 githubConfigUrl: https://github.com/smg-project
-runnerGroup: smg-ci-cpu
+runnerGroup: smg-cpu
 runnerScaleSetName: smg-org-ci-cpu
+minRunners: 0

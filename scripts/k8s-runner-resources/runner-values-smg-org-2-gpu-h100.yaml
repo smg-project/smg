@@ -1,3 +1,4 @@
 githubConfigUrl: https://github.com/smg-project
-runnerGroup: smg-gpu
+runnerGroup: smg-cpu
 runnerScaleSetName: smg-org-2-gpu-h100
+minRunners: 0

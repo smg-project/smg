@@ -1,3 +1,4 @@
 githubConfigUrl: https://github.com/smg-project
-runnerGroup: smg-review
+runnerGroup: smg-cpu
 runnerScaleSetName: smg-org-review
+minRunners: 4
