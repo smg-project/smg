@@ -5108,3 +5108,179 @@ fn the_end_reads_by_the_table_behind_one_stage_that_rewrites_fffd() {
         "???<pad>"
     );
 }
+
+/// Stages ahead of `ByteFallback` that rewrite spellings (two `Replace`
+/// stages and a `Strip`), with `<0Xbf>` added normalized (spelled `<0xbf>`,
+/// a byte the decoder reads). A `DecodeStream` with a two-id prompt ends on
+/// a run whose window starts just after an id with no token: the decode
+/// joins the bytes across that id into ids the window no longer holds, so
+/// the end reads the run by the table, as the steps did, and sends what it
+/// sent without this change: seven `\u{FFFD}`, special tokens skipped.
+#[test]
+fn a_stream_end_behind_an_id_with_no_token_reads_by_the_table() {
+    let definition = r###"
+        {
+         "version": "1.0",
+         "added_tokens": [
+          {
+           "id": 3,
+           "content": "<0x80>",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 7,
+           "content": "<0x9f>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 11,
+           "content": "<s>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 65672,
+           "content": "<0Xc3>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 14,
+           "content": "<0xff>",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 16,
+           "content": "<0xBd>",
+           "special": true,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          },
+          {
+           "id": 18,
+           "content": "<0Xbf>",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 19,
+           "content": "<0x97>",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": true
+          },
+          {
+           "id": 20,
+           "content": " ",
+           "special": false,
+           "single_word": false,
+           "lstrip": false,
+           "rstrip": false,
+           "normalized": false
+          }
+         ],
+         "normalizer": {
+          "type": "Replace",
+          "pattern": {
+           "String": "X"
+          },
+          "content": "x"
+         },
+         "model": {
+          "type": "WordLevel",
+          "unk_token": "[UNK]",
+          "vocab": {
+           "[UNK]": 0,
+           "�": 1,
+           "x": 2,
+           "<0x80>": 3,
+           "<0xaC>": 4,
+           "é": 5,
+           "a": 6,
+           "<0x9f>": 7,
+           "<0xef>": 8,
+           "<0xF0>": 9,
+           "<s>": 11,
+           "<0xa9>": 12,
+           "<0Xc3>": 65672,
+           "<0xff>": 14,
+           "Q": 15,
+           "<0xBd>": 16,
+           "<0x20>": 17,
+           "<0Xbf>": 18,
+           "<0x97>": 19,
+           " ": 20,
+           "<0xa5>": 21,
+           " y": 22,
+           "<0xe6>": 23,
+           "<0xE2>": 24,
+           "▁a": 25
+          }
+         },
+         "decoder": {
+          "type": "Sequence",
+          "decoders": [
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "�"
+            },
+            "content": "ok�"
+           },
+           {
+            "type": "Replace",
+            "pattern": {
+             "String": "▁"
+            },
+            "content": " "
+           },
+           {
+            "type": "Strip",
+            "content": " ",
+            "start": 1,
+            "stop": 0
+           },
+           {
+            "type": "ByteFallback"
+           }
+          ]
+         }
+        }
+    "###;
+    let native = tokenizers::Tokenizer::from_bytes(definition.as_bytes()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let ids: [u32; 14] = [23, 19, 21, 8, 18, 16, 29, 8, 18, 16, 10, 8, 18, 16];
+    let mut stream = crate::stream::DecodeStream::new(tokenizer, &ids[..2], true);
+    let mut text: String = ids[2..]
+        .iter()
+        .map(|&id| stream.step(id).unwrap().unwrap_or_default())
+        .collect();
+    text.push_str(&stream.flush().unwrap().unwrap_or_default());
+    assert_eq!(text, "\u{FFFD}".repeat(7));
+}

@@ -3774,9 +3774,12 @@ impl HuggingFaceTokenizer {
         let view = self.bytes_by_decoder(held, skip_special_tokens)?;
         let gap = |index: usize| self.has_no_token(held[index]);
         let before = emitted.last().copied();
-        let follows_byte = |index: usize| match index {
-            0 => before.is_none(),
-            _ => matches!(view[index - 1], Some(Some(_))),
+        // Whether the last id before `index` that the decode keeps (past
+        // skipped special tokens) is a byte; at the start of `held`, whether
+        // nothing stands before it in the window.
+        let follows_byte = |index: usize| match view[..index].iter().rposition(Option::is_some) {
+            Some(at) => matches!(view[at], Some(Some(_))),
+            None => before.is_none(),
         };
         if (0..held.len()).any(|index| gap(index) && follows_byte(index)) {
             return None;
@@ -3786,12 +3789,15 @@ impl HuggingFaceTokenizer {
             .rposition(|entry| matches!(entry, Some(None)))
             .map_or(0, |index| index + 1);
         // A run that reaches the start of `held` may continue in the id
-        // before it (a byte through the decoder) or in ids the window never
-        // saw (nothing before it).
+        // before it (a byte through the decoder, or an id with no token,
+        // across which the decode joins bytes further back) or in ids the
+        // window never saw (nothing before it).
         if start == 0 {
             let continues = before.is_none_or(|id| {
-                self.bytes_by_decoder(&[id], skip_special_tokens)
-                    .is_none_or(|view| matches!(view[0], Some(Some(_))))
+                self.has_no_token(id)
+                    || self
+                        .bytes_by_decoder(&[id], skip_special_tokens)
+                        .is_none_or(|view| matches!(view[0], Some(Some(_))))
             });
             if continues {
                 return None;
