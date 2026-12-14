@@ -3836,6 +3836,7 @@ dependencies = [
  "criterion",
  "fast_image_resize",
  "futures",
+ "gif",
  "hf-hub",
  "http",
  "image",
