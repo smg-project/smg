@@ -255,8 +255,11 @@ pub(crate) enum OneAddress {
     Connects(&'static str),
     /// SGLang. It connects, unless its `--kv-events-config` says
     /// `"bind": true` on a release that reads the flag (0.5.23 and later).
-    /// `told` is whether this launch says so, on such a release.
-    BindsWhenTold { told: bool },
+    /// `"bind": false` has such a release connect to every endpoint, an
+    /// `ipc://` path too, which it binds when left to itself. `told` is
+    /// what this launch says, on such a release: `None` where it says
+    /// nothing, or the release reads no flag.
+    BindsWhenTold { told: Option<bool> },
 }
 
 impl Publisher<'_> {
@@ -289,6 +292,18 @@ impl Publisher<'_> {
                 ));
             }
         }
+        // Told not to bind, SGLang connects to its endpoint whatever that
+        // names. The servicer's relay connects too, so nothing listens.
+        if self.one_address == (OneAddress::BindsWhenTold { told: Some(false) })
+            && !self.endpoint.is_empty()
+        {
+            return Err(format!(
+                "kv_events_endpoint cannot go with \"bind\": false {UNDER_TLS}: SGLang's \
+                 publisher (0.5.23 and later) then connects to its endpoint, an ipc:// path \
+                 too, and binds nothing there, so no KV event would reach the servicer; \
+                 leave \"bind\" out for an ipc:// path, or say \"bind\": true"
+            ));
+        }
         // Every engine's rule binds an address with `::` in it, which
         // `tcp://[::1]:5557` has.
         let bound_by_its_form =
@@ -297,7 +312,7 @@ impl Publisher<'_> {
             OneAddress::Connects(engine) if !bound_by_its_form => Some(format!(
                 "{engine}'s publisher connects to a tcp:// address of one host"
             )),
-            OneAddress::BindsWhenTold { told: false } if !bound_by_its_form => Some(
+            OneAddress::BindsWhenTold { told: None } if !bound_by_its_form => Some(
                 "SGLang's publisher connects to a tcp:// address of one host, unless told to \
                  bind (0.5.23 and later)"
                     .to_string(),

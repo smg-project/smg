@@ -1901,8 +1901,10 @@ Under TLS:
   The engines' publishers connect to an address of one host and bind
   nothing there, and the servicer's relay connects too, so no event would
   flow. SGLang 0.5.23 and later bind such an address with `"bind": true`
-  in `--kv-events-config`, and it is taken then. A `replay_endpoint` is
-  bound whatever it names: an `ipc://` path or a loopback `tcp://` address.
+  in `--kv-events-config`, and it is taken then. With `"bind": false` they
+  connect to every `endpoint`, an `ipc://` path too, and each is refused:
+  leave `"bind"` out for an `ipc://` path. A `replay_endpoint` is bound
+  whatever it names: an `ipc://` path or a loopback `tcp://` address.
 - With several data-parallel ranks, each rank has a publisher of its own,
   and an `ipc://` path reaches the first rank's alone: it is refused, for
   the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later

@@ -813,11 +813,13 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         server_args
     )
     # Under TLS the Rust servicer refuses a publisher endpoint SGLang would
-    # only connect to: it reads here whether SGLang binds the endpoint
-    # whatever it names. No key is written otherwise.
+    # only connect to. It reads here what this launch told SGLang to do with
+    # the endpoint, whatever it names: bind it (true), or connect to it
+    # (false). No key is written where SGLang goes by the endpoint itself.
     args_dict.pop(KV_EVENTS_PUBLISHER_BINDS_KEY, None)
-    if kv_events_publisher_binds(server_args):
-        args_dict[KV_EVENTS_PUBLISHER_BINDS_KEY] = True
+    told = kv_events_publisher_binds(server_args)
+    if told is not None:
+        args_dict[KV_EVENTS_PUBLISHER_BINDS_KEY] = told
     return {
         # allow_nan=False: a non-finite float would otherwise become `NaN` text,
         # which the Rust side rejects as a whole object.
@@ -867,25 +869,28 @@ def _zmq_kv_events_config(server_args: Any) -> dict[str, Any] | None:
     return config
 
 
-# The ``server_args`` entry that says SGLang's publisher binds its endpoint
-# whatever it names (:func:`kv_events_publisher_binds`).
+# The ``server_args`` entry that says what SGLang's publisher was told to do
+# with its endpoint, whatever it names (:func:`kv_events_publisher_binds`).
 KV_EVENTS_PUBLISHER_BINDS_KEY = "kv_events_publisher_binds"
 
 
-def kv_events_publisher_binds(server_args: Any) -> bool:
-    """Whether SGLang's ZMQ publisher binds its ``endpoint`` whatever the
-    endpoint names: ``--kv-events-config`` says ``"bind": true``, and the
-    installed SGLang reads the flag (:func:`kv_events_supports_bind`; 0.5.23
-    and later). An earlier release drops the flag, and connects to an
-    endpoint of one host, such as ``tcp://127.0.0.1:5557``. The servicer's
-    relay connects too, so no event flows. The Rust servicer refuses such an
-    endpoint under TLS, where it is the one ``tcp://`` address left."""
+def kv_events_publisher_binds(server_args: Any) -> bool | None:
+    """What SGLang's ZMQ publisher is told to do with its ``endpoint``,
+    whatever the endpoint names: True to bind it (``"bind": true`` in
+    ``--kv-events-config``), False to connect to it (``"bind": false``),
+    None where it goes by the endpoint itself. It is told nothing by a
+    launch that leaves the flag out, and by an installed SGLang that does
+    not read it (:func:`kv_events_supports_bind`; 0.5.23 and later read it):
+    an earlier release drops the flag.
+
+    Left to itself the publisher connects to an endpoint of one host, such
+    as ``tcp://127.0.0.1:5557``. Told not to bind, it connects to an
+    ``ipc://`` path too. The servicer's relay connects as well, so no event
+    flows. The Rust servicer refuses both under TLS."""
     config = _zmq_kv_events_config(server_args)
-    return (
-        config is not None
-        and parse_kv_bind(config.get("bind")) is True
-        and kv_events_supports_bind()
-    )
+    if config is None or not kv_events_supports_bind():
+        return None
+    return parse_kv_bind(config.get("bind"))
 
 
 def default_kv_events_config(

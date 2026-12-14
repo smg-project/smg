@@ -412,31 +412,36 @@ def test_server_facts_carry_the_kv_events_publisher(monkeypatch):
     [
         ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', True, True),
         ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": "yes"}, True, True),
-        # A release before 0.5.23 drops the flag, and connects.
-        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', False, False),
-        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": false}', True, False),
-        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100"}', True, False),
-        ('{"publisher": "null", "bind": true}', True, False),
-        ("not json", True, False),
-        (None, True, False),
+        # A release before 0.5.23 drops the flag, whatever it says.
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', False, None),
+        ('{"publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock", "bind": false}', False, None),
+        # Told not to bind, the publisher connects to an ipc:// path too.
+        ('{"publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock", "bind": false}', True, False),
+        ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": "off"}, True, False),
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100"}', True, None),
+        ('{"publisher": "null", "bind": true}', True, None),
+        ("not json", True, None),
+        (None, True, None),
     ],
 )
-def test_server_facts_say_when_the_publisher_binds_whatever_its_endpoint_names(
+def test_server_facts_say_what_the_publisher_is_told_whatever_its_endpoint_names(
     monkeypatch, kv_events_config, release_reads_bind, binds
 ):
     """Under TLS the Rust servicer refuses a publisher endpoint SGLang would
     only connect to. It reads ``kv_events_publisher_binds`` in the server
-    args for that: written when ``--kv-events-config`` says ``"bind": true``
-    and the installed SGLang reads the flag, and left out otherwise."""
+    args for that: the ``"bind"`` of ``--kv-events-config``, true or false,
+    where the installed SGLang reads the flag, and left out otherwise. A
+    false that was left out would read as a launch that says nothing, and
+    an ``ipc://`` path the publisher only connects to would pass."""
     monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
     monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: release_reads_bind)
     args = _server_args(kv_events_config=kv_events_config)
     assert rust.kv_events_publisher_binds(args) is binds
     reported = json.loads(rust.server_facts(args)["server_args_json"])
-    if binds:
-        assert reported["kv_events_publisher_binds"] is True
-    else:
+    if binds is None:
         assert "kv_events_publisher_binds" not in reported
+    else:
+        assert reported["kv_events_publisher_binds"] is binds
 
 
 def test_epd_roles_this_process_cannot_serve_are_refused_up_front(monkeypatch):

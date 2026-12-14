@@ -137,17 +137,17 @@ pub struct SglangModelInfo {
     pub kv_events_topic: String,
 }
 
-/// Whether this launch told SGLang's publisher to bind its endpoint
-/// whatever it names: `"bind": true` in `--kv-events-config`, on a release
-/// that reads the flag. The launcher knows both, and writes
-/// `kv_events_publisher_binds` into its `server_args` when both hold. An
-/// earlier release drops the flag and connects, and a launcher that wrote
-/// nothing leaves the publisher's own rule.
-fn publisher_told_to_bind(model: &SglangModelInfo) -> bool {
+/// What this launch told SGLang's publisher to do with its endpoint,
+/// whatever the endpoint names: to bind it (`"bind": true` in
+/// `--kv-events-config`), or to connect to it (`"bind": false`), on a
+/// release that reads the flag. The launcher knows both, and writes the
+/// word as `kv_events_publisher_binds` into its `server_args`. An earlier
+/// release drops the flag, and a launch that says nothing has none: the
+/// launcher writes nothing then, which leaves the publisher's own rule.
+fn publisher_told(model: &SglangModelInfo) -> Option<bool> {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
     args.get("kv_events_publisher_binds")
         .and_then(serde_json::Value::as_bool)
-        == Some(true)
 }
 
 /// What the scheduler enforces of a structured request, read off the
@@ -456,7 +456,7 @@ impl SglangServicerServer {
             replay_endpoint: &config.model.kv_events_replay_endpoint,
             ranks: u32::try_from(config.model.data_parallel_size).unwrap_or(1),
             one_address: OneAddress::BindsWhenTold {
-                told: publisher_told_to_bind(&config.model),
+                told: publisher_told(&config.model),
             },
         })?;
         if config.encode_dispatcher.is_some() && config.media_processor.is_some() {

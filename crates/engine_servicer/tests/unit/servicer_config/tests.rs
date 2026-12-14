@@ -283,7 +283,7 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
                         servicer reaches the first alone on an ipc:// path;";
     const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
     let vllm = OneAddress::Connects("vLLM");
-    let told = OneAddress::BindsWhenTold { told: true };
+    let told = OneAddress::BindsWhenTold { told: Some(true) };
     let mut config =
         ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
     config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
@@ -321,7 +321,7 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
         (
             "ipc:///tmp/kv.sock",
             "",
-            OneAddress::BindsWhenTold { told: false },
+            OneAddress::BindsWhenTold { told: None },
             "kv_events_endpoint",
             "use a loopback tcp:// address with \"bind\": true (SGLang 0.5.23 and later): each \
              rank takes the next port",
@@ -353,6 +353,70 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
     check(&config, "ipc:///tmp/kv.sock", "", 2, vllm).unwrap();
 }
 
+/// SGLang 0.5.23 and later connect to their `endpoint` whatever it names
+/// when `--kv-events-config` says `"bind": false`: an `ipc://` path too,
+/// which they bind when left to themselves. The servicer's relay connects
+/// as well, so no event would flow. Under TLS every `endpoint` is refused
+/// with that word, and the refusal says what to write instead. A launch
+/// with no publisher has nothing to refuse, an address another host
+/// reaches is refused by that first, and without TLS nothing changes.
+#[test]
+fn a_servicer_under_tls_refuses_a_publisher_sglang_is_told_not_to_bind() {
+    const SAID: &str = "kv_events_endpoint cannot go with \"bind\": false when the servicer \
+                        serves under TLS: SGLang's publisher (0.5.23 and later) then connects \
+                        to its endpoint, an ipc:// path too, and binds nothing there, so no KV \
+                        event would reach the servicer; leave \"bind\" out for an ipc:// path, \
+                        or say \"bind\": true";
+    let told_not = OneAddress::BindsWhenTold { told: Some(false) };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |config: &ServicerConfig, endpoint, replay_endpoint, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks: 1,
+            one_address,
+        })
+    };
+
+    for endpoint in [
+        "ipc:///tmp/kv-events.sock",
+        "tcp://127.0.0.1:5557",
+        "tcp://[::1]:5557",
+    ] {
+        match check(&config, endpoint, "", told_not) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, SAID),
+            other => panic!("{endpoint}: {other:?}"),
+        }
+    }
+    // The same path passes where the launch says nothing: SGLang binds it.
+    check(
+        &config,
+        "ipc:///tmp/kv-events.sock",
+        "",
+        OneAddress::BindsWhenTold { told: None },
+    )
+    .unwrap();
+    // No publisher, and a replay address alone, which SGLang binds
+    // whatever it is told.
+    check(&config, "", "", told_not).unwrap();
+    check(&config, "", "ipc:///tmp/kv-replay.sock", told_not).unwrap();
+
+    match check(&config, "tcp://10.0.0.5:5557", "", told_not) {
+        Err(ServicerError::InvalidConfig(message)) => assert!(
+            message.ends_with("the publisher sends the token ids of cached prompts in plain text"),
+            "{message}"
+        ),
+        other => panic!("an address of another host: {other:?}"),
+    }
+
+    config.tls = None;
+    check(&config, "ipc:///tmp/kv-events.sock", "", told_not).unwrap();
+}
+
 /// An engine's publisher connects to a `tcp://` address of one host, and
 /// binds nothing there. The servicer's relay connects too, so no event
 /// would flow, and nothing would say so. Under TLS such an `endpoint` is
@@ -365,8 +429,8 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
     const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
     const SGLANG: &str = "ipc://<path>, or a loopback tcp:// address with \"bind\": true,";
     let vllm = OneAddress::Connects("vLLM");
-    let told = OneAddress::BindsWhenTold { told: true };
-    let not_told = OneAddress::BindsWhenTold { told: false };
+    let told = OneAddress::BindsWhenTold { told: Some(true) };
+    let not_told = OneAddress::BindsWhenTold { told: None };
     let mut config =
         ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
     config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(

@@ -4849,13 +4849,17 @@ fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
 /// unless the launcher wrote that SGLang binds it
 /// (`kv_events_publisher_binds`: `"bind": true` on a release that reads
 /// the flag). Without that word SGLang's publisher connects to the address
-/// and binds nothing, so the servicer would relay no event.
+/// and binds nothing, so the servicer would relay no event. With the
+/// launcher's word that SGLang is told not to bind (`"bind": false`), the
+/// publisher connects to every endpoint, and an `ipc://` path is refused
+/// as well.
 #[test]
 fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
-    let start = |binds: Option<bool>| {
+    const LOOPBACK: &str = "tcp://127.0.0.1:5557";
+    let start = |endpoint: &str, binds: Option<bool>| {
         let dir = tempfile::tempdir().unwrap();
         let mut model = model_info();
-        model.kv_events_endpoint = "tcp://127.0.0.1:5557".to_string();
+        model.kv_events_endpoint = endpoint.to_string();
         if let Some(binds) = binds {
             let mut args: serde_json::Value =
                 serde_json::from_str(&model.server_args_json).unwrap();
@@ -4871,17 +4875,28 @@ fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
         }
     };
 
-    for binds in [None, Some(false)] {
-        let reason = start(binds);
+    let reason = start(LOOPBACK, None);
+    assert!(
+        reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
+        "{reason}"
+    );
+    for endpoint in [LOOPBACK, "ipc:///tmp/kv-events.sock"] {
+        let reason = start(endpoint, Some(false));
         assert!(
-            reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
-            "{binds:?}: {reason}"
+            reason.starts_with("kv_events_endpoint cannot go with \"bind\": false"),
+            "{endpoint}: {reason}"
         );
     }
-    // Told to bind, the address passes: the start fails later, at the TLS
-    // files this test has none of.
-    let reason = start(Some(true));
-    assert!(!reason.contains("kv_events_endpoint"), "{reason}");
+    // Told to bind, the address passes, and so does a path the launch says
+    // nothing of: the start fails later, at the TLS files this test has
+    // none of.
+    for (endpoint, binds) in [(LOOPBACK, Some(true)), ("ipc:///tmp/kv-events.sock", None)] {
+        let reason = start(endpoint, binds);
+        assert!(
+            !reason.contains("kv_events_endpoint"),
+            "{endpoint}: {reason}"
+        );
+    }
 }
 
 /// A language-side worker sends each request's media references on to the
