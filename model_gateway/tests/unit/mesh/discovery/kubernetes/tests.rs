@@ -875,7 +875,7 @@ fn a_cluster_wide_watch_withdraws_the_member_named_for_its_pod() {
 }
 
 /// While a pod holds its name, a namesake in another namespace writes nothing,
-/// at its own socket or at the holder's. The name passes on once the holder is gone.
+/// at its own socket or at the holder's.
 #[traced_test]
 #[test]
 fn a_namesake_in_another_namespace_writes_nothing_while_the_first_pod_holds_the_name() {
@@ -934,21 +934,92 @@ fn a_namesake_in_another_namespace_writes_nothing_while_the_first_pod_holds_the_
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(logs_contain(
-        "Router pod r1 in namespace green is ignored: mesh discovery follows the pod of that \
+        "Router pod r1 in namespace green waits: mesh discovery follows the pod of that \
          name in namespace blue until it is gone"
     ));
+}
 
-    let state = ClusterState::default();
-    let table = members(&state);
-    let mut routers = RouterPods::default();
-    for event in [Apply(blue.clone()), Apply(green.clone()), Delete(blue)] {
-        routers.apply_router_event(&event, &config, &table, 7000);
+/// A waiting namesake needs no event of its own to take the freed name.
+#[test]
+fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+    use NodeStatus::{Alive, Down};
+
+    let (config, blue, green) = router_namesakes();
+    let mut blue_again = blue.clone();
+    blue_again.metadata.uid = Some("uid-blue-again".into());
+    let (at_blue, at_green) = ("10.1.0.1:7100", "10.1.0.2:7100");
+    let rows = [
+        (
+            "blue deleted",
+            vec![Apply(green.clone()), Delete(blue.clone())],
+            (Alive, at_green),
+        ),
+        (
+            "blue left out of a list",
+            vec![
+                Apply(green.clone()),
+                Init,
+                InitApply(green.clone()),
+                InitDone,
+            ],
+            (Alive, at_green),
+        ),
+        (
+            "blue replaced, then deleted",
+            vec![
+                Apply(green.clone()),
+                Apply(blue_again.clone()),
+                Delete(blue_again),
+            ],
+            (Alive, at_green),
+        ),
+        (
+            "green not ready by then",
+            vec![
+                Apply(green.clone()),
+                Apply(not_ready(green.clone())),
+                Delete(blue.clone()),
+            ],
+            (Down, at_blue),
+        ),
+        (
+            "green deleted first",
+            vec![
+                Apply(green.clone()),
+                Delete(green.clone()),
+                Delete(blue.clone()),
+            ],
+            (Down, at_blue),
+        ),
+        (
+            "green left out of a list",
+            vec![
+                Apply(green),
+                Init,
+                InitApply(blue.clone()),
+                InitDone,
+                Delete(blue.clone()),
+            ],
+            (Down, at_blue),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, events, expected) in rows {
+        let state = ClusterState::default();
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        for event in std::iter::once(Apply(blue.clone())).chain(events) {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        if (status_of(&held), held.address.as_str()) != expected {
+            wrong.push(format!(
+                "{what}: {:?} at {}",
+                status_of(&held),
+                held.address
+            ));
+        }
     }
-    assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Down);
-    routers.apply_router_event(&Apply(green), &config, &table, 7000);
-    let held = state.read()["r1"].clone();
-    assert_eq!(
-        (status_of(&held), held.address.as_str()),
-        (NodeStatus::Alive, "10.1.0.2:7100")
-    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

@@ -2,7 +2,8 @@
 //!
 //! Membership follows pod names, the gateway count follows Ready pod UIDs.
 //! Only a completed list can tell the mesh which pods disappeared between watches.
-//! A pod name seen in two namespaces follows the pod seen first, until it is gone.
+//! A pod name seen in two namespaces follows the pod seen first; once it is gone,
+//! the next namesake takes the name at its latest sight.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -120,6 +121,20 @@ struct WatchedPod {
     listed: bool,
     /// Seen with a deletion timestamp, and already reported deleted once.
     terminating: bool,
+    /// The latest sight of each pod of this name in another namespace.
+    namesakes: Vec<Pod>,
+}
+
+impl WatchedPod {
+    fn new(uid: String, namespace: Option<String>) -> Self {
+        Self {
+            uid,
+            namespace,
+            listed: true,
+            terminating: false,
+            namesakes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,16 +197,20 @@ impl RouterPods {
             Event::Init => {
                 for pod in self.by_name.values_mut() {
                     pod.listed = false;
+                    pod.namesakes.clear();
                 }
                 return;
             }
             Event::InitDone => {
-                self.by_name.retain(|name, pod| {
-                    if !pod.listed {
-                        log_pod_change(name, members.pod_deleted(name));
-                    }
-                    pod.listed
-                });
+                let gone: Vec<String> = self
+                    .by_name
+                    .iter()
+                    .filter(|(_, pod)| !pod.listed)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in gone {
+                    self.withdraw(&name, config, members, default_mesh_port);
+                }
                 return;
             }
             Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => pod,
@@ -209,15 +228,21 @@ impl RouterPods {
         let namespace = &pod.metadata.namespace;
         if let Some(holder) = self
             .by_name
-            .get(name)
+            .get_mut(name)
             .filter(|held| held.namespace != *namespace)
         {
             warn!(
-                "Router pod {name} in namespace {} is ignored: mesh discovery follows the pod \
+                "Router pod {name} in namespace {} waits: mesh discovery follows the pod \
                  of that name in namespace {} until it is gone",
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
+            holder
+                .namesakes
+                .retain(|seen| seen.metadata.namespace != *namespace);
+            if !matches!(event, Event::Delete(_)) {
+                holder.namesakes.push(pod.clone());
+            }
             return;
         }
         let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);
@@ -227,8 +252,7 @@ impl RouterPods {
         // of the same terminating pod is not reported again.
         if matches!(event, Event::Delete(_)) {
             if !replaced {
-                self.by_name.remove(name);
-                log_pod_change(name, members.pod_deleted(name));
+                self.withdraw(name, config, members, default_mesh_port);
             }
             return;
         }
@@ -239,12 +263,7 @@ impl RouterPods {
             let ending = self
                 .by_name
                 .entry(name.to_owned())
-                .or_insert_with(|| WatchedPod {
-                    uid: uid.clone(),
-                    namespace: namespace.clone(),
-                    listed: true,
-                    terminating: false,
-                });
+                .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
             if replaced {
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
@@ -258,20 +277,38 @@ impl RouterPods {
         if replaced {
             members.pod_replaced(name);
         }
-        self.by_name.insert(
-            name.to_owned(),
-            WatchedPod {
-                uid: uid.clone(),
-                namespace: namespace.clone(),
-                listed: true,
-                terminating: false,
-            },
-        );
+        let held = self
+            .by_name
+            .entry(name.to_owned())
+            .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
+        held.uid.clone_from(uid);
+        held.listed = true;
+        held.terminating = false;
         let written = match ready_address(pod, name, config, default_mesh_port) {
             Some(address) => members.pod_ready(name, address.to_string()),
             None => members.pod_not_ready(name),
         };
         log_pod_change(name, written);
+    }
+
+    /// Ends the pod that holds `name`. Its namesakes are seen again in order,
+    /// so the first takes the name.
+    fn withdraw(
+        &mut self,
+        name: &str,
+        config: &MeshDiscoveryConfig,
+        members: &MemberTable,
+        default_mesh_port: u16,
+    ) {
+        let namesakes = self
+            .by_name
+            .remove(name)
+            .map(|pod| pod.namesakes)
+            .unwrap_or_default();
+        log_pod_change(name, members.pod_deleted(name));
+        for pod in namesakes {
+            self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port);
+        }
     }
 }
 
