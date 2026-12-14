@@ -906,6 +906,8 @@ impl Router {
 
             let mut response = if let Some(denied) = denial {
                 denied
+            } else if let Some(carried) = self.carried_answer(&attempt) {
+                carried
             } else if lease.release_point() == ReleasePoint::AfterDispatch {
                 self.dispatch_once(&attempt, outcome.endpoint).await
             } else {
@@ -991,6 +993,21 @@ impl Router {
             model_label: Cow::Borrowed(model_label),
             endpoint,
         }
+    }
+
+    /// The refusal the streamed path decided for this request and handed
+    /// back, answered once and ahead of dispatch, so no retry places the
+    /// request again.
+    fn carried_answer<T>(&self, attempt: &TypedAttempt<'_, T>) -> Option<Response> {
+        self.policy_registry.engine()?;
+        let named_by = (attempt.model_id == UNKNOWN_MODEL_ID)
+            .then(|| self.worker_of_the_served_model())
+            .flatten();
+        let served = named_by
+            .as_deref()
+            .map_or(attempt.model_id, |worker| worker.model_id());
+        let refusal = HandedBackRefusal::take(attempt.caller, served)?;
+        Some(self.answer_judged("Router::route_typed_request", served, refusal))
     }
 
     /// The one dispatch of a request with retries disabled: the lease frees
@@ -1129,9 +1146,6 @@ impl Router {
                 named_by = self.worker_of_the_served_model();
                 let named = named_by.as_deref();
                 served = named.map_or(route_id, |worker| worker.model_id());
-            }
-            if let Some(refusal) = HandedBackRefusal::take(attempt.caller, served) {
-                return self.answer_judged(site, served, refusal);
             }
             let decider = own.decider(&self.policy_registry);
             // A request an admission holds waits for its turn here,
