@@ -171,8 +171,8 @@ pub async fn auth_middleware(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    // Use one map for authentication and header removal. Drop the guard before the inner call.
-    // Holding a fast load slot across a stream can force later loads on this thread to use
+    // Use one map for authentication and header removal. Drop the guard before `next.run`.
+    // Holding a fast load slot during that call can force later loads on this thread to use
     // the shared reference count, even for other `ArcSwap` instances.
     let keys = auth_config.keys.load();
     if !keys.is_empty() {
