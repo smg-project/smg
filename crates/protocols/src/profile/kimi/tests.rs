@@ -632,34 +632,42 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
                         "allOf": vec![json!({}); 20_000]});
     let idle_either =
         |examples| json!({"type": ["object", "array"], "examples": vec![json!({}); examples]});
-    for (other, cycle) in [
-        (heavy, cycle(0)),
-        (idle, cycle(22_000)),
-        (optional, cycle(42_500)),
-        (finished, contains),
-        (idle_either(19_000), either.clone()),
-        (idle_either(21_000), either),
+    let small_either = json!({"type": ["object", "array"], "required": ["next"], "minItems": 1,
+                              "properties": {"next": {"$ref": "#"}}, "items": {"$ref": "#"},
+                              "allOf": vec![json!({}); 8_000]});
+    let wide_either = json!({"type": ["object", "array"], "allOf": vec![json!({}); 6_000]});
+    let needs_wide_either = json!({"type": "object", "required": ["x"],
+                                   "properties": {"x": wide_either},
+                                   "allOf": vec![json!({}); 22_000]});
+    for (others, cycle) in [
+        (vec![heavy], cycle(0)),
+        (vec![idle], cycle(22_000)),
+        (vec![optional], cycle(42_500)),
+        (vec![finished], contains),
+        (vec![idle_either(19_000)], either.clone()),
+        (vec![idle_either(21_000)], either),
+        (vec![idle_either(30_000), needs_wide_either], small_either),
     ] {
-        for (tools, field) in [
-            ([&other, &cycle], "tools[1].function.parameters"),
-            ([&cycle, &other], "tools[0].function.parameters"),
-        ] {
+        for at in 0..=others.len() {
+            let mut tools: Vec<_> = others.iter().collect();
+            tools.insert(at, &cycle);
             let tools: Vec<_> = tools
                 .iter()
-                .zip(["first", "second"])
-                .map(|(parameters, name)| {
+                .enumerate()
+                .map(|(i, parameters)| {
                     json!({"type": "function", "function": {
-                    "name": name, "strict": true, "parameters": parameters}})
+                    "name": format!("tool{i}"), "strict": true, "parameters": parameters}})
                 })
                 .collect();
             let request: ChatCompletionRequest = serde_json::from_value(json!({
                 "model": "kimi-k3", "tools": tools,
                 "messages": [{"role": "user", "content": "hi"}]}))
             .unwrap();
+            let field = format!("tools[{at}].function.parameters");
             let Err(error) = validate_strict_tool_schemas(&request) else {
                 panic!("served the cycle at {field}");
             };
-            assert_eq!(error.params["field"], field, "{cycle}");
+            assert_eq!(error.params["field"], field.as_str(), "{cycle}");
         }
     }
 }

@@ -302,13 +302,13 @@ fn validate_strict_tool_schemas(
 }
 
 /// Phase by phase, so no tool's later work spends what another's requirements
-/// need. In each phase only tools with work left share it: smallest remaining
-/// demand first, each may spend what its values still buy, cut to an equal
-/// share of what the smaller ones left. Equal demands share one cut, so no
-/// verdict depends on the order of tools. A walk its share cut short reads the
-/// phase again, once, adding an equal share of what the others left unspent,
-/// so no share is withheld for a tool that did not need it. A graph lives only
-/// while funded work remains.
+/// need. In each phase only tools with work left share it, in rounds: smallest
+/// remaining demand first, each walk adds an equal share of what is left to its
+/// grant, capped at what its values buy. Equal demands share one cut, so no
+/// verdict depends on the order of tools. A walk its grant stopped spends that
+/// grant and reads the phase again from its start in the next round, so it
+/// stays unchecked only when no round can add to its grant. Only that start
+/// state is kept, and reading again costs at most one more request's work.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     fn finish(graph: &mut Option<Box<SchemaGraph>>, verdict: &mut Option<bool>) {
         if let Some(graph) = graph.take_if(|graph| graph.stopped || !graph.has_work(PHASES)) {
@@ -323,6 +323,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     let mut verdicts = vec![None; schemas.len()];
     let mut spent = vec![0; schemas.len()];
     let mut left = WORK_PER_REQUEST;
+    let mut rereads = WORK_PER_REQUEST;
     for phases in 0..=PHASES {
         let mut waiting: Vec<_> = (0..schemas.len())
             .filter(|&at| verdicts[at].is_none())
@@ -331,49 +332,47 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                     .as_ref()
                     .is_none_or(|graph| graph.has_work(phases))
             })
-            .map(|at| (demands[at] - spent[at], at))
+            .map(|at| (demands[at] - spent[at], at, 0))
             .collect();
         waiting.sort_unstable();
-        let mut cut = Vec::new();
-        let mut count = waiting.len();
-        for equal in waiting.chunk_by(|a, b| a.0 == b.0) {
-            let share = left / count;
-            for &(demand, at) in equal {
-                let budget = demand.min(share);
-                if graphs[at].is_none() && budget == 0 {
-                    verdicts[at] = Some(false);
+        while !waiting.is_empty() {
+            let mut cut = Vec::new();
+            let mut count = waiting.len();
+            for equal in waiting.chunk_by(|a, b| (a.0, a.2) == (b.0, b.2)) {
+                let (demand, _, granted) = equal[0];
+                let budget = demand.min(granted + left / count);
+                let reread = granted * equal.len();
+                count -= equal.len();
+                if budget == granted || reread > rereads {
+                    for &(_, at, _) in equal {
+                        let graph = graphs[at].take();
+                        verdicts[at] = Some(graph.is_some_and(|graph| graph.has_endless_schema()));
+                    }
                     continue;
                 }
-                let graph =
-                    graphs[at].get_or_insert_with(|| Box::new(SchemaGraph::new(schemas[at])));
-                let before = (budget < demand).then(|| graph.clone());
-                let used = graph.read(phases, budget);
-                spent[at] += used;
-                left -= used;
-                match before {
-                    Some(before) if graph.stopped && !graph.has_endless_schema() => {
-                        cut.push((demand, at, used, before));
+                rereads -= reread;
+                for &(_, at, granted) in equal {
+                    left += granted;
+                    let start = if budget < demand {
+                        graphs[at].clone()
+                    } else {
+                        None
+                    };
+                    let graph =
+                        graphs[at].get_or_insert_with(|| Box::new(SchemaGraph::new(schemas[at])));
+                    let used = graph.read(phases, budget);
+                    if budget < demand && graph.stopped && !graph.has_endless_schema() {
+                        graphs[at] = start;
+                        left -= budget;
+                        cut.push((demand, at, budget));
+                    } else {
+                        spent[at] += used;
+                        left -= used;
+                        finish(&mut graphs[at], &mut verdicts[at]);
                     }
-                    _ => finish(&mut graphs[at], &mut verdicts[at]),
                 }
             }
-            count -= equal.len();
-        }
-        let mut count = cut.len();
-        for equal in cut.chunk_by_mut(|a, b| a.0 == b.0) {
-            let extra = left / count;
-            for (demand, at, used, before) in equal.iter_mut() {
-                if extra > 0 {
-                    spent[*at] -= *used;
-                    left += *used;
-                    let graph = graphs[*at].insert(std::mem::take(before));
-                    let used = graph.read(phases, (*demand).min(*used + extra));
-                    spent[*at] += used;
-                    left -= used;
-                }
-                finish(&mut graphs[*at], &mut verdicts[*at]);
-            }
-            count -= equal.len();
+            waiting = cut;
         }
     }
     verdicts
