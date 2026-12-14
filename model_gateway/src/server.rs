@@ -1421,7 +1421,7 @@ fn control_plane_state(
 }
 
 /// `serving_auth_config` covers inference-serving routes and may include
-/// per-tenant keys; later specs check their queues against its tenants.
+/// per-tenant keys. Queue checks use its tenants for the current and later specs.
 /// `admin_auth_config` is the admin/worker-management
 /// fallback (used when `control_plane_auth_state` is `None`) and must
 /// contain only the shared gateway-wide key, never per-tenant keys.
@@ -1455,11 +1455,6 @@ pub fn build_apps(
         Duration::from_secs(60),
     );
 
-    app_state
-        .context
-        .policy_registry
-        .callers()
-        .follow_serving_keys(serving_auth_config.clone());
     let tenant_resolution_state =
         middleware::TenantResolutionState::new(&app_state.context.router_config)?;
     // The serving auth layer, built once for every route group that takes
@@ -1894,7 +1889,7 @@ pub fn build_apps(
         )
         .with_state(Arc::clone(&app_state))
     };
-    if admin_listener {
+    let apps = if admin_listener {
         // The public `/loads` stays with the data routes: a gateway registered
         // as a worker is polled there by its parent's monitor.
         // The probe routes answer on the admin listener too, so it can be
@@ -1903,16 +1898,20 @@ pub fn build_apps(
             .route("/liveness", get(liveness))
             .route("/readiness", get(readiness))
             .route("/health", get(health));
-        Ok(GatewayApps {
+        GatewayApps {
             admin: Some(finish(control_plane.merge(probes))),
             data: finish(data),
-        })
+        }
     } else {
-        Ok(GatewayApps {
+        GatewayApps {
             data: finish(data.merge(control_plane)),
             admin: None,
-        })
-    }
+        }
+    };
+    policies
+        .callers()
+        .follow_serving_keys(serving_auth_config, policies.engine());
+    Ok(apps)
 }
 
 /// The layer that restates each request's chosen id on the request

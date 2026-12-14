@@ -20,7 +20,7 @@ use tracing_test::traced_test;
 
 use super::*;
 use crate::{
-    app_context::AppContext,
+    app_context::{AppContext, AppContextBuildError, AppContextBuilder},
     config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
     middleware::AuthConfig,
     routers::{
@@ -516,11 +516,18 @@ fn check_warnings<'a>(
     }
 }
 
+fn policies_with_serving_keys(config: &RouterConfig) -> PolicyRegistry {
+    let policies = PolicyRegistry::of_config(config);
+    let auth = AuthConfig::with_tenant_keys(config.api_key.clone(), &config.tenant_api_keys);
+    policies.callers().follow_serving_keys(auth, None);
+    policies
+}
+
 /// At the start and behind each push; a spec of one queue is not warned.
 #[test]
 #[traced_test]
 fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
-    let policies = PolicyRegistry::of_config(&RouterConfig {
+    let policies = policies_with_serving_keys(&RouterConfig {
         grand_central: true,
         ..RouterConfig::default()
     });
@@ -559,7 +566,7 @@ fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
 #[test]
 #[traced_test]
 fn one_warning_names_every_admission_cut_off() {
-    let policies = PolicyRegistry::of_config(&RouterConfig {
+    let policies = policies_with_serving_keys(&RouterConfig {
         grand_central: true,
         ..RouterConfig::default()
     });
@@ -590,7 +597,7 @@ fn a_cap_that_reaches_every_queue_is_not_warned() {
         (r#""auth:acme":{"max_priority":100}"#, &CUT[..]),
         ("", &[r#""priority":-1,"#, ""][..]),
     ] {
-        let policies = PolicyRegistry::of_config(&RouterConfig {
+        let policies = policies_with_serving_keys(&RouterConfig {
             grand_central: true,
             tenant_api_keys: tenant_keys(&["acme"]),
             priority_scheduler_default_max_class: "bulk".to_owned(),
@@ -644,7 +651,7 @@ fn only_a_tenant_the_gateway_can_resolve_can_raise_the_band() {
     let mut expected = Vec::new();
     for (name, config, tenant, reachable) in rows {
         let tenants = format!(r#""{tenant}":{{"max_priority":100}},"*":{{"max_priority":0}}"#);
-        let policies = PolicyRegistry::of_config(config);
+        let policies = policies_with_serving_keys(config);
         engine_on(&policies, queued_under(&tenants, &[name], &CUT, 1).1);
         expected.push((name, (!reachable).then_some("above 0")));
     }
@@ -662,7 +669,7 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     };
     let auth = AuthConfig::with_tenant_keys(None, &config.tenant_api_keys);
     let policies = PolicyRegistry::of_config(&config);
-    policies.callers().follow_serving_keys(auth.clone());
+    policies.callers().follow_serving_keys(auth.clone(), None);
     engine_on(
         &policies,
         queued_under(tenants, &["before_reload"], &CUT, 1).1,
@@ -690,35 +697,29 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     logs_assert(|lines| check_warnings(lines, expected));
 }
 
-#[tokio::test]
-#[traced_test]
-async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
-    let tenants = r#""auth:acme":{"max_priority":100}"#;
-    let config = RouterConfig {
-        tenant_api_keys: tenant_keys(&["other"]),
-        grand_central: true,
-        ..RouterConfig::default()
-    };
-    let policies = Arc::new(PolicyRegistry::of_config(&config));
+fn context_builder(config: RouterConfig, policies: &Arc<PolicyRegistry>) -> AppContextBuilder {
+    AppContext::builder()
+        .client(http_client())
+        .worker_registry(Arc::new(WorkerRegistry::new()))
+        .policy_registry(Arc::clone(policies))
+        .router_config(config)
+        .response_storage(Arc::new(MemoryResponseStorage::new()))
+        .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+        .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+        .worker_monitor(None)
+        .worker_job_queue(Arc::new(OnceLock::new()))
+        .workflow_engines(Arc::new(OnceLock::new()))
+        .mcp_orchestrator(Arc::new(OnceLock::new()))
+}
+
+fn app_state(builder: AppContextBuilder) -> Arc<AppState> {
     let context = Arc::new(
-        AppContext::builder()
-            .client(http_client())
+        builder
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::clone(&policies))
-            .router_config(config)
-            .response_storage(Arc::new(MemoryResponseStorage::new()))
-            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
-            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
-            .worker_monitor(None)
-            .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
-            .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .expect("an app context"),
     );
-    engine_on(&policies, queued_under(tenants, &["before"], &CUT, 1).1);
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         router: Arc::new(Gateway::new(context.worker_registry.clone())),
         probe_state: ProbeState::new(context.inflight_tracker.clone()),
         context,
@@ -728,18 +729,109 @@ async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
         mesh_adapters: None,
         secret_sources: Default::default(),
         secrets: None,
-    });
-    let serving = AuthConfig::with_tenant_keys(None, &tenant_keys(&["acme"]));
-    let admin = AuthConfig::new(None);
-    let _routes =
-        build_app(state, serving, admin, None, 1 << 20, vec![], vec![]).expect("the routes build");
+    })
+}
 
-    let engine = policies.engine().expect("the engine of the start");
-    let (document, spec) = queued_under(tenants, &["pushed"], &CUT, 2);
-    let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
-    assert!(put.is_ok(), "the engine's next number");
-    let expected = [("before", Some("above 0")), ("pushed", None)];
-    logs_assert(|lines| check_warnings(lines, expected));
+#[tokio::test]
+#[traced_test]
+async fn queue_warnings_follow_only_successfully_built_routes() {
+    enum Rebuild {
+        None,
+        Routes,
+        ReloadThenRoutes,
+        InvalidRoutes,
+        InvalidContext,
+    }
+
+    let rows = [
+        ("reachable", "other", "acme", Rebuild::None, false),
+        ("unreachable", "acme", "other", Rebuild::None, true),
+        ("same_tenants", "other", "other", Rebuild::Routes, true),
+        ("replaced", "acme", "acme", Rebuild::Routes, true),
+        ("reloaded", "acme", "acme", Rebuild::ReloadThenRoutes, true),
+        (
+            "invalid_routes",
+            "acme",
+            "acme",
+            Rebuild::InvalidRoutes,
+            false,
+        ),
+        (
+            "invalid_context",
+            "acme",
+            "acme",
+            Rebuild::InvalidContext,
+            false,
+        ),
+    ];
+    let auth_for = |tenant| AuthConfig::with_tenant_keys(None, &tenant_keys(&[tenant]));
+    let build = |state, auth| {
+        build_app(
+            state,
+            auth,
+            AuthConfig::new(None),
+            None,
+            1 << 20,
+            vec![],
+            vec![],
+        )
+    };
+    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let mut expected = Vec::new();
+    for (name, configured, serving, rebuild, warns) in rows {
+        let config = RouterConfig {
+            tenant_api_keys: tenant_keys(&[configured]),
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let policies = Arc::new(PolicyRegistry::of_config(&config));
+        let startup = format!("{name}_startup");
+        engine_on(&policies, queued_under(tenants, &[&startup], &CUT, 1).1);
+        let state = app_state(context_builder(config.clone(), &policies));
+        let mut replacement = config;
+        replacement.tenant_api_keys = tenant_keys(&["other"]);
+        replacement.tenant_resolution.tenant_header_name = "invalid header".to_owned();
+        let invalid = matches!(rebuild, Rebuild::InvalidRoutes)
+            .then(|| app_state(context_builder(replacement.clone(), &policies)));
+        let auth = auth_for(serving);
+        let _routes = build(Arc::clone(&state), auth.clone()).expect("the routes build");
+        match rebuild {
+            Rebuild::None => {}
+            Rebuild::Routes => {
+                let _routes =
+                    build(state, auth_for("other")).expect("the replacement routes build");
+            }
+            Rebuild::ReloadThenRoutes => {
+                auth.replace(AuthConfig::key_map(None, &tenant_keys(&["other"])));
+                let _routes = build(state, auth).expect("the routes build with reloaded keys");
+            }
+            Rebuild::InvalidRoutes => {
+                assert!(build(invalid.expect("invalid route state"), auth_for("other")).is_err());
+            }
+            Rebuild::InvalidContext => {
+                let result = context_builder(replacement, &policies).build();
+                assert!(matches!(
+                    result,
+                    Err(AppContextBuildError::MissingField("tokenizer_registry"))
+                ));
+            }
+        }
+
+        let pushed = format!("{name}_pushed");
+        let engine = policies.engine().expect("the engine of the start");
+        let (document, spec) = queued_under(tenants, &[&pushed], &CUT, 2);
+        let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
+        assert!(put.is_ok(), "the engine's next number");
+        expected.extend([startup, pushed].map(|admission| (admission, warns.then_some("above 0"))));
+    }
+    logs_assert(|lines| {
+        check_warnings(
+            lines,
+            expected
+                .iter()
+                .map(|(name, reason)| (name.as_str(), *reason)),
+        )
+    });
 }
 
 /// A push can lower the wildcard cap while both queues keep their priorities.
@@ -752,7 +844,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
     for (pushed, tenants, band) in [(true, lowered, -100), (false, "", 0)] {
         for (lower, cut) in [(band - 1, false), (band, true), (band + 1, true)] {
             let name = format!("r{}", rows.len());
-            let policies = PolicyRegistry::of_config(&RouterConfig {
+            let policies = policies_with_serving_keys(&RouterConfig {
                 grand_central: true,
                 priority_scheduler_default_max_class: "system".to_owned(),
                 ..RouterConfig::default()
@@ -797,7 +889,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
 #[test]
 #[traced_test]
 fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
-    let policies = PolicyRegistry::of_config(&RouterConfig {
+    let policies = policies_with_serving_keys(&RouterConfig {
         grand_central: true,
         tenant_api_keys: tenant_keys(&["gold", "silver"]),
         ..RouterConfig::default()
@@ -828,9 +920,9 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
             Some("above -5"),
         ),
     ];
-    for (name, tenants, lower, _) in rows {
+    for (generation, (name, tenants, lower, _)) in (1..).zip(rows) {
         let lower = format!(r#""priority":{lower},"#);
-        let (mut document, _) = queued_under(tenants, &[name], &[&lower, ""], 1);
+        let (mut document, _) = queued_under(tenants, &[name], &[&lower, ""], generation);
         document.view.priority = serde_json::from_str(
             r#"{"header":"x-urgency","values":{"rush":70,"slow":-10},"default":4}"#,
         )

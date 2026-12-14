@@ -33,7 +33,7 @@ use std::sync::{
 };
 
 use axum::http::{HeaderMap, HeaderName};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 pub(crate) use smg_grand_central::engine::wire_number;
 use smg_grand_central::{
     document::AppliedSpec,
@@ -85,9 +85,17 @@ pub(crate) struct Callers {
     /// both, or zero for none.
     asked: AtomicU8,
     tenants: ServingTenants,
-    /// The serving keys in force, which a reload swaps; until set, the
-    /// keys of the configuration.
-    serving_keys: RwLock<Option<AuthConfig>>,
+    serving_keys: Mutex<Option<ServingKeys>>,
+}
+
+struct ServingKeys {
+    keys: AuthConfig,
+    last_check: Option<QueueCheck>,
+}
+
+struct QueueCheck {
+    generation: u64,
+    warning: Option<(i32, String)>,
 }
 
 impl Callers {
@@ -105,8 +113,9 @@ impl Callers {
 
     /// Refresh the caller and size flags and check the queues of the new spec.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
-        if self.set_flags(spec) {
-            self.warn_of_queue_out_of_reach(spec);
+        let bands = self.set_flags(spec);
+        if let Some(serving) = self.serving_keys.lock().as_mut() {
+            self.check_queues(serving, spec, bands);
         }
     }
 
@@ -143,34 +152,63 @@ impl Callers {
     }
 
     /// A reload can refile waiting tickets by their original band, so the warning covers new requests.
-    fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
-        let in_force = self
-            .serving_keys
-            .read()
+    fn check_queues(&self, serving: &mut ServingKeys, spec: &AppliedSpec, bands: bool) {
+        let generation = spec.generation();
+        if serving
+            .last_check
             .as_ref()
-            .map(|keys| self.tenants.served_by(keys));
-        let tenants = in_force.as_ref().unwrap_or(&self.tenants);
+            .is_some_and(|checked| checked.generation > generation)
+        {
+            return;
+        }
+        let warning = if bands {
+            self.unreachable_queues(spec, &serving.keys)
+        } else {
+            None
+        };
+        if serving
+            .last_check
+            .as_ref()
+            .is_some_and(|checked| checked.generation == generation && checked.warning == warning)
+        {
+            return;
+        }
+        if let Some((band, cut)) = &warning {
+            warn!(
+                "Grand Central: with the serving identities in force, the admissions `{cut}` \
+                 each have a priority queue that no new request reaches under this spec. \
+                 No caller can reach a band above {band}. Check `view.priority` and the tenant's \
+                 `priority` and `max_priority`, or lower the priority of the queue that takes band {band}."
+            );
+        }
+        serving.last_check = Some(QueueCheck {
+            generation,
+            warning,
+        });
+    }
+
+    fn unreachable_queues(&self, spec: &AppliedSpec, keys: &AuthConfig) -> Option<(i32, String)> {
+        let tenants = self.tenants.served_by(keys);
         let (unlisted, keys) = tenants.candidates(None);
         let (band, cut) = spec
             .engine()
             .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(None, key));
         let cut: Vec<&str> = cut.collect();
-        if cut.is_empty() {
-            return;
-        }
-        let cut = cut.join("`, `");
-        warn!(
-            "Grand Central: with the serving identities in force, the admissions `{cut}` \
-             each have a priority queue that no new request reaches under this spec. \
-             No caller can reach a band above {band}. Check `view.priority` and the tenant's \
-             `priority` and `max_priority`, or lower the priority of the queue that takes band {band}."
-        );
+        (!cut.is_empty()).then(|| (band, cut.join("`, `")))
     }
 
-    /// Checks each later spec against the tenants of `keys`, the serving
-    /// keys a reload swaps, in place of any keys followed before.
-    pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
-        *self.serving_keys.write() = Some(keys);
+    /// Only a successful route build supplies keys. Check the current spec
+    /// at the handoff and read the same live keys when another spec takes effect.
+    pub(crate) fn follow_serving_keys(&self, keys: AuthConfig, engine: Option<&InProcess>) {
+        let mut current = self.serving_keys.lock();
+        let last_check = current
+            .as_mut()
+            .and_then(|serving| serving.last_check.take());
+        let serving = current.insert(ServingKeys { keys, last_check });
+        if let Some(engine) = engine {
+            let spec = engine.spec();
+            self.check_queues(serving, &spec, spec.engine().asks_of_callers().1);
+        }
     }
 
     /// `stated` with the tenant of the request's caller where the spec in
