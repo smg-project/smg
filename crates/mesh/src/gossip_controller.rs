@@ -635,8 +635,13 @@ impl GossipController {
                         Some(entry) => match verdict {
                             Some((_, unreachable_node)) => {
                                 let was = status_of(&entry);
-                                let how = format_args!("failed probe; was {was:?}");
-                                log::info!("{}", member_transition_line(&unreachable_node, how));
+                                log::info!(
+                                    "{}",
+                                    member_transition_line(
+                                        &unreachable_node,
+                                        format_args!("failed probe; was {was:?}")
+                                    )
+                                );
                                 let target_nodes: Vec<NodeState> = read_state
                                     .read()
                                     .values()
