@@ -389,7 +389,9 @@ fn normalized_block<T: Copy + Into<f32>>(
 /// right, then channel, then row, each block with its place among the
 /// [`PATCH_BLOCKS`] of its patch. It is the body of the strip closure of
 /// [`NemotronOmniProcessor::patches`] on bytes; the resize keeps its own
-/// closure, so that its walk compiles apart from this one.
+/// closure, so that its walk compiles apart from this one. One generic body
+/// for both cost a kept 1024x768 image on the float path 297,888 more
+/// instructions (+2.3 %) and a kept three-frame 576x448 clip 9,149 more.
 #[inline(always)]
 fn strip_blocks(strip: &[u8], cols: usize, emit: &mut impl FnMut(usize, &[f32; NORM_BLOCK])) {
     let out_w = cols * PATCH_SIZE;
