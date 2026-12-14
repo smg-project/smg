@@ -1264,6 +1264,25 @@ expect:
     );
 }
 
+/// A leading controller and named gateways are run; a send goes `via` a
+/// gateway the cell names.
+#[test]
+fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
+    let top = "controller: { replicas: [lead] }\ngateways: [a, b]\nworkers:\n";
+    let accepted = edited("workers:\n", top);
+    parse(&accepted).unwrap();
+    let via = |name: &str| {
+        accepted.replacen(
+            "{ as: backlog,",
+            &format!("{{ as: backlog, via: {name},"),
+            1,
+        )
+    };
+    assert!(refusal(&via("c")).contains("no gateway is named `c`"));
+    assert!(refusal(&edited("workers:\n", "gateways: []\nworkers:\n"))
+        .contains("`gateways` names no gateway"));
+}
+
 /// A key of the format that the harness cannot run yet is read, and refused
 /// by name where it stands, before any program starts.
 #[test]
@@ -1291,8 +1310,18 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             .replacen(from, to, 1)
     };
     let cases = [
-        (top("controller: { replicas: [ctl] }"), "`controller`"),
-        (top("gateways: [g1, g2]"), "`gateways`"),
+        (
+            top("controller: { replicas: [lead, standby] }"),
+            "`controller.replicas` beyond one",
+        ),
+        (
+            top("controller: { replicas: [lead], copies: false }"),
+            "`controller.copies`",
+        ),
+        (
+            top("controller: { replicas: [lead], dial: lead }"),
+            "`controller.dial`",
+        ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
@@ -1363,7 +1392,11 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited("      count: 20\n", "      count: 20\n      via: g1\n"),
+            edited("      count: 20\n", "      count: 20\n      via: g1\n").replacen(
+                "workers:\n",
+                "gateways: [g1]\nworkers:\n",
+                1,
+            ),
             "step 4 of the script: `send.via`",
         ),
         (

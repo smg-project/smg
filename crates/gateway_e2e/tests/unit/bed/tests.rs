@@ -19,6 +19,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             url: "http://127.0.0.1:1".to_string(),
             metrics: "http://127.0.0.1:2/metrics".to_string(),
         }],
+        controller: None,
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -190,6 +191,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: PathBuf::from("true"),
     };
     let client = http::client().unwrap();
     for dir in [own.clone(), root.path().join("plans/../plans/only")] {
@@ -237,6 +239,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: PathBuf::from("true"),
     };
     let client = http::client().unwrap();
     for kind in ["symbolic", "hard"] {
@@ -296,6 +299,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: PathBuf::from("true"),
     };
     let client = http::client().unwrap();
     let run = root.path().join("run");
@@ -432,6 +436,7 @@ fn stand_ins() -> Programs {
     Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: PathBuf::from("true"),
     }
 }
 
@@ -806,7 +811,8 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
     let stand_in = script_file(root.path(), &script);
     let programs = Programs {
         gateway: stand_in.clone(),
-        mock_worker: stand_in,
+        mock_worker: stand_in.clone(),
+        controller: stand_in,
     };
     // Three programs start: a worker on each try, then the gateway.
     let (sent, mut words) = mpsc::unbounded_channel();
@@ -1155,8 +1161,8 @@ async fn a_bed_starts_its_workers_then_its_controller_then_its_gateways() {
         ),
         (
             format!("{controller}\nworkers: [{later}]"),
-            "`controller` is not supported yet",
-            vec![],
+            "lead ended: ",
+            vec!["lead.log"],
         ),
         (
             format!("gateways: [g1, g2]\nworkers: [{later}]"),

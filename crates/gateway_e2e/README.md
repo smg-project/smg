@@ -18,10 +18,11 @@ These cells check what a policy spec makes the gateway do: which worker serves a
 
 ## Run the cells
 
-Build the three programs, then run every cell:
+Build the four programs, then run every cell:
 
 ```sh
 cargo build -p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e
+cargo build -p smg-grand-central --features controller,discovery --bin smg-grand-central
 ./target/debug/gateway-e2e run
 ```
 
@@ -31,8 +32,9 @@ ok   plans/single-least-load (1.3 s)
 1 cell: 1 passed, 0 failed
 ```
 
-`gateway-e2e` finds `smg` and `mock-worker` beside itself.
-Name another binary with `--gateway-bin` or `--mock-worker-bin`.
+`gateway-e2e` finds `smg`, `mock-worker` and `smg-grand-central` beside itself.
+Name another binary with `--gateway-bin`, `--mock-worker-bin` or `--controller-bin`.
+The controller is built on a line of its own: its features stay out of the gateway's build.
 A name with no folder is read in the folder the run starts in, and never on the search path.
 
 | Command | What it does |

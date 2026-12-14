@@ -85,6 +85,10 @@ struct RunCmd {
     #[arg(long)]
     mock_worker_bin: Option<PathBuf>,
 
+    /// The controller binary (default: `smg-grand-central` beside this program)
+    #[arg(long)]
+    controller_bin: Option<PathBuf>,
+
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
     /// cell passed)
@@ -191,6 +195,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     let programs = Programs {
         gateway: program(args.gateway_bin, "smg")?,
         mock_worker: program(args.mock_worker_bin, "mock-worker")?,
+        controller: program(args.controller_bin, "smg-grand-central")?,
     };
     let (out, made) = match args.out {
         Some(out) => (out, None),

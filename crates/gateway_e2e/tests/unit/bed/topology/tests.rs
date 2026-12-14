@@ -70,11 +70,24 @@ fn a_cell_that_names_no_gateway_has_one_called_gateway() {
 }
 
 #[test]
-fn a_topology_keeps_the_controller_its_cell_states() {
-    let cell = stating("controller: { replicas: [lead, standby] }\nworkers: [{ name: a }]");
-    let topology = Topology::of(&cell, &[7000, 7001, 7002, 7003]).unwrap();
-    let replicas = topology.controller.map(|controller| controller.replicas);
-    assert_eq!(replicas.unwrap(), ["lead", "standby"]);
+fn a_topology_places_the_leading_replica_first_on_four_ports() {
+    let cell = stating("controller: { replicas: [lead] }\nworkers: [{ name: a }]");
+    assert_eq!(Topology::ports(&cell), 8);
+    let numbers: Vec<u16> = (7000..7008).collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    let leader = ControllerPlace {
+        name: "lead".to_string(),
+        gateway_port: 7000,
+        control_port: 7001,
+        replication_port: 7002,
+        admin_port: 7003,
+    };
+    assert_eq!(topology.controller, Some(leader));
+    assert_eq!(topology.gateways[0].ports, (7004, 7005));
+    assert_eq!(
+        Topology::programs(&cell).unwrap(),
+        ["lead", "gateway", "worker-a"]
+    );
 }
 
 /// A program's name is its log's in the run folder.

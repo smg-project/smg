@@ -377,14 +377,34 @@ impl Cell {
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
+        let controller = self.controller.clone().flatten();
+        let replicas = controller.as_ref().map_or(0, |c| c.replicas.len());
         let unsupported = first_written([
-            (self.controller.is_some(), "`controller`"),
-            (self.gateways.is_some(), "`gateways`"),
+            (self.controller == Some(None), "`controller`"),
+            (replicas > 1, "`controller.replicas` beyond one"),
+            (
+                controller.as_ref().is_some_and(|c| c.copies.is_some()),
+                "`controller.copies`",
+            ),
+            (
+                controller.as_ref().is_some_and(|c| c.dial.is_some()),
+                "`controller.dial`",
+            ),
+            (self.gateways == Some(None), "`gateways`"),
             (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
+        ensure!(
+            controller.is_none() || replicas == 1,
+            "`controller.replicas` names no replica"
+        );
+        let gateways = self.gateways.clone().flatten();
+        ensure!(
+            gateways.as_ref().is_none_or(|names| !names.is_empty()),
+            "`gateways` names no gateway"
+        );
         for flag in self.harness_flags() {
             let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
             if let Some(word) = first_named(&self.gateway.args, words) {
@@ -427,6 +447,10 @@ impl Cell {
             let at = || format!("step {} of the script", index + 1);
             match step {
                 Step::Send(send) => {
+                    if let Some(via) = send.via.clone().flatten() {
+                        let named = gateways.as_ref().is_some_and(|names| names.contains(&via));
+                        ensure!(named, "{}: no gateway is named `{via}`", at());
+                    }
                     send.check(&known, &filled).with_context(at)?;
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);

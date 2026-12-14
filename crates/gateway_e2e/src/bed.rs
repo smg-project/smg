@@ -1,13 +1,17 @@
-//! The programs of one cell: its mock workers and the gateways in front of
-//! them, each where the cell's topology places it.
+//! The programs of one cell: its mock workers, the controller where the cell
+//! states one, and the gateways in front of them, each where the cell's
+//! topology places it.
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateways with their addresses and the cell's spec. The bed is up once
+//! the controller with their addresses and the cell's spec, then the
+//! gateways: under the controller with its address, or else with the
+//! workers' addresses and the cell's spec. The bed is up once
 //! each gateway reads every worker as healthy. A worker stated for later
 //! starts when the bed is told, and every program ends when the bed is
 //! stopped or dropped.
 
+mod controller;
 mod gateway;
 mod ports;
 mod run_folder;
@@ -89,6 +93,8 @@ pub struct Programs {
     pub gateway: PathBuf,
     /// The mock worker.
     pub mock_worker: PathBuf,
+    /// The controller.
+    pub controller: PathBuf,
 }
 
 /// The whole path of the program file that stands at `path`. A bare name
@@ -113,6 +119,9 @@ struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
+    /// The address the gateways dial the controller at, where the cell
+    /// states one.
+    controller: Option<String>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -151,8 +160,8 @@ impl Bed {
     }
 
     /// What `start` does once the cell has passed its check. The bed places
-    /// words that the check refuses yet (`gateways`, `controller`, `joins`):
-    /// its own tests start them from here.
+    /// words that the check refuses yet (`joins`): its own tests start them
+    /// from here.
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
@@ -201,6 +210,7 @@ impl Bed {
     fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
         Self {
             gateways: Vec::new(),
+            controller: None,
             workers: Vec::new(),
             later: Vec::new(),
             programs: Vec::new(),
@@ -222,8 +232,9 @@ impl Bed {
     ) -> Result<()> {
         self.later = topology.later;
         self.start_workers(&topology.workers, deadline).await?;
-        let no_controller = topology.controller.is_none();
-        ensure!(no_controller, "`controller` is not supported yet");
+        if let Some(place) = &topology.controller {
+            self.start_controller(place, deadline).await?;
+        }
         for place in &topology.gateways {
             self.start_gateway(place, cell, deadline).await?;
         }

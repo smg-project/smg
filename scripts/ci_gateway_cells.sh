@@ -25,7 +25,8 @@ run() {
         documents=$?
         # Its error stays last in the log, where the summary's tail shows it.
         [ "$documents" -le 1 ] || exit "$documents"
-        "$harness" run --out "$out"
+        "$harness" run --out "$out" \
+            --controller-bin "$(dirname "$harness")/smg-grand-central"
         cells=$?
         if [ "$cells" = 0 ]; then exit "$documents"; fi
         exit "$cells"
