@@ -6,8 +6,7 @@ use super::*;
 
 /// A changed file is read once it stood still for one poll, never at the
 /// look that first sees it moved; a file that moves again before it
-/// stood still waits one poll more, so an edit in place is not read half
-/// written.
+/// stood still waits one poll more.
 #[test]
 fn a_changed_file_is_read_once_it_stood_still_for_one_poll() {
     let bed = bed(LEAST_LOAD.as_bytes());

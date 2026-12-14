@@ -1,0 +1,15 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  least_load:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - least-load:
+          weight: 1.0
+          kv_pressure_weight: 0.5
+          mean_prefill_tokens: 512
+          default_throughput: 1024.0
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: least_load

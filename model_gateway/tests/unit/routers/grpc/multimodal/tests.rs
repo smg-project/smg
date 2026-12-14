@@ -5,7 +5,9 @@ use std::{
 
 use axum::body::to_bytes;
 use http::StatusCode;
-use llm_multimodal::{hub::HubFetchError, MediaConnectorError, Modality, MultiModalError};
+use llm_multimodal::{
+    hub::HubFetchError, MediaConnectorError, Modality, MultiModalError, TransformError,
+};
 
 use super::{
     config_unavailable_response, encoder_budget::ItemOverEncoderBudget, invalid_multimodal_request,
@@ -198,8 +200,9 @@ async fn invalid_multimodal_input_maps_to_bad_request() {
 /// refuses are the request's own as sent, 400s under
 /// `invalid_multimodal_request`; a clip
 /// over the decoded-size cap and an item over the input cap are 400s
-/// under `media_too_large`; a scratch file that failed on this side and
-/// a preprocessing task that died are 500 `server_error`s; a failure with
+/// under `media_too_large`; a scratch file that failed on this side, a
+/// preprocessing task that died and a buffer the allocator refused to the
+/// preprocessing are 500 `server_error`s; a failure with
 /// no connector verdict keeps the pipeline's own 400 code. The message is
 /// the route's sentence and the cause in every case.
 #[tokio::test]
@@ -313,6 +316,15 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
         ),
         (
             died,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "multimodal_processing_failed",
+            "server_error",
+        ),
+        (
+            anyhow::Error::new(super::process::PreprocessingError::new(
+                "Audio preprocessing failed",
+                TransformError::ReserveRefused("failed to allocate the audio pad".to_string()),
+            )),
             StatusCode::INTERNAL_SERVER_ERROR,
             "multimodal_processing_failed",
             "server_error",

@@ -31,7 +31,7 @@ const ALIAS: &str = "m-latest";
 const HELD_TO_GOLD: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"labels":["tier=gold"]},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-    "bindings":[{"match":{"model":"m","labels":["tier=gold"]},"profile":"p"}]}"#;
+    "bindings":[{"match":{"model":"m"},"labels":["tier=gold"],"profile":"p"}]}"#;
 
 /// The same spec with no label.
 const HELD_TO_NONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -57,8 +57,8 @@ fn planned(model: &str, plan: &str, gold: bool) -> String {
     format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{{items}"first":{turns},"later":{turns}}},
-            "bindings":[{{"match":{{"model":"{model}"{labels}}},"plan":"{plan}",
-                "profiles":{{{encode}"prefill":"first","decode":"later"}}}}]}}"#
+            "bindings":[{{"match":{{"model":"{model}"}}{labels},"plan":"{plan}",
+                "profile":{{{encode}"prefill":"first","decode":"later"}}}}]}}"#
     )
 }
 
@@ -282,9 +282,10 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
     };
     let pair = planned(MODEL, "pd-pair", false);
     let other = planned("other", "pd-pair", false);
-    // A pair's binding that asks a prompt's size, and behind it a binding
-    // that asks nothing: a pair's again, then one of single requests.
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"later"}"#;
+    // A pair's binding that asks a prompt's size, and behind it a pair's
+    // binding that asks nothing: alone, then with one of single requests
+    // behind the two.
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"later"}"#;
     let sized = |behind: &str| {
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
         format!(
@@ -295,7 +296,8 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
         )
     };
     let pairs = sized(&format!(r#"{{"match":{{"model":"m"}},{sides}}}"#));
-    let both = sized(r#"{"match":{"model":"m","phase":["single"]},"profile":"first"}"#);
+    let single = r#"{"match":{"model":"m"},"profile":"first"}"#;
+    let both = sized(&format!(r#"{{"match":{{"model":"m"}},{sides}}},{single}"#));
     for (spec, families) in [
         (None, &["http", "pair"][..]),
         // A single plan alone, then a pair's alone.
@@ -304,7 +306,7 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
         // No binding names the model.
         (Some(other.as_str()), &["http", "pair"][..]),
         // A prompt's size chooses among the model's bindings: pairs
-        // alone, then a pair and single requests.
+        // alone, then pairs and single requests.
         (Some(pairs.as_str()), &["pair"][..]),
         (Some(both.as_str()), &["http", "pair"][..]),
     ] {
@@ -420,11 +422,9 @@ fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
     assert_eq!(names, BTreeSet::from(["epd"]));
 }
 
-/// A model may be bound for its single requests and for its pairs by two
-/// bindings, each for its own phases. Where one lists a label and the
-/// other none, the family of the first is weighed by its labelled workers
-/// and the family of the other keeps its pools' sizes: its requests may go
-/// to every worker of its pools.
+/// The model's pairs take the first binding. Single requests take the next.
+/// The family whose binding lists a label is weighed by its labelled workers.
+/// The other family keeps its pools' sizes.
 #[test]
 fn a_family_another_binding_places_with_no_label_keeps_its_pools_sizes() {
     // The spec's two bindings of `MODEL`: `tier=gold` is listed by the
@@ -436,9 +436,9 @@ fn a_family_another_binding_places_with_no_label_keeps_its_pools_sizes() {
         format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,"view":{{"labels":["tier=gold"]}},
                 "profiles":{{"p":{turns},"first":{turns},"later":{turns}}},
-                "bindings":[{{"match":{{"model":"m","phase":["single"]{one}}},"profile":"p"}},
-                    {{"match":{{"model":"m","phase":["prefill","decode"]{pair}}},"plan":"pd-pair",
-                        "profiles":{{"prefill":"first","decode":"later"}}}}]}}"#
+                "bindings":[{{"match":{{"model":"m"}}{pair},"plan":"pd-pair",
+                        "profile":{{"prefill":"first","decode":"later"}}}},
+                    {{"match":{{"model":"m"}}{one},"profile":"p"}}]}}"#
         )
     };
     let http = ConnectionMode::Http;

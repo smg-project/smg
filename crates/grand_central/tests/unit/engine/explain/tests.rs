@@ -35,7 +35,6 @@ fn naming_engine(generation: u64) -> Engine {
     ]
     .map(|(model, plan, decode_profile)| Binding {
         model: model.into(),
-        phases: vec![],
         plan,
         profile: 1,
         decode_profile,

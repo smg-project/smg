@@ -1,0 +1,41 @@
+shows: Under a manual profile the sessions rule's assignment places a request with no key too, so with min_group the requests with no key pass over the worker that holds a key, though it holds fewer requests.
+
+workers:
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+    args: [--gen-ms, "60000"]
+  - name: c
+    args: [--gen-ms, "60000"]
+
+script:
+  # `b` and `c` state they are overloaded, so the one keyed request goes
+  # to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: b, waiting: 8 }
+  - until:
+      gateway_reads: { worker: c, waiting: 8 }
+  - send: { as: keyed, open: true, headers: { x-session-id: talk-1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      gateway_reads: { worker: b, running: 0, waiting: 0 }
+  - until:
+      gateway_reads: { worker: c, running: 0, waiting: 0 }
+  # No key: `a` holds one key, `b` and `c` none, however many requests
+  # with no key they take.
+  - send: { as: unkeyed, count: 20, open: true }
+
+expect:
+  # `b` and `c` split the 20 at random: none for either lies over four
+  # standard deviations below 10. The fewest requests in flight would
+  # send `a` a share once `b` and `c` hold more.
+  - received: { a: 1, b: { min: 1 }, c: { min: 1 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-rule }
+      is: 21

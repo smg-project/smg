@@ -1,5 +1,5 @@
 //! An encode request whose binding holds its workers to labels
-//! (`match.labels`). Each of its three lists is decided among the workers
+//! (`labels`). Each of its three lists is decided among the workers
 //! that carry them, ahead of the request's demand, and a list the labels
 //! leave nobody sheds the request under the labels' name. Beside those: a
 //! request with no item, the order the lists answer in, what stands ahead
@@ -25,7 +25,7 @@ fn gold(model: &str) -> AppliedSpec {
     let rest = document.bindings[0].clone();
     let mut held = rest.clone();
     held.matcher.model = model.into();
-    held.matcher.labels = vec!["tier=gold".into()];
+    held.labels = vec!["tier=gold".into()];
     document.bindings = vec![held, rest];
     document.view.labels = vec!["tier=gold".into()];
     let catalog = StageRegistry::builtin().holding_labels();

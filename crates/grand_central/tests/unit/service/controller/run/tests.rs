@@ -55,6 +55,155 @@ fn config(args: &[&str]) -> Result<Config, ConfigError> {
     parse(args).config_with(|_| None)
 }
 
+#[test]
+fn replica_settings_compare_effective_poll_and_overload_flags() {
+    let flags = |args: &[&str]| config(args).expect("valid flags").replica_flags();
+    let stock = flags(&[]);
+    let wasm = format!("[{},", cfg!(feature = "wasm"));
+    assert!(
+        String::from_utf8_lossy(&stock).starts_with(&wasm),
+        "the build's wasm host"
+    );
+    for pair in [
+        ["--load-monitor-interval-ms", "500"],
+        ["--worker-overload-waiting-requests", "4"],
+        ["--worker-overload-token-usage", "0.625"],
+    ] {
+        assert_ne!(stock, flags(&pair), "{pair:?}");
+    }
+    assert_eq!(stock, flags(&["--load-monitor-interval-ms", "10000"]));
+    assert_eq!(stock, flags(&["--shutdown-settle-secs", "1"]));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_selectors_independent_of_order() {
+    let flags = |a, b| {
+        config(&["--service-discovery", "--selector", a, b])
+            .expect("Kubernetes discovery")
+            .replica_flags()
+    };
+    let selected = flags("app=chat", "env=dev");
+    assert_eq!(selected, flags("env=dev", "app=chat"));
+    assert_ne!(selected, flags("env=prod", "app=chat"));
+    assert_ne!(selected, config(&[]).expect("no discovery").replica_flags());
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_the_resolved_consul_catalog() {
+    use std::{env, process::Command};
+
+    const NAME: &str =
+        "service::controller::run::tests::replica_settings_compare_the_resolved_consul_catalog";
+    const ALONE: &str = "SMG_TEST_CONSUL_CATALOG";
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env(ALONE, "1")
+            .env("CONSUL_HTTP_ADDR", "catalog-a:8501")
+            .env("CONSUL_HTTP_SSL", "true")
+            .env("CONSUL_HTTP_TOKEN", "test-token")
+            .output()
+            .expect("an isolated Consul environment");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        return;
+    }
+
+    let flags = |service, extra: &[&str]| {
+        let mut args = vec![
+            "--discovery-provider",
+            "consul",
+            "--consul-service",
+            service,
+        ];
+        args.extend_from_slice(extra);
+        config(&args).expect("Consul discovery").replica_flags()
+    };
+    let resolved = flags("workers", &[]);
+    let address = |url| flags("workers", &["--consul-address", url]);
+    assert_eq!(resolved, address("https://catalog-a:8501/"));
+    assert_ne!(resolved, address("https://catalog-b:8501"));
+    assert_ne!(resolved, flags("others", &[]));
+    assert_ne!(resolved, flags("workers", &["--consul-datacenter", "east"]));
+    assert_ne!(
+        resolved,
+        flags("workers", &["--discovery-check-interval-secs", "7"])
+    );
+    assert!(!String::from_utf8_lossy(&resolved).contains("test-token"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_slurm_jobs_by_name() {
+    let flags = |a, b| {
+        config(&[
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            a,
+            "--slurm-job-name",
+            b,
+        ])
+        .expect("Slurm discovery")
+        .replica_flags()
+    };
+    let jobs = flags("one", "two");
+    assert_eq!(jobs, flags("two", "one"));
+    assert_ne!(jobs, flags("one", "three"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_values_as_the_providers_read_them() {
+    let pods = |source| {
+        let args = [
+            "--service-discovery",
+            "--selector",
+            "app=chat",
+            "--model-id-from",
+            source,
+        ];
+        config(&args).expect("Kubernetes discovery").replica_flags()
+    };
+    assert_eq!(pods("namespace"), pods("NAMESPACE"));
+    assert_ne!(pods("namespace"), pods("label:model"));
+
+    let account = |account| {
+        let args = [
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            "one",
+            "--slurm-account",
+            account,
+        ];
+        config(&args).expect("Slurm discovery").replica_flags()
+    };
+    assert_eq!(account("ML-Team"), account("ml-team"));
+    assert_ne!(account("ml-team"), account("other"));
+
+    let file = |path: &str| {
+        let args = ["--discovery-provider", "file", "--discovery-file", path];
+        config(&args).expect("file discovery").replica_flags()
+    };
+    let absolute = std::env::current_dir()
+        .expect("a working directory")
+        .join("workers.json");
+    let absolute = absolute.to_str().expect("a UTF-8 path");
+    assert_eq!(file("workers.json"), file(absolute));
+}
+
 #[cfg(feature = "discovery")]
 #[test]
 fn the_discovery_flags_reach_the_configuration() {
@@ -80,10 +229,14 @@ fn the_discovery_flags_reach_the_configuration() {
     assert!(settings.credential().is_some());
     assert_eq!(configured, config(&args).expect("the same settings"));
     assert_ne!(configured, config(&args[..6]).expect("without a key"));
+    let flags = |args: &[&str]| config(args).expect("valid arguments").replica_flags();
+    assert_eq!(flags(&args), flags(&args[..6]));
     let mut other_file = args;
     other_file[3] = "/run/other.json";
     assert_ne!(configured, config(&other_file).expect("another manifest"));
+    assert_ne!(flags(&args), flags(&other_file));
     let disaggregated = [&args[..], &["--prefill-selector", "role=prefill"]].concat();
+    assert_ne!(flags(&args), flags(&disaggregated));
     assert_ne!(
         configured,
         config(&disaggregated).expect("another set of roles")
@@ -97,6 +250,7 @@ fn the_discovery_flags_reach_the_configuration() {
     ] {
         let timed = [&args[..], &[flag, "7"]].concat();
         let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured.replica_flags(), other.replica_flags(), "{flag}");
         assert_ne!(configured, other, "{flag}");
         let stock = [&args[..], &[flag, default]].concat();
         let same = config(&stock).expect("the default, stated");
@@ -732,17 +886,18 @@ async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
     let dials = Some(Arc::clone(&handed));
     let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the handed connector");
-    assert!(Arc::ptr_eq(connector, &handed));
+    assert!(Arc::ptr_eq(&held.registration_connector(), &handed));
 
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let dir = tempfile::tempdir().expect("a temp dir");
     let source = SpecSource::Store(dir.path().to_owned());
     let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the stock bind's connector");
-    assert!(!Arc::ptr_eq(connector, &handed));
+    let connector = held.registration_connector();
+    assert!(!Arc::ptr_eq(&connector, &handed));
     assert_eq!(format!("{connector:?}"), "GrpcConnector");
+    // Two asks answer one allocation: the stock bind handed it.
+    assert!(Arc::ptr_eq(&connector, &held.registration_connector()));
 }
 
 /// A spec file's document names the stages the run is handed: a stage
@@ -852,9 +1007,11 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
-    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
-    let untold = format!("{rule}      rule_placed: untold\n");
+    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n\
+        profiles:\n  q:\n    pick: random\nbindings:\n  \
+        - plan: pd-pair\n    profile:\n      prefill: q\n      decode: q\n";
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
+    let untold = format!("{rule}    rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -863,8 +1020,8 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     };
     for document in [
         pair.to_string(),
-        format!("{pair}{rule}"),
-        format!("{pair}{untold}"),
+        format!("{pair}    sessions: sticky\n{rule}"),
+        format!("{pair}    sessions: sticky\n{untold}"),
     ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
@@ -1125,6 +1282,34 @@ fn a_force_variable_set_to_zero_does_not_force_and_an_empty_one_is_unset() {
     assert!(!truthy(None));
 }
 
+#[test]
+fn the_listener_help_distinguishes_plaintext_replication_from_mutual_tls() {
+    let command = <Cli as clap::CommandFactory>::command();
+    let help = |id: &str| {
+        command
+            .get_arguments()
+            .find(|arg| arg.get_id() == id)
+            .and_then(|arg| arg.get_help())
+            .expect("the flag has help")
+            .to_string()
+    };
+    let listen = help("replication_listen");
+    assert!(
+        listen.contains("--identity-as-told replication"),
+        "{listen}"
+    );
+    assert!(listen.contains("--replication-client-ca"), "{listen}");
+    let identity = help("identity_as_told");
+    assert!(identity.contains("Replicate"), "{identity}");
+    assert!(identity.contains("client certificate"), "{identity}");
+    let ca = help("replication_client_ca");
+    assert!(
+        ca.contains("--tls-cert") && ca.contains("--tls-key"),
+        "{ca}"
+    );
+    assert!(ca.contains("without its controller ID"), "{ca}");
+}
+
 /// The flag's long help says how YAML reads: an operator meets the rule
 /// before a start refuses a number where a field takes text.
 #[test]
@@ -1136,6 +1321,22 @@ fn the_spec_files_help_says_how_yaml_reads() {
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("quoted where a field takes text"), "{help}");
     assert!(words.contains("a key with no value is null"), "{help}");
+}
+
+/// The store flag's long help states the start's rule: a newer file that
+/// does not run is passed over, as the bind passes it over.
+#[test]
+fn the_spec_stores_help_says_a_start_runs_the_newest_file_that_runs() {
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_long_help()
+        .to_string();
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rule = "The newest generation on file that runs is applied at the start";
+    assert!(words.contains(rule), "{help}");
+    assert!(
+        !words.contains("one that does not run refuses the start"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -1368,20 +1569,20 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 /// too, match by a tenant or by a priority band, or name a canary: the
 /// service states both of every request, a pair's too, and hands a decode
 /// decided again its pair's first decision. An `epd` binding stands there
-/// as a pair's does, with a canary too. A binding of one profile beside
-/// the pair may name a target source in its key: a frame's number is read
-/// off the binding its own facts find. It stands beside a match by the
-/// estimated uncached tokens too, where no estimate chooses its binding.
-/// What every host refuses there ends the start on the refusal's words, by
-/// its own path: a target source that a request's estimate could choose
-/// where its whole prompt finds a binding that names none.
+/// as a pair's does, with a canary too. The view can name a target
+/// source beside either a pair or a match by estimated uncached tokens.
+/// A start reports the source's path where a prompt beyond an estimate's
+/// upper bound finds no fallback binding.
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let dir = tempfile::tempdir().expect("a directory");
-    let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
+    let head = "apiVersion: smg.policy/v1\ntenants: {acme: {}}\n\
+        view:\n  headers: [x-session-id]\nprofiles:\n  \
+        p:\n    pick: random\n  q:\n    pick: random\n  \
+        r:\n    pick: random\nbindings:\n";
     let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
-    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
-    let epd = "plan: epd\n    profiles:\n      encode: r\n      prefill: p\n      decode: q\n";
+    let pair = "plan: pd-pair\n    profile:\n      prefill: p\n      decode: q\n";
+    let epd = "plan: epd\n    profile:\n      encode: r\n      prefill: p\n      decode: q\n";
     let paired = format!("{head}{long}    {pair}  - {pair}");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -1394,24 +1595,27 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let started = start(SpecSource::Store(store)).await;
     assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
     let (tenant, band) = (
         "      tenant: acme\n",
         "      priority:\n        min: 100\n",
     );
-    let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
-    // A binding of one profile, keyed with a target source.
-    let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    let canary = "    canary:\n      percent: 5\n      profile:\n        prefill: r\n";
+    let keyed = head.replace(
+        "profiles:\n",
+        "  routing_key:\n    sources:\n      - header: x-routing-key\n      - header: x-target\n        target: true\nprofiles:\n",
+    );
+    let named = "  - match:\n      model: other\n    profile: r\n";
     // Two bindings of one profile, the first of which matches by the
     // estimated uncached tokens.
     let estimated =
         "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
     for served in [
-        // No estimate chooses the keyed binding: it answers for its model.
-        format!("{head}{named}{estimated}"),
+        // The whole prompt always finds a binding for the view's target.
+        format!("{keyed}{named}{estimated}"),
         paired,
-        format!("{head}{long}    {pair}  - {pair}{named}"),
-        format!("{head}{long}    {pair}{rule}  - {pair}"),
+        format!("{keyed}{long}    {pair}  - {pair}{named}"),
+        format!("{head}{long}    {pair}    sessions: sticky\n  - {pair}{rule}"),
         format!("{head}{long}{tenant}    {pair}  - {pair}"),
         format!("{head}{long}{band}    {pair}  - {pair}"),
         format!("{head}{long}    {pair}{canary}  - {pair}"),
@@ -1427,13 +1631,13 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 
-    // The second of those two, keyed with a target source: the estimate
-    // gives it requests whose whole prompts find the first, which names
-    // none. The source stays refused there.
-    let keyed = "    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
-    let path = "bindings[1].routing_key.sources[1].target";
+    // A prompt over the upper bound finds no binding to read its target,
+    // under the hash ring keyed by no prefix: the profile that reads it.
+    let path = "view.routing_key.sources[1].target";
     let what = "a target source chosen by a request's estimated uncached tokens";
-    let refused = format!("{head}{estimated}{keyed}");
+    let ring = "profiles:\n  ring:\n    score: [consistent-hash]\n    pick: best\n";
+    let unmatched = "  - match:\n      uncached_tokens:\n        max: 1\n    profile: ring\n";
+    let refused = format!("{}{unmatched}", keyed.replace("profiles:\n", ring));
     std::fs::write(&file, &refused).expect("the file");
     match start(SpecSource::File(file.clone())).await {
         Err(

@@ -851,7 +851,8 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
     assert!(single.is_ok(), "{:?}", single.err());
     let side = shadowed(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"live","decode":"live"},"shadow":{"decode":"p"}}"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"live","decode":"live"},
+            "shadow":{"decode":"p"}}"#,
     );
     let side = side.expect("a side's shadow may name a plugin");
     // The plugin is shown the decodes: a host writes that side's rows.

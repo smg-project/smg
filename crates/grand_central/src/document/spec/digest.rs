@@ -7,7 +7,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
+    PrioritySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, SignalSpec, SpecError, TenantSpec,
+    ViewSpec,
 };
 
 impl PolicySpec {
@@ -36,6 +37,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -50,6 +52,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -79,6 +82,8 @@ struct Lineless<'a> {
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: &'a BTreeMap<String, SessionsSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     admissions: &'a BTreeMap<String, Admission>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     tenants: &'a BTreeMap<String, TenantSpec>,
@@ -96,6 +101,8 @@ struct Lineless<'a> {
 #[derive(Serialize)]
 struct ViewHashed<'a> {
     headers: &'a [String],
+    #[serde(skip_serializing_if = "is_default::<PrioritySpec>")]
+    priority: &'a PrioritySpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     block_size: Option<u32>,
     boundaries: &'a [u32],
@@ -108,6 +115,8 @@ struct ViewHashed<'a> {
     zones: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     engines: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_key: Option<&'a RoutingKeySpec>,
 }
 
 impl<'a> ViewHashed<'a> {
@@ -117,6 +126,7 @@ impl<'a> ViewHashed<'a> {
     fn of(view: &'a ViewSpec) -> Option<Self> {
         let ViewSpec {
             headers,
+            priority,
             block_size,
             boundaries,
             max_block_hashes,
@@ -124,9 +134,11 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key,
         } = view;
         (!is_default(view)).then_some(Self {
             headers,
+            priority,
             block_size: *block_size,
             boundaries,
             max_block_hashes: *max_block_hashes,
@@ -134,6 +146,7 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key: routing_key.as_ref(),
         })
     }
 }

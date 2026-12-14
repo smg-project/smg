@@ -3,6 +3,24 @@
 
 use super::*;
 
+#[test]
+fn the_old_and_new_scope_keys_mean_one_limit() {
+    let read = |scope: &str| {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}\nprofiles:\n  p: {{pick: random}}\n\
+             admissions:\n  batch:\n    rate_limits:\n      - requests_per_minute: 1\n        {scope}\n"
+        );
+        let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("a document with one rate limit");
+        (doc.digest().expect("a digest"), doc)
+    };
+    let tenant = read("");
+    assert_eq!(read("shared: false"), tenant);
+    assert_eq!(read("by: tenant"), tenant);
+    let shared = read("shared: true");
+    assert_eq!(read("by: admission"), shared);
+    assert_ne!(tenant.0, shared.0);
+}
+
 /// The digest names the document, not the file: the form (YAML or JSON,
 /// the order of the keys, a comment) and the `generation` line leave it
 /// as it was, and any other field moves it. Its input is the document's
@@ -97,6 +115,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
     };
     let admissions = BTreeMap::from([("held".to_owned(), least_admission())]);
     let tenants = BTreeMap::from([("acme".to_owned(), TenantSpec::default())]);
+    let sessions = PolicySpec::preset("manual").expect("a preset").sessions;
     let changed = [
         (
             "admissions",
@@ -158,6 +177,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "profiles",
             PolicySpec {
                 profiles,
+                ..base.clone()
+            },
+        ),
+        (
+            "sessions",
+            PolicySpec {
+                sessions,
                 ..base.clone()
             },
         ),

@@ -14,7 +14,7 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::{Bounds, ShadowSpec},
+    document::spec::{Bounds, CanarySpec, ProfileNames, ShadowSpec},
     engine::{
         in_process::with_shadow::tests::{Rule, Takes},
         view::Header,
@@ -106,9 +106,12 @@ fn canaried_spec(
         sides.insert(side, second);
     }
     let sides = serde_json::to_string(&sides).expect("the sides");
-    let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
-    document.bindings[0].canary = serde_json::from_str(&canary).ok();
-    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let canary = format!(r#"{{ "profile": {sides}, {by} }}"#);
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
+    document.bindings[0].canary = Some(canary);
     edit(&mut document);
     let digest = document.digest().expect("a digest");
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
@@ -412,13 +415,15 @@ fn a_spec_applied_between_a_pairs_two_calls_decides_by_the_pairs_bit() {
     let by_a_tenant = r#""tenants": ["gold"]"#;
     let swapped = |document: &mut PolicySpec| {
         let binding = &mut document.bindings[0];
-        let own = binding
-            .profiles
-            .insert("decode".into(), "canary-decode".into());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        let own = sides.insert("decode".into(), "canary-decode".into());
         let canary = binding.canary.as_mut().expect("the canary");
-        canary
-            .profiles
-            .insert("decode".into(), own.expect("a side"));
+        let ProfileNames::Sides(sides) = &mut canary.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("decode".into(), own.expect("a side"));
     };
     let plain = |document: &mut PolicySpec| document.bindings[0].canary = None;
     let every_pair = r#""percent": 100"#;

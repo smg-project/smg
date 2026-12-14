@@ -87,9 +87,9 @@ fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "header": { "name": "x-canary", "values": ["on"] },
-                "profiles": { "encode": "next-encoders", "prefill": "next-prefills",
+                "profile": { "encode": "next-encoders", "prefill": "next-prefills",
                               "decode": "next-decodes" } } }
           ]
         }"#,
@@ -170,12 +170,12 @@ fn an_encode_frame_beside_a_match_is_asked_the_canary_of_the_binding_its_facts_f
           },
           "bindings": [
             { "match": { "prompt_tokens": { "min": 100 } }, "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "header": { "name": "x-canary", "values": ["on"] },
-                "profiles": { "encode": "long-encoders", "prefill": "long-prefills" } } },
+                "profile": { "encode": "long-encoders", "prefill": "long-prefills" } } },
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
-              "canary": { "percent": 100, "profiles": { "prefill": "short-prefills" } } }
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "canary": { "percent": 100, "profile": { "prefill": "short-prefills" } } }
           ]
         }"#,
     )

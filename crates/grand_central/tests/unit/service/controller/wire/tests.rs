@@ -317,9 +317,11 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
             "decode": { "filter": ["media"], "pick": "random" },
             "quiet": { "pick": "random" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "ttl_s": 600 } },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
-            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": { "sticky_header": "x-session-id", "ttl_s": 600 } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": "sticky" },
             { "match": { "model": "*" }, "profile": "quiet" }
           ]
         }"#;
@@ -642,6 +644,12 @@ fn demanded() -> (proto::Demands, Demands) {
         output_window: 512,
         decoding: 3,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision: true,
+        references_unless_stripped: proto::demands::References::Worker.into(),
+        media_hints: true,
+        media_detail: true,
     };
     let read = Demands {
         runtime: 7,
@@ -651,6 +659,12 @@ fn demanded() -> (proto::Demands, Demands) {
         output_window: 512,
         decoding: 3,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision: true,
+        references_unless_stripped: References::Worker,
+        media_hints: true,
+        media_detail: true,
     };
     (stated, read)
 }
@@ -1345,6 +1359,10 @@ fn a_limits_shed_names_the_amount_with_no_room() {
         (
             decision::LimitAmount::CachedTokens,
             proto::LimitAmount::CachedTokens,
+        ),
+        (
+            decision::LimitAmount::InputTokens,
+            proto::LimitAmount::InputTokens,
         ),
     ] {
         let limited = Decision::Shed(Shed {

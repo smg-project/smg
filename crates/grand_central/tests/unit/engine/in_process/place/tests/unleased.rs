@@ -67,10 +67,10 @@ fn heard_under(edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProcess, Arc<N
 }
 
 /// Names the request's own id as the one source of a routing value of
-/// `document`'s first binding: a request under it states a key, so the
+/// `document`: a request under it states a key, so the
 /// call makes it, and its placement names the id.
 fn keyed_by_id(document: &mut PolicySpec) {
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -1199,7 +1199,7 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
         "view":{"labels":["tier=gold"]},
         "profiles":{"live":{"filter":["healthy","not-overloaded","not-tried"],
                             "score":["least-load"],"pick":"best"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"live"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"live"}]}"#;
     let counting = holding(&serde_json::from_str(text).expect("a well-formed document"));
     for (engine, owes) in [(turned_among_gold(false), false), (counting, true)] {
         let words = engine.loaded().document;

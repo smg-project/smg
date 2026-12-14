@@ -807,9 +807,9 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
 pub(super) fn sticky(document: &mut PolicySpec) {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
 }
 
 /// Beside a side its binding's sessions rule placed, the side's shadow is
@@ -1650,8 +1650,6 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             assert_eq!(pair, alone, "{preset}, seed {seed}");
         }
         let handed = std::mem::take(&mut *opens.lock());
-        // Each side that was asked opened its scope once, over rows that
-        // carry its side's veto.
         let said = side_kinds(&host);
         let asked = said.map(|side| side.iter().sum::<u64>() - side[3]);
         assert_eq!(

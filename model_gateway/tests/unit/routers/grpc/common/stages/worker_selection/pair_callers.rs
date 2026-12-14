@@ -8,8 +8,8 @@
 //! labels of its own beside a match on the prompt's size, a shadow for each
 //! side beside such a match, such a shadow under a sessions rule, a
 //! canary's decode profile chosen by the prompt's size, a ring on its
-//! decode side beside such a match, a routing key of its own beside such a
-//! match, and a match on the estimate of a prompt's uncached tokens. Each
+//! decode side beside such a match, a sessions rule keyed by its own header,
+//! and a match on the estimate of a prompt's uncached tokens. Each
 //! spec is checked by the gateway's own check over its own table, and
 //! pairs are placed under it.
 
@@ -30,10 +30,7 @@ use super::{
 };
 use crate::{
     config::RouterConfig,
-    middleware::{
-        scheduler::{Class, StaticTenantPolicyResolver},
-        TenantRequestMeta,
-    },
+    middleware::TenantRequestMeta,
     policies::{
         kv_index::{
             event_monitor::{bench_support::IndexFeed, KvEventMonitor},
@@ -78,11 +75,10 @@ impl Scorer for SaysProfile {
 /// `pd-pair` bindings differ in their prefill profile: the pairs of
 /// [`OWN_TENANT`] go to `own`, every other pair in the band of
 /// `interactive` or over it to `high`, and the rest to `rest`. Each
-/// profile's scorer says its name. The catalog is that of a gateway whose
-/// scheduler is on, and every tenant's highest class is `system`.
+/// profile's scorer says its name. The catalog states a request's tenant.
 fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"decode"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"decode"}}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -92,15 +88,14 @@ fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
         high = sides("high"),
         rest = sides("rest"),
     );
-    let stating = |stages: StageRegistry| stages.stating_tenants().stating_priorities();
-    pair_stage_under(stating, &bindings)
+    pair_stage_under(StageRegistry::stating_tenants, &bindings)
 }
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under the
 /// spec of `bindings`. Its profiles are `own`, `high` and `rest`, each with
 /// a scorer that says its name, and `decode`, which says nothing. The spec
 /// is checked over the table `table` makes of the stock stages and those
-/// scorers. Every tenant's highest class is `system`.
+/// scorers. The spec caps every tenant at 200.
 fn pair_stage_under(
     table: impl FnOnce(StageRegistry) -> StageRegistry,
     bindings: &str,
@@ -118,6 +113,7 @@ fn pair_stage_under(
     let stages = table(stages);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"{OWN_TENANT}":{{}},"*":{{"max_priority":200}}}},
             "profiles":{{"own":{{"score":["own"],"pick":"best"}},
                          "high":{{"score":["high"],"pick":"best"}},
                          "rest":{{"score":["rest"],"pick":"best"}},
@@ -126,10 +122,10 @@ fn pair_stage_under(
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = &stage.policy_registry;
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    policies.callers().set_classes(classes);
-    engine_on(policies, spec.expect("the table takes the spec"));
+    engine_on(
+        &stage.policy_registry,
+        spec.expect("the table takes the spec"),
+    );
     (stage, registry, said)
 }
 
@@ -165,7 +161,8 @@ pub(super) fn said_since(said: &Said) -> Vec<&'static str> {
 /// A pair's first selection states the request's caller off its input, with
 /// a budget and with none: the tenant's own profile takes the pairs of its
 /// tenant and no other's, and the bands' profile another tenant's pair in a
-/// band over `default`. A pair whose input holds no meta states no caller.
+/// band over `default`. A pair with no tenant meta still matches by its
+/// priority header.
 #[tokio::test]
 async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = pair_stage();
@@ -175,7 +172,8 @@ async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
             (Some(OWN_TENANT), Some("interactive"), "own"),
             (Some("auth:other"), None, "rest"),
             (Some("auth:other"), Some("interactive"), "high"),
-            (None, Some("interactive"), "rest"),
+            (None, Some("interactive"), "high"),
+            (None, None, "rest"),
         ] {
             let mut ctx = pair_ctx(&registry, tenant, class, budget);
             stage.execute(&mut ctx).await.expect("a pair");
@@ -187,8 +185,8 @@ async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
 
 /// A pair's retry holds the request no more. It states the body's limit
 /// as the decode's first answer kept it, under the budget the demand
-/// holds, and the caller again off the meta the build kept. So the binding
-/// its caller names decides each retry as it decided the first attempt.
+/// holds. The build kept the caller's meta and the priority header, so
+/// the same binding decides each retry as decided the first attempt.
 /// The caller is read where the retry is made, as a single retry reads it:
 /// a retry whose meta names another tenant goes by that tenant's binding.
 #[tokio::test]
@@ -240,8 +238,8 @@ async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
 async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     let bindings = format!(
         r#"{{"match":{{"model":"*"}},
-            "plan":"pd-pair","profiles":{{"prefill":"rest","decode":"decode"}},
-            "canary":{{"profiles":{{"prefill":"own","decode":"high"}},
+            "plan":"pd-pair","profile":{{"prefill":"rest","decode":"decode"}},
+            "canary":{{"profile":{{"prefill":"own","decode":"high"}},
                        "tenants":["{OWN_TENANT}"]}}}}"#
     );
     let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
@@ -280,10 +278,10 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
 async fn a_canarys_pair_beside_two_decode_profiles_is_decided_by_its_own_binding() {
     let bindings = format!(
         r#"{{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
-            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"high"}},
-            "canary":{{"profiles":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
+            "plan":"pd-pair","profile":{{"prefill":"decode","decode":"high"}},
+            "canary":{{"profile":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
            {{"match":{{"model":"*"}},
-            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"rest"}}}}"#
+            "plan":"pd-pair","profile":{{"prefill":"decode","decode":"rest"}}}}"#
     );
     let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
     let (stage, registry, said) = pair_stage_under(own, &bindings);
@@ -394,15 +392,15 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         }
     }
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=gold"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "second":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","prompt_tokens":{{"min":8}},
-                           "labels":["tier=gold"]}},{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
+                  "labels":["tier=gold"],{sides}}},
                 {{"match":{{"model":"*"}},{sides}}}]}}"#
     );
     host(&stage, &text);
@@ -437,7 +435,7 @@ async fn a_long_prompts_pair_is_held_to_the_labels_of_its_own_binding() {
 }
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
-/// spec whose one `pd-pair` binding states a sessions rule and a shadow
+/// spec whose one `pd-pair` binding names a sessions rule and a shadow
 /// for each side. The rule keys a pair by the header `x-talk`, leaves a
 /// new key to each side's profile and holds no cap. The live profiles and
 /// the shadows' one take their workers in turn.
@@ -450,9 +448,10 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "profiles":{"first":{"pick":"round-robin"},
                     "second":{"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535}},
         "bindings":[{"match":{"model":"*"},
-            "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-            "sessions":{"sticky_header":"x-talk","inflight_cap":65535},
+            "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+            "sessions":"sticky",
             "shadow":{"prefill":"twin","decode":"twin"}}]}"#;
     host(&stage, text);
     (stage, registry)
@@ -498,7 +497,7 @@ fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<Worker
     let sides = |named: bool| {
         let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"second"}}{shadow}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"second"}}{shadow}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -633,8 +632,8 @@ fn canaried_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |canary: &str| {
         format!(
-            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"own"}},
-               "canary":{{"profiles":{{"decode":"{canary}"}},"percent":100}}"#
+            r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"own"}},
+               "canary":{{"profile":{{"decode":"{canary}"}},"percent":100}}"#
         )
     };
     let text = format!(
@@ -671,25 +670,26 @@ async fn a_canarys_pair_is_decoded_by_the_profile_of_its_own_bindings_canary() {
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size.
 /// A prompt of eight token ids or more is decoded by the hash ring, from
-/// where its key stands. The key here is a sessions rule's, stated alike
-/// on both bindings: the one rule reads the header `x-talk` and holds no
-/// cap. Every other profile takes its workers in turn.
+/// where its key stands. Both bindings name the same sessions rule, which
+/// reads the header `x-talk` and holds no cap. Every other profile takes
+/// its workers in turn.
 fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let rule = r#""sessions":{"sticky_header":"x-talk","inflight_cap":65535}"#;
+    let rule = r#""sessions":"sticky""#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-talk"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "second":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"x-talk","inflight_cap":65535}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
-                  "profiles":{{"prefill":"first","decode":"ring"}},{rule}}},
+                  "profile":{{"prefill":"first","decode":"ring"}},{rule}}},
                 {{"match":{{"model":"*"}},"plan":"pd-pair",
-                  "profiles":{{"prefill":"first","decode":"second"}},{rule}}}]}}"#
+                  "profile":{{"prefill":"first","decode":"second"}},{rule}}}]}}"#
     );
     host(&stage, &text);
     (stage, registry)
@@ -744,7 +744,7 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size
-/// and state a routing key each. A prompt of eight token ids or more is
+/// and name a sessions rule each. A prompt of eight token ids or more is
 /// keyed by the header `x-talk`, and every other pair by `x-chat`. Both
 /// bindings decode by the hash ring, from where the pair's key stands, and
 /// take their prefills in turn.
@@ -752,10 +752,10 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let sides = |header: &str| {
+    let sides = |rule: &str| {
         format!(
-            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"ring"}},
-               "routing_key":{{"sources":[{{"header":"{header}"}}]}}"#
+            r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"ring"}},
+               "sessions":"{rule}""#
         )
     };
     let text = format!(
@@ -763,22 +763,22 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             "view":{{"headers":["x-talk","x-chat"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"talk":{{"sticky_header":"x-talk","sides":["decode"]}},
+                         "chat":{{"sticky_header":"x-chat","sides":["decode"]}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
                 {{"match":{{"model":"*"}},{short}}}]}}"#,
-        long = sides("x-talk"),
-        short = sides("x-chat"),
+        long = sides("talk"),
+        short = sides("chat"),
     );
     host(&stage, &text);
     (stage, registry)
 }
 
-/// A routing key that a `pd-pair` binding states beside a match on the
-/// request is read off the pair's own binding, through the stage. Each
-/// pair here carries a value under both bindings' headers. A prompt of
-/// eight token ids is decoded where the value of `x-talk` stands on the
-/// gateway's own ring of the model, and a shorter prompt where the value
-/// of `x-chat` stands: the other binding's header is no key of the pair.
+/// The stage reads the key from the sessions rule of the binding that
+/// takes the pair. Each pair here carries a value under both bindings'
+/// headers. A prompt of eight token ids is decoded where `x-talk` stands
+/// on the gateway's ring. A shorter prompt uses the value of `x-chat`.
 /// The sixteen keys of each binding take both decodes.
 #[tokio::test]
 async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring() {
@@ -823,7 +823,7 @@ fn estimating_stage() -> (
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"second"}}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,

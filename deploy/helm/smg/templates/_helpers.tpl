@@ -423,13 +423,16 @@ Called from the router Deployment template.
 {{/* Use K8s service discovery to find other router pods by label.
      Each router pod is annotated with the mesh port so peers can connect.
      This avoids the SocketAddr limitation that prevents DNS hostnames
-     in --mesh-peer-urls. */}}
+     in --mesh-peer-urls. The router selector names the release, as the
+     worker selector does, so another release's routers in the namespace
+     are not taken for peers. */}}
 - "--service-discovery"
 - "--selector"
 - "app.kubernetes.io/instance={{ .Release.Name }}"
 - "app.kubernetes.io/component=worker"
 - "--router-selector"
 - "app.kubernetes.io/component=router"
+- "app.kubernetes.io/instance={{ .Release.Name }}"
 - "--service-discovery-namespace"
 - {{ .Release.Namespace | quote }}
 {{- if .Values.workers }}
@@ -1315,38 +1318,33 @@ place: the claim's mount.
 {{- end }}
 
 {{/*
-Grand Central replication as told -- "true" when the controller's
-arguments name the replication listener among those that take identities as
-told; empty when they do not. A replica that does not lead follows its
-leader only where they do. The arguments are read whole, as the controller
-reads them: grandCentral.identityAsTold and an --identity-as-told flag
-of grandCentral.extraArgs name alike. The flag's value is the next
-argument or stands behind an equals sign, one name or several between
-commas.
+Read the pod's arguments so identityAsTold and extraArgs count alike.
 */}}
-{{- define "smg.grandCentralReplicationAsTold" -}}
+{{- define "smg.grandCentralReplicationWarning" -}}
 {{- $told := list -}}
 {{- $value := false -}}
+{{- $tls := false -}}
+{{- $clientCA := false -}}
 {{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
 {{- if $value -}}
 {{- $told = concat $told (splitList "," $argument) -}}
 {{- else if hasPrefix "--identity-as-told=" $argument -}}
 {{- $told = concat $told (splitList "," (trimPrefix "--identity-as-told=" $argument)) -}}
+{{- else if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}
+{{- $tls = true -}}
+{{- else if or (eq $argument "--replication-client-ca") (hasPrefix "--replication-client-ca=" $argument) -}}
+{{- $clientCA = true -}}
 {{- end -}}
 {{- $value = eq $argument "--identity-as-told" -}}
 {{- end -}}
-{{- if has "replication" $told -}}true{{- end -}}
-{{- end }}
-
-{{/*
-Grand Central TLS -- "true" when the controller's arguments hand its
-gRPC listeners a server certificate (--tls-cert, its value the next
-argument or behind an equals sign); empty when they do not. A standby's
-dial has no credential yet, so a replica whose replication listener serves
-TLS follows no leader.
-*/}}
-{{- define "smg.grandCentralServesTls" -}}
-{{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
-{{- if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}true{{- end -}}
+{{- $stated := has "replication" $told -}}
+{{- $remove := "remove replication from grandCentral.identityAsTold and --identity-as-told in grandCentral.extraArgs" -}}
+{{- if and $clientCA $stated -}}
+{{- fail (printf "To use --replication-client-ca, %s" $remove) -}}
+{{- else if and $tls (not $clientCA) -}}
+TLS replication needs --replication-client-ca
+{{- if $stated }}. To add it, {{ $remove }}{{ end -}}
+{{- else if and (not $tls) (not $stated) -}}
+grandCentral.identityAsTold does not name replication
 {{- end -}}
 {{- end }}

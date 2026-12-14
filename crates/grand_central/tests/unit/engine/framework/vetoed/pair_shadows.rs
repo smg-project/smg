@@ -455,7 +455,6 @@ fn a_prefill_shadows_decline_passes_through_among_first_partners() {
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -804,16 +803,6 @@ impl Filter for Shown {
 /// shadow reads the health stage, the overload veto and then its stages of
 /// `twins`: the prefill's shadow's, then the decode's.
 fn pair_engine_showing(decode: Vec<Box<dyn Filter>>, twins: [Vec<Box<dyn Filter>>; 2]) -> Engine {
-    pair_engine_showing_for(vec![], decode, twins)
-}
-
-/// [`pair_engine_showing`] whose binding covers `phases`: an empty list
-/// covers each.
-fn pair_engine_showing_for(
-    phases: Vec<Phase>,
-    decode: Vec<Box<dyn Filter>>,
-    twins: [Vec<Box<dyn Filter>>; 2],
-) -> Engine {
     let side = |name: &str, filters: Vec<Box<dyn Filter>>| Profile {
         name: name.into(),
         filters,
@@ -836,7 +825,6 @@ fn pair_engine_showing_for(
         ],
         vec![Binding {
             model: "*".into(),
-            phases,
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -1053,12 +1041,6 @@ fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
             assert_eq!(needs, engine.needs_for("m", phase));
         }
     }
-    // A pair's binding that covers the prefill phase alone decides its
-    // decode side too: the decode phase's word carries that side's shadow.
-    let twins = [vec![], vec![scopes.shown("shown-decode", 1_000)]];
-    let prefill_alone = pair_engine_showing_for(vec![Phase::Prefill], vetoes(), twins);
-    let shown = [Phase::Prefill, Phase::Decode].map(|phase| prefill_alone.reads_for("m", phase).1);
-    assert_eq!(shown, [false, true]);
 }
 
 /// A side's scope is a guard: opened behind every none that stands ahead
