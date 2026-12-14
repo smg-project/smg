@@ -399,6 +399,61 @@ fn an_object_deleted_between_the_read_and_the_write_is_a_move() {
 }
 
 #[test]
+fn a_recreated_lease_with_the_same_record_requires_a_new_take() -> Result<(), ElectError> {
+    for term in [0, 40] {
+        let cell = Cell::new();
+        let mut holder = cell.backend();
+        let release = LeaseRecord::term_only(term);
+        holder.write(None, &release)?;
+        let saved = cell.server.object();
+        let mut slow = cell.backend();
+        assert_eq!(slow.read()?, Some(release.clone()));
+        let taken = record("a", term + 1, 10);
+        holder.write(Some(&release), &taken)?;
+        cell.server.delete();
+        cell.server.state.lock().store(saved);
+        assert_eq!(
+            slow.write(Some(&release), &record("b", taken.term, 11))?,
+            ConditionalWriteOutcome::Moved,
+            "term {term}"
+        );
+        assert_eq!(slow.read()?, Some(release));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_missing_lease_gets_a_version_before_the_clock_sets_the_term() -> Result<(), ElectError> {
+    use std::time::UNIX_EPOCH;
+
+    use crate::service::elector::TERMS_FROM;
+
+    let cell = Cell::new();
+    let mut candidate = cell.candidate("a");
+    let server = Arc::clone(&cell.server);
+    candidate.starts_at(40, move || {
+        let second = if server.state.lock().object.is_some() {
+            44
+        } else {
+            40
+        };
+        UNIX_EPOCH + TERMS_FROM + Duration::from_secs(second)
+    })?;
+    let now = Instant::now() + AHEAD;
+    assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: 45 });
+    assert_eq!(candidate.fence().leader_term(now), None);
+    assert_eq!(
+        cell.server
+            .object()
+            .spec
+            .and_then(|spec| spec.lease_transitions),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_metadata_edit_between_the_read_and_the_write_costs_the_holder_nothing() {
     let cell = Cell::new();
     let mut a = cell.backend();
