@@ -1554,24 +1554,34 @@ impl WorkerSelectionStage {
     ) -> Option<placement::AskDecode<'k>> {
         let (wait, _) = self.decode_call(request, first, |call| {
             let call = placement::DecodeCall { wire: None, ..call };
-            let stripped = self.refs_stripped_decode(
-                request.wire.requires_media_refs,
-                request.routing.language_model_reads_grids,
-            );
-            let media = MediaDemands::NONE
-                .with_wire(Some(request.wire))
-                .with_refs_stripped_decode(stripped);
-            let mut demands = media.demands(
-                request.routing.context_requirements,
-                request.routing.cache_partition,
-            );
-            demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
-            // The request's own bounds hold where the first's card states no window.
-            let first_window = first.context_length(request.model_id).unwrap_or(0);
-            demands.input_window = demands.input_window.max(first_window);
-            asking.ask_decode(call, first, demands)
+            asking.ask_decode(call, first, self.decode_demands(request, first))
         });
         wait
+    }
+
+    /// What a decode asked again of the controller must hold.
+    fn decode_demands(&self, request: &RequestAgain<'_>, first: &Placed) -> Demands {
+        let stripped = self.refs_stripped_decode(
+            request.wire.requires_media_refs,
+            request.routing.language_model_reads_grids,
+        );
+        let media = MediaDemands::NONE
+            .with_wire(Some(request.wire))
+            .with_refs_stripped_decode(stripped);
+        let mut demands = media.demands(
+            request.routing.context_requirements,
+            request.routing.cache_partition,
+        );
+        demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
+        // An encode request states no bounds at selection, and the first's
+        // card may state no window: the request's prompt and budget still bind.
+        let first_window = first.context_length(request.model_id).unwrap_or(0);
+        let prompt = u32::try_from(request.tokens.len()).unwrap_or(u32::MAX);
+        let prompt = prompt.max(request.prefill_prompt_tokens);
+        demands.input_window = demands.input_window.max(first_window).max(prompt);
+        let budget = first.stated().max_output_tokens;
+        demands.output_window = demands.output_window.max(budget);
+        demands
     }
 
     /// The second half ([`placement::Asking::decode_placed`]): places the
@@ -2121,6 +2131,8 @@ pub(crate) struct RequestAgain<'a> {
     pub headers: Option<&'a HeaderMap>,
     /// The prompt's token ids, off the request the decode is sent.
     pub tokens: &'a [u32],
+    /// The prompt's length as the prefill reported it, media expanded; zero where it reported none.
+    pub prefill_prompt_tokens: u32,
     /// The retained plan's wire: the decode's request was built for it.
     pub wire: WireConstraint,
     /// The engines the request's failed attempts were sent to.
@@ -5375,6 +5387,7 @@ mod encode_callers;
 #[cfg(test)]
 mod tests {
     mod counted_at_send;
+    mod decode_window;
     mod hints;
     mod lora;
     mod partition;
@@ -8455,6 +8468,7 @@ mod tests {
                 routing,
                 headers: None,
                 tokens: &[1, 2, 3],
+                prefill_prompt_tokens: 0,
                 wire,
                 tried: &[],
                 ledger,
@@ -9186,6 +9200,7 @@ mod tests {
                 routing: &routing,
                 headers: None,
                 tokens: &[1, 2, 3],
+                prefill_prompt_tokens: 0,
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
                 ledger: &ledger,

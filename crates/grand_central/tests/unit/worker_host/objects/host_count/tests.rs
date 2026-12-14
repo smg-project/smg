@@ -25,8 +25,7 @@ const B: &str = "http://b:8000";
 const GATEWAY: GatewayId = GatewayId(1);
 
 /// A holder with the store it writes, under the term its leases state.
-/// The store asks the holder for a row's count, as a host that files
-/// leases over a holder has it ask.
+/// The store asks the holder for a row's count.
 struct Replica {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -42,28 +41,24 @@ impl Replica {
         Self { store, objects }
     }
 
-    /// Have the holder lay each row written around it, by its pass over
-    /// a cut's rows.
+    /// Have the holder lay each row written around it.
     fn lay_standing(&self) {
         lay_standing(&self.objects, &self.store);
     }
 
-    /// Write the first life of the row at `url` through the holder: the
-    /// row's id.
+    /// Write the first life of the row at `url` through the holder.
     fn write(&self, url: &str) -> WorkerId {
         self.life(url, 1)
     }
 
-    /// Write the life `incarnation` of the row at `url` through the
-    /// holder: the row's id.
+    /// Write the life `incarnation` of the row at `url` through the holder.
     fn life(&self, url: &str, incarnation: u64) -> WorkerId {
         let facts = Self::facts(url, incarnation);
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
-    /// Write the life `incarnation` of the row at `url` around the
-    /// holder, which has not read it yet: the row's id.
+    /// Write the life `incarnation` of the row at `url` around the holder.
     fn row(&self, url: &str, incarnation: u64) -> WorkerId {
         self.store.upsert(Self::facts(url, incarnation)).id()
     }
@@ -90,8 +85,7 @@ impl Replica {
         self.file_of(id, target, Session::NONE);
     }
 
-    /// File a single's lease of `session` under `id` that books
-    /// `target`.
+    /// File a single's lease of `session` under `id` that books `target`.
     fn file_of(&self, id: u64, target: WorkerId, session: Session) {
         let now = Instant::now();
         let record = LeaseRecord {
@@ -120,8 +114,7 @@ impl Replica {
         assert!(self.store.completed(GATEWAY, LeaseId(id), &outcome));
     }
 
-    /// Move the facts of the row at `url` through the holder: one label
-    /// more.
+    /// Move the facts of the row at `url` through the holder, one label more.
     fn relabel(&self, url: &str) {
         let row = self.objects.read_row_under(url).expect("a row");
         let labels = [("tier".to_string(), "gold".to_string())];
@@ -223,10 +216,9 @@ fn keyed(object: &Arc<dyn Worker>) -> (usize, usize, usize) {
     )
 }
 
-/// A lease that names a session counts on its worker's object under
-/// the session's number as text, from its filing to its end: the count
-/// a capped sessions rule reads there. A lease with no session counts
-/// under no key.
+/// A lease that names a session counts on its worker's object under the
+/// session's number as text, from its filing to its end: the count a
+/// capped sessions rule reads. A lease with no session counts under no key.
 #[test]
 fn a_keyed_lease_counts_on_its_workers_object_under_its_sessions_text() {
     let replica = Replica::new();
@@ -265,7 +257,6 @@ fn an_object_laid_in_anothers_place_reads_the_sessions_that_stand() {
     let before = replica.at(A);
     assert_eq!(keyed(&before), (2, 1, 2), "the leases that stand");
 
-    // The row's facts move: the holder builds another object for it.
     replica.relabel(A);
     let after = replica.at(A);
     assert!(!Arc::ptr_eq(&before, &after), "another object");
@@ -360,7 +351,6 @@ fn an_object_laid_in_anothers_place_reads_the_leases_that_stand() {
     replica.file(2, a);
     assert_eq!(before.load(), 2);
 
-    // The row's facts move: the holder builds another object for it.
     replica.relabel(A);
     let after = replica.at(A);
     assert!(!Arc::ptr_eq(&before, &after), "another object");
@@ -401,10 +391,9 @@ fn a_row_that_leaves_keeps_its_leases_on_its_object_until_they_end() {
 }
 
 /// A worker's new life reads the leases of the life before it. Its object
-/// is laid in the place of that life's and takes its running state, so
-/// the two step one number: an end of the life before it is taken off
-/// that number, and a lease of the new life books it. The old row's
-/// entry leaves with the replacement, so one row answers the number.
+/// takes that life's running state, so the two step one number: an end of
+/// the life before is taken off it, and a lease of the new life books it.
+/// The old row's entry leaves with the replacement.
 #[test]
 fn a_workers_new_life_reads_the_leases_of_the_life_before_it() {
     let replica = Replica::new();
@@ -446,8 +435,7 @@ fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
     assert!(follower.objects.restore_from(&follower.store, cut()));
     let before = follower.at(A);
 
-    // The leader's row moves and the follower's store takes its rows
-    // again: the row stands at a new place, with another object to lay.
+    // The row stands at a new place, with another object to lay.
     leader.relabel(A);
     assert!(follower.store.restore_from(cut()));
     follower.store.set_term(1);
@@ -540,7 +528,6 @@ fn the_holder_answers_a_row_laid_a_row_inside_a_lay_and_none_for_a_row_not_held(
     behind.booked();
     assert_eq!((after.load(), before.load()), (3, 3), "one running state");
 
-    // A row written around the holder: no object is laid for it.
     let around = replica.row(B, 1);
     assert!(replica.objects.count_of(around).is_none(), "no object laid");
     for count in [laid, inside, behind] {
@@ -565,8 +552,6 @@ fn a_cut_read_again_leaves_a_standing_object_its_count() {
     follower.file(1, a);
     assert_eq!(object.load(), 1);
 
-    // The same rows again: the object stands, and the lease on file
-    // leaves it.
     assert!(follower.objects.restore_from(&follower.store, cut()));
     assert!(Arc::ptr_eq(&object, &follower.at(A)), "the object stands");
     assert_eq!(object.load(), 0, "the restore ends the lease on its count");
