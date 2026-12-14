@@ -12,8 +12,8 @@ use tokio::{net::TcpListener as Listener, task::JoinSet, time};
 use tonic::Status;
 
 use super::{
-    leader_picks, lease_at, local_pick, promotion_after, receipt, received, Decisions, Recovery,
-    Replication, PACE,
+    leader_picks, lease_at, local_pick, promotion_after, receipt, received, same_fleet, Decisions,
+    Recovery, Replication, PACE,
 };
 use crate::{load::gateway_index, net::loopback, replicas::ROOM};
 
@@ -72,6 +72,42 @@ async fn a_worker_must_be_serving_a_request_across_the_signal() {
     }
 }
 
+#[test]
+fn the_standby_must_keep_the_registered_fleet_through_promotion() {
+    use proto::WorkerStatus::{Draining, Failed, NotReady, Pending, Ready, Unspecified};
+
+    let registered = &[1, 2, 3, 4];
+    let cases: &[(&[u64], bool, proto::WorkerStatus, bool)] = &[
+        (registered, true, Ready, true),
+        (&[2, 3, 4, 1], true, Ready, true),
+        (&[1, 2, 3], true, Ready, false),
+        (&[1, 2, 3, 3], true, Ready, false),
+        (&[1, 2, 3, 5], true, Ready, false),
+        (&[1, 2, 3, 4, 5], true, Ready, false),
+        (registered, false, Ready, false),
+        (registered, true, Pending, false),
+        (registered, true, Unspecified, false),
+        (registered, true, NotReady, false),
+        (registered, true, Draining, false),
+        (registered, true, Failed, false),
+    ];
+    for &(ids, last, status, expected) in cases {
+        let mut page = proto::WorkerSnapshot::default();
+        page.last = last;
+        for &id in ids {
+            let mut row = proto::WorkerRow::default();
+            row.id = id;
+            row.status = i32::from(if id == 2 { status } else { Ready });
+            page.workers.push(row);
+        }
+        assert_eq!(
+            same_fleet(registered, &page),
+            expected,
+            "{ids:?}, last={last}, worker 2 {status:?}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_current_term_receipt_can_precede_the_leading_log() {
     let killed = time::Instant::now().into_std();
@@ -122,6 +158,7 @@ async fn only_writes_begun_before_exit_can_use_an_old_pick() {
     let ms = Duration::from_millis;
     let first = killed + ms(3_100);
     for (issued, completed, arrival, pick, counted) in [
+        (4, 4, 3, Missing, None),
         (4, 4, 1_000, Missing, Some(0)),
         (4, 6, 1_000, Missing, Some(0)),
         (4, 6, 3_101, Missing, Some(0)),
@@ -175,6 +212,92 @@ async fn only_writes_begun_before_exit_can_use_an_old_pick() {
             counted,
             "write {issued}..={completed} ms, arrival {arrival} ms, pick {pick:?}"
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_clock_sample_needs_a_fresh_renewal_before_dating_placements() {
+    let mut last = lease_at(1, 1);
+    let deadline = time::Instant::now() + ROOM;
+    for (renewal, pause_us, allowed) in [
+        (2, 2_000, false),
+        (2, 0, false),
+        (3, 2, false),
+        (3, 0, false),
+        (4, 1, true),
+    ] {
+        let wall = async {
+            time::advance(Duration::from_micros(pause_us)).await;
+            UNIX_EPOCH
+        };
+        let mut sent = false;
+        let kill = async {
+            sent = true;
+            Ok(())
+        };
+        let sample = last
+            .try_kill(
+                Duration::ZERO,
+                deadline,
+                || Ok(lease_at(1, renewal)),
+                ready(Ok(())),
+                wall,
+                kill,
+            )
+            .await
+            .expect("the signal fits the renewal window");
+        assert_eq!(sent, allowed, "renewal {renewal}, paused {pause_us} µs");
+        assert_eq!(sample.is_some(), allowed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_explained_pick_must_fit_between_the_write_and_worker_entry() {
+    let killed = time::Instant::now().into_std();
+    let us = Duration::from_micros;
+    let outage = killed + PACE..killed + us(3_000_000);
+    let entered = killed + us(3_100_000);
+    let write = killed + us(3_050_000)..=killed + us(3_050_010);
+    for (micros, valid) in [
+        (3_049_998, false),
+        (3_049_999, true),
+        (3_050_000, true),
+        (3_050_005, true),
+        (3_100_000, true),
+        (3_100_001, true),
+        (3_100_002, false),
+        (3_300_000, false),
+    ] {
+        for local in [true, false] {
+            let mut row = receipt((7, entered));
+            let picked = UNIX_EPOCH + us(micros);
+            row.explain(
+                outage.end,
+                time::Instant::now() + ROOM,
+                ready(Ok(local.then_some(picked))),
+                ready(Ok((!local).then_some(picked))),
+            )
+            .await
+            .expect("both lookups fit");
+            for (first, after) in [(*write.start(), true), (entered + us(1), false)] {
+                let empty = Decisions::default();
+                let mut counts = Recovery::new(first, empty, empty);
+                let result = row.clone().record_interval(
+                    write.clone(),
+                    killed,
+                    UNIX_EPOCH,
+                    &outage,
+                    &mut counts,
+                );
+                assert_eq!(result.is_ok(), valid, "local={local}, pick at {micros} us");
+                let counted = valid && after;
+                assert_eq!(
+                    counts.after(),
+                    (u64::from(counted && !local), u64::from(counted && local))
+                );
+                assert_eq!(counts.alone_during(), u64::from(valid && local && !after));
+            }
+        }
     }
 }
 

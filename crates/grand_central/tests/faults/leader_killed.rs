@@ -21,6 +21,7 @@ use crate::{
         local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication, PACE,
     },
     load::{Load, WriteTimes, REQUEST_WAIT},
+    net::http_get,
     replicas::ROOM,
 };
 
@@ -121,9 +122,8 @@ const STEADY_RATE: u32 = 20;
 const OVER_RATE: u32 = 60;
 
 const STEADY: usize = 2 * STEADY_RATE as usize;
-/// Answers above the fleet's room: two seconds' worth before the kill, one after.
-const OVER_BEFORE: usize = 80;
-const OVER_AFTER: usize = 40;
+/// One second of answers at capacity, counted twice before the kill and once after.
+const ANSWERS_PER_BATCH: usize = 40;
 
 /// A queue that holds every request of the gap and of its backlog.
 const HELD: usize = 2000;
@@ -372,12 +372,25 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         load.until_answered(STEADY).await.expect("the steady load");
         let over_from = Instant::now();
         load.set_rate(OVER_RATE);
-        load.until_answered(OVER_BEFORE)
+        load.until_answered(ANSWERS_PER_BATCH)
             .await
-            .expect("the load above the fleet's room");
-
-        let (signal, killed_wall, renewal_age) =
-            controllers.kill_leader(at).await.expect("the kill");
+            .expect("the first batch under overload");
+        let under_load = decisions(&gateways).await;
+        load.until_answered(ANSWERS_PER_BATCH)
+            .await
+            .expect("the next batch under overload");
+        let overload = async |admin| {
+            let (now, response) = tokio::join!(decisions(&gateways), http_get(admin, "/metrics"));
+            let (status, page) = response?;
+            if status != 200 {
+                return Err(format!("the leader's metrics page answered {status}"));
+            }
+            check_overload(under_load, now, &page)
+        };
+        let (signal, killed_wall, renewal_age) = controllers
+            .kill_leader(at, overload)
+            .await
+            .expect("the kill under overload");
         let exited = Instant::now();
         let killed = *signal.start();
         let earliest = *leads_between(controllers.election(), false, renewal_age)
@@ -410,7 +423,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
                 addresses,
                 local_pick,
                 picked,
-                load.stop_after(OVER_AFTER),
+                load.stop_after(ANSWERS_PER_BATCH),
             )
             .await
             .expect("the new leader places requests for both gateways through drain");
@@ -540,8 +553,34 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         .expect("the case ends inside its outer bound");
 }
 
-/// A catch-up burst cannot replace load in the last service interval before
-/// SIGKILL or during the outage. An extra selection makes a receipt ambiguous.
+// One gateway can supply both batches alone. The leader must be serving both and holding work.
+fn check_overload(
+    before: [Decisions; 2],
+    current: [Decisions; 2],
+    page: &str,
+) -> Result<(), String> {
+    let before = before.map(Decisions::by_controller);
+    let current = current.map(Decisions::by_controller);
+    let advanced = before
+        .into_iter()
+        .zip(current)
+        .all(|(old, new)| old > 0 && new > old);
+    let held = page
+        .lines()
+        .find_map(|line| line.strip_prefix("smg_policy_admission_held{admission=\"gate\"} "))
+        .ok_or("the leader reported no held gauge for gate")?;
+    let held = held
+        .parse::<u32>()
+        .map_err(|_| format!("invalid held count for gate: {held:?}"))?;
+    if !advanced || held == 0 {
+        return Err(format!(
+            "controller selections {before:?} to {current:?}, leader held {held} requests"
+        ));
+    }
+    Ok(())
+}
+
+/// Check gaps across SIGKILL so bursts cannot hide stalls. Extra picks make receipts ambiguous.
 fn check_traffic(
     gateways: [SocketAddr; 2],
     killed: Instant,
@@ -549,34 +588,48 @@ fn check_traffic(
     writes: impl Iterator<Item = (SocketAddr, WriteTimes)>,
     totals: &[Decisions; 2],
 ) -> Result<(), String> {
+    let span = killed - HOLD..outage.end;
     let windows = [
-        ("before SIGKILL", killed - HOLD..killed),
+        ("before SIGKILL", span.start..killed),
         ("during the outage", outage),
     ];
-    let mut counts = HashMap::new();
+    let mut traffic: HashMap<_, (u64, [u32; 2], Vec<Instant>)> = HashMap::new();
     for (gateway, write) in writes {
-        let (total, requests) = counts.entry(gateway).or_insert((0_u64, [0_u32; 2]));
+        let (total, requests, times) = traffic.entry(gateway).or_default();
         *total += 1;
+        if span.contains(write.end()) {
+            times.push(*write.end());
+        }
         for ((_, window), count) in windows.iter().zip(requests) {
             if window.contains(write.start()) && window.contains(write.end()) {
                 *count += 1;
             }
         }
     }
-    let counts = gateways.map(|gateway| counts.get(&gateway).copied().unwrap_or_default());
+    let mut counts = [[0; 2]; 2];
     for (n, gateway) in gateways.into_iter().enumerate() {
-        let (total, _) = counts[n];
+        let (total, requests, mut times) = traffic.remove(&gateway).unwrap_or_default();
+        counts[n] = requests;
         let selections = totals[n].by_controller() + totals[n].alone();
         if total != selections {
             return Err(format!(
                 "{gateway} made {selections} selections for {total} requests"
             ));
         }
+        times.extend([span.start, span.end]);
+        times.sort_unstable();
+        if let Some(gap) = times.windows(2).find(|pair| pair[1] - pair[0] >= HOLD) {
+            return Err(format!(
+                "{gateway} had no completed write for {:?} from {:?}",
+                gap[1] - gap[0],
+                gap[0]
+            ));
+        }
     }
     let slots = u32::try_from(WORKERS * LIMIT).expect("a small fleet");
-    for (n, (phase, window)) in windows.into_iter().enumerate() {
+    for (index, (phase, window)) in windows.into_iter().enumerate() {
+        let requests = counts.map(|gateway| gateway[index]);
         let elapsed = window.end - window.start;
-        let requests = counts.map(|(_, writes)| writes[n]);
         if requests.contains(&0) || HOLD * requests.iter().sum::<u32>() <= elapsed * slots {
             return Err(format!(
                 "{phase}: gateway writes {requests:?} in {elapsed:?} for {slots} slots"
@@ -603,10 +656,59 @@ async fn decisions(gateways: &[Gateway; 2]) -> [Decisions; 2] {
     [left, right]
 }
 
+fn controller_selections(count: u32) -> Decisions {
+    Decisions::from_metrics(&format!(
+        "smg_worker_selection_total{{policy=\"controller\"}} {count}"
+    ))
+    .expect("controller selections")
+}
+
+#[test]
+fn the_leader_must_serve_both_gateways_and_still_hold_requests_at_the_kill() {
+    use std::fmt::Write as _;
+
+    let before = [11, 17].map(controller_selections);
+    for (current, gauge, expected) in [
+        ([51, 57], "1", true),
+        ([12, 18], "42", true),
+        ([91, 17], "1", false),
+        ([11, 97], "1", false),
+        ([10, 98], "1", false),
+        ([51, 57], "0", false),
+        ([51, 57], "-1", false),
+        ([51, 57], "unknown", false),
+        ([51, 57], "", false),
+    ] {
+        let mut page = String::from(
+            "smg_policy_admission_held{admission=\"other\"} 4\n\
+             smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 80\n",
+        );
+        if !gauge.is_empty() {
+            writeln!(
+                &mut page,
+                "smg_policy_admission_held{{admission=\"gate\"}} {gauge}"
+            )
+            .expect("write the gauge");
+        }
+        let result = check_overload(before, current.map(controller_selections), &page);
+        assert_eq!(result.is_ok(), expected, "{current:?}, {page}");
+    }
+}
+
+fn paced_writes(
+    gateway: SocketAddr,
+    window: Range<Instant>,
+    count: u32,
+) -> impl Iterator<Item = (SocketAddr, WriteTimes)> {
+    let step = (window.end - window.start) / (count + 1);
+    (1..=count).map(move |n| {
+        let at = window.start + step * n;
+        (gateway, at..=at)
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn both_gateways_must_receive_overload_just_before_the_kill_and_during_the_outage() {
-    use std::iter::repeat_n;
-
     let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
     let start = time::Instant::now().into_std();
     let killed = start + HOLD;
@@ -632,17 +734,15 @@ async fn both_gateways_must_receive_overload_just_before_the_kill_and_during_the
         let writes = [0, 1]
             .into_iter()
             .flat_map(|i| {
-                repeat_n((gateways[i], start..=start), before[i])
-                    .chain(repeat_n((gateways[i], exited..=exited), during[i]))
+                paced_writes(gateways[i], start..killed, before[i]).chain(paced_writes(
+                    gateways[i],
+                    exited..led,
+                    during[i],
+                ))
             })
             .chain([(gateways[0], extra.clone())]);
-        let totals = [0, 1].map(|i| {
-            let total = before[i] + during[i] + usize::from(i == 0);
-            Decisions::from_metrics(&format!(
-                "smg_worker_selection_total{{policy=\"controller\"}} {total}"
-            ))
-            .expect("one selection per request")
-        });
+        let totals =
+            [0, 1].map(|i| controller_selections(before[i] + during[i] + u32::from(i == 0)));
         assert_eq!(
             check_traffic(gateways, killed, exited..led, writes, &totals).is_ok(),
             expected,
@@ -652,9 +752,50 @@ async fn both_gateways_must_receive_overload_just_before_the_kill_and_during_the
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_gateway_must_make_one_selection_per_completed_request() {
-    use std::iter::repeat_n;
+async fn a_full_service_interval_without_a_write_breaks_the_load_on_either_gateway() {
+    let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let start = time::Instant::now().into_std();
+    let killed = start + HOLD;
+    let exited = killed + PACE;
+    let led = exited + Duration::from_secs(1);
+    // The last paced write is 40 ms before SIGKILL. Exit takes another 10 ms.
+    for (times, crossing, expected) in [
+        ([0, 0, 0], None, false),
+        ([400, 650, 900], None, false),
+        ([100, 500, 800], None, false),
+        ([100, 300, 600], None, false),
+        ([349, 748, 601], None, true),
+        ([350, 748, 601], None, false),
+        ([399, 798, 601], None, false),
+        ([399, 798, 601], Some(killed..=exited), true),
+        ([390, 789, 601], Some(killed..=killed + PACE / 2), true),
+        ([395, 789, 601], Some(killed..=killed + PACE / 2), false),
+    ] {
+        for quiet in 0..2 {
+            let before = gateways
+                .into_iter()
+                .flat_map(|gateway| paced_writes(gateway, start..killed, 9));
+            let intermittent = times.into_iter().cycle().take(20).map(|ms| {
+                let at = exited + Duration::from_millis(ms);
+                (gateways[quiet], at..=at)
+            });
+            let steady = paced_writes(gateways[1 - quiet], exited..led, 21);
+            let extra = crossing.clone().map(|write| (gateways[quiet], write));
+            let writes = before.chain(intermittent).chain(steady).chain(extra);
+            let mut totals = [controller_selections(30); 2];
+            totals[quiet] = controller_selections(29 + u32::from(crossing.is_some()));
+            let result = check_traffic(gateways, killed, exited..led, writes, &totals);
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "gateway {quiet}, {times:?}, crossing write {crossing:?}: {result:?}"
+            );
+        }
+    }
+}
 
+#[tokio::test(start_paused = true)]
+async fn each_gateway_must_make_one_selection_per_completed_request() {
     let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
     let start = time::Instant::now().into_std();
     let killed = start + HOLD;
@@ -673,16 +814,11 @@ async fn each_gateway_must_make_one_selection_per_completed_request() {
             ))
             .expect("gateway selections")
         });
+        let led = killed + Duration::from_secs(1);
         let writes = gateways.into_iter().zip([21, 20]).flat_map(|(gateway, n)| {
-            repeat_n((gateway, start..=start), 9).chain(repeat_n((gateway, killed..=killed), n))
+            paced_writes(gateway, start..killed, 9).chain(paced_writes(gateway, killed..led, n))
         });
-        let result = check_traffic(
-            gateways,
-            killed,
-            killed..killed + Duration::from_secs(1),
-            writes,
-            &totals,
-        );
+        let result = check_traffic(gateways, killed, killed..led, writes, &totals);
         assert_eq!(result.is_ok(), expected, "{totals:?}");
     }
 }

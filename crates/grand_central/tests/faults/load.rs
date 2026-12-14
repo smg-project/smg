@@ -24,6 +24,7 @@ use tokio::{
 use crate::{bed::PACE, by_deadline, net::loopback, replicas::ROOM};
 
 pub(crate) const MODEL: &str = "mock-model";
+pub(crate) const REPLY: &str = "mock";
 
 /// A request unanswered this long has failed: one may wait out a takeover.
 pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(60);
@@ -83,13 +84,18 @@ impl Load {
             let mut sends = JoinSet::new();
             let mut next = Instant::now();
             for id in 0.. {
-                next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
+                let period = Duration::from_secs(1) / paced.load(Ordering::Relaxed);
+                next += period;
                 time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
                 let gateway = gateways[gateway_index(id)];
-                let deadline = Instant::now() + REQUEST_WAIT;
+                let now = Instant::now();
+                if now >= next + period {
+                    next = now;
+                }
+                let deadline = now + REQUEST_WAIT;
                 let request = send(gateway, id);
                 let replies = Arc::clone(&kept);
                 sends.spawn(async move {
@@ -254,7 +260,7 @@ fn answer_of(response: &[u8], id: usize) -> Result<(u16, Option<String>), String
             && chat.choices.iter().all(|choice| {
                 choice.finish_reason.as_deref() == Some("stop")
                     && choice.message.role == "assistant"
-                    && choice.message.content.is_some()
+                    && choice.message.content.as_deref() == Some(REPLY)
             });
         if !answered {
             return Err(format!("a 200 with no complete assistant reply: {chat:?}"));
@@ -327,7 +333,7 @@ fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
 #[test]
 fn only_a_whole_chat_answer_for_the_request_is_a_success() {
     const HEAD: &str = "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: http://127.0.0.1:9/\r\n";
-    const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"mock"},"finish_reason":"stop"}]}"#;
     const TEXT: &str = r#"{"id":"chatcmpl-7","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
     let rows = [
@@ -395,10 +401,19 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
         answer_of(rows[0].0.as_bytes(), 7).map(|(_, worker)| worker),
         Ok(Some("http://127.0.0.1:9".to_owned()))
     );
-    for finish in [r#""error""#, r#""abort""#, r#""failed""#, "null"] {
-        let body = CHAT.replace(r#""stop""#, finish);
+    for (field, replacement) in [
+        ("stop", r#""error""#),
+        ("stop", r#""abort""#),
+        ("stop", r#""failed""#),
+        ("stop", "null"),
+        ("assistant", r#""user""#),
+        ("mock", r#""""#),
+        ("mock", r#""different""#),
+        ("mock", "null"),
+    ] {
+        let body = CHAT.replace(&format!(r#""{field}""#), replacement);
         let response = format!("{HEAD}content-length: {}\r\n\r\n{body}", body.len());
-        assert!(answer_of(response.as_bytes(), 7).is_err(), "{finish}");
+        assert!(answer_of(response.as_bytes(), 7).is_err(), "{body}");
     }
     for (response, expected) in rows {
         let counted = answer_of(response.as_bytes(), 7)
@@ -451,6 +466,32 @@ async fn a_stalled_write_keeps_both_ends_of_the_wait() {
     };
     let (write, ()) = tokio::join!(biased; write_request(&mut writer, b"ab"), read);
     assert_eq!(write.expect("both bytes"), started..=started + PACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_driver_skips_sends_missed_during_a_stall() {
+    use tokio::sync::mpsc;
+
+    let period = Duration::from_millis(100);
+    for periods in [2, 4, 10] {
+        let (sent, mut times) = mpsc::unbounded_channel();
+        let load = Load::drive([loopback(); 2], 10, move |_, _| {
+            let now = Instant::now();
+            sent.send(now).expect("a dispatch");
+            let at = now.into_std();
+            ready(Ok((200, Some("worker".to_owned()), at..=at)))
+        });
+        let first = times.recv().await.expect("the first send");
+        time::advance(period * periods).await;
+        let resumed = times.recv().await.expect("the driver resumed");
+        let next = times.recv().await.expect("a paced send");
+        assert!(resumed >= first + period * periods);
+        assert!(
+            next >= resumed + period,
+            "replayed a send after {periods} periods"
+        );
+        load.stop().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

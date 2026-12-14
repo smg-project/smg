@@ -42,7 +42,7 @@ use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Sta
 
 use crate::{
     by_deadline,
-    load::{gateway_index, WriteTimes, MODEL},
+    load::{gateway_index, WriteTimes, MODEL, REPLY},
     net::{http_get, loopback},
     pair,
     replicas::{lease_dir, Lease, Record, Replica, ROOM},
@@ -55,6 +55,7 @@ const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 const OPERATOR: &str = "faults-operator";
 const GATEWAY_HOST: &str = "faults";
+const DECISION_PRECISION: Duration = Duration::from_micros(1);
 
 /// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
@@ -274,26 +275,36 @@ impl Receipt {
             pick,
         } = self;
         let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
+        let start = *write.start();
+        if start > entered {
+            return Err(format!("request {id} reached {worker} before its write"));
+        }
         let pick = pick?;
-        let decision = match pick {
-            Some(Pick::Local(at)) => at
-                .duration_since(killed_wall)
-                .ok()
-                .map(|age| (killed + age, true)),
-            Some(Pick::Controller(at)) => {
-                let age = at
-                    .duration_since(killed_wall)
-                    .map_err(|_| format!("new leader picked request {id} before SIGKILL"))?;
-                Some((killed + age, false))
-            }
-            None => None,
-        };
+        let decision = pick.map(|source| {
+            let (at, local) = match source {
+                Pick::Local(at) => (at, true),
+                Pick::Controller(at) => (at, false),
+            };
+            let at = match at.duration_since(killed_wall) {
+                Ok(age) => killed + age,
+                Err(earlier) => killed - earlier.duration(),
+            };
+            (at, local)
+        });
         let local = match decision {
+            Some((at, _))
+                if at + DECISION_PRECISION < start || at > entered + DECISION_PRECISION =>
+            {
+                return Err(format!(
+                    "request {id} picked at {at:?} outside write start {start:?} to worker entry {entered:?}"
+                ));
+            }
             Some((at, local)) if entered >= outage.end && at >= outage.end => {
-                recovery.record(at, local);
+                recovery.record(at.clamp(start, entered), local);
                 local
             }
-            None if *write.start() < outage.start => false,
+            Some((at, true)) if at < killed && start < killed => false,
+            None if start < outage.start => false,
             _ => {
                 return Err(format!(
                     "request {id} reached worker {worker} at {entered:?} without a valid pick \
@@ -345,7 +356,7 @@ impl Worker {
         let response = Json(json!({
             "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
             "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": "mock"}}]
+                "message": {"role": "assistant", "content": REPLY}}]
         }))
         .into_response();
         let (entered, left) = {
@@ -958,13 +969,14 @@ impl LeaseRead {
         Ok(new > old)
     }
 
-    /// A renewal can land as the previous read starts. From then through
-    /// SIGKILL, allow only the intended delay plus `KILL_TOLERANCE`.
+    /// A renewal can land as the previous read starts, so the kill budget starts there.
     async fn try_kill(
         &mut self,
         delay: Duration,
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
+        overload: impl Future<Output = Result<(), String>>,
+        wall: impl Future<Output = SystemTime>,
         kill: impl Future<Output = Result<(), String>>,
     ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
         // Keep rejected reads so a retry must see a fresh renewal.
@@ -978,15 +990,20 @@ impl LeaseRead {
         if !delay.is_zero() {
             time::sleep_until(due).await;
         }
+        let Some(checked) = by_deadline(latest, overload).await else {
+            return Ok(None);
+        };
+        checked?;
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
         if self.advance(read()?)? {
             return Ok(None);
         }
-        // The controller log uses this host's wall clock.
-        let wall = SystemTime::now();
+        // The log and Explain use wall time. Bound the conversion error before signaling.
+        let before = time::Instant::now();
+        let wall = wall.await;
         let killed = time::Instant::now();
-        if killed > latest {
+        if killed > latest || killed - before > DECISION_PRECISION {
             return Ok(None);
         }
         kill.await?;
@@ -1196,6 +1213,7 @@ impl Controllers {
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
+        mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
     ) -> Result<(RangeInclusive<Instant>, SystemTime, Duration), String> {
         let delay = at.delay(self.election);
         let mut read = || LeaseRead::read(&mut self.lease_file);
@@ -1205,8 +1223,11 @@ impl Controllers {
         let leader = &mut self.processes.replicas[0];
         while time::Instant::now() < deadline {
             time::sleep(LEASE_LOOK).await;
+            let busy = overload(leader.admin);
+            let wall = async { SystemTime::now() };
+            let kill = async { leader.kill() };
             if let Some(sample) = last
-                .try_kill(delay, deadline, &mut read, async { leader.kill() })
+                .try_kill(delay, deadline, &mut read, busy, wall, kill)
                 .await?
             {
                 check_exit(leader.exited()?, &last.record, &read()?.record)?;
@@ -1289,12 +1310,15 @@ fn stating<T>(message: T) -> Request<T> {
     call
 }
 
-// This fleet fits on one page. Its order can change across promotion.
+// The fleet fits on one page in any order. Registration and Ready are separate writes.
 fn same_fleet(registered: &[u64], page: &proto::WorkerSnapshot) -> bool {
     let mut expected: HashSet<_> = registered.iter().copied().collect();
     page.last
         && page.workers.len() == registered.len()
-        && page.workers.iter().all(|row| expected.remove(&row.id))
+        && page
+            .workers
+            .iter()
+            .all(|row| row.status() == proto::WorkerStatus::Ready && expected.remove(&row.id))
 }
 
 async fn snapshot_at(replica: &Replica, registered: &[u64]) -> Result<(), String> {
@@ -1314,9 +1338,9 @@ async fn snapshot_at(replica: &Replica, registered: &[u64]) -> Result<(), String
         .map_err(|status| status.to_string())?;
     match first.and_then(|event| event.event) {
         Some(Event::Snapshot(rows)) if same_fleet(registered, &rows) => Ok(()),
-        Some(Event::Snapshot(rows)) => {
-            Err(format!("expected worker IDs {registered:?}, got {rows:?}"))
-        }
+        Some(Event::Snapshot(rows)) => Err(format!(
+            "expected Ready worker IDs {registered:?}, got {rows:?}"
+        )),
         other => Err(format!("a watch opened with {other:?}")),
     }
 }
@@ -1400,32 +1424,6 @@ async fn a_stalled_startup_probe_still_reports_a_bind_failure_or_the_deadline() 
         let mut first = Some(error);
         let started = on_free_ports(|| ready(first.take().map_or(Ok(()), Err))).await;
         assert_eq!(started.is_ok(), exited, "only a bind failure retries");
-    }
-}
-
-#[test]
-fn the_standby_must_keep_the_registered_fleet_through_promotion() {
-    let registered = [1, 2, 3, 4];
-    for (ids, last, expected) in [
-        (vec![2, 3, 4, 1], true, true),
-        (vec![1, 2, 3], true, false),
-        (vec![1, 2, 3, 3], true, false),
-        (vec![1, 2, 3, 5], true, false),
-        (vec![1, 2, 3, 4, 5], true, false),
-        (vec![1, 2, 3, 4], false, false),
-    ] {
-        let mut page = proto::WorkerSnapshot::default();
-        page.last = last;
-        for &id in &ids {
-            let mut row = proto::WorkerRow::default();
-            row.id = id;
-            page.workers.push(row);
-        }
-        assert_eq!(
-            same_fleet(&registered, &page),
-            expected,
-            "{ids:?}, last={last}"
-        );
     }
 }
 
@@ -1847,15 +1845,16 @@ fn the_lease_file_must_match_the_leader_rpc_on_both_sides_of_the_kill() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_agreed_lease_can_renew_before_the_kill() {
-    for (holder, term, acquired, renewed, expected) in [
-        ("leader", 1, 10, 21, Ok(true)),
-        ("leader", 1, 10, 20, Ok(false)),
-        ("leader", 1, 10, 19, Err(())),
-        ("standby", 1, 10, 21, Err(())),
-        ("", 1, 10, 21, Err(())),
-        ("leader", 3, 10, 21, Err(())),
-        ("leader", 1, 11, 21, Err(())),
+async fn the_kill_requires_both_overload_and_a_renewal_of_the_agreed_lease() {
+    for (holder, term, acquired, renewed, busy, expected) in [
+        ("leader", 1, 10, 21, true, Ok(true)),
+        ("leader", 1, 10, 21, false, Err(())),
+        ("leader", 1, 10, 20, true, Ok(false)),
+        ("leader", 1, 10, 19, true, Err(())),
+        ("standby", 1, 10, 21, true, Err(())),
+        ("", 1, 10, 21, true, Err(())),
+        ("leader", 3, 10, 21, true, Err(())),
+        ("leader", 1, 11, 21, true, Err(())),
     ] {
         let mut last = lease_read(10);
         let read = || {
@@ -1868,11 +1867,14 @@ async fn only_the_agreed_lease_can_renew_before_the_kill() {
         };
         let deadline = last.started + ROOM;
         let mut sent = false;
+        let overload = ready(busy.then_some(()).ok_or_else(|| "empty queue".to_owned()));
+        let wall = ready(UNIX_EPOCH);
+        let kill = async {
+            sent = true;
+            Ok(())
+        };
         let result = last
-            .try_kill(Duration::ZERO, deadline, read, async {
-                sent = true;
-                Ok(())
-            })
+            .try_kill(Duration::ZERO, deadline, read, overload, wall, kill)
             .await;
         assert_eq!(
             result.map(|kill| kill.is_some()).map_err(|_| ()),
@@ -1906,11 +1908,13 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
             time::advance(ms(reading)).await;
             let mut sent = false;
             let read = || Ok(next.take().unwrap_or_else(|| lease_read(confirmed)));
+            let wall = ready(UNIX_EPOCH);
+            let kill = async {
+                sent = true;
+                Ok(())
+            };
             let sample = last
-                .try_kill(delay, deadline, read, async {
-                    sent = true;
-                    Ok(())
-                })
+                .try_kill(delay, deadline, read, ready(Ok(())), wall, kill)
                 .await
                 .expect("the signal fits");
             assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
@@ -1928,15 +1932,17 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
     for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 950)] {
         let delay = at.delay(ElectionSettings::default());
         assert_eq!(delay, ms(target));
-        for (gap, late, signal, remaining, expected) in [
-            (20, 0, 0, 1_000, Ok(Some(20))),
-            (21, 0, 0, 1_000, Ok(None)),
-            (5, 15, 0, 1_000, Ok(Some(20))),
-            (5, 16, 0, 1_000, Ok(None)),
-            (1, 3_500, 0, 5_000, Ok(None)),
-            (1, 0, 19, 1_000, Ok(Some(1))),
-            (1, 0, 20, 1_000, Err(())),
-            (2, 0, 0, 1, Ok(None)),
+        for (gap, late, scrape, signal, remaining, expected) in [
+            (20, 0, 0, 0, 1_000, Ok(Some(20))),
+            (21, 0, 0, 0, 1_000, Ok(None)),
+            (5, 15, 0, 0, 1_000, Ok(Some(20))),
+            (5, 16, 0, 0, 1_000, Ok(None)),
+            (1, 3_500, 0, 0, 5_000, Ok(None)),
+            (5, 0, 14, 0, 1_000, Ok(Some(19))),
+            (5, 0, 16, 0, 1_000, Ok(None)),
+            (1, 0, 0, 19, 1_000, Ok(Some(1))),
+            (1, 0, 0, 20, 1_000, Err(())),
+            (2, 0, 0, 0, 1, Ok(None)),
         ] {
             if delay.is_zero() && late != 0 {
                 continue;
@@ -1944,14 +1950,21 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
             let mut last = lease_read(0);
             let deadline = last.started + ms(remaining);
             time::advance(ms(gap)).await;
+            let overload = async {
+                if scrape > 0 {
+                    time::advance(ms(scrape)).await;
+                }
+                Ok(())
+            };
             let mut sent = false;
+            let wall = ready(UNIX_EPOCH);
             let kill = async {
                 sent = true;
                 time::advance(ms(signal)).await;
                 Ok(())
             };
             let (result, ()) = tokio::join!(biased;
-                last.try_kill(delay, deadline, || Ok(lease_read(1)), kill),
+                last.try_kill(delay, deadline, || Ok(lease_read(1)), overload, wall, kill),
                 time::advance(delay + ms(late))
             );
             assert_eq!(sent, expected != Ok(None));
