@@ -713,10 +713,19 @@ pub(crate) trait LoadSource: Send + Sync {
 /// differs by wire; [`LoadFromState`] adds the half every wire shares.
 pub(crate) trait RankLoads: Send + Sync {
     /// The record for `dp_rank` (`None`: a publisher that names no rank)
-    /// without the engine link's liveness fields: a connected rank's last
-    /// figures, zero-filled until its first batch; `None` while the engine
-    /// is not connected or for a rank past the connected ones.
-    fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+    /// paired with whether it came from an engine snapshot (`true`) or a
+    /// zero-filled placeholder (`false`), read from a single lookup so a
+    /// snapshot arriving between two reads cannot certify an earlier
+    /// placeholder. `None` while the engine is not connected or for a rank past
+    /// the connected ones.
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
+
+    /// The record for `dp_rank` without its publication status.
+    #[cfg(test)]
+    fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.rank_load_with_status(dp_rank)
+            .map(|(record, _)| record)
+    }
 
     /// The engine link whose liveness the record carries.
     fn engine_link(&self) -> &EngineLink;
@@ -751,11 +760,18 @@ pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         let state = self.0.upgrade()?;
-        let mut record = state.rank_load(dp_rank)?;
+        let (mut record, reported) = state.rank_load_with_status(dp_rank)?;
         let engine = state.engine_link();
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
+        record.dp_rank_count = if reported {
+            u32::try_from(state.rank_count()).ok()
+        } else {
+            // 0 marks a zero-filled placeholder for an unreported rank so the
+            // gateway never certifies it as verified active KV.
+            Some(0)
+        };
         Some(record)
     }
 
@@ -881,6 +897,7 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.engine_silence_ms.map(|ms| ms / 1000) != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.engine_reports_steps != current.engine_reports_steps
         || last.prefill_pending_tokens != current.prefill_pending_tokens
+        || last.dp_rank_count != current.dp_rank_count
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
@@ -1674,6 +1691,7 @@ impl KvEventRelay {
             next_tick: tokio::time::Instant::now() + self.config.load_tick,
             due: VecDeque::new(),
             sample: 0,
+            last_telemetry_at: BTreeMap::new(),
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1755,6 +1773,8 @@ struct Subscriber {
     due: VecDeque<common::KvEventBatch>,
     /// Records sent on this stream.
     sample: u64,
+    /// Per rank (`None` for an unnamed rank), when full telemetry last went out.
+    last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
 
 /// What the live wait ended with.
@@ -1766,14 +1786,12 @@ enum Waited {
 impl Subscriber {
     /// Attach the load record to a batch about to go out and note it went.
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
-        batch.load = self
-            .current(batch.dp_rank)
-            .map(|record| self.record(record, false));
         let now = tokio::time::Instant::now();
-        let index = self
-            .ranks
-            .iter()
-            .position(|&rank| Some(rank) == batch.dp_rank);
+        let rank = batch.dp_rank;
+        batch.load = self
+            .current(rank)
+            .map(|record| self.record(rank, record, false, now));
+        let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
             clock.published(now);
             if let Some(record) = &batch.load {
@@ -1791,13 +1809,27 @@ impl Subscriber {
 
     /// `record`, read by [`current`](Self::current), numbered as the next
     /// one sent on this stream.
-    fn record(&mut self, mut record: common::EngineLoad, load_only: bool) -> common::EngineLoad {
+    fn record(
+        &mut self,
+        rank: Option<i32>,
+        mut record: common::EngineLoad,
+        load_only: bool,
+        now: tokio::time::Instant,
+    ) -> common::EngineLoad {
         self.sample += 1;
         record.sample = self.sample;
         record.load_only = load_only;
-        // The telemetry rides the heartbeats and the stream's first record;
-        // an event batch, one per scheduler step, carries the core only.
-        if !load_only && self.sample > 1 {
+        // Full telemetry rides heartbeats, each rank's first record, and once
+        // per heartbeat interval during continuous event streams so capacity
+        // and fixed counts never starve under sustained load.
+        let send_telemetry = load_only
+            || self
+                .last_telemetry_at
+                .get(&rank)
+                .is_none_or(|&at| now.saturating_duration_since(at) >= self.heartbeat_interval);
+        if send_telemetry {
+            self.last_telemetry_at.insert(rank, now);
+        } else {
             smg_grpc_client::engine_load::core_only(&mut record);
         }
         record
@@ -1838,7 +1870,7 @@ impl Subscriber {
             }
             // The record read for the change check is the one sent: one
             // build per rank and tick, whether or not it goes out.
-            let record = self.record(current, true);
+            let record = self.record(Some(rank), current, true, now);
             if let Some(clock) = self.clocks.get_mut(index) {
                 clock.sent(&record, now);
             }

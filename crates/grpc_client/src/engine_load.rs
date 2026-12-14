@@ -52,6 +52,7 @@ impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            active_token_usage: load.active_token_usage,
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -483,6 +484,7 @@ mod tests {
             num_used_tokens: 100_000,
             max_total_num_tokens: 676_144,
             token_usage: 0.1479,
+            active_token_usage: Some(0.0),
             gen_throughput: 2_000.0,
             prefill_throughput: None,
             cache_hit_rate: 0.33,
@@ -493,6 +495,8 @@ mod tests {
         };
         let polled = SchedulerLoadSnapshot::from(rank.clone());
         let record = common::EngineLoad::from(&rank);
+        assert_eq!(polled.active_token_usage, Some(0.0));
+        assert_eq!(record.active_token_usage, Some(0.0));
         assert!(polled.values.is_empty() && record.values.is_empty());
         assert!(record.memory.is_none() && record.queues.is_none());
         assert_eq!(
@@ -601,17 +605,24 @@ mod tests {
             engine_silence_ms: Some(1_500),
             engine_reports_steps: Some(true),
             prefill_pending_tokens: Some(9),
+            dp_rank_count: Some(4),
             ..Default::default()
         };
         assert_eq!(record.age(), Duration::from_millis(40));
         assert_eq!(record.engine_silence(), Some(Duration::from_millis(1_500)));
         assert!(record.reports_every_step());
         assert_eq!(record.prefill_pending(), Some(9));
+        assert_eq!(LoadRecord::dp_rank_count(&record), Some(4));
         assert_eq!(record.snapshot().num_running_reqs, 3);
         let quiet = common::EngineLoad::default();
         assert_eq!(
-            (quiet.age(), quiet.engine_silence(), quiet.prefill_pending()),
-            (Duration::ZERO, None, None)
+            (
+                quiet.age(),
+                quiet.engine_silence(),
+                quiet.prefill_pending(),
+                LoadRecord::dp_rank_count(&quiet),
+            ),
+            (Duration::ZERO, None, None, None)
         );
         assert!(!quiet.reports_every_step());
     }

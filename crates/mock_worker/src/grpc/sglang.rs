@@ -596,8 +596,9 @@ impl SglangScheduler for MockScheduler {
         &self,
         request: Request<sg::GetLoadsRequest>,
     ) -> Result<Response<sg::GetLoadsResponse>, Status> {
+        let wanted = request.into_inner().dp_rank;
         let loads: Vec<sg::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)?
+            .load_rows(wanted)?
             .into_iter()
             .map(|(dp_rank, s, fields)| sg::SchedulerLoad {
                 dp_rank,
@@ -621,12 +622,14 @@ impl SglangScheduler for MockScheduler {
                 values: fields.into_values(),
             })
             .collect();
+        let (dp_rank_count, dp_rank_count_verified) = self.load_rank_count(wanted, loads.len());
         Ok(Response::new(sg::GetLoadsResponse {
             timestamp: String::new(),
             version: "mock".to_string(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count,
             loads,
             aggregate: None,
+            dp_rank_count_verified,
         }))
     }
 

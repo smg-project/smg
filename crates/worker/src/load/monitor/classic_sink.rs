@@ -53,6 +53,20 @@ impl<G: Generation> ClassicLoadSink<G> {
         self.load_consumer.overload_writer()?.version()
     }
 
+    /// Records the latest receipt instant for `(url, rank)` without re-evaluating
+    /// overload verdicts; used directly when rejecting stale/out-of-order pushes
+    /// so stream liveness stays fresh without double-counting healthy readings.
+    pub(super) fn touch_receipt(&self, url: &str, rank: i32, received_at: Instant) {
+        // The receipt proves the stream works regardless of the engine's clock.
+        // Copy the key only for the first record.
+        let mut receipts = self.pushed_at.lock();
+        if let Some(ranks) = receipts.get_mut(url) {
+            ranks.insert(rank, received_at);
+        } else {
+            receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+        }
+    }
+
     pub(super) fn record_at(
         &self,
         worker: &Arc<dyn Worker>,
@@ -61,17 +75,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         received_at: Instant,
         version: Option<(u64, u64)>,
     ) {
-        let url = worker.url();
-        // The receipt proves the stream works regardless of the engine's clock.
-        // Copy the key only for the first record.
-        {
-            let mut receipts = self.pushed_at.lock();
-            if let Some(ranks) = receipts.get_mut(url) {
-                ranks.insert(rank, received_at);
-            } else {
-                receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
-            }
-        }
+        self.touch_receipt(worker.url(), rank, received_at);
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
@@ -88,6 +92,15 @@ impl<G: Generation> ClassicLoadSink<G> {
         version: Option<(u64, u64)>,
     ) {
         let rejudge = version.is_none() && merged.dropped_from_verdict;
+        if merged.superseded {
+            if rejudge {
+                if let Some(file) = file {
+                    let reading = file.for_verdict(&file.report, version);
+                    self.apply_overload_verdict(worker, Some(&reading), "poll", version);
+                }
+            }
+            return;
+        }
         if merged.pushed == report.loads.len() && !rejudge {
             return;
         }

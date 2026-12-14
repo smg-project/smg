@@ -276,12 +276,18 @@ impl std::fmt::Debug for VllmServicerConfig {
 /// The servicer's `GetLoads` figures, read for the load record the relay
 /// attaches to every batch it streams.
 impl RankLoads for State {
-    fn rank_load(&self, dp_rank: Option<i32>) -> Option<smg_grpc_client::common_proto::EngineLoad> {
+    fn rank_load_with_status(
+        &self,
+        dp_rank: Option<i32>,
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
         // A connected rank reads its own entry (zero-filled until its first
         // scheduler step, whichever rank reported first), never another
         // rank's figures; a rank past the connected ones gets no record.
-        let load = info::rank_load(self, dp_rank)?;
-        Some(record_with_queue(&load, load.num_waiting_uncached_tokens))
+        let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
+        Some((
+            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            reported,
+        ))
     }
 
     fn engine_link(&self) -> &EngineLink {

@@ -1755,6 +1755,18 @@ impl MockScheduler {
         }
     }
 
+    /// Reported `(dp_rank_count, dp_rank_count_verified)` for a `GetLoads`
+    /// answer: an unfiltered poll states the managed `dp_size` and verifies
+    /// only when every managed rank returned a row; a rank-filtered poll
+    /// states and verifies a single matching rank.
+    pub(super) fn load_rank_count(&self, wanted: Option<i32>, rows: usize) -> (i32, bool) {
+        if wanted.is_some() {
+            (i32::try_from(rows).unwrap_or(i32::MAX), rows == 1)
+        } else {
+            let width = self.dp_size();
+            (i32::try_from(width).unwrap_or(i32::MAX), rows == width)
+        }
+    }
     pub(crate) fn kv_events(
         &self,
         request: common::SubscribeKvEventsRequest,
@@ -2591,6 +2603,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
         || last.engine_silence_ms.map(|ms| ms / 1000)
             != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.prefill_pending_tokens != current.prefill_pending_tokens
+        || last.dp_rank_count != current.dp_rank_count
 }
 
 /// Rate noise is no change; a move of 5 % or 50 tokens per second is.
@@ -2614,6 +2627,7 @@ enum RankState {
 struct RankLoadSource {
     stated: Arc<stated_load::Source>,
     dp_rank: usize,
+    dp_rank_count: u32,
     state: RankState,
     loads_like: LoadsLike,
     step_reports: bool,
@@ -2631,6 +2645,7 @@ impl RankLoadSource {
         Self {
             stated: Arc::clone(&worker.stated),
             dp_rank,
+            dp_rank_count: u32::try_from(worker.dp_size()).unwrap_or(u32::MAX),
             state: match worker.ranks.get(dp_rank) {
                 Some(rank) => RankState::Realistic(rank.clone()),
                 None => RankState::Canned(worker.in_flight.clone()),
@@ -2683,7 +2698,7 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
-        if self.wire == SchedulerWire::TokenSpeed {
+        if matches!(self.wire, SchedulerWire::TokenSpeed | SchedulerWire::Vllm) {
             record.active_token_usage = fields.active_token_usage.flatten();
         }
         record.engine_reports_steps = Some(self.step_reports);
@@ -2691,6 +2706,7 @@ impl RankLoadSource {
             record.engine_silence_ms = silence_ms(&rank.engine);
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
+        record.dp_rank_count = Some(self.dp_rank_count);
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),
@@ -2704,6 +2720,7 @@ struct RankClock {
     /// The sequence a heartbeat repeats. Older event subscribers need a batch first.
     sequence: Option<u64>,
     last: Option<(LoadSample, Instant)>,
+    last_telemetry_at: Option<Instant>,
     idle_heartbeats: u32,
 }
 
@@ -2713,6 +2730,7 @@ impl RankClock {
             source,
             sequence,
             last: None,
+            last_telemetry_at: None,
             idle_heartbeats: 0,
         }
     }
@@ -2743,6 +2761,7 @@ impl RankClock {
         if !self.due(&current, now) {
             return None;
         }
+        self.last_telemetry_at = Some(now);
         let mut record = self.sent(current, now, sample);
         record.load_only = true;
         Some(common::KvEventBatch {
@@ -2757,10 +2776,17 @@ impl RankClock {
     fn stamp(&mut self, batch: &mut common::KvEventBatch, sample: &mut u64) {
         // A muted rank still advances the sequence its next heartbeat repeats.
         self.sequence = Some(batch.sequence_number);
-        let current = self.source.sample(*sample > 0);
+        let now = Instant::now();
+        let send_telemetry = self
+            .last_telemetry_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= HEARTBEAT_INTERVAL);
+        let current = self.source.sample(!send_telemetry);
         batch.load = current.map(|current| {
+            if send_telemetry {
+                self.last_telemetry_at = Some(now);
+            }
             self.idle_heartbeats = 0;
-            self.sent(current, Instant::now(), sample)
+            self.sent(current, now, sample)
         });
     }
 
@@ -4310,6 +4336,7 @@ mod tests {
         RankLoadSource {
             stated: Arc::default(),
             dp_rank,
+            dp_rank_count: 1,
             state: RankState::Realistic(Rank {
                 engine,
                 prefill_pending: Arc::default(),
@@ -4733,7 +4760,11 @@ mod tests {
         let engines: Vec<Engine> = (0..3)
             .map(|_| Engine::spawn(engine::EngineParams::default()))
             .collect();
-        let source = |rank: usize| load_source(engines[rank].clone(), rank);
+        let source = |rank: usize| {
+            let mut source = load_source(engines[rank].clone(), rank);
+            source.dp_rank_count = 3;
+            source
+        };
         engines[1].fault_load_mute(true);
         let seventh = common::KvEventBatch {
             sequence_number: 7,

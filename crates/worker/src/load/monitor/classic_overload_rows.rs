@@ -102,9 +102,10 @@ const fn rank_active(waiting: u32, usage: f64, active: f64) -> Option<Figures> {
 #[serde(rename_all = "snake_case")]
 enum Step {
     /// A poll's answer: a row a rank, in rank order, `null` where the answer
-    /// omits the rank. An answer with no row at all is what the monitor
-    /// takes for a poll that brought no report, and the engine's own word
-    /// that the ranks it pushed for before are gone.
+    /// omits the rank. An answer with no row at all uses `dp_rank_count: 0`
+    /// (the legacy/no-rank shape), which the monitor takes for a poll that
+    /// brought no report, and the engine's own word that the ranks it pushed
+    /// for before are gone.
     Poll(Vec<Option<Figures>>),
     /// A poll that brought no report.
     NoReport,
@@ -171,22 +172,30 @@ fn count(n: u32) -> i32 {
 }
 
 /// A poll's answer as an engine sends it: one entry for each rank it names.
+/// An answer that names no rank sets `dp_rank_count: 0` (the legacy/no-rank
+/// shape) so `classic_sink` treats it as rank removal rather than an
+/// unpopulated managed-width poll.
 fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
-    WorkerLoadResponse {
-        dp_rank_count: i32::try_from(ranks).expect("a row's ranks fit the report's field"),
-        loads: figures
-            .iter()
-            .enumerate()
-            .filter_map(|(at, figures)| {
-                figures.map(|figures| SchedulerLoadSnapshot {
-                    dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
-                    num_waiting_reqs: count(figures.waiting),
-                    token_usage: figures.usage,
-                    active_token_usage: figures.active,
-                    ..SchedulerLoadSnapshot::default()
-                })
+    let loads: Vec<SchedulerLoadSnapshot> = figures
+        .iter()
+        .enumerate()
+        .filter_map(|(at, figures)| {
+            figures.map(|figures| SchedulerLoadSnapshot {
+                dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
+                num_waiting_reqs: count(figures.waiting),
+                token_usage: figures.usage,
+                active_token_usage: figures.active,
+                ..SchedulerLoadSnapshot::default()
             })
-            .collect(),
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count: if loads.is_empty() {
+            0
+        } else {
+            i32::try_from(ranks).expect("a row's ranks fit the report's field")
+        },
+        loads,
         ..WorkerLoadResponse::default()
     }
 }

@@ -690,8 +690,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            dp_rank_count_verified: true,
         };
         let loads = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!loads.dp_rank_count_unverified);
         assert_eq!(
             (
                 loads.dp_rank_count,
