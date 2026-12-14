@@ -47,9 +47,8 @@ impl ModelShape {
         }
     }
 
-    /// Match credential scope on a model refresh after a serving miss. A provider key sent with
-    /// Messages headers may reach only Anthropic providers. With OpenAI headers it may reach
-    /// only OpenAI-compatible providers.
+    /// A provider key sent with Messages headers may reach only Anthropic providers. With OpenAI
+    /// headers it may reach only OpenAI-compatible providers.
     fn router(self) -> ExternalRouterSpec {
         match self {
             Self::OpenAi => known::OPENAI,
@@ -265,7 +264,7 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
 /// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
 /// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
 /// endpoint registration omits the spec provider even if declared, leaving only the URL.
-/// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
+/// If neither card nor worker yields a provider, the OpenAI list sets `owned_by` to `self_hosted`.
 fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = listed_cards(registry);
     for worker in registry.get_all() {
