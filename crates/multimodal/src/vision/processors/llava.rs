@@ -922,10 +922,11 @@ impl LlavaNextProcessor {
         }))
     }
 
-    /// Whether the patch formula writes this processor's wire in `dtype`:
-    /// the `bfloat16` wire and a `formula_side` settled when the processor
-    /// was made. One test of a stored field, the one choice of the road,
-    /// read by `preprocess_wire` and by the tests.
+    /// Whether `preprocess_wire` tries the formula road for `dtype`: the
+    /// `bfloat16` wire and a `formula_side` settled when the processor was
+    /// made. One test of a stored field, the one choice of the road; the
+    /// formula road still writes through the table when the sample size is
+    /// not the stored side.
     #[inline(always)]
     fn takes_patch_formula(&self, dtype: EncoderDtype) -> bool {
         dtype == EncoderDtype::BFloat16 && self.base.transforms.formula_side.is_some()
@@ -2282,9 +2283,9 @@ mod tests {
         }
     }
 
-    /// The release normalization at 336, but with neither rescale nor
-    /// normalize and a factor of 1.00390625: 24 of its 768 `bfloat16` words
-    /// are ties the formula rounds the other way.
+    /// The release config at 336, but rescale-only (normalize off) with a
+    /// factor of 1.00390625: 24 of its 768 `bfloat16` words are ties the
+    /// formula rounds the other way.
     fn tie_config() -> PreProcessorConfig {
         let mut config = reference_config();
         config.do_normalize = Some(false);
@@ -2300,23 +2301,32 @@ mod tests {
     #[test]
     fn production_takes_the_patch_formula_where_the_rule_and_the_check_allow() {
         let formula = cfg!(target_arch = "x86_64") && vector_unit();
-        for (case, processor) in [
-            ("default", LlavaNextProcessor::new()),
+        for (case, side, processor) in [
+            ("default", 336, LlavaNextProcessor::new()),
             (
                 "model config alone",
+                336,
                 LlavaNextProcessor::from_config(&serde_json::json!({})),
             ),
             (
                 "reference",
+                336,
                 LlavaNextProcessor::new().with_preprocessor_config(&reference_config()),
             ),
-            ("16", of_sample(16, 16)),
-            ("32", of_sample(32, 32)),
-            ("48", of_sample(48, 48)),
+            ("16", 16, of_sample(16, 16)),
+            ("32", 32, of_sample(32, 32)),
+            ("48", 48, of_sample(48, 48)),
         ] {
             assert_eq!(
                 processor.takes_patch_formula(EncoderDtype::BFloat16),
                 formula,
+                "{case}"
+            );
+            // The formula writes only where the settled side is the sample's:
+            // the formula road falls back to the table on any other side.
+            assert_eq!(
+                processor.base.transforms.formula_side,
+                formula.then_some(side),
                 "{case}"
             );
             for dtype in [
@@ -2346,9 +2356,12 @@ mod tests {
     /// and then `validate`, from the model's config and its preprocessor
     /// config. A released LLaVA-NeXT preprocessor config read by
     /// `PreProcessorConfig::from_json`, and the same config serialized with
-    /// an engine's processor kwargs laid over it and read back by plain serde
-    /// (the gateway's second road), each give a processor whose `bfloat16`
-    /// wire takes the formula on x86-64 with AVX2.
+    /// processor kwargs laid over it at the top level and read back by plain
+    /// serde (the gateway's overlay of `mm_processor_kwargs`, here ImageNet's
+    /// mean and std), each give a processor settled at 336 whose `bfloat16`
+    /// wire takes the formula on x86-64 with AVX2. The overlaid processor's
+    /// wire is the wire of a processor configured with ImageNet's
+    /// normalization outright.
     #[test]
     fn the_registry_road_settles_the_patch_formula_on_both_config_roads() {
         let model = serde_json::json!({
@@ -2369,17 +2382,22 @@ mod tests {
                 "rescale_factor": 0.00392156862745098, "size": {"shortest_edge": 336}}"#,
         )
         .unwrap();
+        let (mean, std) = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
         let mut overlaid = serde_json::to_value(&released).unwrap();
-        overlaid["do_pad"] = serde_json::json!(true);
-        overlaid["image_mean"] = Value::Null;
-        overlaid["image_std"] = Value::Null;
-        overlaid["media_proc_cfg"] = serde_json::json!({
-            "image_mean": [0.48145466, 0.4578275, 0.40821073],
-            "image_std": [0.26862954, 0.26130258, 0.27577711],
-        });
+        overlaid["image_mean"] = serde_json::json!(mean);
+        overlaid["image_std"] = serde_json::json!(std);
         let overlaid: PreProcessorConfig = serde_json::from_value(overlaid).unwrap();
-        for (case, config) in [("parsed", released), ("kwargs laid over", overlaid)] {
-            let processor = LlavaNextProcessor::from_configs(&model, &config);
+        let mut imagenet = released.clone();
+        imagenet.image_mean = Some(mean.to_vec());
+        imagenet.image_std = Some(std.to_vec());
+        let image = lcg_rgb_image(97, 31, 38);
+        let mut wires = Vec::new();
+        for (case, config) in [
+            ("parsed", &released),
+            ("kwargs laid over", &overlaid),
+            ("ImageNet configured", &imagenet),
+        ] {
+            let processor = LlavaNextProcessor::from_configs(&model, config);
             processor.validate().unwrap();
             assert_eq!(processor.sample_size(), (336, 336), "{case}");
             assert_eq!(
@@ -2387,9 +2405,21 @@ mod tests {
                 vector_unit(),
                 "{case}"
             );
-            let image = lcg_rgb_image(97, 31, 38);
+            // The formula writes only where the settled side is the sample's:
+            // the formula road falls back to the table on any other side.
+            assert_eq!(
+                processor.base.transforms.formula_side,
+                vector_unit().then_some(336),
+                "{case}"
+            );
             assert_the_next_wire_is_the_written_tensor(&processor, &[&image], case);
+            wires.push(bf16_wire(&processor, &[&image]));
         }
+        assert_eq!(
+            wires[1], wires[2],
+            "the kwargs are ImageNet's normalization"
+        );
+        assert_ne!(wires[0], wires[1], "the kwargs change the normalization");
     }
 
     /// Whether the cores this test runs on have the vector unit the formula
@@ -2402,8 +2432,9 @@ mod tests {
     }
 
     /// Every patch of a batch is the formula's: a processor given the
-    /// formula of another normalization (ImageNet's) writes, for a batch of
-    /// five and three samples with its padding, the wire of that other
+    /// formula of another normalization (ImageNet's) writes, for batches of
+    /// an image of five samples and one of three, in both orders (the second
+    /// padded with two zero samples) and alone, the wire of that other
     /// processor, word for word, and not its own table's.
     #[test]
     fn the_patch_formula_writes_every_patch_of_a_batch() {
@@ -2426,7 +2457,10 @@ mod tests {
             .patch_formula
             .clone_from(&other.base.transforms.patch_formula);
         let wide = lcg_rgb_image(97, 31, 31);
-        let square = lcg_rgb_image(64, 64, 32);
+        let square = lcg_rgb_image(500, 500, 32);
+        let samples = |image: &DynamicImage| own.samples(&[image]).unwrap().per_image[0].len();
+        assert_eq!(samples(&square), 5);
+        assert_eq!(samples(&wide), 3);
         for batch in [vec![&square, &wide], vec![&wide, &square], vec![&square]] {
             let written = bf16_wire(&swapped, &batch);
             assert_eq!(written, bf16_wire(&other, &batch));
