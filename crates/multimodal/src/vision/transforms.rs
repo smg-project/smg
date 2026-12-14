@@ -4898,7 +4898,7 @@ fn torch_aa_weights(
     let mut bounds = Vec::with_capacity(out_size);
     let mut values = vec![0.0_f32; out_size * max_taps];
     for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
-        let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
+        let center = torch_aa_center(scale, i);
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
@@ -4920,6 +4920,15 @@ fn torch_aa_weights(
         stride: max_taps,
     };
     (bounds, weights)
+}
+
+/// The center of output sample `i` in source coordinates, as torch takes it:
+/// computed in `f64`, kept as `f32`. At a scale of 1 that is `i + 0.5` exactly
+/// for every `i` below `2^23`; from `2^23` an `f32` has no halves, so the
+/// center rounds to a whole number.
+#[inline(always)]
+fn torch_aa_center(scale: f32, i: usize) -> f32 {
+    (f64::from(scale) * (i as f64 + 0.5)) as f32
 }
 
 /// The taps' weights of one axis of the torch-style resize in one buffer:
@@ -5192,13 +5201,21 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
 }
 
 /// Whether the width pass of the torch-style resize over rows of `in_w`
-/// pixels is left out for the weights `x`: where the width does not change.
-/// At a scale of 1 [`torch_aa_weights`] gives each output sample its own
-/// source sample at weight exactly 1 and its other taps weight exactly 0, for
-/// either filter and every width, so each sum is the value and zeros, taken
-/// exactly: the pass hands on every value that is finite and not `-0.0`
-/// unchanged. (A zero weight times an infinite neighbor is NaN, and `-0.0`
-/// plus the `+0.0` of a zero weight times a positive neighbor is `+0.0`.)
+/// pixels is left out for the weights `x`: where the width does not change,
+/// at every width. That is what the reference does: torch's separable kernel
+/// passes an axis only where its size changes, so at an unchanged width every
+/// value reaches the height pass as it is.
+///
+/// The width pass gives the same bits only in part. At a scale of 1
+/// [`torch_aa_weights`] gives each output sample its own source sample at
+/// weight exactly 1 and its other taps weight exactly 0 up to a width of
+/// `2^23`, so each sum is the value and zeros, taken exactly, and the pass
+/// hands on every value that is finite and not `-0.0` unchanged. (A zero
+/// weight times an infinite neighbor is NaN, and `-0.0` plus the `+0.0` of a
+/// zero weight times a positive neighbor is `+0.0`.) Past `2^23` a center
+/// loses its half ([`torch_aa_center`]) and the taps shift. On those values
+/// and widths the width pass parted from the reference; leaving it out does
+/// not.
 ///
 /// So leaving the pass out gives the same bits only for a `sample` whose
 /// every value is finite and not `-0.0`, and the caller of
@@ -9956,6 +9973,22 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Why the width pass parts from the reference past a width of 2^23: the
+    /// center of output sample 2^23 at a scale of 1 is 2^23, not 2^23 + 0.5,
+    /// so the sample's own tap sits half a pixel off (a weight other than 1)
+    /// where below it every center holds its half.
+    #[test]
+    fn a_torch_center_loses_its_half_at_two_to_the_23() {
+        let half = |i: usize| f64::from(torch_aa_center(1.0, i)) - i as f64;
+        assert_eq!(half(0), 0.5);
+        assert_eq!(half((1 << 23) - 1), 0.5, "the last center below 2^23");
+        assert_eq!(half(1 << 23), 0.0, "the center of 2^23");
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            assert_eq!(filter.weight(0.0), 1.0);
+            assert_ne!(filter.weight(0.5), 1.0, "a tap half a pixel off");
         }
     }
 
