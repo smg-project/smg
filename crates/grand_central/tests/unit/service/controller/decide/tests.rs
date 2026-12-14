@@ -47,7 +47,7 @@ use crate::{
                     holding_with, lease_of, outcome, picked, pins_of, preset, settled, unserved,
                     Script, Step, BUDGET, PATIENCE,
                 },
-                Clock, DecideStats, DecisionSlots, Job, Reads,
+                Clock, DecideCounter, DecisionSlots, Job, Reads,
             },
             frame_loads,
             gateways::{tests::PATIENT, SessionPlace},
@@ -226,11 +226,11 @@ async fn bed_over(
 
 impl Bed {
     fn busied(&self, reason: Reason) -> u64 {
-        self.counts().busy[reason as usize].load(Ordering::Relaxed)
+        self.count(DecideCounter::Busy(reason as usize))
     }
 
-    fn counts(&self) -> &DecideStats {
-        self.shared.deciders.counts()
+    fn count(&self, key: DecideCounter) -> u64 {
+        self.shared.deciders.counts().count(key)
     }
 
     fn now(&self) -> Instant {
@@ -946,7 +946,7 @@ async fn a_request_whose_deciders_thread_ended_is_answered_busy_with_no_reason_a
         );
     }
     assert_eq!(granted(&stream.answer().await), HALF);
-    assert_eq!(bed.counts().gone.load(Ordering::Relaxed), u64::from(HALF));
+    assert_eq!(bed.count(DecideCounter::DeciderGone), u64::from(HALF));
     assert_eq!(bed.busied(Reason::Unspecified), u64::from(HALF));
 }
 
