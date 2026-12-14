@@ -29,7 +29,10 @@ use {
             backend_tls::{build_client_config, BackendTlsPolicyConfig},
             http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
         },
-        identity::basic::{is_tls_policy_current, RuntimeType},
+        identity::{
+            basic::{is_tls_policy_current, RuntimeType},
+            metadata::route_base,
+        },
         inference_pool::{
             worker_in_inference_pool, InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER,
         },
@@ -372,8 +375,10 @@ pub(crate) fn outbound(
         )));
     }
 
+    // The route and any query the worker URL carries; the path before them
+    // is the parsed URL's own.
     let endpoint_url = worker.endpoint_url(route);
-    let Some(suffix) = endpoint_url.strip_prefix(worker.http_base_url()) else {
+    let Some(suffix) = endpoint_url.strip_prefix(route_base(worker.http_base_url())) else {
         warn!(
             pool = %scope.key(),
             worker = %worker.redacted_url(),

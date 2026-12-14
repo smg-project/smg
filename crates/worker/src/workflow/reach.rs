@@ -22,6 +22,7 @@ use crate::{
     identity::{
         basic::RuntimeType,
         endpoint::{strip_protocol, strip_scheme, Endpoint},
+        metadata::join_route,
     },
 };
 
@@ -52,7 +53,7 @@ pub fn http_base_url(url: &str) -> String {
 /// other scheme and mask credentials in the error.
 pub fn http_health_url(url: &str) -> Result<String, String> {
     match url_scheme(url).as_deref() {
-        Some("http") | Some("https") => Ok(format!("{}/health", url.trim_end_matches('/'))),
+        Some("http") | Some("https") => Ok(join_route(url.trim_end_matches('/'), "/health")),
         // The refusals name the address masked: on the detection step's
         // auto-detect arm (a URL whose scheme names no mode) a scheme neither
         // probe accepts ends in the step's failure message, which a log line
@@ -65,7 +66,10 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
             "HTTP health check does not accept URL scheme '{scheme}': {}",
             Endpoint::redacted_str(url)
         )),
-        None => Ok(format!("http://{}/health", url.trim_end_matches('/'))),
+        None => Ok(join_route(
+            &format!("http://{}", url.trim_end_matches('/')),
+            "/health",
+        )),
     }
 }
 

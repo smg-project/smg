@@ -331,3 +331,39 @@ pub fn join_base(url: &str) -> &str {
         url
     }
 }
+
+/// The part of a base URL a route is joined to: all of it before a query or
+/// a fragment, without a trailing slash when one stood before them. A base
+/// with neither is returned as given.
+pub fn route_base(base: &str) -> &str {
+    match base.find(['?', '#']) {
+        Some(at) => base[..at].trim_end_matches('/'),
+        None => base,
+    }
+}
+
+/// `route` joined to `base` in one allocation: after the base's path and
+/// before its query or fragment, so `http://w:8000/prefix?token=v` and
+/// `/health` join to `http://w:8000/prefix/health?token=v`. Appended to the
+/// raw string, the route would land inside the query and the request would
+/// reach `/prefix`. A route that carries a query of its own keeps it first,
+/// and the base's query follows it after a `&`.
+pub fn join_route(base: &str, route: &str) -> String {
+    let path = route_base(base);
+    let rest = &base[base.find(['?', '#']).unwrap_or(base.len())..];
+    let (query, fragment) = rest.split_at(rest.find('#').unwrap_or(rest.len()));
+    let mut url = String::with_capacity(path.len() + route.len() + rest.len());
+    url.push_str(path);
+    url.push_str(route);
+    match query.strip_prefix('?') {
+        Some(query) if route.contains('?') => {
+            if !query.is_empty() {
+                url.push('&');
+                url.push_str(query);
+            }
+        }
+        _ => url.push_str(query),
+    }
+    url.push_str(fragment);
+    url
+}

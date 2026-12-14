@@ -78,6 +78,38 @@ fn http_health_url_accepts_http_https_and_bare_urls() {
     );
 }
 
+/// A worker URL with a query is probed at its health route under the URL's
+/// path, the query after it: appended to the raw string, the route would
+/// land inside the query and the probe would reach the path alone. A
+/// `://` inside the query does not read as a scheme.
+#[test]
+fn http_health_url_joins_the_route_before_the_query() {
+    for (url, health) in [
+        (
+            "http://worker:8000/prefix?token=v",
+            "http://worker:8000/prefix/health?token=v",
+        ),
+        (
+            "https://worker:8443/prefix/?token=v",
+            "https://worker:8443/prefix/health?token=v",
+        ),
+        (
+            "http://worker:8000?token=v",
+            "http://worker:8000/health?token=v",
+        ),
+        (
+            "decode.internal:8000/v1?next=http://x",
+            "http://decode.internal:8000/v1/health?next=http://x",
+        ),
+    ] {
+        assert_eq!(http_health_url(url).as_deref(), Ok(health), "{url}");
+    }
+    assert_eq!(
+        grpc_reachable_url("decode.internal:8000/v1?next=http://x").as_deref(),
+        Ok("grpc://decode.internal:8000/v1?next=http://x")
+    );
+}
+
 #[test]
 fn http_health_url_rejects_grpc_schemes() {
     assert!(http_health_url("grpc://localhost:30001").is_err());
@@ -215,7 +247,6 @@ fn a_scheme_is_read_at_the_start_of_a_probed_address_alone() {
         "user:secret@10.0.0.11:8000/a://b",
         "10.0.0.11:8000/a://b",
         "10.0.0.11:8000/proxy/http://backend:9000",
-        "decode.internal:8000/v1?next=http://x",
     ] {
         assert_eq!(
             http_health_url(url).as_deref(),

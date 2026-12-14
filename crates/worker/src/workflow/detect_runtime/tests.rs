@@ -189,10 +189,10 @@ async fn http_detection_failures_go_without_the_clients_url() {
 /// client's text of a failed body read ends with the request URL too.
 #[tokio::test]
 async fn an_unparsed_models_answer_goes_without_the_clients_url() {
-    // The query takes in the path each probe appends, so the stub tells
-    // the probes apart by the request's tail.
+    // Each probe's route stands before the query, so the stub tells the
+    // probes apart by the request's path.
     let (url, server) = serve_router(Router::new().fallback(|uri: Uri| async move {
-        if uri.to_string().ends_with("/v1/models") {
+        if uri.path() == "/v1/models" {
             (StatusCode::OK, "not json")
         } else {
             (StatusCode::NOT_FOUND, "")
@@ -255,6 +255,37 @@ async fn http_detection_maps_a_second_owner_name_to_its_runtime() {
     server.abort();
 
     assert_eq!(runtime, RuntimeType::Sglang);
+}
+
+/// A worker URL with a query is classified by the models route under the
+/// URL's path, the query kept after it, and so is each fallback probe.
+#[tokio::test]
+async fn http_detection_asks_the_routes_before_the_worker_urls_query() {
+    use axum::response::IntoResponse;
+
+    let (url, server) = serve_router(Router::new().fallback(|uri: Uri| async move {
+        match (uri.path(), uri.query()) {
+            ("/prefix/v1/models", Some("token=v")) => Json(json!({
+                "object": "list",
+                "data": [{"id": "test-model", "object": "model", "owned_by": "nvidia"}]
+            }))
+            .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }))
+    .await;
+
+    let runtime = detect_http_runtime(
+        &format!("{url}/prefix?token=v"),
+        5,
+        &worker_client(),
+        None,
+        None,
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(runtime, Ok(RuntimeType::Sglang));
 }
 
 fn no_engine_host() -> Arc<ProbingHost> {
