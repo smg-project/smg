@@ -5093,9 +5093,9 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// reference's bit for bit; the width pass runs first, and reads the table
 /// instead of a normalized copy of the image (where the width does not change
 /// the window reads the table instead, [`torch_aa_width_is_kept`]: the
-/// processor's table is CLIP's, whose entries hold its condition). The rows go through a strip of
-/// one row, copied into their three planes as each is done, so no buffer of
-/// the whole output is taken.
+/// processor's table is CLIP's, whose entries hold its condition). The rows
+/// go through a strip of one row, copied into their three planes as each is
+/// done, so no buffer of the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
     data: &[u8],
     width: u32,
@@ -5536,8 +5536,8 @@ fn torch_aa_passes_fma<F: FnMut(&[f32])>(
 }
 
 /// [`torch_aa_passes_fma`] where the width changes: the passes that run the
-/// width pass, out of line as they were before the choice, so that they
-/// compile as before.
+/// width pass, kept out of line so that they compile to the instructions of
+/// [`torch_aa_passes`] on the instruction alone.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 #[inline(never)]
@@ -5553,8 +5553,9 @@ fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
 
 /// [`torch_aa_passes_fma`] where [`torch_aa_width_is_kept`]: the passes that
 /// leave the width pass out, out of line. A caller cannot inline the body
-/// that chooses, so a caller of [`torch_aa_resize`] compiles as before, and a
-/// processor without the instruction runs the width pass as before.
+/// that chooses, so the code of a caller of [`torch_aa_resize`] does not
+/// depend on the choice; a processor without the instruction runs the width
+/// pass at every width.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 #[inline(never)]
