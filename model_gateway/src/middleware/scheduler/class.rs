@@ -42,8 +42,8 @@ impl Class {
             .find(|class| trimmed.eq_ignore_ascii_case(class.as_str()))
     }
 
-    /// Must match the policy spec's implicit priority table and the gateway's flag-derived
-    /// tenant caps. `Default` is zero, with 100 points per class step.
+    /// The gateway uses this value for tenant caps in specs built from flags. It must match
+    /// the implicit priority table, with `Default` at zero and 100 points per class step.
     pub const fn band(self) -> i32 {
         100 * (self as i32 - Self::Default as i32)
     }

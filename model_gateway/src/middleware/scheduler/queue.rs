@@ -36,8 +36,8 @@ impl Waiter {
     }
 }
 
-/// Admission and slot release contend for the queue. Synchronous methods let the FIFO use
-/// `parking_lot::Mutex` and keep queue discipline independent of the scheduler.
+/// The trait hides queue discipline from the scheduler. Admission and dispatch on slot release
+/// contend for the queue, so methods are synchronous and the FIFO uses `parking_lot::Mutex`.
 pub trait ClassQueue: Send + Sync {
     /// Append and return a ticket for [`ClassQueue::leave`], or `Err(waiter)` at the limit
     /// so the caller can return HTTP 429.

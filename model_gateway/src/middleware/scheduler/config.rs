@@ -69,7 +69,7 @@ impl ClassConfig {
     }
 }
 
-/// Dispatcher settings. The slot pool holds reservations and each queue holds its limit.
+/// Admission and dispatch settings. The slot pool holds reservations and each queue holds its limit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClassRuntimeConfig {
     pub queue_timeout: Duration,
