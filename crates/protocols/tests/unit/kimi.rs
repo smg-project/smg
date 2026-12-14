@@ -1,0 +1,354 @@
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn work_is_reserved_before_it_starts() {
+    let root = json!({});
+    let mut graph = SchemaGraph::read(&root);
+    graph.left = 3;
+    assert!(graph.spend(2).is_ok());
+    assert_eq!(graph.left, 1);
+    assert!(graph.spend(2).is_err());
+    assert_eq!(graph.left, 1);
+    assert!(graph.spend(1).is_ok());
+    assert_eq!(graph.left, 0);
+}
+
+#[test]
+fn an_unfinished_walk_keeps_a_proven_cycle() {
+    let branch = json!({"anyOf": [{}, {}]});
+    let fields: Map<String, Value> = (0..48).map(|i| (format!("key{i}"), json!({}))).collect();
+    let choices = [
+        json!({"type": "object", "allOf": vec![branch; 12]}),
+        json!({"type": "array", "prefixItems": vec![json!({}); 48],
+               "allOf": vec![json!({"contains": {"type": "string"}}); 32]}),
+        json!({"type": "object", "minProperties": 1, "properties": fields,
+               "allOf": vec![json!({"additionalProperties": {}}); 32]}),
+    ];
+    for other in ["a", "z"] {
+        let cases = [
+            (vec![], "#", false),
+            (vec![], "#/properties/next", false),
+            (vec!["next"], "#", true),
+            (vec!["next", other], "#", true),
+            (vec![other, "next"], "#", true),
+            (vec!["next", other], "#/properties/next", true),
+        ];
+        for (required, target, endless) in cases {
+            let child = json!({
+                "type": "object", "required": ["child"],
+                "properties": {"child": {"$ref": target}}
+            });
+            for next in [
+                &child,
+                &json!({"type": "object", "required": ["x"], "properties": {"x": child}}),
+            ] {
+                for properties in choices.iter().flat_map(|expensive| {
+                    [
+                        json!({"next": next, (other): expensive}),
+                        json!({(other): expensive, "next": next}),
+                    ]
+                }) {
+                    let schema = json!({
+                        "type": "object", "required": required,
+                        "properties": properties
+                    });
+                    let graph = SchemaGraph::read(&schema);
+                    assert!(graph.stopped, "{required:?}, {other}");
+                    assert_eq!(graph.has_endless_schema(), endless, "{schema}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn kind_bounds_distinguish_possible_and_guaranteed_matches() {
+    let scalars = json!({"type": ["string", "number", "boolean", "null"]});
+    for (schema, possible, guaranteed) in [
+        (json!(true), ANY, ANY),
+        (json!(false), 0, 0),
+        (json!({"description": "any"}), ANY, ANY),
+        (json!({"type": "array"}), ARRAY, ARRAY),
+        (
+            json!({"type": ["object", "array"]}),
+            OBJECT_OR_ARRAY,
+            OBJECT_OR_ARRAY,
+        ),
+        (json!({"type": "object", "required": ["a"]}), OBJECT, 0),
+        (json!({"required": ["a"]}), ANY, ANY & !OBJECT),
+        (json!({"items": false}), ANY, ANY & !ARRAY),
+        (
+            json!({"type": ["array", "string"], "minLength": 1}),
+            ARRAY | STRING,
+            ARRAY,
+        ),
+        (json!({"type": "kind"}), ANY, 0),
+        (json!({"type": ["object", "kind"]}), ANY, 0),
+        (json!({"format": "date"}), ANY, 0),
+        (json!({"const": "x", "enum": ["y"]}), 0, 0),
+        (json!({"const": "x", "enum": ["y", "x"]}), STRING, 0),
+        (json!({"const": 1, "enum": [1.0]}), INTEGER, 0),
+        (json!({"const": 1.5, "enum": [1.6]}), 0, 0),
+        (json!({"const": 1.5, "enum": [1]}), 0, 0),
+        (json!({"const": [1], "enum": [[2]]}), 0, 0),
+        (
+            json!({"const": {"a": [1.0], "b": 2}, "enum": [{"b": 2.0, "a": [1]}]}),
+            OBJECT,
+            0,
+        ),
+        (
+            json!({"$schema": "http://json-schema.org/draft-04/schema#",
+                   "const": "x", "enum": ["y"]}),
+            STRING,
+            0,
+        ),
+        (json!({"const": null, "enum": ["x", null]}), NULL, NULL),
+        (json!({"enum": [true, false]}), BOOLEAN, BOOLEAN),
+        (
+            json!({"oneOf": [true, scalars]}),
+            OBJECT_OR_ARRAY,
+            OBJECT_OR_ARRAY,
+        ),
+        (
+            json!({"oneOf": [{"type": ["object", "array"]}, {"type": "array"}]}),
+            OBJECT,
+            OBJECT,
+        ),
+    ] {
+        let bounds = SchemaGraph::read(&schema).bounds_of(&schema).kinds;
+        assert_eq!(
+            (bounds.possible, bounds.guaranteed),
+            (possible, guaranteed),
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn equal_nested_literals_share_each_child_after_number_normalization() {
+    let mut left = json!({"a": [1], "b": 2.0});
+    let mut right = json!({"b": 2, "a": [1.0]});
+    for depth in 0..48 {
+        let schema = json!({"const": left, "enum": [right]});
+        let graph = SchemaGraph::read(&schema);
+        assert!(!graph.stopped);
+        assert_eq!(graph.literals.len(), depth + 4);
+        assert_eq!(graph.bounds_of(&schema).kinds.possible, kind_of(&left));
+        left = json!([left]);
+        right = json!([right]);
+    }
+}
+
+#[test]
+fn scalar_choices_need_no_branch_nodes() {
+    let constants: Vec<Value> = (0..1_000)
+        .map(|at| json!({"const": format!("c{at}")}))
+        .collect();
+    for key in ["anyOf", "oneOf"] {
+        for recursive in [false, true] {
+            let mut schema = json!({"type": "object", "required": ["code"],
+                                    "properties": {"code": {(key): constants}}});
+            if recursive {
+                schema["required"] = json!(["code", "next"]);
+                schema["properties"]["next"] = json!({"$ref": "#"});
+            }
+            let graph = SchemaGraph::read(&schema);
+            assert!(!graph.stopped, "{key}");
+            assert_eq!(graph.nodes.len(), 2, "{key}");
+            assert_eq!(graph.has_endless_schema(), recursive, "{key}");
+        }
+    }
+}
+
+#[test]
+fn shared_enum_values_are_counted_once_even_when_their_reference_repeats() {
+    let codes: Vec<_> = (0..256).collect();
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        let mut branches = vec![json!({"$ref": "#/$defs/Code"}); codes.len()];
+        if keyword == "oneOf" {
+            branches.push(json!({"type": "string"}));
+        }
+        for (required, endless) in [(json!(["code"]), false), (json!(["next", "code"]), true)] {
+            let schema = json!({"type": "object", "required": required,
+                "properties": {"code": {(keyword): branches}, "next": {"$ref": "#"}},
+                "$defs": {"Code": {"enum": codes}}});
+            let graph = SchemaGraph::read(&schema);
+            assert!(!graph.stopped, "{keyword}");
+            assert_eq!(graph.has_endless_schema(), endless, "{keyword}");
+        }
+    }
+}
+
+#[test]
+fn a_branch_does_not_rescan_the_list_that_selected_it() {
+    let mut branches: Vec<_> = (0..512)
+        .map(|tag| json!({"required": ["next", "tag"], "properties": {"tag": {"const": tag}}}))
+        .collect();
+    let mut first = std::mem::replace(&mut branches[0], json!({"$ref": "#/$defs/First"}));
+    for (required, endless) in [(json!(["next", "tag"]), true), (json!(["tag"]), false)] {
+        first["required"] = required;
+        for key in ["anyOf", "oneOf"] {
+            let schema = json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                                (key): branches, "$defs": {"First": first}});
+            let graph = SchemaGraph::read(&schema);
+            assert!(!graph.stopped, "{key}");
+            assert_eq!(graph.has_endless_schema(), endless, "{key}");
+        }
+    }
+}
+
+#[test]
+fn an_all_of_merge_needs_no_more_than_its_branches_give() {
+    let branch = json!({"required": ["x", "x"], "properties": {"x": {}}});
+    for (names, branches) in [(2, 3), (25_000, 4_000)] {
+        let schema = json!({"type": "object", "required": vec!["x"; names],
+                            "allOf": vec![&branch; branches]});
+        let graph = SchemaGraph::read(&schema);
+        assert!(!graph.stopped);
+        assert_eq!(graph.nodes[0].needs.len(), 1);
+    }
+}
+
+#[test]
+fn relative_references_share_the_cost_of_resolving_the_same_path() {
+    let root = format!("https://example.org/{}/node.json", "a".repeat(8_192));
+    for shared in [true, false] {
+        let fields: Map<String, Value> = (0..512)
+            .map(|i| {
+                let name = format!("field{i}");
+                let path = if shared { "node.json" } else { name.as_str() };
+                let reference = json!({"$ref": path});
+                (name, reference)
+            })
+            .collect();
+        let schema = json!({"$id": root, "type": "object", "properties": fields,
+                            "required": ["field0"]});
+        let graph = SchemaGraph::read(&schema);
+        assert_eq!(graph.stopped, !shared);
+        assert_eq!(graph.has_endless_schema(), shared);
+    }
+}
+
+#[test]
+fn a_large_minimum_needs_only_one_node_for_interchangeable_children() {
+    for schema in [
+        json!({"type": "object", "minProperties": u64::MAX, "additionalProperties": {"$ref": "#"}}),
+        json!({"type": "array", "minContains": u64::MAX, "contains": {"$ref": "#"}}),
+        json!({"type": "array", "minItems": u64::MAX, "items": {"$ref": "#"}}),
+    ] {
+        let graph = SchemaGraph::read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert_eq!(graph.nodes.len(), 1, "{schema}");
+        assert!(graph.has_endless_schema(), "{schema}");
+    }
+}
+
+#[test]
+fn names_with_the_same_additional_properties_share_one_requirement() {
+    let names: Vec<_> = (0..1_000).map(|index| format!("key{index}")).collect();
+    let branch = json!({"additionalProperties": {"$ref": "#"}});
+    let schema = json!({"type": "object", "required": names, "allOf": vec![branch; 1_000]});
+    let graph = SchemaGraph::read(&schema);
+    assert!(!graph.stopped);
+    assert_eq!(graph.nodes[0].needs, [0]);
+    assert!(graph.has_endless_schema());
+}
+
+#[test]
+fn kind_intersection_and_shared_type_lists_fit_the_work_budget() {
+    const MANY: usize = 200_000;
+    let kinds: Vec<String> = (0..MANY).map(|at| format!("kind{at}")).collect();
+    let to_root: Map<String, Value> = (0..MANY)
+        .map(|at| (format!("p{at}"), json!({"$ref": "#"})))
+        .collect();
+    for (shape, schema, endless) in [
+        (
+            "two allOf branches that name the same many kinds",
+            json!({"allOf": [{"type": kinds}, {"type": kinds}]}),
+            false,
+        ),
+        (
+            "references to a schema whose type is a long list",
+            json!({"type": vec!["object"; MANY], "properties": to_root, "required": ["p0"]}),
+            true,
+        ),
+    ] {
+        let graph = SchemaGraph::read(&schema);
+        assert!(!graph.stopped, "{shape}");
+        assert_eq!(graph.has_endless_schema(), endless, "{shape}");
+    }
+}
+
+/// Each of 3,000 positions would have to read all 3,000 `items` schemas.
+#[test]
+fn a_walk_that_outgrows_its_parameters_stops_and_serves_them() {
+    const MANY: usize = 3_000;
+    let schema = json!({
+        "type": "array", "minItems": MANY, "prefixItems": vec![json!({}); MANY],
+        "allOf": vec![json!({"items": {}}); MANY]
+    });
+    let graph = SchemaGraph::read(&schema);
+    assert!(graph.stopped);
+    assert!(!graph.has_endless_schema());
+    let mut prefix = vec![json!({}); MANY];
+    prefix[0] = json!({"$ref": "#"});
+    let cycle = json!({
+        "type": "array", "minItems": 1, "prefixItems": prefix,
+        "allOf": vec![json!({"items": {}}); MANY]
+    });
+    let graph = SchemaGraph::read(&cycle);
+    assert!(graph.stopped);
+    assert!(graph.has_endless_schema());
+    let chain = |at: usize| json!({"$ref": format!("#/$defs/Link{at}")});
+    const LINKS: usize = 10_000;
+    let mut links: Map<String, Value> = (0..LINKS - 1)
+        .map(|at| (format!("Link{at}"), chain(at + 1)))
+        .collect();
+    links.insert(format!("Link{}", LINKS - 1), json!({"type": "object"}));
+    let mut aliases = json!({"type": "object", "$defs": links, "allOf": (0..LINKS)
+        .map(|at| json!({"properties": {"x": chain(at)}})).collect::<Vec<_>>()});
+    assert!(SchemaGraph::read(&aliases).stopped);
+    aliases["properties"] = json!({"next": {"$ref": "#"}});
+    for required in [["next", "x"], ["x", "next"]] {
+        aliases["required"] = json!(required);
+        let graph = SchemaGraph::read(&aliases);
+        assert!(graph.stopped);
+        assert!(graph.has_endless_schema(), "{required:?}");
+    }
+    let plain = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+    assert!(!SchemaGraph::read(&plain).stopped);
+}
+
+/// An annotation on a reference does not change its target's constraints.
+#[test]
+fn a_definition_many_properties_point_at_is_read_once() {
+    const MANY: usize = 1_000;
+    let big: Map<String, Value> = (0..50)
+        .map(|at| (format!("field{at}"), json!({"type": "string"})))
+        .collect();
+    let to_big: Map<String, Value> = (0..MANY)
+        .map(|at| {
+            (
+                format!("p{at}"),
+                json!({"$ref": "#/$defs/Big", "description": "d"}),
+            )
+        })
+        .collect();
+    let schema = json!({"type": "object", "properties": to_big,
+                        "$defs": {"Big": {"type": "object", "properties": big}}});
+    let graph = SchemaGraph::read(&schema);
+    assert!(!graph.stopped);
+    assert!(graph.nodes.len() < 200, "{} nodes", graph.nodes.len());
+}
+
+/// Reading the shared definition once per branch would take 100,000² steps.
+#[test]
+fn a_definition_many_branches_point_at_is_read_once() {
+    const MANY: usize = 100_000;
+    let branch = json!({"properties": {"x": {"$ref": "#/$defs/Shared", "type": "object"}}});
+    let schema = json!({"type": "object", "allOf": vec![branch; MANY],
+                        "$defs": {"Shared": {"allOf": vec![json!({}); MANY]}}});
+    assert!(!SchemaGraph::read(&schema).stopped);
+}

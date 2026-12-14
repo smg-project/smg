@@ -2,7 +2,7 @@ use openai_protocol::chat::ChatCompletionRequest;
 use serde_json::{json, Value};
 use validator::Validate;
 
-use super::error_codes;
+use super::{declaring, error_codes, named, normalized_request};
 
 #[expect(clippy::expect_used, reason = "test helper")]
 fn strict_tool_request(model: &str, strict: bool, parameters: &Value) -> ChatCompletionRequest {
@@ -25,6 +25,27 @@ fn assert_strict_tool_verdict(parameters: &Value, refusal: bool) {
     assert_eq!(codes.as_slice(), expected, "{parameters}");
 }
 
+fn assert_strict_tool_field(request: &ChatCompletionRequest, field: &str) {
+    let result = request.validate();
+    assert!(
+        result.as_ref().is_err_and(|errors| {
+            errors
+                .field_errors()
+                .values()
+                .flat_map(|list| list.iter())
+                .any(|error| {
+                    error.code == "invalid_function_parameters"
+                        && error.params.get("field").and_then(Value::as_str) == Some(field)
+                        && error
+                            .message
+                            .as_deref()
+                            .is_some_and(|message| message.contains(field))
+                })
+        }),
+        "expected invalid_function_parameters at {field}, got {result:?}"
+    );
+}
+
 /// An object whose required property is the object again: no finite value.
 fn endless_link() -> Value {
     json!({"type": "object", "properties": {"tail": {"$ref": "#/$defs/Link"}},
@@ -32,7 +53,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 46] {
+fn endless_schemas() -> [(&'static str, Value); 48] {
     let link = endless_link();
     [
         (
@@ -322,6 +343,20 @@ fn endless_schemas() -> [(&'static str, Value); 46] {
                    "dependentRequired": {"$id": ["next"]}, "x-note": {"$id": "urn:note"},
                    "properties": {"next": {"$ref": "#"}}}),
         ),
+        (
+            "a required self cycle beside a required choice of a hundred constants",
+            json!({"type": "object", "required": ["next", "code"], "properties": {
+                       "next": {"$ref": "#"},
+                       "code": {"anyOf": (0..100)
+                           .map(|at| json!({"const": format!("c{at}")}))
+                           .collect::<Vec<_>>()}}}),
+        ),
+        (
+            "a oneOf that leaves only an object and an array, each of which recurses",
+            json!({"oneOf": [true, {"type": ["string", "number", "boolean", "null"]}],
+                   "required": ["next"], "properties": {"next": {"$ref": "#"}},
+                   "minItems": 1, "items": {"$ref": "#"}}),
+        ),
     ]
 }
 
@@ -340,14 +375,8 @@ fn k3_refuses_a_strict_tool_schema_no_finite_value_satisfies() {
         "served though no finite value satisfies them: {served:?}"
     );
     let [(_, parameters), ..] = endless_schemas();
-    let refusal = strict_tool_request("kimi-k3", true, &parameters).validate();
-    let message = refusal.err().map(|errors| errors.to_string());
-    assert!(
-        message
-            .as_deref()
-            .is_some_and(|message| message.contains("tools[0].function.parameters")),
-        "{message:?}"
-    );
+    let request = strict_tool_request("kimi-k3", true, &parameters);
+    assert_strict_tool_field(&request, "tools[0].function.parameters");
 }
 
 #[test]
@@ -705,24 +734,375 @@ fn strict_tool_array_positions_follow_the_declared_dialect() {
 }
 
 #[test]
+fn strict_tool_required_names_use_each_parts_property_rules() {
+    let recursive = json!({"$ref": "#"});
+    for (part, refusal) in [
+        (json!({"additionalProperties": recursive}), true),
+        (json!({"additionalProperties": {"type": "string"}}), false),
+        (
+            json!({"properties": {"next": {}}, "additionalProperties": recursive}),
+            false,
+        ),
+        (
+            json!({"properties": {"other": {}}, "additionalProperties": recursive}),
+            true,
+        ),
+        (
+            json!({"patternProperties": {"^next$": {}}, "additionalProperties": recursive}),
+            false,
+        ),
+        (
+            json!({"patternProperties": {"ext": {}}, "additionalProperties": recursive}),
+            false,
+        ),
+        (
+            json!({"patternProperties": {"^other": {}}, "additionalProperties": recursive}),
+            true,
+        ),
+        (
+            json!({"patternProperties": {"^n[a-z]+$": {}}, "additionalProperties": recursive}),
+            false,
+        ),
+        (
+            json!({"properties": {"next": {}}, "patternProperties": {"^n": recursive}}),
+            true,
+        ),
+        (
+            json!({"properties": {"next": {}}, "allOf": [{"additionalProperties": recursive}]}),
+            true,
+        ),
+        (
+            json!({"properties": {"next": {"type": "object"}},
+                   "allOf": [{"additionalProperties": {"anyOf": [recursive, {"type": "null"}]}}]}),
+            true,
+        ),
+    ] {
+        for mut schema in [
+            part.clone(),
+            json!({"allOf": [part]}),
+            json!({
+                "$ref": "#/$defs/Node", "$defs": {"Node": part}
+            }),
+        ] {
+            schema["type"] = json!("object");
+            schema["required"] = json!(["next"]);
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+    for schema in [
+        json!({"type": "object", "additionalProperties": recursive}),
+        json!({"type": ["object", "null"], "required": ["next"], "additionalProperties": recursive}),
+    ] {
+        assert_strict_tool_verdict(&schema, false);
+    }
+}
+
+#[test]
+fn strict_tool_optional_properties_follow_the_same_rules_as_required_ones() {
+    let link = json!({"$ref": "#/$defs/Link"});
+    for (rules, refusal) in [
+        (json!({"patternProperties": {"^head$": link}}), true),
+        (json!({"patternProperties": {"^tail$": link}}), false),
+        (json!({"allOf": [{"additionalProperties": link}]}), true),
+        (json!({"additionalProperties": link}), false),
+        (
+            json!({"allOf": [{"patternProperties": {"head": {}}, "additionalProperties": link}]}),
+            false,
+        ),
+        (
+            json!({"patternProperties": {"^h": {"anyOf": [link, {"type": "null"}]},
+                                        "d$": {"type": "object"}}}),
+            true,
+        ),
+        (
+            json!({"patternProperties": {"^h": link, "d$": {"type": "null"}}}),
+            false,
+        ),
+    ] {
+        for required in [json!([]), json!(["head"])] {
+            let mut schema = rules.clone();
+            schema["type"] = json!("object");
+            schema["properties"] = json!({"head": {}});
+            schema["required"] = required;
+            schema["$defs"] = json!({"Link": endless_link()});
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+}
+
+#[test]
+fn strict_tool_object_size_counts_distinct_eligible_names() {
+    let recursive = json!({"$ref": "#"});
+    for (fields, min, refusal) in [
+        (json!({}), 0, false),
+        (json!({}), 1, true),
+        (json!({}), u64::MAX, true),
+        (json!({"properties": {"end": {}}}), 1, false),
+        (json!({"properties": {"end": {}}}), 2, true),
+        (json!({"patternProperties": {"^end$": {}}}), 1, false),
+        (json!({"patternProperties": {"^end$": {}}}), 2, true),
+        (json!({"patternProperties": {"^end": {}}}), 2, false),
+        (json!({"patternProperties": {"": recursive}}), 1, true),
+        (
+            json!({"patternProperties": {"^end$": {}},
+                   "allOf": [{"additionalProperties": recursive}]}),
+            1,
+            true,
+        ),
+        (
+            json!({"patternProperties": {"^end": {}},
+                   "allOf": [{"additionalProperties": recursive}]}),
+            1,
+            true,
+        ),
+        (
+            json!({"properties": {"end": {}}, "required": ["end", "end"],
+                   "allOf": [{"properties": {"end": {}}}]}),
+            2,
+            true,
+        ),
+        (json!({"properties": {"end": {}, "never": false}}), 2, true),
+        (
+            json!({"properties": {"end": {}}, "allOf": [{"additionalProperties": recursive}]}),
+            1,
+            true,
+        ),
+    ] {
+        let mut part = fields;
+        part["additionalProperties"] = recursive.clone();
+        for mut schema in [part.clone(), json!({"allOf": [part]})] {
+            schema["type"] = json!("object");
+            schema["minProperties"] = json!(min);
+            assert_strict_tool_verdict(&schema, refusal);
+            schema["type"] = json!(["object", "null"]);
+            assert_strict_tool_verdict(&schema, false);
+        }
+    }
+    for (min, refusal) in [(1, false), (2, true)] {
+        let schema = json!({"type": "object", "minProperties": min, "additionalProperties": false,
+                            "properties": {"end": {}, "next": recursive}});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
+fn strict_tool_contains_requires_a_match_in_its_own_dialect() {
+    for (dialect, supports_contains, supports_minimum) in [
+        ("http://json-schema.org/draft-04/schema#", false, false),
+        ("http://json-schema.org/draft-06/schema#", true, false),
+        ("http://json-schema.org/draft-07/schema#", true, false),
+        ("https://json-schema.org/draft/2019-09/schema", true, true),
+        ("https://json-schema.org/draft/2020-12/schema", true, true),
+    ] {
+        let mut schema = json!({"$schema": dialect, "type": "array", "contains": {"$ref": "#"}});
+        assert_strict_tool_verdict(&schema, supports_contains);
+        schema["minContains"] = json!(0);
+        assert_strict_tool_verdict(&schema, supports_contains && !supports_minimum);
+        schema["minContains"] = json!(u64::MAX);
+        assert_strict_tool_verdict(&schema, supports_contains);
+    }
+    for (schema, refusal) in [
+        (json!({"type": "array", "contains": {"$ref": "#"}}), true),
+        (
+            json!({"type": ["array", "null"], "contains": {"$ref": "#"}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "contains": {"$ref": "#"}, "minContains": 0.0}),
+            false,
+        ),
+        (
+            json!({"type": "array", "contains": {"$ref": "#"}, "allOf": [{"minContains": 0}]}),
+            true,
+        ),
+        (
+            json!({"type": "array", "items": {"$ref": "#"}, "allOf": [{"contains": true}]}),
+            true,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"type": "null"}], "items": {"$ref": "#"},
+                   "contains": true, "minContains": 1}),
+            false,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"type": "null"}], "items": {"$ref": "#"},
+                   "contains": true, "minContains": 2}),
+            true,
+        ),
+        (
+            json!({"type": "array", "items": {"type": "array"},
+                   "contains": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}}),
+            true,
+        ),
+        (
+            json!({"type": "array", "maxItems": 1, "prefixItems": [{"type": "array"}],
+                   "contains": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}}),
+            true,
+        ),
+        (
+            json!({"type": "array", "maxItems": 2, "prefixItems": [{"type": "array"}],
+                   "contains": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"type": "array"}, {}], "items": false,
+                   "allOf": [{"contains": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+                              "minContains": 2}]}),
+            true,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"type": "array"}, {}], "items": false,
+                   "allOf": [{"contains": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+                              "minContains": 1}]}),
+            false,
+        ),
+        (
+            json!({"type": "array", "maxItems": 1, "prefixItems": [{"type": "null"}],
+                   "items": {"type": "object"},
+                   "contains": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Link"}]},
+                   "$defs": {"Link": {"type": "object", "required": ["next"],
+                                      "properties": {"next": {"$ref": "#/$defs/Link"}}}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["next"], "properties": {"next": {
+                "anyOf": [{"$ref": "#"}, {"type": "array", "maxItems": 0, "contains": true}]
+            }}}),
+            true,
+        ),
+        (
+            json!({"type": "array", "allOf": [
+                {"contains": {"type": "string"}}, {"contains": {"type": "number"}}]}),
+            false,
+        ),
+    ] {
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
+fn strict_tool_contains_matches_only_eligible_positions() {
+    let null_only = json!({"type": "null"});
+    let array = json!({"type": "array"});
+    for (prefix, count, refusal) in [
+        (json!([null_only]), 1, true),
+        (json!([array]), 1, false),
+        (json!([null_only, array]), 1, false),
+        (json!([null_only, array]), 2, true),
+        (json!([array, null_only, array]), 2, false),
+        (json!([array, null_only, array]), 3, true),
+        (json!([null_only, null_only]), 0, false),
+        (json!([null_only, null_only]), u64::MAX, true),
+    ] {
+        for (dialect, tuple, tail) in [
+            (
+                "https://json-schema.org/draft/2019-09/schema",
+                "items",
+                "additionalItems",
+            ),
+            (
+                "https://json-schema.org/draft/2020-12/schema",
+                "prefixItems",
+                "items",
+            ),
+        ] {
+            let mut schema = json!({"$schema": dialect, "type": "array", (tuple): prefix,
+                                    (tail): {"$ref": "#"}, "contains": array, "minContains": count});
+            assert_strict_tool_verdict(&schema, refusal);
+            schema["allOf"] = json!([{"contains": array, "minContains": count}]);
+            schema["minContains"] = json!(0);
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+    for (max, refusal) in [(2, true), (3, false)] {
+        let schema = json!({"type": "array", "maxItems": max,
+            "prefixItems": [null_only, {"anyOf": [null_only, {"$ref": "#"}]}, array],
+            "contains": array});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    for (count, refusal) in [(1, false), (2, true)] {
+        let schema = json!({"type": "array", "prefixItems": [array, null_only, {"$ref": "#"}],
+            "items": false, "contains": array, "minContains": count});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    let blocked = json!({"type": "array", "prefixItems": [null_only, {"$ref": "#"}, array],
+                         "contains": array});
+    assert_strict_tool_verdict(&blocked, true);
+}
+
+#[test]
 fn strict_tool_references_use_the_document_resource_and_anchor() {
-    for (dialect, id) in [
-        ("http://json-schema.org/draft-04/schema#", "id"),
-        ("http://json-schema.org/draft-07/schema#", "$id"),
-        ("https://json-schema.org/draft/2020-12/schema", "$id"),
+    for (dialect, id, ignores_ref_siblings) in [
+        ("http://json-schema.org/draft-04/schema#", "id", true),
+        ("http://json-schema.org/draft-06/schema#", "$id", true),
+        ("http://json-schema.org/draft-07/schema#", "$id", true),
+        ("https://json-schema.org/draft/2019-09/schema", "$id", false),
+        ("https://json-schema.org/draft/2020-12/schema", "$id", false),
     ] {
         let uri = "https://example.org/tool";
-        let root = json!({"$schema": dialect, (id): uri, "type": "object",
-                          "required": ["next"], "properties": {"next": {"$ref": uri}}});
-        assert_strict_tool_verdict(&root, true);
+        for (reference, refusal) in [
+            ("https://example.org/schemas/node.json", true),
+            ("node.json", true),
+            ("./node.json#", true),
+            ("../schemas/node.json", true),
+            ("/schemas/node.json#/definitions/Node", true),
+            ("../node.json", false),
+            ("node.json?version=2", false),
+            ("//other.example.org/schemas/node.json", false),
+        ] {
+            let root = json!({"$schema": dialect, (id): "https://example.org/schemas/node.json",
+                              "type": "object", "required": ["next"],
+                              "properties": {"next": {"$ref": reference}},
+                              "definitions": {"Node": {"$ref": "#"}}});
+            assert_strict_tool_verdict(&root, refusal);
+        }
         let nested = json!({"$schema": dialect, "type": "object", "properties": {"value": {
             (id): uri, "type": "object", "required": ["value", "copy"],
             "properties": {"value": {"type": "integer"},
                            "copy": {"$ref": "#/properties/value"}}}},
             "required": ["value"]});
         assert_strict_tool_verdict(&nested, false);
+        let beside_nested = json!({"$schema": dialect, "type": "object",
+                                   "required": ["next", "value"],
+                                   "properties": {"next": {"$ref": "#"},
+                                                  "value": nested["properties"]["value"]}});
+        assert_strict_tool_verdict(&beside_nested, true);
+        let unused = json!({"$schema": dialect, "type": "object", "required": ["next"],
+                            "properties": {"next": {
+                                "$ref": "#", "allOf": [{(id): "urn:example:unused"}]}}});
+        assert_strict_tool_verdict(&unused, true);
+        let beside_ref = json!({"$schema": dialect, "type": "object", "required": ["next"],
+                                "properties": {"next": {"$ref": "#", (id): "urn:example:beside"}}});
+        assert_strict_tool_verdict(&beside_ref, ignores_ref_siblings);
+        if ignores_ref_siblings {
+            let mut pointed = json!({
+                "$schema": dialect, "$ref": "#/definitions/Node",
+                "definitions": {"Node": nested["properties"]["value"]},
+                "properties": {"value": {"$ref": "#/definitions/Node"}}
+            });
+            assert_strict_tool_verdict(&pointed, false);
+            pointed["definitions"]["Node"] = json!({
+                "type": "object", "required": ["copy"],
+                "properties": {"copy": {"$ref": "#/properties/value"}}
+            });
+            assert_strict_tool_verdict(&pointed, true);
+        }
     }
-    for reference in ["#Node", "#%4Eode", "https://example.org/tool#Node"] {
+    let embedded = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "required": ["next"], "properties": {"next": {"$ref": "#"}},
+        "anyOf": [{"type": "object"}, {
+            "$id": "https://example.org/old", "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "string", "const": 1
+        }]
+    });
+    assert_strict_tool_verdict(&embedded, false);
+    for reference in [
+        "#Node",
+        "#%4Eode",
+        "tool#Node",
+        "https://example.org/tool#Node",
+    ] {
         let schema = json!({
             "$id": "https://example.org/tool", "type": "object",
             "required": ["head"], "properties": {"head": {"$ref": reference}},
@@ -730,6 +1110,195 @@ fn strict_tool_references_use_the_document_resource_and_anchor() {
                                "properties": {"next": {"$ref": reference}}}}
         });
         assert_strict_tool_verdict(&schema, true);
+    }
+}
+
+#[test]
+fn strict_tool_local_references_follow_their_dialect() {
+    for (dialect, dynamic, recursive) in [
+        ("http://json-schema.org/draft-07/schema#", false, false),
+        ("https://json-schema.org/draft/2019-09/schema", false, true),
+        ("https://json-schema.org/draft/2020-12/schema", true, false),
+    ] {
+        for (reference, refusal) in [
+            (json!({"$dynamicRef": "#node"}), dynamic),
+            (json!({"$dynamicRef": "node.json#%6Eode"}), dynamic),
+            (json!({"$dynamicRef": "#/$defs/Node"}), dynamic),
+            (json!({"$recursiveRef": "#"}), recursive),
+            (json!({"$dynamicRef": "other.json#node"}), false),
+            (json!({"$dynamicRef": "#elsewhere"}), false),
+            (
+                json!({"$ref": "#/$defs/Any", "$dynamicRef": "#node"}),
+                dynamic,
+            ),
+            (json!({"$dynamicRef": "#/$defs/Any", "$ref": "#"}), true),
+        ] {
+            let mut schema = json!({"$schema": dialect, "$id": "https://example.org/node.json",
+                "$dynamicAnchor": "node", "$recursiveAnchor": true, "type": "object",
+                "required": ["next"], "properties": {"next": reference},
+                "$defs": {"Node": {"$ref": "#"}, "Any": {}}});
+            assert_strict_tool_verdict(&schema, refusal);
+            schema["properties"]["next"] = json!({"anyOf": [reference, {"type": "null"}]});
+            assert_strict_tool_verdict(&schema, false);
+        }
+    }
+    let embedded = json!({"type": "object", "required": ["next"],
+        "properties": {"next": {"$dynamicRef": "#node"}},
+        "$defs": {"Other": {"$id": "urn:other", "$dynamicAnchor": "node", "$ref": "#"}}});
+    assert_strict_tool_verdict(&embedded, false);
+}
+
+#[test]
+fn strict_tool_literal_exits_must_satisfy_every_constraint_on_the_value() {
+    for (left, right, refusal) in [
+        (json!({"const": "x"}), json!({"enum": ["y"]}), true),
+        (json!({"const": "x"}), json!({"const": "y"}), true),
+        (json!({"enum": ["x", "y"]}), json!({"enum": ["z"]}), true),
+        (
+            json!({"enum": ["x", "y"]}),
+            json!({"enum": ["y", "z"]}),
+            false,
+        ),
+        (json!({"const": 1}), json!({"enum": [1.0]}), false),
+        (json!({"enum": [1.25, 2]}), json!({"enum": [1.5, 3]}), true),
+        (
+            json!({"const": {"a": [1]}}),
+            json!({"enum": [{"a": [1.0]}]}),
+            false,
+        ),
+        (json!({"const": ["x"]}), json!({"enum": [["y"]]}), true),
+    ] {
+        for exit in [
+            json!({"allOf": [left, right]}),
+            json!({"allOf": [right, {"allOf": [left]}]}),
+            json!({"$ref": "#/$defs/Left", "allOf": [right]}),
+        ] {
+            let schema = json!({"type": "object", "required": ["next"],
+                "properties": {"next": {"anyOf": [{"$ref": "#"}, exit]}},
+                "$defs": {"Left": left}});
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+    for (value, refusal) in [("x", false), ("y", true)] {
+        let first = json!({"anyOf": [{"$ref": "#"}, {"const": "x"}]});
+        let second = json!({"anyOf": [{"$ref": "#"}, {"enum": [value]}]});
+        let schema = json!({"type": "object", "required": ["next"],
+            "properties": {"next": first}, "allOf": [{"properties": {"next": second}}]});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    for (choice, refusal) in [
+        (json!({"oneOf": [{"const": "x"}, {"enum": ["x"]}]}), true),
+        (
+            json!({"oneOf": [{"const": "x"}, {"enum": ["x", "y"]}]}),
+            false,
+        ),
+        (
+            json!({"const": "x", "oneOf": [{"type": "string"}, {"enum": ["x"]}]}),
+            true,
+        ),
+        (
+            json!({"const": "y", "oneOf": [{"type": "string"}, {"enum": ["x"]}]}),
+            false,
+        ),
+        (json!({"anyOf": [{"const": "x"}, {"enum": ["x"]}]}), false),
+    ] {
+        let schema = json!({"type": "object", "required": ["next"],
+            "properties": {"next": {"anyOf": [{"$ref": "#"}, choice]}}});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
+fn strict_tool_container_literals_must_satisfy_their_children() {
+    for (constraint, value, refusal) in [
+        (json!({"required": ["next"]}), json!({}), true),
+        (json!({"required": ["next"]}), json!({"next": null}), false),
+        (json!({"minProperties": 1}), json!({}), true),
+        (json!({"maxProperties": 1}), json!({"x": 1, "y": 2}), true),
+        (
+            json!({"properties": {"next": {}}, "additionalProperties": false}),
+            json!({"x": 1}),
+            true,
+        ),
+        (
+            json!({"properties": {"tag": {"const": "end"}}}),
+            json!({"tag": "bad"}),
+            true,
+        ),
+        (
+            json!({"properties": {"tag": {"const": "end"}}}),
+            json!({"tag": "end"}),
+            false,
+        ),
+        (
+            json!({"patternProperties": {"^tag$": {"type": "string"}}}),
+            json!({"tag": 1}),
+            true,
+        ),
+        (json!({"minItems": 1}), json!([]), true),
+        (json!({"maxItems": 0}), json!([1]), true),
+        (json!({"items": {"type": "null"}}), json!([null, 1]), true),
+        (
+            json!({"items": {"type": "null"}}),
+            json!([null, null]),
+            false,
+        ),
+        (json!({"prefixItems": [{"const": 1}]}), json!([2]), true),
+        (json!({"contains": {"const": 1}}), json!([2]), true),
+        (json!({"contains": {"const": 1}}), json!([2, 1.0]), false),
+        (json!({"required": ["next"]}), json!([]), false),
+    ] {
+        for literal in [json!({"const": value}), json!({"enum": [value]})] {
+            let mut child = constraint.clone();
+            child["anyOf"] = json!([{"$ref": "#"}, literal]);
+            let schema = json!({"type": "object", "required": ["next"],
+                                "properties": {"next": child}});
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+    for (second, refusal) in [(json!({"x": 2}), true), (json!({"x": 1}), false)] {
+        let schema = json!({"type": "object", "required": ["next"], "properties": {"next": {
+            "anyOf": [{"$ref": "#"}, {"enum": [{}, second]}],
+            "allOf": [{"required": ["x"]}, {"properties": {"x": {"const": 1}}}]
+        }}});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
+fn strict_tool_one_of_cannot_exit_through_repeated_references() {
+    let end = json!({"$ref": "#/$defs/End"});
+    for exit in [
+        json!({"type": "object", "required": ["done"]}),
+        json!({"type": "array", "minItems": 1}),
+        json!({"type": "string", "minLength": 1}),
+    ] {
+        for duplicate in [
+            end.clone(),
+            json!({"$ref": "#exit", "description": "same target"}),
+            json!({"$ref": "#/$defs/Alias"}),
+            json!({"$dynamicRef": "#exit"}),
+        ] {
+            for (keyword, refusal) in [("oneOf", true), ("anyOf", false)] {
+                let mut schema = json!({"type": "object", "required": ["next"],
+                    "properties": {"next": {(keyword): [{"$ref": "#"}, end, duplicate]}},
+                    "$defs": {"End": exit, "Alias": end}});
+                schema["$defs"]["End"]["$dynamicAnchor"] = json!("exit");
+                assert_strict_tool_verdict(&schema, refusal);
+                schema["properties"]["next"][keyword] = json!([end, duplicate, {"type": "null"}]);
+                assert_strict_tool_verdict(&schema, false);
+            }
+        }
+    }
+    for other in [
+        json!({"$ref": "#/$defs/End", "required": ["also"]}),
+        json!({"$ref": "#/$defs/Other"}),
+    ] {
+        let schema = json!({"type": "object", "required": ["next"],
+            "properties": {"next": {"oneOf": [{"$ref": "#"}, end, other]}},
+            "$defs": {"End": {"type": "object", "required": ["done"]},
+                      "Other": {"type": "object", "required": ["other"]}}});
+        assert_strict_tool_verdict(&schema, false);
     }
 }
 
@@ -784,11 +1353,57 @@ fn strict_tool_alternatives_need_a_possible_terminating_value() {
             json!({"const": null}),
             false,
         ),
+        (
+            "oneOf",
+            json!({"type": ["object", "array"]}),
+            json!({"type": "array"}),
+            true,
+        ),
+        (
+            "oneOf",
+            json!({"type": ["object", "array"]}),
+            json!({"type": "array", "minItems": 1}),
+            false,
+        ),
+        (
+            "oneOf",
+            json!({"type": ["object", "array"], "required": ["tag"]}),
+            json!({"allOf": [{"type": "array"}]}),
+            true,
+        ),
+        (
+            "anyOf",
+            json!({"type": "object"}),
+            json!({"const": "x", "enum": ["y"]}),
+            true,
+        ),
+        (
+            "anyOf",
+            json!({"type": "object"}),
+            json!({"const": 9_007_199_254_740_993_u64, "enum": [9_007_199_254_740_992_u64]}),
+            true,
+        ),
+        (
+            "anyOf",
+            json!({"type": "object"}),
+            json!({"const": 1, "enum": [1.0]}),
+            false,
+        ),
     ] {
         let schema = json!({"type": "object", "required": ["next"], "properties": {"next": {
             "required": ["next"], "properties": {"next": {"$ref": "#"}},
             (key): [branch_a, branch_b]
         }}});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    for (branch, refusal) in [
+        (json!({"type": "object"}), true),
+        (json!({"type": "object", "required": ["tag"]}), false),
+    ] {
+        let schema = json!({
+            "oneOf": [{"type": ["array", "object"]}, {"$ref": "#/$defs/Exit"}],
+            "minItems": 1, "items": {"$ref": "#"}, "$defs": {"Exit": branch}
+        });
         assert_strict_tool_verdict(&schema, refusal);
     }
     for (key, type_, refusal) in [
@@ -832,23 +1447,30 @@ fn only_a_strict_tool_of_k3_has_its_schema_judged_for_recursion() {
 fn k3_judges_the_strict_tools_of_system_and_developer_messages_alike() {
     let [(_, parameters), ..] = endless_schemas();
     for role in ["system", "developer"] {
-        let request = serde_json::from_value::<ChatCompletionRequest>(json!({
-            "model": "kimi-k3",
-            "messages": [
-                {"role": role, "content": "", "tools": [{"type": "function", "function": {
-                    "name": "plan", "strict": true, "parameters": parameters}}]},
-                {"role": "user", "content": "hi"}
-            ]
-        }));
-        let message = request
-            .ok()
-            .and_then(|request| request.validate().err())
-            .map(|errors| errors.to_string());
-        assert!(
-            message.as_deref().is_some_and(|message| {
-                message.contains("messages[0].tools[0].function.parameters")
-            }),
-            "{role}: {message:?}"
-        );
+        for (model, strict) in [("kimi-k3", true), ("kimi-k3", false), ("kimi-k2.5", true)] {
+            let plan = json!({"type": "function", "function": {
+                "name": "plan", "strict": strict, "parameters": parameters}});
+            let user = json!({"role": "user", "content": "hi"});
+            for (messages, field) in [
+                (
+                    json!([
+                        declaring(role, json!(""), std::slice::from_ref(&plan)),
+                        user
+                    ]),
+                    "messages[0].tools[0].function.parameters",
+                ),
+                (
+                    json!([user, declaring(role, json!(""), &[named("first"), plan])]),
+                    "messages[1].tools[1].function.parameters",
+                ),
+            ] {
+                let request = normalized_request(json!({"model": model, "messages": messages}));
+                if strict && model == "kimi-k3" {
+                    assert_strict_tool_field(&request, field);
+                } else {
+                    assert!(request.validate().is_ok(), "{model} {role} {strict}");
+                }
+            }
+        }
     }
 }
