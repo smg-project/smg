@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bars::{Bar, Bars},
     programs::{lock, Side},
-    report,
+    report::{self, FailingMetrics},
     run::{self, Counter, Memory, Ran},
     table::{distinct, Cell, Plan, Table},
 };
@@ -71,6 +71,7 @@ pub struct Settings {
     pub counted_jobs: Option<usize>,
     /// The cpu list every run is pinned to.
     pub cores: Option<String>,
+    pub failing: FailingMetrics,
 }
 
 impl Settings {
@@ -680,15 +681,16 @@ pub fn warnings(records: &[CellRecord]) -> usize {
 /// The pages of a run's results and records, and how many of the records carry a
 /// warning. A run ends by it over what it measured, and `report` prints a run again by
 /// it over the folder's two files: the two give one text and one code under the same
-/// gates and bars.
+/// gates, bars and failing metrics.
 pub fn pages_of(
     results: &Results,
     records: &[CellRecord],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let (order, turned) = (order_of(records), differing(records));
-    let pages = report::pages(results, &order, &turned, gates, bars)?;
+    let pages = report::pages(results, &order, &turned, gates, bars, failing)?;
     Ok((pages, warnings(records)))
 }
 
@@ -697,6 +699,7 @@ pub fn finished(
     out: &Path,
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let read = |name: &str| {
         let path = out.join(name);
@@ -706,12 +709,12 @@ pub fn finished(
         .with_context(|| format!("{RESULTS_FILE} of {}", out.display()))?;
     let records: Vec<CellRecord> = serde_json::from_str(&read(CELLS_FILE)?)
         .with_context(|| format!("{CELLS_FILE} of {}", out.display()))?;
-    pages_of(&results, &records, gates, bars)
+    pages_of(&results, &records, gates, bars, failing)
 }
 
 /// `run`: the matrix, the sides interleaved, and the run's files. Returns the exit
-/// code: 0, 1 where a gated id regressed or is missing or a bar is missed, 2 where a
-/// cell carries a warning.
+/// code: 0, 1 where a gated id of a metric the run fails on regressed or is missing or a
+/// bar is missed, 2 where a cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
     let Plan { cells, gone } = head.plan(base, &settings.cells)?;
@@ -858,17 +861,18 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         out.join(RESULTS_FILE),
         serde_json::to_string_pretty(&results)? + "\n",
     )?;
-    let (pages, warned) = pages_of(&results, &records, gates, bars)?;
+    let (pages, warned) = pages_of(&results, &records, gates, bars, &settings.failing)?;
     fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
     fs::write(out.join("gate.md"), &pages.gate)?;
     fs::write(out.join("bars.md"), &pages.bars)?;
+    fs::write(out.join("failures.md"), &pages.failures)?;
     println!(
-        "\n{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary
+        "\n{}\n{}\n{}\n{}\n{}",
+        pages.numbers, pages.gate, pages.bars, pages.summary, pages.failures
     );
     println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, summary.md, numbers.md, gate.md, bars.md)",
+        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, summary.md, numbers.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

@@ -31,12 +31,13 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
-`grand-central-perf report --out <folder>` prints the three pages of a finished run again, and ends with the run's code.
-Give it the `--gates` and `--bars` files the run was given.
+`failures.md` names each id over a gate that fails the run, with its base, its head and its gate.
+`grand-central-perf report --out <folder>` prints the pages of a finished run again, and ends with the run's code.
+Give it the `--gates`, `--bars` and `--fail-on` the run was given.
 
 Useful switches of `run`:
 
@@ -54,8 +55,9 @@ Useful switches of `run`:
 | `--counted-jobs 3` | Runs that many counted runs at once, beside the plain runs. |
 | `--cores 2-5` | Pins every run to these cores. |
 | `--base`, `--head` | The two folders of programs. Name one folder twice to read the method's own noise. |
+| `--fail-on allocation_calls_per_decision` | Only these metrics' gates fail the run; the others are reported. The default is every gated metric. A metric no gate compares with a base is an error. |
 
-The exit code is 0, 1 where a gated id regressed or is missing on the head or a bar is missed, or 2 where the run failed or a cell carries a warning.
+The exit code is 0, 1 where a gated id of a metric the run fails on regressed or is missing on the head or a bar is missed, or 2 where the run failed or a cell carries a warning.
 A run has no deadline of its own: the job that calls it sets one.
 
 ## The cells
@@ -196,8 +198,10 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
-It posts `summary.md` as a comment that each run updates, and writes every page to the job's summary.
-It is advisory: it fails only where the run fails.
+It posts `failures.md` and `summary.md` as a comment that each run updates, and writes every page to the job's summary.
+It fails where allocation calls per decision are over their gate on any cell at the head's table's pool sizes, or are a dropped cell's, and where the run fails.
+Instructions, memory and time are reported, and fail nothing.
+Valgrind's count of one build moved by up to 22 % between runs on some cells, so the job reports its gate and does not enforce it.
 
 ## The thresholds
 
