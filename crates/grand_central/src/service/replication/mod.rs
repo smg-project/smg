@@ -44,8 +44,8 @@
 //! a cut ([`StoreCheckpoint`](crate::store::StoreCheckpoint): the rows and
 //! the log's place, as one).
 //!
-//! The stream that serves the log to a standby, the standby that follows
-//! it and the watch are later steps of the controller.
+//! The controller serves this log to a standby (`Replicate`) and to a
+//! watcher (`WatchWorkers`).
 
 #[cfg(test)]
 #[path = "../../../tests/unit/service/replication/entries.rs"]

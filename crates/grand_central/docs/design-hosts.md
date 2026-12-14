@@ -59,8 +59,9 @@ A host's start has these steps.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
-   The engine keeps the channel under any document.
-   Its task keeps no snapshot where the document reads no load report and no named signal, and none of its policies keeps a report.
+   The engine keeps the channel under any document, and its task keeps the channel's newest snapshot under any document.
+   Where the document reads no load report and no named signal, and none of its policies keeps a report, nothing reads that snapshot.
+   A later document that reads load reports finds the last report at hand from its first decision.
 
 6. **It puts a later document in force on the running engine**: `engine.apply(spec)`, refused where the document's generation is not above the standing one.
    The next decision runs under it, and a decision under way ends under the one it began under.
@@ -347,6 +348,9 @@ A host hands its lists by `InProcess::set_lists`, and the field of the start's d
 
 **2. For each request, one call.**
 
+A nonzero `PlaceRequest::priority` supplies the requested number when the [priority header](policy-spec.md#tenants) has no listed value.
+With a priority table, zero leaves the choice to the tenant's priority or the table's default when the header states none.
+
 ```rust
 // engine/in_process/request.rs, place.rs and unplaced.rs, behind the feature `in-process`: built for a single request, a pair and an encode request
 pub struct PlaceRequest<'a> {
@@ -456,7 +460,7 @@ So has one for a pair that names its decode alone where no prefill the rule take
 The next decision says the wait again where the rule's prefills stand at their limit.
 An encode request's first decision has the rule asked in each of those cases too, where it answers for its pair, with an item and with none.
 
-A pair or an encode request that was held ahead of its first decision to the workers its rule takes of both lists (a picker that takes turns, section 5.6) keeps that decision's shed and its wait.
+A pair or an encode request that was held ahead of its first decision to the workers its rule takes of both lists (a picker that takes turns or a scorer that orders a side by its rows, section 5.6) keeps that decision's shed and its wait.
 The decision judged the rule's workers alone, so the rule is asked no second time and no decision more is made.
 
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the workers the rule takes.
@@ -587,6 +591,8 @@ It narrows its lists by the route's filter ahead of every judgment of a worker (
 
 A call's later decision is given what the call has left of the request's budget, and a request with none left when a decision is due is shed under `budget`.
 Where a call holds its request to its rule's workers ahead of the first decision, the budget is counted from that hold, and the first decision is given what is left.
+The budget of a ruled request whose binding its own facts find is counted from ahead of those facts, whether or not a hold follows: stating them reads its headers by the host's reader, and under a match by its estimated uncached tokens it hashes the prompt and reads the list's index.
+A panic while they are stated costs that request alone and is counted, as a panic in a decision is.
 A pair's call and an encode request's count as a single request's does: one budget a call.
 A pair's shed under `budget` names no side.
 
@@ -675,7 +681,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
 
   Behind a rule that a pair's own request states, that refusal names no side where the rule is asked behind it.
   The rule is asked among the workers the demand left and takes none of that list.
-  Under pickers that take turns, a pair held ahead of its first decision keeps the side that refusal names.
+  A pair held ahead of its first decision, by a picker's turns or a scorer's word, keeps the side that refusal names.
 
   Over gRPC, where no prefill is on the request's wire, the gateway's own selection judges the prefills that pair, all of them and with no filter (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
   It refuses for the prefill's role, by its overload shed where they are wholly over their thresholds.
@@ -701,8 +707,12 @@ In it the engine's answer is of another kind than the gateway's own selection's:
 **[built]** A single request can name its worker.
 
 - **Where it is named.**
-  A binding's `routing_key` block names a target source (`KeySourceSpec::target`): a header whose number names the one worker the request goes to.
-  The preset of `consistent_hashing` names `x-smg-target-worker` as that source, as classic's policy of that name reads it, and the routing settings write the same source for that policy alone.
+  The spec names a target source in `view.routing_key` (`KeySourceSpec::target`).
+  Its header holds the number of the one worker the request goes to.
+  The number holds a request only where the profile that decides it is the plain hash ring: a single request's own profile, and each side's of a pair.
+  A binding's canary has sentences of its own on the spec's page, under a target entry.
+  The `consistent_hashing` preset names `x-smg-target-worker`, the header classic reads.
+  The gateway writes that source for the whole spec when `consistent_hashing` reads a request's key.
 
 - **How the number counts.**
   The one call reads the header once, ahead of its decision.
@@ -717,7 +727,8 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   Where some worker of the list can be sent to, the request is shed with no endpoint, under `target-worker`, in each of these cases: the text is no number, the number reaches no worker, or the worker it reaches cannot take the request after all.
 
 - **What it costs under a document that names none.**
-  Whether a binding names a target source is decided when the document is applied: a request under a document that names none pays one test of that answer, and no header of it is read for a target.
+  When the document is applied, the engine records whether the view names a target source.
+  Under a document that names none, a request pays one test and reads no header for a target.
 
 Where no worker of the list can be sent to, there is none to count.
 Classic answers such a request by its default for workers that are all vetoed, as it answers any request, and lifts no veto for its routing value (`overload_fallback` in `placement.rs`; `routes_by_session_key` in `consistent_hashing.rs`).
@@ -725,7 +736,8 @@ The engine places it as a request that names no worker and carries no routing va
 
 **[built]** A pair can name its worker too, a side at a time.
 Classic reads the header once a side, each side's policy over its own workers (`pair_pass` in `placement.rs`), and a side it holds is narrowed by no admission filter and by no retry (`strict_target`, `admission_prefilters`).
-A pair's binding names one list of sources for its two sides, so the target source is the side's whose profile is the hash ring keyed by no prefix (`Engine::names_worker_on`): classic's policy of that name alone reads the header.
+Both sides of a pair share the spec's target header.
+A side uses its number where its profile reads the hash ring with no prefix (`Engine::names_worker_on`).
 
 The call counts the prefill's number as classic counts its candidates: the prefills that can be sent to and have a partner that can, at the places the caller states for each side, and those with such a partner among their first partners alone where there is one.
 A worker that fails a hard demand its side's role is held to takes no number on that side: classic narrows both pools of a pinned pair to its wire ahead of the count.
@@ -802,7 +814,7 @@ Over a list of the pair that holds no worker, the request is answered as its pai
 **[built]** An encode request can name its worker too: the number names its pair's workers, on each side that reads it, and no encoder.
 Classic takes such a request's pair by its pair selection, and picks an item's encoder under headers that hold the item's content hash alone (`assign_encode_workers` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 A request that names no worker is placed as under any other document.
-A target source its binding names costs it one lookup of that source's header.
+A bound request reads the spec's target header once where the view names one.
 
 A request the encode pass is not laid for is its pair's alone: it states no item and holds its decode to no images.
 Where it names a worker, it is answered as a pair that names that worker is, by the pair's own rule.
@@ -862,7 +874,8 @@ Any other answer of the call stands as it is, as for a pair named on its decode 
 A controller's served decision holds an encode request's frame by the same count (section 10.1).
 
 One limit is a supplied policy spec's own.
-A pair's target source holds a side only where that side's profile is the plain hash ring: the spec has no word for a side.
+The spec's target source holds a single request or a side of a pair only where its profile is the plain hash ring.
+A binding's canary has sentences of its own on the spec's page, under a target entry.
 
 An encode request is placed over its three lists as a pair is over its two, and its call's decisions spend one budget as a pair's do.
 Where it carries items its call makes three decisions at most.
@@ -899,12 +912,14 @@ Asked again with its items, its encoders are held to that number too.
 
 Two things keep the short path of section 5.6 as cheap as it is today.
 The route's rule is asked of the one picked worker.
+A retry that one pick answers has it asked of each worker that pick lands on, four at the most, and of the pick once more.
 It is asked of a whole list only behind a decision that leaves its call no placement.
 That is one none of whose picks can be sent to, or an encode request's whose encoder cannot be.
 So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.
 
 A picker that takes turns is one exception, and a scorer that orders by its rows is the other (`Scorer::orders_by_its_rows`).
-Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
+Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision.
+A model whose first binding states a fact of the request has no one profile: its request is held by the word of its own binding's profile (section 5.6).
 Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
 Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
 The pick is made among them, still on the short path.
@@ -922,7 +937,9 @@ Its draw asks the rule of each worker drawn; the list is asked where the draws r
 A rule that takes none sheds the request ahead of a decision, under the rule's name.
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.
 
-A pair and an encode request are held so too, over both of the pair's lists, where a picker that may decide a side of the pair takes turns (section 5.6).
+A pair and an encode request are held so too, over both of the pair's lists, where a picker that may decide a side of the pair takes turns or a scorer orders that side by its rows (section 5.6).
+Of those presets `cache_aware`, `least_load` and `prefix_hash` hold a pair on either side, and `bucket` holds one by its prefills.
+`power_of_two` holds none where its picker draws two rows, as its default form's does: a pair's rule is asked of the pick there.
 For a pair's own request that states a hard demand the rule is asked there among the workers that meet the demand.
 No such request is shed ahead of a decision.
 Where its rule takes no worker of a list, or no prefill that pairs with a decode, its first decision is made over the lists whole, and the rule is asked of both again behind it.

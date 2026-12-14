@@ -5,6 +5,7 @@
 //! a held pick its rule refuses is decided again among the workers held.
 
 use super::*;
+use crate::engine::framework::HeldAhead;
 
 /// Whether a rule of the cases below takes the worker at a place of a
 /// list of some size.
@@ -226,7 +227,8 @@ fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
     let handle = engine.spec();
     let alone = matches!(handle.place_for(MODEL, Phase::Single), Place::Alone(_));
     assert!(alone, "one pick decides a plain request's place");
-    assert!(handle.engine().some_take_turns(), "the picker takes turns");
+    let turns = handle.engine().turns_for(MODEL, Phase::Single);
+    assert_eq!(turns, HeldAhead::Yes(false), "the picker takes turns");
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
     let six: Vec<usize> = (0..6)

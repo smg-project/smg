@@ -521,6 +521,7 @@ fn two_holders_are_ordered_by_the_first_ask_where_the_whole_pass_draws() {
     let pool: Vec<Candidate> = (0..8u32)
         .map(|at| {
             let mut row = candidate(at, 0);
+            row.role = Role::Prefill;
             row.load = Some(view::LoadRow {
                 running: 1,
                 queued: if at == 7 { 200 } else { 0 },
@@ -574,6 +575,7 @@ fn a_holder_of_the_longest_wait_within_the_loads_tie_is_named_by_the_first_ask()
     let pool: Vec<Candidate> = (0..8u32)
         .map(|at| {
             let mut row = candidate(at, 0);
+            row.role = Role::Prefill;
             row.load = Some(view::LoadRow {
                 waiting_uncached_tokens: u32::from(at == 5),
                 live_rate: 4_000_000,

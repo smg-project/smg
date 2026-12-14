@@ -414,6 +414,11 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    fn stage_refusal(response: &Response) -> bool {
+        response.extensions().get::<ReportedRefusal>().is_some()
+            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+    }
+
     /// Ingress phase: run the request-owning stages through request building.
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         macro_rules! step {
@@ -429,13 +434,7 @@ impl RequestPipeline {
                         &ctx.input.model_id,
                         response,
                     );
-                    if response.extensions().get::<ReportedRefusal>().is_some()
-                        || response.status().is_client_error()
-                    {
-                        // A refusal is the gateway's answer, not a failure of
-                        // its own: a reported one has its line from the stage
-                        // that refused, any other 4xx the access log's WARN
-                        // line.
+                    if Self::stage_refusal(&response) || response.status().is_client_error() {
                         debug!(
                             "Stage {} refused the request with status {}",
                             $stage,
@@ -732,9 +731,7 @@ impl RequestPipeline {
                     }
                 };
 
-                if failure.extensions().get::<ReportedRefusal>().is_some() {
-                    // The re-selection wrote this refusal's line (rate-limited,
-                    // with the pool's state), as for the first selection.
+                if Self::stage_refusal(&failure) {
                     debug!(
                         attempt,
                         status = %failure.status(),

@@ -404,6 +404,7 @@ impl Journal for WaitsAtRestart {
         _: WorkerId,
         _: WorkerStatus,
         _: WorkerStatus,
+        _: bool,
         _: Arc<[String]>,
     ) -> bool {
         true
@@ -420,6 +421,11 @@ impl Journal for WaitsAtRestart {
     }
 
     fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
         None
     }
 

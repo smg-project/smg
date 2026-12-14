@@ -187,7 +187,7 @@ fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
 fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     // Two prefills of two sends each: this host's half of that room is two.
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+        json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     // A hundred and twenty tokens a minute: this host's half is sixty.

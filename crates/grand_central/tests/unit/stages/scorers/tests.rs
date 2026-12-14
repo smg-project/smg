@@ -625,6 +625,33 @@ fn least_requests_scores_drawn_rows_as_the_same_rows_ascending() {
     assert_eq!(score(&[3, 4, 1]), [0.0, 1.0, 0.5]);
 }
 
+/// `least-requests` costs the rows it is handed by their counts in flight.
+/// Of the request it scores for it reads no fact, and it says so
+/// ([`Scorer::reads_request`]). So two requests that differ in every fact
+/// but their seed and the decision's instant are scored alike, over rows of
+/// three counts.
+#[test]
+fn least_requests_scores_by_no_fact_of_the_request() {
+    const NOW: u64 = 5_000;
+    assert!(!LeastRequests.reads_request());
+    let pool = [candidate(0, 4), candidate(1, 0), candidate(2, 2)];
+    let plain = RequestFacts {
+        seed: 7,
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let unlike = unlike_the_default(7, NOW);
+    let scored = |facts: &RequestFacts<'_>| {
+        let mut scores = [0.0f32; 3];
+        let band = LeastRequests.score(facts, &pool, &kept(3), &mut scores);
+        (band, scores)
+    };
+    let (band, scores) = scored(&plain);
+    assert_eq!((band, scores), scored(&unlike));
+    // The rows are told apart: the costs are no one level.
+    assert_eq!(scores, [0.0, 1.0, 0.5]);
+}
+
 /// `fewest-sessions` reads each row it is handed alone, so it may be handed
 /// the rows a picker drew: rows in a draw's order score as the same rows
 /// handed ascending, row for row. The counts of session keys are

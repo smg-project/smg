@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     document::{
-        spec::{Assignment, ShadowSpec},
+        spec::{Assignment, ProfileNames, ShadowSpec},
         PRESETS,
     },
     stages::registry::StageRegistry,
@@ -36,10 +36,13 @@ fn joined(mut document: PolicySpec, other: &str) -> PolicySpec {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
     let mut binding = second.bindings[0].clone();
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("expected profiles by side");
+    };
     for (side, profile) in second.profiles {
         let name = format!("z-{side}");
         document.profiles.insert(name.clone(), profile);
-        binding.profiles.insert(side, name);
+        sides.insert(side, name);
     }
     binding.matcher.model = OTHER.into();
     document.bindings[0].matcher.model = MINE.into();
@@ -180,9 +183,9 @@ fn a_pair_rests_beside_an_encode_side_that_scores() {
     let capped = PolicySpec::epd_presets("power_of_two", "manual", "manual");
     let mut capped = capped.expect("the presets");
     capped.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Random, 2);
-    capped.bindings[0].sessions = Some(rule);
+    capped.set_rule(0, Some(rule));
     let (engine, words) = built(&capped);
     assert_eq!(engine.by_binding, ByBinding::Pairs);
     assert_eq!(words, (false, [true, false]));
@@ -221,7 +224,7 @@ fn a_binding_whose_canary_scores_does_not_rest() {
         let twin = PolicySpec::preset(preset).expect("a built-in preset");
         let twin = twin.profiles[preset].clone();
         document.profiles.insert("twin".into(), twin);
-        let canary = serde_json::json!({ "profiles": { "decode": "twin" }, "percent": 5 });
+        let canary = serde_json::json!({ "profile": { "decode": "twin" }, "percent": 5 });
         document.bindings[1].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[1].canary.is_some(), "the canary reads");
         let says = StageRegistry::builtin().following_first_decisions();
@@ -273,7 +276,7 @@ fn a_canarys_encode_profile_that_scores_takes_an_encode_requests_rest() {
             _ => plain.profiles[named].clone(),
         };
         document.profiles.insert("twin".to_owned(), twin);
-        let canary = serde_json::json!({ "profiles": { named: "twin" }, "percent": 5 });
+        let canary = serde_json::json!({ "profile": { named: "twin" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[0].canary.is_some(), "the canary reads");
         if beside {
@@ -308,11 +311,11 @@ fn a_binding_answers_for_its_own_rule() {
     let ruled = |rules: [(Assignment, u16); 2]| {
         let mut document = beside("manual", "manual");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
-        let stock = manual.bindings[0].sessions.clone().expect("its rule");
-        for (binding, (assignment, cap)) in document.bindings.iter_mut().zip(rules) {
+        let stock = manual.rule(0).cloned().expect("its rule");
+        for (at, (assignment, cap)) in rules.into_iter().enumerate() {
             let mut rule = stock.clone();
             (rule.assignment, rule.inflight_cap) = (assignment, cap);
-            binding.sessions = Some(rule);
+            document.set_rule(at, Some(rule));
         }
         let engine = built(&document).0;
         [MINE, OTHER].map(|model| at_rest(&engine, model, false))
@@ -498,8 +501,10 @@ fn a_request_under_a_match_rests_by_the_binding_it_takes() {
         min: Some(4_096),
         max: None,
     });
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     sized.bindings.insert(0, long);
     let (engine, words) = built(&sized);
     assert_eq!(words, (false, [true; 2]));

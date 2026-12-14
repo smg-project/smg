@@ -97,6 +97,7 @@ fn a_row_of_defaults_reads_any_gateway_and_no_scrape() {
             ..WorkerFacts::default()
         },
         status: WorkerStatus::Ready,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Default::default(),
@@ -152,7 +153,12 @@ fn every_status_has_its_own_word_on_the_wire() {
             proto::WorkerStatus::Draining,
         ]
     );
-    let change = status_changed(identity(URL, 1), WorkerStatus::Pending, WorkerStatus::Ready);
+    let change = status_changed(
+        identity(URL, 1),
+        WorkerStatus::Pending,
+        WorkerStatus::Ready,
+        false,
+    );
     assert_eq!(
         event(change, 12, 9, 4),
         proto::WorkerEvent {
@@ -533,6 +539,7 @@ fn the_stores_row_comes_back_from_the_wire_fact_by_fact() {
             ..WorkerFacts::default()
         },
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: now,
         maker: Default::default(),

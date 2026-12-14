@@ -245,13 +245,16 @@ pub enum Refusal {
         /// a caller's retry hint, and `None` where the engine stated none.
         retry_after: Option<NonZeroU16>,
     },
-    /// An arrival put the request out, ahead of the first byte of its
-    /// answer: a queue of its admission's scheduler gives the arrival's
-    /// band that right (`can_preempt`). The request was placed, and its
-    /// host hears this where it waits for it
+    /// An arrival put the request out, and it is not put back: a queue of
+    /// its admission's scheduler gives the arrival's band that right
+    /// (`can_preempt`), and the request's own queue lets it be put out
+    /// (`preemptible`). The request was placed, and its host hears this
+    /// where it waits for it
     /// ([`Preemptible::preempted`](super::put_out::Preemptible::preempted)):
-    /// the wait ends with a shed under [`ADMISSION_PREEMPTED`]. A caller
-    /// answers that the request was preempted.
+    /// the wait ends with a shed under [`ADMISSION_PREEMPTED`], for a
+    /// request put out behind the first byte of its answer and for one
+    /// that its controller's answer placed. A caller answers that the
+    /// request was preempted.
     Preempted {
         /// The seconds after which a retry may find room: a caller's retry
         /// hint, one second.

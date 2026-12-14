@@ -275,7 +275,6 @@ fn bound_profile(
 
 fn single_engine(profile: Profile) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = None;
@@ -288,7 +287,6 @@ fn single_engine(profile: Profile) -> Engine {
 /// profile.
 fn shadowed_engine(live: Profile, shadow: Profile) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = Some(1);
@@ -561,7 +559,6 @@ fn openings(plugin: &str) -> Vec<String> {
 
 fn pair_engine(profiles: Vec<Profile>, decode_profile: u16) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::PdPair;
     binding.decode_profile = Some(decode_profile);
     binding.shadow = None;

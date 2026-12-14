@@ -293,6 +293,12 @@ impl Scorer for LeastRequests {
         true
     }
 
+    // It costs the rows it is handed by their counts in flight: no fact of
+    // the request ([`RequestFacts::in_flight`] reads a row).
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,

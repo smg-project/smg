@@ -13,6 +13,7 @@ mod backends;
 mod fence;
 mod lost_records;
 mod named_leave;
+mod synced_first;
 mod transitions;
 mod uncertain_writes;
 
@@ -30,6 +31,12 @@ fn settings() -> ElectionSettings {
     ElectionSettings::default()
 }
 
+/// The word of a leave of the take `elector` saw held last, under `term`.
+fn named_held(elector: &mut Elector, term: u64) {
+    let held = elector.held_take.as_ref().map(|(take, ..)| take.clone());
+    elector.named_under(term, &held.unwrap_or_default());
+}
+
 fn candidate(lease: &MemoryLease, identity: &str) -> Elector {
     Elector::new(Box::new(lease.clone()), identity, settings()).expect("valid settings")
 }
@@ -42,6 +49,7 @@ fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms,
+        ..LeaseRecord::default()
     }
 }
 
@@ -75,6 +83,15 @@ impl Elector {
             );
         }
         assert!(self.fence.leader_term(at).is_some());
+    }
+}
+
+impl Elector {
+    /// What the sync read handed to this candidate says at `at`, or `None`
+    /// where none was handed.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<bool> {
+        self.unsynced.as_ref().map(|unsynced| unsynced(at))
     }
 }
 
@@ -177,6 +194,7 @@ fn a_record_serializes_as_one_json_object() {
         acquired_at_micros: 10,
         renewed_at_micros: 20,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let json = serde_json::to_string(&record).expect("serialize");
     assert_eq!(
