@@ -3956,8 +3956,9 @@ fn the_seed_with_the_proof_holds_what_the_seed_without_it_holds() {
 
 /// A load walks the file's merges where they are in learned order, and
 /// only there: the merges are taken out of the file's read before the model
-/// that holds the read moves into the built tokenizer. A reversed list and a
-/// list under `ignore_merges` are not walked. (The v1 pipeline, behind its
+/// that holds the read moves into the built tokenizer. A reversed list, a
+/// list under `ignore_merges` and a model with merge dropout (which gets no
+/// seed) are not walked. (The v1 pipeline, behind its
 /// feature, takes these files before the direct encoder.)
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
@@ -3967,63 +3968,72 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
     // loader builds one of the read's merges (the branch that takes the
     // merges before that model replaces the read). Else the model is built
     // as the section is read, the vocabulary in id order or not.
-    let walked_on_load =
-        |merges: &[(String, String)], ignore_merges: bool, in_order: bool, listed: bool| {
-            let (mut vocab, _) = alphabet_vocab_for_files();
-            for (a, b) in merges {
-                let id = vocab.len();
-                vocab.entry(format!("{a}{b}")).or_insert(id);
-            }
-            let mut entries: Vec<(String, usize)> = vocab.into_iter().collect();
-            entries.sort_by_key(|&(_, id)| id);
-            if !in_order {
-                entries.reverse();
-            }
-            let vocab = entries
-                .iter()
-                .map(|(token, id)| format!("{}:{id}", Value::from(token.as_str())))
-                .collect::<Vec<_>>()
-                .join(",");
-            let merges: Vec<String> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
-            let file = serde_json::json!({
-                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
-                    "trim_offsets": true, "use_regex": true},
-                "post_processor": null,
-                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true,
-                    "use_regex": true},
-                "model": {"type": "BPE", "dropout": null, "unk_token": null,
-                    "continuing_subword_prefix": null, "end_of_word_suffix": null,
-                    "fuse_unk": false, "byte_fallback": listed, "ignore_merges": ignore_merges,
-                    "vocab": "VOCAB"}
-            })
-            .to_string()
-            // The vocabulary before the merges, as files write them: the read
-            // resolves the merges to ids as it meets them.
-            .replace(
-                "\"VOCAB\"",
-                &format!("{{{vocab}}},\"merges\":{}", Value::from(merges)),
-            );
-            let dir = tempfile::TempDir::new().expect("a folder");
-            let path = dir.path().join("tokenizer.json");
-            std::fs::write(&path, file).expect("written");
-            let tokenizer =
-                HuggingFaceTokenizer::from_file(path.to_str().expect("a path")).expect("loads");
-            let native = tokenizer.native_encoder().expect("the direct path");
-            let table = native.merges.as_ref().expect("a merge table");
-            table.whole_ranks.load(Ordering::Relaxed)
-        };
+    let walked_on_load = |merges: &[(String, String)],
+                          (ignore_merges, dropout): (bool, Option<f64>),
+                          in_order: bool,
+                          listed: bool| {
+        let (mut vocab, _) = alphabet_vocab_for_files();
+        for (a, b) in merges {
+            let id = vocab.len();
+            vocab.entry(format!("{a}{b}")).or_insert(id);
+        }
+        let mut entries: Vec<(String, usize)> = vocab.into_iter().collect();
+        entries.sort_by_key(|&(_, id)| id);
+        if !in_order {
+            entries.reverse();
+        }
+        let vocab = entries
+            .iter()
+            .map(|(token, id)| format!("{}:{id}", Value::from(token.as_str())))
+            .collect::<Vec<_>>()
+            .join(",");
+        let merges: Vec<String> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
+        let file = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true,
+                "use_regex": true},
+            "model": {"type": "BPE", "dropout": dropout, "unk_token": null,
+                "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                "fuse_unk": false, "byte_fallback": listed, "ignore_merges": ignore_merges,
+                "vocab": "VOCAB"}
+        })
+        .to_string()
+        // The vocabulary before the merges, as files write them: the read
+        // resolves the merges to ids as it meets them.
+        .replace(
+            "\"VOCAB\"",
+            &format!("{{{vocab}}},\"merges\":{}", Value::from(merges)),
+        );
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, file).expect("written");
+        let tokenizer =
+            HuggingFaceTokenizer::from_file(path.to_str().expect("a path")).expect("loads");
+        let native = tokenizer.native_encoder().expect("the direct path");
+        // A model with merge dropout has no merge table on this path.
+        assert_eq!(native.merges.is_some(), dropout.is_none_or(|p| p == 0.0));
+        native
+            .merges
+            .as_ref()
+            .is_some_and(|table| table.walks.load(Ordering::Relaxed) == 1)
+    };
     let learned = learned_merges_for_files(300);
     for (in_order, listed) in [(true, true), (true, false), (false, false)] {
         let case = format!("in order {in_order}, listed {listed}");
-        let walked =
-            |merges: &[(String, String)], ignore| walked_on_load(merges, ignore, in_order, listed);
-        assert_eq!(walked(&learned, false), learned.len(), "{case}");
+        let walked = |merges: &[(String, String)], settings| {
+            walked_on_load(merges, settings, in_order, listed)
+        };
+        assert!(walked(&learned, (false, None)), "{case}");
+        assert!(walked(&learned, (false, Some(0.0))), "dropout 0, {case}");
         let mut reversed = learned.clone();
         reversed.reverse();
-        assert_eq!(walked(&reversed, false), 0, "reversed, {case}");
-        assert_eq!(walked(&learned, true), 0, "ignore_merges, {case}");
+        assert!(!walked(&reversed, (false, None)), "reversed, {case}");
+        assert!(!walked(&learned, (true, None)), "ignore_merges, {case}");
+        assert!(!walked(&learned, (false, Some(0.1))), "dropout, {case}");
     }
 }
 
@@ -4095,7 +4105,7 @@ fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
         let native = tokenizer.native_encoder().expect("the direct path");
         let table = native.merges.as_ref().expect("a merge table");
         assert_eq!(
-            table.whole_ranks.load(Ordering::Relaxed),
+            table.walks.load(Ordering::Relaxed),
             0,
             "round {round}: walked"
         );

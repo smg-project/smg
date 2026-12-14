@@ -1,7 +1,4 @@
-use std::{
-    collections::{hash_map::Entry, HashSet},
-    sync::atomic::Ordering,
-};
+use std::collections::{hash_map::Entry, HashSet};
 
 use rustc_hash::FxHashMap;
 use tiktoken_rs::{byte_pair_split, CoreBPE};
@@ -728,8 +725,8 @@ fn warmed(merges: &[(&str, &str)]) -> BPE {
 }
 
 /// What `tokens_merged_whole` proves of `bpe`'s own merges where the load
-/// would ask (`merges_build_up` on its merges), and the ranks it walked.
-fn proven_of(bpe: &BPE) -> (MergeTable, Option<WholeTokens>, usize) {
+/// would ask (`merges_build_up` on its merges), and `None` where it would not.
+fn proven_of(bpe: &BPE) -> (MergeTable, Option<WholeTokens>) {
     proven_of_list(bpe, &merge_ids(bpe))
 }
 
@@ -744,7 +741,7 @@ fn list_ids(bpe: &BPE, list: &[(String, String)]) -> Vec<[u32; 3]> {
 
 /// [`proven_of`] over `merges` as the file lists them, the table made of
 /// them as a load makes it of the file's read.
-fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTokens>, usize) {
+fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTokens>) {
     let read = crate::word_cache::ReadBpe {
         pairs: crate::word_cache::Pairs::new(Some(merges.to_vec().into_boxed_slice())),
         max_id: None,
@@ -762,8 +759,7 @@ fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTo
     let proven = table
         .merges_build_up(&merges)
         .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size()));
-    let walked = table.whole_ranks.load(Ordering::Relaxed);
-    (table, proven, walked)
+    (table, proven)
 }
 
 /// Every token the walk proves merges whole from its bytes.
@@ -799,7 +795,7 @@ fn a_token_is_proven_whole_unless_a_pair_across_its_halves_merges_first() {
         ([("ab", "a"), ("a", "b"), ("ab", "b"), ("ab", "abb")], false),
     ] {
         let bpe = warmed(&merges);
-        let (table, proven, _) = proven_of(&bpe);
+        let (table, proven) = proven_of(&bpe);
         let proven = proven.expect("the warm-up passes the sample");
         let token = format!("{}{}", merges[3].0, merges[3].1);
         let id = bpe.token_to_id(&token).expect("the last product");
@@ -830,7 +826,7 @@ fn an_unproven_product_is_never_a_proven_half() {
         (xxxx.as_str(), xxx.as_str()),
     ];
     let bpe = warmed(&merges);
-    let (table, proven, _) = proven_of(&bpe);
+    let (table, proven) = proven_of(&bpe);
     let proven = proven.expect("the warm-up passes the sample");
     for token in [&xxx, &x.repeat(7)] {
         let id = bpe.token_to_id(token).expect("a product");
@@ -898,13 +894,13 @@ fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
         .vocab_and_merges(vocab.clone(), list.clone())
         .build()
         .expect("a random BPE");
-    let (table, proven, _) = proven_of_list(&twice, &list_ids(&twice, &list));
+    let (table, proven) = proven_of_list(&twice, &list_ids(&twice, &list));
     assert_proven_merge_whole(&twice, &table, &proven.expect("listed twice"));
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, once)
         .build()
         .expect("a random BPE");
-    let (table, proven, _) = proven_of(&bpe);
+    let (table, proven) = proven_of(&bpe);
     let proven = proven.expect("a list in learned order passes the sample");
     let size = bpe.get_vocab_size();
     let mut whole = 0;
@@ -966,9 +962,7 @@ fn model_of(list: &[(String, String)]) -> BPE {
 #[test]
 fn merges_out_of_learned_order_are_not_walked() {
     let learned = learned_merges(b"abcdefgh \xc4\xa0", 600, 0x2545_F491_4F6C_DD1D);
-    let (table, proven, walked) = proven_of(&model_of(&learned));
-    assert!(proven.is_some());
-    assert_eq!(walked, learned.len());
+    let (table, proven) = proven_of(&model_of(&learned));
     assert_proven_merge_whole(&model_of(&learned), &table, &proven.expect("walked"));
     let mut reversed = learned.clone();
     reversed.reverse();
@@ -987,9 +981,8 @@ fn merges_out_of_learned_order_are_not_walked() {
         ("short of the sample", learned[..31].to_vec()),
         ("none", Vec::new()),
     ] {
-        let (_, proven, walked) = proven_of(&model_of(&list));
+        let (_, proven) = proven_of(&model_of(&list));
         assert!(proven.is_none(), "{name}");
-        assert_eq!(walked, 0, "{name}");
     }
 }
 
@@ -1053,23 +1046,53 @@ fn model_with_halves(list: &[(String, String)]) -> BPE {
 
 /// The walk judges each window of 4,096 ranks on its own and goes on while
 /// a window proves a quarter of its merges or more: 1,024 merges of bytes in
-/// the first window carry the walk into the second, which proves nothing
-/// and stops it at 8,192; 1,023 stop it at 4,096. A stop keeps what the walk
-/// proved before it.
+/// the first window carry the walk into the second, where it proves the few
+/// merges of bytes listed there, and that window stops it, so merges of
+/// bytes in the third are not proven; 1,023 stop it after the first, so
+/// neither later window's merges of bytes are proven. A stop keeps what the
+/// walk proved before it.
 #[test]
 fn the_walk_stops_after_the_first_window_that_proves_under_a_quarter() {
-    for (proving, walked_to) in [(1024, 8192), (1023, 4096)] {
-        let pairs = byte_pairs(proving);
-        let mut list = pairs.clone();
-        list.extend(unprovable(4096 - proving + 4200));
-        let bpe = model_with_halves(&list);
-        let (table, proven, walked) = proven_of(&bpe);
-        assert_eq!(walked, walked_to, "{proving} proving");
-        let proven = proven.expect("a stop keeps the proven tokens");
-        for (a, b) in &pairs {
-            let id = bpe.token_to_id(&format!("{a}{b}")).expect("a product");
-            assert!(proven.holds(id), "{proving} proving: {a}{b}");
+    let in_window = |list: &[(String, String)], window: usize| {
+        let ranks = window * 4096..(window + 1) * 4096;
+        list[ranks.start..ranks.end.min(list.len())].to_vec()
+    };
+    for (proving, second_walked) in [(1024, true), (1023, false)] {
+        // Window 1: `proving` merges of bytes, then merges that prove
+        // nothing; windows 2 and 3: ten merges of bytes each, then merges
+        // that prove nothing.
+        let pairs = byte_pairs(proving + 20);
+        let mut list = pairs[..proving].to_vec();
+        let mut filler = unprovable(3 * 4096).into_iter();
+        list.extend(filler.by_ref().take(4096 - proving));
+        for window in 0..2 {
+            list.extend(pairs[proving + 10 * window..proving + 10 * (window + 1)].to_vec());
+            list.extend(filler.by_ref().take(4096 - 10));
         }
+        assert_eq!(list.len(), 3 * 4096);
+        let bpe = model_with_halves(&list);
+        let (table, proven) = proven_of(&bpe);
+        let proven = proven.expect("a stop keeps the proven tokens");
+        let holds = |(a, b): &(String, String)| {
+            proven.holds(bpe.token_to_id(&format!("{a}{b}")).expect("a product"))
+        };
+        let of_bytes = |window: usize| {
+            in_window(&list, window)
+                .into_iter()
+                .filter(|pair| pairs.contains(pair))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of_bytes(0).len(), proving);
+        assert_eq!((of_bytes(1).len(), of_bytes(2).len()), (10, 10));
+        assert!(of_bytes(0).iter().all(holds), "{proving} proving");
+        assert!(
+            of_bytes(1).iter().all(|pair| holds(pair) == second_walked),
+            "{proving} proving: the second window"
+        );
+        assert!(
+            !of_bytes(2).iter().any(holds),
+            "{proving} proving: the third window"
+        );
         assert_proven_merge_whole(&bpe, &table, &proven);
     }
     // A pair proven before the stop and listed again past it, where the
@@ -1080,8 +1103,7 @@ fn the_walk_stops_after_the_first_window_that_proves_under_a_quarter() {
     list.extend(unprovable(4096 - 1023 + 4200));
     list.push(pairs[100].clone());
     let bpe = model_with_halves(&list);
-    let (table, proven, walked) = proven_of_list(&bpe, &list_ids(&bpe, &list));
-    assert_eq!(walked, 4096);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
     let proven = proven.expect("a stop keeps the proven tokens");
     let again = format!("{}{}", pairs[100].0, pairs[100].1);
     assert!(!proven.holds(bpe.token_to_id(&again).expect("a product")));
@@ -1148,7 +1170,7 @@ fn a_pair_listed_again_counts_at_its_later_rank() {
     let mut list = pairs.clone();
     list.push((a.clone(), b.clone()));
     let bpe = model_any_order(&list);
-    let (table, proven, _) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
     let proven = proven.expect("a pair listed again");
     assert!(
         proven.holds(bpe.token_to_id(&ab).expect("ab")),
@@ -1162,7 +1184,7 @@ fn a_pair_listed_again_counts_at_its_later_rank() {
     list.push((c.clone(), c.clone()));
     list.push((ab.clone(), c.clone()));
     let bpe = model_any_order(&list);
-    let (table, proven, _) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
     let proven = proven.expect("an unproven pair listed again");
     assert!(proven.holds(bpe.token_to_id(&format!("{ab}{c}")).expect("abc")));
     assert_proven_merge_whole(&bpe, &table, &proven);
@@ -1180,14 +1202,13 @@ fn a_reversed_list_inside_the_window_is_not_walked() {
         bpe.get_vocab_size() < HOT_SIDE as usize,
         "ids in the window"
     );
-    let (_, proven, walked) = proven_of(&bpe);
+    let (_, proven) = proven_of(&bpe);
     assert!(proven.is_none());
-    assert_eq!(walked, 0);
 }
 
 /// The seed takes a proven entry's ids from the proof, not from a merge of
 /// its bytes: given a proof that claims every entry, an entry its merges
-/// split (`abcd`, which merges to `ab` `cd`... here to more than one id) is
+/// split (`abcd`, which merges to `a` `bc` `d`: `b c` ranks first) is
 /// seeded with its own id where assertions are off, and trips the seed's
 /// check of the proof where they are on. A seed that ignored the proof would
 /// seed the merge's ids and pass the check.

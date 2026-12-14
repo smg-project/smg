@@ -309,10 +309,10 @@ pub(super) struct MergeTable {
     /// The calls of [`Self::read_through`], for the test of who reads.
     #[cfg(test)]
     pub(super) reads: super::AtomicUsize,
-    /// The ranks [`Self::tokens_merged_whole`] walked, for the tests of
-    /// where it stops.
+    /// The calls of [`Self::tokens_merged_whole`], for the test of which
+    /// loads walk the merges.
     #[cfg(test)]
-    pub(super) whole_ranks: super::AtomicUsize,
+    pub(super) walks: super::AtomicUsize,
 }
 
 /// The tokens [`MergeTable::tokens_merged_whole`] proved, a bit per id.
@@ -728,7 +728,7 @@ impl MergeTable {
             #[cfg(test)]
             reads: Default::default(),
             #[cfg(test)]
-            whole_ranks: Default::default(),
+            walks: Default::default(),
         }
     }
 
@@ -933,6 +933,8 @@ impl MergeTable {
         // zeroed allocation rather than a fill).
         const UNSET: u32 = 0;
         const BYTE: u32 = 1;
+        #[cfg(test)]
+        self.walks.fetch_add(1, super::Ordering::Relaxed);
         let mut formed = vec![UNSET; tokens];
         for &id in &self.byte_ids {
             if let Some(state) = formed.get_mut(id as usize) {
@@ -951,8 +953,6 @@ impl MergeTable {
                 // Ranks stay under `MAX_RANKS`: they fit a rank.
                 let rank = at as u32;
                 at += 1;
-                #[cfg(test)]
-                self.whole_ranks.fetch_add(1, super::Ordering::Relaxed);
                 // Each half formed (a byte, or proven at a lower rank: the
                 // walk runs in rank order), the product not formed yet, and
                 // the table holding the pair at this rank (a pair listed
