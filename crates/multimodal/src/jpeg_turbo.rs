@@ -2491,7 +2491,7 @@ mod gray_tests {
 
     use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 
-    use super::{tests::fnv1a, *};
+    use super::*;
     use crate::{
         buffer_pool::{self, BufferPool},
         test_support::{turbojpeg_or_skip, warned_decode_or_skip},
@@ -2510,37 +2510,67 @@ mod gray_tests {
         jpeg
     }
 
-    /// The FNV-1a 64 hash of the RGB frame the `TJPF_RGB` road writes for
-    /// [`gray_jpeg`] at each size, the `TJPF_RGB` call's frame, on
-    /// libjpeg-turbo 3.1.
-    const RGB_ROAD: [(u32, u32, u64); 14] = [
-        (1, 1, 0xd94d12186c0f2fb7),
-        (1, 37, 0xb1ab8d16bed0224b),
-        (37, 1, 0x8c8630a10fb391ab),
-        (2, 50, 0x0a2a92fd8eade854),
-        (3, 5, 0x1fd65e2330ae860d),
-        (15, 1, 0x6e95ef3af9a66517),
-        (16, 16, 0x9cf0dc4018b1bf5e),
-        (17, 9, 0x5a209b5b87d27d9a),
-        (31, 33, 0x4589fa9d6fed3ffe),
-        (64, 3, 0xe608ceac1410fd66),
-        (65, 3, 0x22f8c3e26c51c164),
-        (333, 77, 0x377818ee25feed78),
-        (1, 4096, 0x60d7f25281ec6d65),
-        (4100, 2, 0x8373c8286f52f37a),
+    /// The sizes the gray road is held to: one pixel, one column, one row,
+    /// two columns, sizes off the sixteen pixels of a vector step and the 64
+    /// of a block, and a row past 4096.
+    const SIZES: [(u32, u32); 14] = [
+        (1, 1),
+        (1, 37),
+        (37, 1),
+        (2, 50),
+        (3, 5),
+        (15, 1),
+        (16, 16),
+        (17, 9),
+        (31, 33),
+        (64, 3),
+        (65, 3),
+        (333, 77),
+        (1, 4096),
+        (4100, 2),
     ];
 
-    /// A gray JPEG decodes to the pixels of the `TJPF_RGB` road at every
-    /// size listed: one pixel, one column, one row, two columns, sizes off
-    /// the sixteen pixels of a vector step and the 64 of a block, and a row
-    /// past 4096; each pixel's three bytes are one level.
+    /// `jpeg` with two stray bytes before its first Huffman table: the
+    /// header call warns ("extraneous bytes before marker"), so the file
+    /// takes the `TJPF_RGB` call, and its entropy-coded data is unchanged.
+    fn rgb_twin(jpeg: &[u8]) -> Vec<u8> {
+        let dht = jpeg
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC4])
+            .expect("a Huffman table");
+        let mut twin = jpeg.to_vec();
+        twin.splice(dht..dht, [0x12, 0x34]);
+        twin
+    }
+
+    /// The pixels of the `TJPF_RGB` call for `jpeg`, from its twin, which is
+    /// checked to take that call alone.
+    fn rgb_road(jpeg: &[u8]) -> Option<DynamicImage> {
+        let twin = rgb_twin(jpeg);
+        let (asked, _) = calls(&twin, -1);
+        assert_eq!(
+            asked
+                .iter()
+                .map(|asked| asked.pixel_format)
+                .collect::<Vec<_>>(),
+            [TJPF_RGB],
+            "the twin takes the RGB call"
+        );
+        decode_jpeg_rgb(&twin)
+    }
+
+    /// A gray JPEG decodes to the pixels of the `TJPF_RGB` call, read live
+    /// from its twin, at every size of [`SIZES`]; each pixel's three bytes
+    /// are one level. The twin is kept only through the library's warning
+    /// reading, hence the guard.
     #[test]
     fn a_gray_jpeg_decodes_to_the_rgb_roads_pixels() {
-        if !turbojpeg_or_skip("the gray road's pixels test") {
+        if !warned_decode_or_skip("the gray road's pixels test") {
             return;
         }
-        for (w, h, pinned) in RGB_ROAD {
-            let image = decode_jpeg_rgb(&gray_jpeg(w, h)).expect("a gray JPEG decodes");
+        for (w, h) in SIZES {
+            let jpeg = gray_jpeg(w, h);
+            let image = decode_jpeg_rgb(&jpeg).expect("a gray JPEG decodes");
             let rgb = image.as_rgb8().expect("an RGB8 frame");
             assert_eq!((rgb.width(), rgb.height()), (w, h));
             assert!(
@@ -2548,9 +2578,9 @@ mod gray_tests {
                     .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
                 "{w}x{h}: a pixel whose three bytes are not one level"
             );
-            assert_eq!(
-                fnv1a(rgb.as_raw()),
-                pinned,
+            let want = rgb_road(&jpeg).expect("the twin decodes");
+            assert!(
+                image.as_bytes() == want.as_bytes(),
                 "{w}x{h}: not the RGB road's pixels"
             );
         }
@@ -2678,16 +2708,17 @@ mod gray_tests {
                 .collect::<Vec<_>>(),
             [TJPF_CMYK]
         );
+    }
 
-        // Two stray bytes before the first Huffman table: the header call
-        // warns ("extraneous bytes before marker").
-        let dht = gray
-            .windows(2)
-            .position(|pair| pair == [0xFF, 0xC4])
-            .expect("a Huffman table");
-        let mut warned = gray.clone();
-        warned.splice(dht..dht, [0x12, 0x34]);
-        let (asked, _) = calls(&warned, -1);
+    /// A gray header the library read with a warning (two stray bytes
+    /// before the first Huffman table) goes to the RGB call at once. A
+    /// library without the warning reading refuses that header instead.
+    #[test]
+    fn a_warned_gray_header_goes_to_the_rgb_call_at_once() {
+        if !warned_decode_or_skip("the warned gray header test") {
+            return;
+        }
+        let (asked, _) = calls(&rgb_twin(&gray_jpeg(17, 9)), -1);
         assert_eq!(
             asked
                 .iter()
@@ -2705,12 +2736,6 @@ mod gray_tests {
         ))
         .expect("fixture")
     }
-
-    /// The byte of [`gray_jpeg`] at 333 x 77 that the warned-decode test
-    /// flips, 200 bytes before the file's end, and the hash of the RGB
-    /// road's frame for the file with it flipped.
-    const CORRUPT_BYTE: u8 = 0x22;
-    const CORRUPT_RGB: u64 = 0x5ea409dfb788a073;
 
     thread_local! {
         /// The readings [`warning`] gave, on this thread.
@@ -2744,6 +2769,14 @@ mod gray_tests {
                         after_levels(-1, warned, served, holds),
                         want,
                         "-1, warned {warned}, served {served}, holds {holds}"
+                    );
+                    // The facts the decode leaves unread, passed as false.
+                    let read_served = warned && served;
+                    let read_holds = read_served && holds;
+                    assert_eq!(
+                        after_levels(-1, warned, read_served, read_holds),
+                        want,
+                        "unread facts: warned {warned}, served {served}, holds {holds}"
                     );
                 }
             }
@@ -2793,7 +2826,7 @@ mod gray_tests {
 
     /// A gray frame whose decode the library ends with a warning (one
     /// flipped byte in the scan, near its end) is kept with the pixels the
-    /// RGB call keeps for it, as the reference decoder serves it, and with
+    /// RGB call keeps for it (read live from its twin), and with
     /// one reading of the warning: each road reads it once after a call
     /// that returns -1 (the sentinel test below holds two readings for two
     /// calls), so no second call was made. That the one call was the call
@@ -2806,14 +2839,13 @@ mod gray_tests {
         }
         let mut jpeg = gray_jpeg(333, 77);
         let at = jpeg.len() - 200;
-        assert_eq!(jpeg[at], CORRUPT_BYTE, "the byte flipped");
         jpeg[at] ^= 0x5A;
         let (calls, decoded) = readings(&jpeg);
         let image = decoded.expect("the warned decode is kept");
         assert_eq!(calls, 1, "one decompress call");
-        assert_eq!(
-            fnv1a(image.as_bytes()),
-            CORRUPT_RGB,
+        let want = rgb_road(&jpeg).expect("the twin is kept");
+        assert!(
+            image.as_bytes() == want.as_bytes(),
             "not the RGB road's pixels"
         );
     }
