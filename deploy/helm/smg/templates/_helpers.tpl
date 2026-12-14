@@ -306,12 +306,13 @@ Router under a controller -- "true" when the router's arguments carry
 --grand-central-address as the launcher reads it, empty when they do not:
 from router.grandCentralAddress or router.extraArgs, its value the next
 argument or behind an equals sign, the flag whole or cut short as far as
---grand-central-a. The gateway watches no spec file under a controller.
+--grand-central-ad, the shortest cut the launcher reads as this flag alone.
+The gateway watches no spec file under a controller.
 */}}
 {{- define "smg.routerUnderController" -}}
 {{- range $argument := include "smg.routerArgs" . | fromYamlArray -}}
 {{- $flag := splitList "=" $argument | first -}}
-{{- if and (hasPrefix "--grand-central-a" $flag) (hasPrefix $flag "--grand-central-address") -}}true{{- end -}}
+{{- if and (hasPrefix "--grand-central-ad" $flag) (hasPrefix $flag "--grand-central-address") -}}true{{- end -}}
 {{- end -}}
 {{- end }}
 

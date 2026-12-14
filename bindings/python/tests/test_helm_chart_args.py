@@ -1496,8 +1496,22 @@ def test_a_policy_spec_beside_a_controllers_address_turns_grand_central_on_once(
     )
 
 
+def shortest_cut(flag: str) -> str:
+    """The shortest prefix of ``flag`` the image's launcher reads as that flag alone."""
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser)
+    others = [name for name in parser._option_string_actions if name != flag]
+    return next(
+        flag[:length]
+        for length in range(len("--") + 1, len(flag) + 1)
+        if not any(other.startswith(flag[:length]) for other in others)
+    )
+
+
+ADDRESS_FLAG_CUT = shortest_cut("--grand-central-address")
+
 # Each way of giving the router a controller's address, and whether the router
-# then runs under a controller.
+# then runs under a controller; None where the launcher refuses the arguments.
 CONTROLLER_ADDRESS_GIVEN = {
     "no address": ((), False),
     "router.grandCentralAddress": ((f"router.grandCentralAddress={CONTROLLER_ADDRESS}",), True),
@@ -1510,8 +1524,12 @@ CONTROLLER_ADDRESS_GIVEN = {
         True,
     ),
     "extraArgs, flag cut short": (
-        (f"router.extraArgs={{--grand-central-a={CONTROLLER_ADDRESS}}}",),
+        (f"router.extraArgs={{{ADDRESS_FLAG_CUT}={CONTROLLER_ADDRESS}}}",),
         True,
+    ),
+    "extraArgs, flag cut shorter than the launcher takes": (
+        (f"router.extraArgs={{{ADDRESS_FLAG_CUT[:-1]}={CONTROLLER_ADDRESS}}}",),
+        None,
     ),
     "extraArgs, the switch alone": (("router.extraArgs={--grand-central,on}",), False),
 }
@@ -1527,8 +1545,13 @@ def test_a_policy_spec_edit_rolls_the_pods_exactly_when_the_router_is_under_a_co
     # The image's launcher takes a flag cut short, which launcher_args does not.
     parser = argparse.ArgumentParser()
     RouterArgs.add_cli_args(parser)
-    parsed = parser.parse_args(pod["spec"]["containers"][0]["args"])
-    assert (parsed.grand_central_address is not None) == under_a_controller
+    args = pod["spec"]["containers"][0]["args"]
+    if under_a_controller is None:
+        with pytest.raises(SystemExit):
+            parser.parse_args(args)
+    else:
+        parsed = parser.parse_args(args)
+        assert (parsed.grand_central_address is not None) == under_a_controller
     annotations = pod["metadata"]["annotations"] or {}
     if not under_a_controller:
         assert "checksum/policy-spec" not in annotations
