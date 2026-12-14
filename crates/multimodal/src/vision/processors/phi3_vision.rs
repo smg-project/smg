@@ -286,31 +286,37 @@ impl Phi3VisionProcessor {
         let (width, height) = image.dimensions();
 
         let transposed = width < height;
-        let img = if transposed {
-            // Transpose (PIL's Image.TRANSPOSE): the pixel at (x, y) goes to
-            // (y, x). An RGB8 image in one pass, any other through the flip and
-            // the quarter turn that make the same image.
-            Cow::Owned(match image {
-                DynamicImage::ImageRgb8(rgb) => {
-                    DynamicImage::ImageRgb8(transforms::transpose_rgb(rgb))
-                }
-                other => other.fliph().rotate270(),
+        // The transposed copy of a portrait image lives in this block only:
+        // it is read by the resize and freed before the canvas is turned back
+        // and its floats are made.
+        let (padded, white) = {
+            let img = if transposed {
+                // Transpose (PIL's Image.TRANSPOSE): the pixel at (x, y) goes
+                // to (y, x). An RGB8 image in one pass, any other through the
+                // flip and the quarter turn that make the same image.
+                Cow::Owned(match image {
+                    DynamicImage::ImageRgb8(rgb) => {
+                        DynamicImage::ImageRgb8(transforms::transpose_rgb(rgb))
+                    }
+                    other => other.fliph().rotate270(),
+                })
+            } else {
+                Cow::Borrowed(image)
+            };
+
+            let (width, height) = img.dimensions();
+            let (new_w, new_h) = self.hd_target(width, height);
+
+            // The reference resizes the PIL image through torchvision's
+            // `resize` at its default interpolation, which is
+            // `PIL.Image.resize(BILINEAR)`: Pillow's triangle filter widened
+            // by the downscale factor, in its fixed point, two passes. Its
+            // rows are written straight into the canvas padded to whole tiles
+            // high.
+            self.padding_336(new_w, new_h, |rows| {
+                transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
             })
-        } else {
-            Cow::Borrowed(image)
         };
-
-        let (width, height) = img.dimensions();
-        let (new_w, new_h) = self.hd_target(width, height);
-
-        // The reference resizes the PIL image through torchvision's `resize`
-        // at its default interpolation, which is `PIL.Image.resize(BILINEAR)`:
-        // Pillow's triangle filter widened by the downscale factor, in its
-        // fixed point, two passes. Its rows are written straight into the
-        // canvas padded to whole tiles high.
-        let (padded, white) = self.padding_336(new_w, new_h, |rows| {
-            transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
-        });
 
         // Transpose back if needed (transpose is self-inverse). The image has
         // then been read for the last time and its canvas is offered back to
@@ -1299,15 +1305,20 @@ mod tests {
             }
             for crops in [1, 4, 16] {
                 let processor = Phi3VisionProcessor::with_norm(crops, mean, std);
+                // A width at which an image of one or two rows keeps a row:
+                // with one crop, an image wider than 336 times its height
+                // resizes to no row at all.
+                let thin = if crops == 1 { 336 } else { 1344 };
                 for (w, h) in [
                     (672, 335),
-                    (1344, 1),
-                    (1344, 2),
+                    (thin, 1),
+                    (thin, 2),
                     (1000, 700),
                     (1920, 1080),
                     (5, 3),
                 ] {
                     let hd = processor.hd_transform(&lcg_rgb_image(w, h, w ^ h));
+                    assert!(!hd.tensor.is_empty(), "{crops} crops, {w}x{h}");
                     let walked = transforms::to_tensor_by_table(&hd.canvas, &processor.table);
                     assert!(
                         hd.tensor
