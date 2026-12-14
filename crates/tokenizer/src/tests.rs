@@ -3837,62 +3837,6 @@ fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
     }
 }
 
-/// Bare `ByteFallback` files with a byte token on id 1,000,000,000. A model
-/// token `<0xC3>` there is found by the probe and kept in the table's side
-/// list, which the dense part does not grow to reach: `x` and that token end
-/// `x` in both streams (the cut lead byte comes off), as a dense entry
-/// would. A normalized added `<0XC3>` there, spelled `<0xc3>` only by
-/// `Lowercase`, has no entry, as on a table without the side list: `x` and
-/// it end `x\u{FFFD}`, the decode. In both files `x` and the dense byte `E6`
-/// end `x`. Special tokens kept and skipped.
-#[test]
-fn a_byte_token_past_the_dense_limit_is_kept_aside() {
-    const FAR: u32 = 1_000_000_000;
-    let model = serde_json::json!({
-        "version": "1.0", "added_tokens": [], "normalizer": null,
-        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
-            "[UNK]": 0, "x": 1, "<0xA9>": 2, "<0xE6>": 3, "<0xC3>": FAR
-        }},
-        "decoder": {"type": "ByteFallback"}
-    });
-    let spelled = serde_json::json!({
-        "version": "1.0",
-        "added_tokens": [{
-            "id": FAR, "content": "<0XC3>", "special": false, "single_word": false,
-            "lstrip": false, "rstrip": false, "normalized": true
-        }],
-        "normalizer": {"type": "Lowercase"},
-        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
-            "[UNK]": 0, "x": 1, "<0xA9>": 2, "<0xE6>": 3, "<0XC3>": FAR
-        }},
-        "decoder": {"type": "ByteFallback"}
-    });
-    for (definition, far_entries, far_end) in [
-        (model, vec![(FAR, 0xC3)], "x"),
-        (spelled, vec![], "x\u{FFFD}"),
-    ] {
-        let native =
-            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-        let wrapped = crate::HuggingFaceTokenizer::from_tokenizer(native);
-        assert_eq!(wrapped.byte_table(), &[None, None, Some(0xA9), Some(0xE6)]);
-        let far: Vec<(u32, u8)> = wrapped
-            .far_byte_entries()
-            .iter()
-            .map(|entry| (entry.id, entry.byte))
-            .collect();
-        assert_eq!(far, far_entries);
-        let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(wrapped);
-        for skip in [false, true] {
-            for (ids, expected) in [([1, 3], "x"), ([1, FAR], far_end)] {
-                let [stop, stream] =
-                    steps_of_both_streams(&tokenizer, &ids, skip).map(|(_, all)| all);
-                assert_eq!(stop, expected, "{ids:?} skip={skip}");
-                assert_eq!(stream, expected, "{ids:?} skip={skip}");
-            }
-        }
-    }
-}
-
 /// A small `ByteLevel` vocabulary with one unused token on id 70,000: the
 /// byte-level table is built for it, as on main, and a sequence seeded with
 /// `hello` and the byte `C3` gives `é` when `A9` comes, not the seed again.

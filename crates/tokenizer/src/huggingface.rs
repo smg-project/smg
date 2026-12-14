@@ -141,7 +141,7 @@ pub struct HuggingFaceTokenizer {
     has_byte_fallback: bool,
     /// The byte each `<0xHH>` token stands for, by id (see
     /// [`byte_fallback_values`]); empty unless the decoder has ByteFallback.
-    byte_fallback_values: ByteTable,
+    byte_fallback_values: Vec<Option<u8>>,
     /// Whether every token reaches the decoder's ByteFallback as its decode
     /// spelling (see [`spelling_reaches_byte_fallback`]): there the byte
     /// table reads each id's spelling; elsewhere it is the probe by content,
@@ -252,8 +252,8 @@ fn finish_byte_level_chain(
 const LOST_RUN_BYTES: usize = 4;
 
 /// The byte each `<0xHH>` token of a ByteFallback vocabulary stands for,
-/// by id: the streaming step reads it per token, so it is a table rather
-/// than a vocabulary lookup and a parse. Empty for other vocabularies.
+/// indexed by id: the streaming step reads it per token, so it is a table
+/// rather than a vocabulary lookup and a parse. Empty for other vocabularies.
 /// Found by asking the pipeline for every spelling the `ByteFallback`
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
@@ -264,170 +264,73 @@ const LOST_RUN_BYTES: usize = 4;
 /// set from that spelling (`simple_id_to_token`), which is what the decode
 /// reads: the probe asks by content, and the spelling can differ from the
 /// content (a normalized token's normalized text, kept too for a token the
-/// load re-adds as not normalized). On any other chain the table is the
-/// probe by content alone. An entry on an id at or past [`id_table_limit`]
-/// of the vocabulary's `tokens` is kept in the table's side list: no table
-/// is sized by an id the file names. An entry by spelling on an id past
-/// both that limit and the probe's last id has no entry, as without the
-/// side list.
+/// load re-adds as not normalized). An added token whose spelling is a byte
+/// on an id past the probe's table and at or past [`id_table_limit`] of the
+/// vocabulary's `tokens` gets no entry, as the probe gave it none: the
+/// spelling never sizes the table by an id the file names. On any other
+/// chain the table is the probe by content alone.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
     tokens: usize,
-) -> ByteTable {
+) -> Vec<Option<u8>> {
     if !has_byte_fallback {
-        return ByteTable::default();
+        return Vec::new();
     }
-    let limit = id_table_limit(tokens);
-    // The probe's entries, then each added token's entry by its decode
-    // spelling where that reaches `ByteFallback`: sorted by id with the
-    // later entry of an id kept (the spelling over the probe), in vectors
-    // sorted once rather than a map kept sorted.
-    let mut entries: Vec<(TokenIdType, Option<u8>)> = Vec::new();
     // The characters `from_str_radix` reads in a byte's two places: a hex
     // digit of either case, and a leading sign.
     const PLACES: &[u8] = b"0123456789abcdefABCDEF+";
+    let mut values = Vec::new();
     for &high in PLACES {
         for &low in PLACES {
             let text = format!("<0x{}{}>", char::from(high), char::from(low));
             let Some(byte) = byte_token(&text) else {
                 continue;
             };
-            if let Some(id) = tokenizer.token_to_id(&text) {
-                entries.push((id, Some(byte)));
+            let Some(index) = tokenizer
+                .token_to_id(&text)
+                .and_then(|id| usize::try_from(id).ok())
+            else {
+                continue;
+            };
+            if values.len() <= index {
+                values.resize(index + 1, None);
             }
+            values[index] = Some(byte);
         }
     }
-    let mut far = Vec::new();
-    if tokenizer
+    if !tokenizer
         .get_decoder()
         .is_some_and(spelling_reaches_byte_fallback)
     {
-        let probed = entries
-            .iter()
-            .map(|&(id, _)| id)
-            .max()
-            .and_then(|id| usize::try_from(id).ok())
-            .map_or(0, |id| id + 1);
-        let bound = limit.max(probed);
-        let mut probe_ids: Vec<TokenIdType> = entries.iter().map(|&(id, _)| id).collect();
-        probe_ids.sort_unstable();
-        // Whether `id` is a probe id: the range test first, which every
-        // added token outside the byte tokens' ids stops at.
-        let probed_id = |id: TokenIdType| {
-            probe_ids.first().is_some_and(|&first| first <= id)
-                && probe_ids.last().is_some_and(|&last| id <= last)
-                && probe_ids.binary_search(&id).is_ok()
-        };
-        let added = tokenizer.get_added_vocabulary();
-        for &id in added.get_added_tokens_decoder().keys() {
-            let byte = added
-                .simple_id_to_token(id)
-                .and_then(|spelling| byte_token(&spelling));
-            // Only an entry the table holds: a byte, or the clearing of a
-            // probe entry the spelling overrides. An added token that is no
-            // byte and no probe id needs none.
-            if usize::try_from(id).is_ok_and(|index| index < bound)
-                && (byte.is_some() || probed_id(id))
-            {
-                entries.push((id, byte));
-            }
-        }
+        return values;
     }
-    // A stable sort keeps the pushes' order within an id: the last wins.
-    entries.sort_by_key(|&(id, _)| id);
-    let mut dense = Vec::new();
-    for (index, &(id, byte)) in entries.iter().enumerate() {
-        if entries.get(index + 1).is_some_and(|&(next, _)| next == id) {
-            continue;
-        }
-        let Some(byte) = byte else {
+    let added = tokenizer.get_added_vocabulary();
+    for &id in added.get_added_tokens_decoder().keys() {
+        let Ok(index) = usize::try_from(id) else {
             continue;
         };
-        match usize::try_from(id).ok().filter(|&index| index < limit) {
-            Some(index) => {
-                if dense.len() <= index {
-                    dense.resize(index + 1, None);
-                }
-                dense[index] = Some(byte);
+        let byte = added
+            .simple_id_to_token(id)
+            .and_then(|spelling| byte_token(&spelling));
+        if values.len() <= index {
+            if byte.is_none() {
+                continue;
             }
-            None => far.push(FarByte { id, byte }),
+            if index >= id_table_limit(tokens) {
+                continue;
+            }
+            values.resize(index + 1, None);
         }
+        values[index] = byte;
     }
-    far.sort_unstable_by_key(|entry| entry.id);
-    ByteTable {
-        dense: dense.into_boxed_slice(),
-        far: (!far.is_empty()).then(|| Box::new(FarBytes(far.into_boxed_slice()))),
-    }
+    values
 }
 
-/// The byte table (see [`byte_fallback_values`]): dense up to the last
-/// byte token's id under [`id_table_limit`], and the few entries on ids past
-/// it in a list sorted by id, behind one pointer that stays empty where
-/// there are none: the table takes the 24 bytes the dense vector took
-/// alone. A lookup that misses the dense part asks the list only where
-/// there is one: with no outlying byte token (every vocabulary measured), a
-/// miss costs one test of that pointer more than a dense table.
-#[derive(Default)]
-struct ByteTable {
-    dense: Box<[Option<u8>]>,
-    far: Option<Box<FarBytes>>,
-}
-
-/// The entries of a [`ByteTable`] past its dense part, sorted by id.
-struct FarBytes(Box<[FarByte]>);
-
-/// An entry of a [`ByteTable`] past its dense part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FarByte {
-    /// The token's id.
-    pub(crate) id: TokenIdType,
-    /// The byte `ByteFallback` reads in it.
-    pub(crate) byte: u8,
-}
-
-impl ByteTable {
-    /// The byte of `id`, if it is a byte token.
-    #[inline]
-    fn get(&self, id: TokenIdType) -> Option<u8> {
-        match usize::try_from(id)
-            .ok()
-            .and_then(|index| self.dense.get(index))
-        {
-            Some(&byte) => byte,
-            None => self.far.as_deref().and_then(|far| far.byte(id)),
-        }
-    }
-
-    /// The ids that hold a byte.
-    fn ids(&self) -> impl Iterator<Item = TokenIdType> + '_ {
-        let dense = self
-            .dense
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| byte.is_some())
-            .filter_map(|(index, _)| TokenIdType::try_from(index).ok());
-        let far = self.far.as_deref().map_or(&[][..], |far| &far.0[..]);
-        dense.chain(far.iter().map(|entry| entry.id))
-    }
-}
-
-impl FarBytes {
-    /// The byte of `id`, from the sorted list: asked only for an id past
-    /// the dense part, of a vocabulary that has such an entry.
-    #[cold]
-    #[inline(never)]
-    fn byte(&self, id: TokenIdType) -> Option<u8> {
-        let index = self.0.binary_search_by_key(&id, |entry| entry.id).ok()?;
-        Some(self.0[index].byte)
-    }
-}
-
-/// The most ids the byte table holds densely: four per token the
-/// vocabulary holds (the model's and the added ones), and 65,536 more: at 2
-/// bytes an entry, some 8 bytes a token and 128 KiB. An entry past it goes
-/// to the table's side list, which gives the same byte: the limit is a size,
-/// and no test pins it.
+/// The most ids the byte table may hold for an entry an added token's
+/// spelling adds past the probe's: four per token the vocabulary holds (the
+/// model's and the added ones), and 65,536 more, some 8 bytes a token and
+/// half a megabyte.
 fn id_table_limit(tokens: usize) -> usize {
     tokens.saturating_mul(4).saturating_add(1 << 16)
 }
@@ -494,12 +397,13 @@ fn is_leading_space_strip(decoder: &DecoderWrapper) -> bool {
 /// calls special. Only in such a file can a stream that skips special tokens skip a
 /// byte token, so the streaming step asks its skip test of a byte only
 /// there. Read once at load: every byte behind a lost run would pay it.
-fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &ByteTable) -> bool {
+fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &[Option<u8>]) -> bool {
     let added = tokenizer.get_added_vocabulary();
-    values.ids().any(|id| {
-        added
-            .simple_id_to_token(id)
-            .is_some_and(|spelling| added.is_special_token(&spelling))
+    added.get_added_tokens_decoder().keys().any(|&id| {
+        usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
+            && added
+                .simple_id_to_token(id)
+                .is_some_and(|spelling| added.is_special_token(&spelling))
     })
 }
 
@@ -2020,26 +1924,17 @@ impl HuggingFaceTokenizer {
         self.token_texts.as_ref()
     }
 
-    /// The dense part of the byte table (see [`byte_fallback_values`]),
-    /// for tests.
+    /// The byte table (see [`byte_fallback_values`]), for tests.
     #[cfg(test)]
     pub(crate) fn byte_table(&self) -> &[Option<u8>] {
-        &self.byte_fallback_values.dense
-    }
-
-    /// The side list of the byte table: its entries on ids past the dense
-    /// part, sorted by id. For tests.
-    #[cfg(test)]
-    pub(crate) fn far_byte_entries(&self) -> &[FarByte] {
-        self.byte_fallback_values
-            .far
-            .as_deref()
-            .map_or(&[], |far| &far.0)
+        &self.byte_fallback_values
     }
 
     /// The byte a ByteFallback byte token (`<0xHH>`) stands for.
     fn byte_fallback_value(&self, token_id: TokenIdType) -> Option<u8> {
-        self.byte_fallback_values.get(token_id)
+        usize::try_from(token_id)
+            .ok()
+            .and_then(|index| self.byte_fallback_values.get(index).copied().flatten())
     }
 
     /// How many ids at the end of `held` (the window's ids past the emitted
