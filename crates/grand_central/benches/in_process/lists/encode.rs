@@ -1,59 +1,15 @@
-//! An encode request's cells: three lists of worker objects under an encode
-//! document.
+//! For `encode_` cells, `entry=decide_at` means `InProcess::decide_encode_at`. Both that
+//! entry and `place` require an encoder for every item. Only the prefill and decode owe
+//! dispatch and end events on a leased pair. Route rules apply to those same two lists
+//! as described in `ruled`.
 //!
-//! A cell named `encode_...` is run here ([`runs`]), by the bench's own
-//! measuring. Its host hands the engine three lists: `--workers` prefills,
-//! as many decodes, every pair open, and an eighth as many encoders, at
-//! least one, each of which takes images. A request carries [`ITEMS`]
-//! images, each under a key of its own. A caller asks the engine's entry
-//! for an encode request ([`InProcess::decide_encode_at`]). The pair's
-//! decision is leased: its guard is told both dispatches and each side's
-//! end. Nothing is said of an encoder, because nothing is owed of one.
+//! The host supplies a load report for each worker. As in pair cells, positive prefill rates
+//! also serve as measured input rates and decode reports carry the benchmark signal when
+//! declared. `conversions` totals all three lists.
 //!
-//! With `--entry place` a caller asks the one call a host makes for a
-//! request ([`InProcess::place`]) and says the same of the placement it
-//! is answered. The result line's `entry=decide_at` names the engine's
-//! entry as the switch does: for these cells that is the entry for an
-//! encode request. The line also says a request's items and the list's
-//! encoders (`items=`, `encoders=`). `--entry place_ruled` and `--entry
-//! place_held` state a route's rule with the one call (the bench's `ruled`
-//! file). Under `place_ruled` the rule takes every worker: the first
-//! decision places, and the rule is asked of its picks alone. Under
-//! `place_held` it is asked of the pair's two lists as well. In a cell
-//! either of whose pair's profiles holds a pair, it is asked of the two
-//! lists ahead of the first decision, under both entries: by a picker that
-//! takes turns, or by a scorer that orders its side by its rows where the
-//! picker draws no two rows. It is asked of no encoder under either.
-//!
-//! A cell named `encode_held_...` holds its request to places of each of
-//! the three lists: every worker of the list, as a gateway states the
-//! workers on a request's wire. The decision is then one among places.
-//!
-//! A cell named `encode_ring...` places its items by the plain ring on the
-//! encode side ([`ringed`]), and each item's key carries its text, as a
-//! host holds the hex of an item's content hash. In `encode_ring` the host
-//! lends its ring for the items: the bench's stand-in for a ring a host
-//! keeps, over the encoders in their list's order, which hashes nothing.
-//! So the cell counts what the engine does with a ring lent for the items,
-//! one ask and one walk an item, and no lookup of a host's ring. In
-//! `encode_ring_own` no ring is lent, and the encode stage's own ring
-//! places each item. In `encode_ring_prepared` the ring is lent and the
-//! encoders are of a class that takes a prepared input
-//! ([`EncodeHandoff::PreparedInput`]). The list then holds [`ITEMS`]
-//! encoders at least, and none holds a request: the items are spread a
-//! chunk an encoder, each chunk placed under that form's load bound.
-//!
-//! A cell named `encode_vision_...` states a hard demand for vision
-//! ([`seeing`]). With items that demand is the encoders' to meet, and no
-//! part of it is either side's of the pair: the cell counts an encode
-//! request's decision under a demand that judges neither side. A request
-//! by the one call states the cell's hard demands too, as its host does.
-//!
-//! Every worker of the three lists has a load report, and a prefill states
-//! its rate as its measured input rate too, as in a pair's cell. Under a
-//! document that declares the bench's signal each decode's report states a
-//! value of it, as in a pair's cell ([`signals::stated`]). The result's
-//! `conversions=` counts the three lists together.
+//! `encode_held_` supplies every position on all three lists, as a gateway does for workers
+//! on the request's wire. This exercises placement among explicit positions without narrowing
+//! the lists.
 
 use std::{
     array,
@@ -86,115 +42,87 @@ use super::{
     place, published, reports, ruled, signals, Cell, Host, ListOrder, Run, Shadowed, Stated, MODEL,
 };
 
-/// The images one request carries, each an item of its own.
+/// Each image is a separate item with its own key.
 const ITEMS: usize = 4;
 
-// An item's number stands in the four bits a turn's seed leaves free, in
-// the items' keys.
 const _: () = assert!(ITEMS <= 16, "an item's number stands in four bits");
 
-/// The encoders of the run's list, for the result line.
 static ENCODERS: AtomicUsize = AtomicUsize::new(0);
 
-/// The encode document of the preset `name` on each of the three sides.
 pub(super) fn of(name: &str) -> PolicySpec {
     PolicySpec::epd_presets(name, name, name).expect("a preset's name")
 }
 
-/// The encode document of the cell `encode_cache_aware`: the cache-aware
-/// preset on each side of the pair, whose profile reads who holds the
-/// prompt, and the encoders taken in turn.
+/// Both pair profiles look up prompt holders.
 pub(super) fn holding() -> PolicySpec {
     let side = "cache_aware";
     PolicySpec::epd_presets("round_robin", side, side).expect("a preset's name")
 }
 
-/// The encode document of the cells named `encode_ring...`: the encode side
-/// places an item by the plain ring, and each side of the pair takes its
-/// workers in turn.
+/// `encode_ring` measures one query and walk per item on a lent ring in list order. This
+/// excludes hashing by the ring and lookup of a host ring. `encode_ring_own` uses the
+/// stage's ring. `encode_ring_prepared` borrows the ring and spreads chunks under the
+/// prepared-input load bound, one chunk per encoder.
 pub(super) fn ringed() -> PolicySpec {
     let side = "round_robin";
     PolicySpec::epd_presets("consistent_hashing", side, side).expect("a preset's name")
 }
 
-/// The texts the items of an `encode_ring...` cell carry, in turn.
 const TEXTS: usize = 1_024;
 
-/// A pair's request that states [`ITEMS`] images.
 pub(super) fn request(seed: u64) -> Request<'static> {
     let mut request = pair::request(seed);
     request.facts.media = images();
     request
 }
 
-/// [`request`] that demands vision, as a host states it of a request whose
-/// media holds pixels. Every encoder of the run takes images.
+/// With image items, only encoders must meet the vision demand. All encoders here accept images.
 pub(super) fn seeing(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.constraints.demands.vision = true;
     request
 }
 
-/// The words an encode cell adds at the end of its result line.
 pub(super) fn words() -> String {
     let encoders = ENCODERS.load(Ordering::Relaxed);
     format!(" items={ITEMS} encoders={encoders}")
 }
 
-/// The media of one request: [`ITEMS`] images.
 fn images() -> MediaCounts {
     let mut media = MediaCounts::default();
     media.images = ITEMS as u16;
     media
 }
 
-/// The keys of one request's items by the turn's seed, each item's own:
-/// the item's number stands in the four bits the seed leaves free.
+/// Reserve the seed's low four bits for the item number before mixing.
 fn keys(seed: u64) -> [Identity<'static>; ITEMS] {
     array::from_fn(|item| Identity::hashed(mix(seed.wrapping_mul(16) | item as u64) | 1))
 }
 
-/// The end of a served side, as its host says it.
 fn end(side: Side, served: WorkerId) -> Outcome {
     let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
     end.tokens_in = end_tokens();
     end
 }
 
-/// What an encode request's host keeps beside its prefills (the host's own
-/// list): its decodes with every worker's pair class, and its encoders with
-/// what it says of each.
+/// The host's main list holds prefills. All pairings are open and all prefills name the
+/// same encoder class, which does not push to the prefill.
 struct Sides {
     decodes: PublishedList,
     classes: PartnerClasses,
-    /// The encoders, published with what the host says of each beside its
-    /// object: it takes images.
     encoders: PublishedList,
-    /// Each encoder's encode facts: the one class, which hands to a prefill
-    /// by no push.
     facts: Vec<EncoderFacts>,
-    /// The encode class each prefill names: the one.
     prefill_classes: Vec<u32>,
-    /// The places the host holds a request to, where the cell states them:
-    /// the prefills', the decodes' and the encoders', every worker of each.
+    /// Positions in prefill, decode and encoder order.
     places: Option<[Vec<u32>; 3]>,
-    /// The texts an `encode_ring...` cell's items carry, each with its
-    /// fingerprint, made once as a host holds the hex of an item's content
-    /// hash beside the item; `None` in every other cell.
+    /// Precompute text and fingerprints as a host would keep a hex content hash per item.
     texts: Option<Vec<(String, u64)>>,
-    /// The ring the host lends for the items in the cell `encode_ring`: the
-    /// encoders in their list's order.
     ring: Option<ListOrder>,
-    /// The cell a request by the one call lends beside its rule, where
-    /// the run's entry lends one ([`ruled::kept`]).
     kept: ruled::Kept,
-    /// The hard demands the cell's request states: a request by the one
-    /// call states them too.
+    /// Placement must carry the same hard demands as the cell's request.
     demands: Demands,
 }
 
-/// One turn's encode request as its host states it: the request of
-/// [`Stated`], over the host's three lists.
 struct StatedEncode<'a> {
     stated: Stated<'a>,
     lists: EncodeLists<'a>,
@@ -220,11 +148,8 @@ impl LendsLists for StatedEncode<'_> {
     }
 }
 
-/// The engine as an encode request's guard holds it: a type of its own, as
-/// a pair's guard has one. That guard is then an instance of
-/// [`DecisionGuard`] apart from a single request's and from a pair's, and
-/// each of those keeps the one caller it has with no encode cell in the
-/// binary.
+/// A distinct `DecisionGuard` instance keeps single and pair guards at one caller each,
+/// independent of whether encode cells are linked.
 struct EncodesEngine<'a>(&'a InProcess);
 
 impl Deref for EncodesEngine<'_> {
@@ -236,13 +161,11 @@ impl Deref for EncodesEngine<'_> {
 }
 
 thread_local! {
-    /// Where a caller's decisions put each item's encoder. A host keeps it,
-    /// so a decision allocates nothing for it after the first.
+    /// Reuse the host's per-item storage so later decisions need no allocation for it.
     static PLACED: RefCell<EncodePlaced> = RefCell::new(EncodePlaced::new());
 }
 
 impl Sides {
-    /// The three lists as the host hands them for one request.
     fn lists<'a>(&'a self, host: &'a Host) -> EncodeLists<'a> {
         let places = |list: usize| Some(self.places.as_ref()?[list].as_slice());
         let prefill = host.list.lent();
@@ -262,17 +185,12 @@ impl Sides {
         encode_lists
     }
 
-    /// One request of an `encode_ring...` cell, by the engine's entry or by
-    /// the one call: its items' keys in the clear, each with the text the
-    /// turn's seed names, and the cell's ring lent for them. With `rule`
-    /// the one call's request states the run's rule of its route.
     fn keyed(&self, host: &Host, seed: u64, one_call: bool, rule: bool) -> Option<u32> {
         let texts = self.texts.as_deref()?;
         let keys: [Identity<'_>; ITEMS] = array::from_fn(|item| {
             let turn = (seed as usize).wrapping_mul(ITEMS).wrapping_add(item);
             let (text, hash) = &texts[turn % texts.len()];
-            // The key by its constructor, then its text: a bench stands
-            // outside the crate, where the type may gain a field.
+            // Use the constructor because the type can gain fields outside the benchmark crate.
             let mut key = Identity::hashed(*hash);
             key.plain = Some(text);
             key
@@ -288,10 +206,6 @@ impl Sides {
         }
     }
 
-    /// One encode request of `host` by the engine's entry: the prefill's
-    /// place in its list, with both dispatches and each side's end told
-    /// where the decision is leased. A turn that leaves an item with no
-    /// encoder places nothing.
     fn decide(&self, host: &Host, seed: u64) -> Option<u32> {
         let keys = keys(seed);
         let mut items = EncodeItems::default();
@@ -299,12 +213,8 @@ impl Sides {
         self.decide_items::<false>(host, seed, items)
     }
 
-    /// [`Self::decide`] for `items`. Built into each of its two callers,
-    /// so a cell's turn is one body. `KEYED` gives each caller an instance
-    /// of its own: the closure that borrows the thread's placed room then
-    /// has one caller in each, and stays built into that turn. With one
-    /// instance for both it was compiled apart, and the turn of a cell
-    /// that stood before read 243 instructions more.
+    /// Return the prefill's list position. `KEYED` gives each caller a separate instance so the
+    /// closure borrowing `PLACED` can inline into both turns.
     #[inline(always)]
     fn decide_items<const KEYED: bool>(
         &self,
@@ -332,8 +242,7 @@ impl Sides {
             let now = *dated.get()?;
             let engine = EncodesEngine(host.engine);
             let mut held = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now);
-            // The decode goes out with its prefill, and each side's end is
-            // told under its own lease.
+            // Dispatch both together and complete each side under its own lease.
             held.dispatched(now);
             held.dispatched_decode(now);
             held.completed(&end(Side::Prefill, target.id), now);
@@ -342,13 +251,6 @@ impl Sides {
         Some(target.position)
     }
 
-    /// One encode request of `host` by the one call: the model, the three
-    /// lists, the items, the cell's hard demands and a prompt of the plain
-    /// request's size, with no entry in a token tree, and both sides'
-    /// dispatch and end said of the placement. With `rule` the request states the run's rule of its
-    /// route ([`ruled::admits`]). The call answers workers and no place of
-    /// a list, so the place this says is the first. A turn that leaves an
-    /// item with no encoder places nothing.
     fn place(&self, host: &Host, seed: u64, rule: bool) -> Option<u32> {
         let keys = keys(seed);
         let mut items = EncodeItems::default();
@@ -356,10 +258,8 @@ impl Sides {
         self.place_items(host, items, None, rule)
     }
 
-    /// [`Self::place`] for `items`, with the `ring` the host states on the
-    /// request: the call lends it to the items. With `rule` the request
-    /// states the run's rule of its route. Built into each of its two
-    /// callers, as [`Self::decide_items`] is.
+    /// Supply the prompt without a token-tree entry. Any ring lent with the request is for
+    /// the items. Placement returns workers without positions, so success uses position 0.
     #[inline(always)]
     fn place_items(
         &self,
@@ -393,9 +293,7 @@ impl Sides {
     }
 }
 
-/// Both sides' dispatch and end, as a host says them of the placement of
-/// an encode request or of a pair. Out of line, so a count by function
-/// reads it apart. Nothing is said of an encoder.
+/// Keep pair event reporting separate for instruction counts by function.
 #[inline(never)]
 pub(super) fn said(placement: &mut Placement<'_>) {
     let (prefill, decode) = (placement.id(), placement.decode_id());
@@ -407,10 +305,7 @@ pub(super) fn said(placement: &mut Placement<'_>) {
     }
 }
 
-/// Runs the cell of `run` where it is an encode request's, one named
-/// `encode_...`, and says whether it did. The cell's request reads nothing
-/// the cell makes behind its engine. Ahead of that, a request is made only
-/// to read the demand it states.
+/// The cell's request must work before `behind` runs. Setup can inspect its demands then.
 pub(super) fn runs(run: &Run) -> bool {
     let Cell {
         behind,
@@ -422,9 +317,7 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("encode_") {
         return false;
     }
-    // A shadow at a binding of another model is a single request's cell's
-    // to name, and the rule for a list over its thresholds is a pair's
-    // cell's to run.
+    // Other-model shadows belong to single cells and the overloaded-list rule to pairs.
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "an encode cell names no shadow at another model");
     let elsewhere = run.labels_at.is_some();
@@ -442,15 +335,12 @@ pub(super) fn runs(run: &Run) -> bool {
         run.entry != ruled::ALONE,
         "a pair's cell alone takes place_alone"
     );
-    // A cell named for a demand sends it: its first request is read here.
     assert!(
         !name.starts_with("encode_vision_") || request(0).constraints.demands.vision,
         "a cell named `encode_vision_...` sends a request that demands vision"
     );
-    // The run's rule of its route, where its entry states one.
     let rule = one_call && ruled::stated(run);
-    // Under `--labels N` the first worker of each `N` of a list carries the
-    // label the document's first binding lists.
+    // With `--labels N`, match the first binding's label on the first worker per group of N.
     let side = |side: &str, count: usize, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
         let made = |at: usize| match run.labels {
@@ -463,8 +353,7 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let prefills = side("prefill", run.workers, WorkerType::Prefill);
     let decodes = side("decode", run.workers, WorkerType::Decode);
-    // A cell of a prepared input lists an encoder an item at least, so its
-    // answer names an encoder an item as every other cell's does.
+    // For prepared input, keep at least one encoder per item with no request booked on it.
     let prepared = name.ends_with("_prepared");
     let fewest = if prepared { ITEMS } else { 1 };
     let encoders = side("encoder", (run.workers / 8).max(fewest), WorkerType::Encode);
@@ -486,7 +375,6 @@ pub(super) fn runs(run: &Run) -> bool {
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     super::admitted::counted(run, engine);
     behind(engine);
-    // Every prefill pairs with every decode and names the one encode class.
     let partners: Vec<u32> = (0..decodes.len() as u32).collect();
     let every = (0..prefills.len()).map(|_| partners.as_slice());
     let mut sees = FixedFacts::default();
@@ -540,8 +428,7 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let other_lists = [&sides.decodes, &sides.encoders];
     let converted = Some(|| host.conversions_with(&other_lists));
-    // A cell whose items carry their text makes its own turn, so every
-    // other cell's turn is the body it was.
+    // Keep text-key handling out of the other cells' timed turns.
     if sides.texts.is_some() {
         let turn = |seed| sides.keyed(&host, seed, one_call, rule);
         measure(run, &host, || feed.publish(&loads), converted, turn);
