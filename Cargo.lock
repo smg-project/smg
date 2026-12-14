@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "data-connector"
-version = "2.6.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7849,7 +7849,7 @@ dependencies = [
 
 [[package]]
 name = "smg-wasm"
-version = "1.1.6"
+version = "2.0.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -9973,7 +9973,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wfaas"
-version = "1.1.2"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
