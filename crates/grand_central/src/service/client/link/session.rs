@@ -29,6 +29,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -48,7 +49,11 @@ use super::{
     PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
-    engine::{framework::admission::put_out::Mark, view::WorkerId},
+    engine::{
+        framework::admission::put_out::Mark,
+        in_process::{DigestInForce, Waiter},
+        view::WorkerId,
+    },
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
@@ -63,6 +68,7 @@ use crate::{
             settings_digest, SpecState,
         },
     },
+    store::GatewayId,
     tracking::lease::LeaseId,
 };
 
@@ -190,9 +196,21 @@ impl Shared {
 
     /// The link's state, under its lock. The lock is this value's. The
     /// state and its operations stand beside the handle.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock()
+    }
+
+    pub(super) fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
+        self.state.lock().breaker = Some(settings);
+    }
+
+    pub(super) fn read_spec_from(&self, running: Arc<DigestInForce>) {
+        self.state.lock().running = Some(running);
+    }
+
+    pub(super) fn refused(&self, why: &Error) {
+        self.state.lock().refused(why);
     }
 
     /// The lock of a dial: a session's open holds it, so a second dial
@@ -471,6 +489,51 @@ impl Shared {
         ])
     }
 
+    pub(super) fn welcome(&self) -> Arc<Welcome> {
+        Arc::clone(&self.state.lock().welcome)
+    }
+
+    pub(super) fn reads_demands(&self) -> bool {
+        reads_demands(self.state.lock().welcome.protocol)
+    }
+
+    pub(super) fn ended(&self) -> Option<Arc<Error>> {
+        self.state.lock().ended.clone()
+    }
+
+    pub(super) async fn closed(&self) {
+        let mut stopped = self.state.lock().stopped.clone();
+        let _ = stopped.changed().await;
+    }
+
+    pub(super) fn frames_dropped(&self) -> usize {
+        self.state.lock().dropped
+    }
+
+    pub(super) fn term_floor(&self) -> u64 {
+        self.state.lock().floor
+    }
+
+    pub(super) fn hashes_cut(&self) -> usize {
+        self.state.lock().cut
+    }
+
+    pub(super) fn watch_stub(&self) -> Result<Stub, Error> {
+        let state = self.state.lock();
+        let open = state.open.as_ref().ok_or(Error::LinkEnded)?;
+        Ok(open.stub.clone())
+    }
+
+    pub(super) fn gateway(&self) -> Option<GatewayId> {
+        self.state.lock().gateway()
+    }
+
+    pub(super) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
+        let state = self.state.lock();
+        let stands = state.open.is_some();
+        stands.then(|| (state.session, state.gateway()))
+    }
+
     pub(super) fn stands(&self) -> bool {
         self.state.lock().open.is_some()
     }
@@ -584,6 +647,19 @@ impl Shared {
             frames.push(numbered(seq, floor, gateway_frame::Frame::HelloPage(page)));
         }
         frames
+    }
+
+    pub(super) fn vetoed(&self, worker: WorkerId) -> bool {
+        self.state.lock().vetoed(worker, Instant::now())
+    }
+
+    pub(super) fn breaker_vetoes(&self) -> Vec<WorkerId> {
+        let now = Instant::now();
+        let state = self.state.lock();
+        let in_force = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
+            (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
+        };
+        state.vetoes.iter().filter_map(in_force).collect()
     }
 
     /// A veto's write: the table first, then a frame ([`Link::veto`]).
@@ -1132,6 +1208,30 @@ impl Shared {
                 }));
             }
         }
+    }
+
+    pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.state.lock();
+        state.unfiled.retain(|(read, _)| *read != id);
+        state.files(id, waiter);
+        state.roomless.remove(&id);
+    }
+
+    pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.state.lock();
+        state.files(id, waiter);
+        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+            state.roomless.remove(&id);
+            waiter.turned();
+        } else {
+            state.roomless.insert(id);
+        }
+    }
+
+    pub(super) fn forgets(&self, id: u64) {
+        let mut state = self.state.lock();
+        state.tickets.remove(&id);
+        state.roomless.remove(&id);
     }
 
     pub(super) fn waited_on(&self, id: u64) -> bool {
