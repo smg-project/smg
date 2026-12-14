@@ -3271,7 +3271,7 @@ fn text_not_in_nfc_is_normalized_gap_by_gap_and_encoded_natively() {
     let foo_bar = tokenizer
         .token_to_id("foo bar")
         .expect("the added token's id");
-    for text in [
+    let cases = [
         // "e" + combining acute composes under NFC.
         "Cafe\u{301}",
         // Marks reorder, then compose.
@@ -3291,7 +3291,31 @@ fn text_not_in_nfc_is_normalized_gap_by_gap_and_encoded_natively() {
         "e\u{301}foo bar",
         "foo bar\u{301}",
         "e\u{301}foo bar\u{301} and foo bar",
-    ] {
+    ];
+    let refused = [
+        // Text in NFC, then the first stretch that is not: inside the first
+        // gap, inside a later gap that starts at an ASCII letter, at an
+        // ideograph or at another character, after a raw token that starts
+        // the text, and with gaps after it.
+        "plain words in NFC and Cafe\u{301}<|im_end|>e\u{301}",
+        "plain words in NFC<|im_end|>Cafe\u{301} and e\u{301}",
+        "ab<|im_end|>Cafe\u{301} and more plain words after it, e\u{301}",
+        "ab<|im_end|>\u{6F22}\u{5B57} and Cafe\u{301}, then more plain words",
+        "ab<|im_end|>\u{436}\u{436} and Cafe\u{301}, then more plain words",
+        "ab<|im_end|>\u{301} and Cafe\u{301}<|im_start|>e\u{301}<|im_end|>",
+        // Gaps in NFC before the one that holds the first stretch that is
+        // not: each ends at a raw token, after ASCII, an ideograph or
+        // another character, or at a token that is not ASCII.
+        "plain<|im_end|>\u{6F22}\u{5B57}<|im_start|>\u{436}<|im_end|>Cafe\u{301} and e\u{301}",
+        "x\u{436}<tool_call>y\u{301}z<|im_end|>a\u{323}\u{301}<|im_start|>x",
+        "plain words<|im_end|><|im_start|>more words\u{E9}<|im_end|>e\u{301}",
+        "<|im_start|>plain words in NFC and Cafe\u{301}",
+        "plain words, \u{915}\u{94D}\u{93C} and ก\u{E48}\u{E38}<|im_end|>",
+    ];
+    for text in refused {
+        assert!(!native.in_form(text), "{text:?} is refused by the check");
+    }
+    for text in cases.into_iter().chain(refused) {
         let reference = tokenizer.encode(text, false).expect("encode");
         let ids = native
             .encode(Some(model), text, false)
@@ -3320,6 +3344,96 @@ fn text_not_in_nfc_is_normalized_gap_by_gap_and_encoded_natively() {
         .encode(Some(model), "foo bar\u{301}", false)
         .expect("ids")
         .contains(&foo_bar));
+}
+
+#[test]
+fn text_that_leaves_nfc_after_raw_tokens_encodes_as_the_reference() {
+    // Gaps between raw tokens in NFC and out of it, in every order, so
+    // that the first stretch not in NFC falls in the first gap or in a
+    // later one: the ids are the reference's whichever way each gap is
+    // read.
+    use unicode_normalization_alignments::is_nfc as library_is_nfc;
+
+    let mut state = 0x0F1E_2D3C_4B5A_6978u64;
+    let shape = &shapes()[0];
+    let mut tokenizer = tokenizer_of(shape, &mut state);
+    tokenizer
+        .add_special_tokens([
+            AddedToken::from("USER", true),
+            AddedToken::from("\u{436}\u{436}", true),
+        ])
+        .expect("special tokens");
+    let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+    let model = tokenizer.get_model();
+    let pieces = [
+        "plain words ",
+        "x",
+        "e",
+        "\u{301}",
+        "\u{323}",
+        "\u{E9}",
+        "\u{6F22}\u{5B57}",
+        "\u{436}",
+        "\u{E01}\u{E48}\u{E38}",
+        "\u{915}\u{94D}\u{93C}",
+        "\u{1100}\u{1161}",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<tool_call>",
+        "USER",
+        "\u{436}\u{436}",
+        "\n",
+    ];
+    let raw = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<tool_call>",
+        "USER",
+        "\u{436}\u{436}",
+    ];
+    let (mut in_the_first_gap, mut in_a_later_gap) = (0, 0);
+    for _ in 0..4000 {
+        let len = 1 + (pseudo_random(&mut state) % 14) as usize;
+        let text: String = (0..len)
+            .map(|_| pieces[(pseudo_random(&mut state) % pieces.len() as u64) as usize])
+            .collect();
+        // The gaps of the text, cut at the leftmost raw token each time,
+        // and the first of them not in NFC. A text the check refuses whole
+        // can have every gap in NFC (a mark after a raw token composes
+        // with the token's last letter in the unsplit text): it counts as
+        // neither kind.
+        let mut gaps = Vec::new();
+        let mut rest = text.as_str();
+        while let Some((at, len)) = raw
+            .iter()
+            .filter_map(|token| rest.find(token).map(|at| (at, token.len())))
+            .min()
+        {
+            gaps.push(&rest[..at]);
+            rest = &rest[at + len..];
+        }
+        gaps.push(rest);
+        match gaps
+            .iter()
+            .filter(|gap| !gap.is_empty())
+            .position(|gap| !library_is_nfc(gap))
+        {
+            Some(0) => in_the_first_gap += 1,
+            Some(_) => in_a_later_gap += 1,
+            None => {}
+        }
+        let reference = tokenizer.encode(text.as_str(), false).expect("encode");
+        let ids = native
+            .encode(Some(model), &text, false)
+            .unwrap_or_else(|fallback| panic!("{text:?} declined as {fallback:?}"));
+        assert_eq!(ids, reference.get_ids(), "{text:?}");
+    }
+    // Both kinds are read: texts whose first gap is not in NFC, and texts
+    // with a gap in NFC before the first one that is not.
+    assert!(
+        in_the_first_gap >= 500 && in_a_later_gap >= 500,
+        "{in_the_first_gap} not in NFC in the first gap, {in_a_later_gap} in a later one"
+    );
 }
 
 #[test]
