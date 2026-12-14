@@ -5198,9 +5198,14 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
 /// either filter and every width, so each sum is the value and zeros, taken
 /// exactly: the pass hands on every value that is finite and not `-0.0`
 /// unchanged. (A zero weight times an infinite neighbor is NaN, and `-0.0`
-/// plus the `+0.0` of a zero weight times a positive neighbor is `+0.0`.) Every
-/// `sample` of the callers holds that: a byte as a float, and the one table
-/// (step3_vl's, CLIP's mean and std), whose entries a test checks.
+/// plus the `+0.0` of a zero weight times a positive neighbor is `+0.0`.)
+///
+/// So leaving the pass out gives the same bits only for a `sample` whose
+/// every value is finite and not `-0.0`, and the caller of
+/// [`torch_aa_resize`] owes that: a byte as a float holds it, and so does the
+/// one table (step3_vl's, CLIP's mean and std), whose entries a test checks.
+/// A debug build asserts it of all 768 values of `sample` wherever the width
+/// pass is left out ([`torch_aa_passes_of`]).
 fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
     x.bounds.len() == in_w
 }
@@ -5283,6 +5288,17 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
 ) -> Vec<f32> {
     #[cfg(test)]
     torch_aa_test::ran(WIDTH_KEPT);
+    debug_assert!(
+        !WIDTH_KEPT
+            || (0..3).all(|channel| {
+                (0..=u8::MAX).all(|byte| {
+                    let value = sample(channel, byte);
+                    value.is_finite() && value.to_bits() != (-0.0_f32).to_bits()
+                })
+            }),
+        "the width pass is left out only for samples it hands on unchanged: \
+         a -0.0 or a value that is not finite would come out other than torch's"
+    );
     let &mut TorchAaRows {
         axis: ref y,
         strip,
@@ -10172,10 +10188,18 @@ mod tests {
                 "{value}: the width pass gives {}",
                 out[at]
             );
-            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
-                torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
+            let kept_body = std::panic::catch_unwind(|| {
+                torch_aa_body_taken(shape, |_, x, mut rows| {
+                    torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
+                })
+                .0
             });
-            assert_eq!(out[at].to_bits(), kept.to_bits(), "{value}");
+            if cfg!(debug_assertions) {
+                assert!(kept_body.is_err(), "{value}: the kept body took it");
+            } else {
+                let out = kept_body.unwrap();
+                assert_eq!(out[at].to_bits(), kept.to_bits(), "{value}");
+            }
         }
     }
 
