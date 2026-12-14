@@ -17,7 +17,9 @@ use smg_grand_central::{
 use tokio::time;
 
 use crate::{
-    bed::{Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication, PACE},
+    bed::{
+        local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication, PACE,
+    },
     load::{Load, WriteTimes, REQUEST_WAIT},
     replicas::ROOM,
 };
@@ -58,13 +60,16 @@ fn check_takeover(
     replication: Replication,
     took_unsynced: bool,
     renewal_age: Duration,
-    led_after: Duration,
+    acquisition_to_log: RangeInclusive<Duration>,
     attempt: u32,
 ) -> Result<(Duration, Takeover), String> {
     let bounds = leads_between(lease, took_unsynced, renewal_age)?;
-    if !bounds.contains(&led_after) {
+    if acquisition_to_log.is_empty()
+        || !bounds.contains(acquisition_to_log.start())
+        || !bounds.contains(acquisition_to_log.end())
+    {
         return Err(format!(
-            "the standby must lead within {bounds:?} after the kill, saw {led_after:?}"
+            "the standby must lead within {bounds:?} after the kill, acquisition to leading log {acquisition_to_log:?}"
         ));
     }
     let outcome = match (replication, took_unsynced) {
@@ -371,19 +376,21 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             .await
             .expect("the load above the fleet's room");
 
-        let (killed, killed_wall, renewal_age) =
+        let (signal, killed_wall, renewal_age) =
             controllers.kill_leader(at).await.expect("the kill");
         let exited = Instant::now();
+        let killed = *signal.start();
         let earliest = *leads_between(controllers.election(), false, renewal_age)
             .expect("the lease was live at the kill")
             .start();
         let before = baseline(killed + earliest, decisions(&gateways))
             .await
             .expect("both baselines precede any possible takeover");
-        controllers
-            .wait_for_leader()
+        let acquired_after = controllers
+            .wait_for_leader(killed_wall)
             .await
             .expect("the standby leads");
+        let outage = exited..killed + acquired_after;
         let (registered_after, ids) = if copies {
             (None, ids)
         } else {
@@ -393,50 +400,49 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
                 .expect("new registrations");
             (Some(killed.elapsed()), fresh)
         };
+        let picked = controllers
+            .picks(ids)
+            .await
+            .expect("the new leader holds the registered workers and serves Explain");
+        let (first, outcomes) = workers
+            .observe(
+                killed..outage.end,
+                addresses,
+                local_pick,
+                picked,
+                load.stop_after(OVER_AFTER),
+            )
+            .await
+            .expect("the new leader places requests for both gateways through drain");
+        let answered = first[0].max(first[1]);
+        let ended = Instant::now();
+        let totals = decisions(&gateways).await;
         let (led_after, took_unsynced) = controllers
             .promotion_after(killed_wall)
             .await
             .expect("the promotion log");
-        let outage = exited..killed + led_after;
-        let mut picked = controllers
-            .picks(ids)
-            .await
-            .expect("the new leader holds the registered workers and serves Explain");
-        let first = workers
-            .first_placements(outage.end, addresses, &mut picked)
-            .await
-            .expect("the new leader places requests for both gateways");
-        let answered = first[0].max(first[1]);
-        load.until_answered(OVER_AFTER)
-            .await
-            .expect("the load above the fleet's room");
-        let outcomes = load.stop().await;
-        let ended = Instant::now();
-        let totals = decisions(&gateways).await;
         let mut recovery = [0, 1].map(|n| Recovery::new(first[n], before[n], totals[n]));
         let failed = outcomes.failed();
-        let usage = async {
-            if failed.len() != FAILED_ALLOWED {
-                return Err(format!(
-                    "{} requests failed: {:?}",
-                    failed.len(),
-                    &failed[..failed.len().min(5)]
-                ));
-            }
+        let usage = if failed.len() == FAILED_ALLOWED {
             let routes = outcomes.routes();
-            check_traffic(
+            let traffic = check_traffic(
                 addresses,
+                killed,
                 outage.clone(),
                 routes
                     .values()
                     .map(|(gateway, _, write)| (*gateway, write.clone())),
                 &totals,
-            )?;
-            workers
-                .usage(routes, killed, killed_wall, outage, &mut recovery, picked)
-                .await
-        }
-        .await;
+            );
+            let receipts = workers.usage(routes, killed, killed_wall, outage, &mut recovery);
+            traffic.and(receipts)
+        } else {
+            Err(format!(
+                "{} requests failed: {:?}",
+                failed.len(),
+                &failed[..failed.len().min(5)]
+            ))
+        };
         let held = recovery.each_ref().map(|result| result.held(replication));
         let alone_during = recovery.each_ref().map(Recovery::alone_during);
         let after = recovery.each_ref().map(Recovery::after);
@@ -445,8 +451,9 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         writeln!(
             std::io::stdout().lock(),
             "LEADER_KILLED replication={replication:?} took_unsynced={took_unsynced} at={at:?} attempt={attempt} \
-             killed={killed:?} led_ms={} answered_ms={:?} requests={} \
+             killed={killed:?} acquired_ms={} led_ms={} answered_ms={:?} requests={} \
              failed={} matched={} held={held:?} alone_during={alone_during:?} alone_after={alone_after:?} totals={totals:?}",
+            acquired_after.as_millis(),
             led_after.as_millis(),
             first.map(|at| (at - killed).as_millis()),
             outcomes.len(),
@@ -454,7 +461,11 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             usage.is_ok(),
         )
         .expect("stdout");
-        let usage = usage.expect("outage traffic and worker receipts");
+        let usage = usage.expect("overload traffic and worker receipts");
+        assert!(
+            usage.busy_through(signal),
+            "no worker request spanned SIGKILL"
+        );
         let (peak_before, fleet_before) = usage
             .peaks(over_from..killed, LIMIT)
             .expect("worker limits before the kill");
@@ -477,7 +488,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             replication,
             took_unsynced,
             renewal_age,
-            led_after,
+            acquired_after..=led_after,
             attempt,
         )
         .expect("the takeover time and sync state");
@@ -486,8 +497,8 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         for entry in first {
             let answered = entry - killed;
             assert!(
-                (led_after..=answered_within).contains(&answered),
-                "first controller placement at {answered:?}, expected {led_after:?}..={answered_within:?}"
+                (acquired_after..=answered_within).contains(&answered),
+                "first controller placement at {answered:?}, expected {acquired_after:?}..={answered_within:?}"
             );
         }
         assert!(
@@ -505,7 +516,16 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             "a worker holds {LIMIT} requests before the kill and after the gap: \
              {peak_before} and {peak_after}"
         );
-        controllers.check().expect("one leader at a time");
+        controllers
+            .check()
+            .await
+            .expect("the same leader still leads after drain");
+        drop(controllers);
+        for n in 0..2 {
+            let log = dir.path().join(format!("controller-{n}.log"));
+            let lines = std::fs::read_to_string(&log).expect("saved controller log");
+            assert!(lines.contains("\"leading\""), "no promotion in {log:?}");
+        }
         dir.disable_cleanup(false);
         takeover
     };
@@ -520,39 +540,48 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         .expect("the case ends inside its outer bound");
 }
 
-/// A stalled driver can catch up after promotion, so count only whole writes in the
-/// outage. An extra selection makes the origin of a worker receipt ambiguous.
+/// A catch-up burst cannot replace load in the last service interval before
+/// SIGKILL or during the outage. An extra selection makes a receipt ambiguous.
 fn check_traffic(
     gateways: [SocketAddr; 2],
+    killed: Instant,
     outage: Range<Instant>,
     writes: impl Iterator<Item = (SocketAddr, WriteTimes)>,
     totals: &[Decisions; 2],
 ) -> Result<(), String> {
+    let windows = [
+        ("before SIGKILL", killed - HOLD..killed),
+        ("during the outage", outage),
+    ];
     let mut counts = HashMap::new();
     for (gateway, write) in writes {
-        let (total, during) = counts.entry(gateway).or_insert((0_u64, 0_u32));
+        let (total, requests) = counts.entry(gateway).or_insert((0_u64, [0_u32; 2]));
         *total += 1;
-        if outage.contains(write.start()) && outage.contains(write.end()) {
-            *during += 1;
+        for ((_, window), count) in windows.iter().zip(requests) {
+            if window.contains(write.start()) && window.contains(write.end()) {
+                *count += 1;
+            }
         }
     }
-    let mut requests = [0; 2];
+    let counts = gateways.map(|gateway| counts.get(&gateway).copied().unwrap_or_default());
     for (n, gateway) in gateways.into_iter().enumerate() {
-        let (total, during) = counts.get(&gateway).copied().unwrap_or_default();
+        let (total, _) = counts[n];
         let selections = totals[n].by_controller() + totals[n].alone();
         if total != selections {
             return Err(format!(
                 "{gateway} made {selections} selections for {total} requests"
             ));
         }
-        requests[n] = during;
     }
-    let elapsed = outage.end - outage.start;
     let slots = u32::try_from(WORKERS * LIMIT).expect("a small fleet");
-    if requests.contains(&0) || HOLD * requests.iter().sum::<u32>() <= elapsed * slots {
-        return Err(format!(
-            "gateway writes {requests:?} in {elapsed:?} for {slots} slots"
-        ));
+    for (n, (phase, window)) in windows.into_iter().enumerate() {
+        let elapsed = window.end - window.start;
+        let requests = counts.map(|(_, writes)| writes[n]);
+        if requests.contains(&0) || HOLD * requests.iter().sum::<u32>() <= elapsed * slots {
+            return Err(format!(
+                "{phase}: gateway writes {requests:?} in {elapsed:?} for {slots} slots"
+            ));
+        }
     }
     Ok(())
 }
@@ -575,39 +604,49 @@ async fn decisions(gateways: &[Gateway; 2]) -> [Decisions; 2] {
 }
 
 #[tokio::test(start_paused = true)]
-async fn both_gateways_must_receive_traffic_above_fleet_capacity_during_the_outage() {
+async fn both_gateways_must_receive_overload_just_before_the_kill_and_during_the_outage() {
     use std::iter::repeat_n;
 
     let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
-    let killed = time::Instant::now().into_std();
+    let start = time::Instant::now().into_std();
+    let killed = start + HOLD;
     let exited = killed + PACE;
     let led = exited + Duration::from_secs(1);
-    for (counts, extra, expected) in [
-        ([0, 0], exited..=exited, false),
-        ([60, 0], exited..=exited, false),
-        ([0, 60], led..=led, false),
-        ([20, 20], killed..=exited, false),
-        ([20, 20], exited..=led, false),
-        ([20, 20], exited..=led + PACE, false),
-        ([20, 20], exited..=led - PACE, true),
-        ([20, 20], exited..=exited, true),
-        ([30, 30], led..=led, true),
+    for (before, during, extra, expected) in [
+        ([0, 0], [60, 60], start - PACE..=start - PACE, false),
+        ([20, 0], [30, 30], exited..=exited, false),
+        ([0, 20], [30, 30], exited..=exited, false),
+        ([8, 8], [30, 30], start - PACE..=start, false),
+        ([8, 8], [30, 30], start..=killed, false),
+        ([8, 8], [30, 30], start..=killed - PACE, true),
+        ([9, 8], [0, 0], exited..=exited, false),
+        ([9, 8], [60, 0], exited..=exited, false),
+        ([9, 8], [0, 60], led..=led, false),
+        ([9, 8], [20, 20], killed..=exited, false),
+        ([9, 8], [20, 20], exited..=led, false),
+        ([9, 8], [20, 20], exited..=led + PACE, false),
+        ([9, 8], [20, 20], exited..=led - PACE, true),
+        ([9, 8], [20, 20], exited..=exited, true),
+        ([9, 8], [30, 30], led..=led, true),
     ] {
-        let writes = gateways
+        let writes = [0, 1]
             .into_iter()
-            .zip(counts)
-            .flat_map(|(gateway, n)| repeat_n((gateway, exited..=exited), n))
+            .flat_map(|i| {
+                repeat_n((gateways[i], start..=start), before[i])
+                    .chain(repeat_n((gateways[i], exited..=exited), during[i]))
+            })
             .chain([(gateways[0], extra.clone())]);
-        let totals = [counts[0] + 1, counts[1]].map(|total| {
+        let totals = [0, 1].map(|i| {
+            let total = before[i] + during[i] + usize::from(i == 0);
             Decisions::from_metrics(&format!(
                 "smg_worker_selection_total{{policy=\"controller\"}} {total}"
             ))
             .expect("one selection per request")
         });
         assert_eq!(
-            check_traffic(gateways, exited..led, writes, &totals).is_ok(),
+            check_traffic(gateways, killed, exited..led, writes, &totals).is_ok(),
             expected,
-            "{counts:?} writes in one second plus {extra:?}"
+            "{before:?} before the signal, {during:?} during the outage, plus {extra:?}"
         );
     }
 }
@@ -618,6 +657,7 @@ async fn each_gateway_must_make_one_selection_per_completed_request() {
 
     let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
     let start = time::Instant::now().into_std();
+    let killed = start + HOLD;
     for (controlled, local, expected) in [
         ([21, 20], 0, true),
         ([20, 20], 1, true),
@@ -628,18 +668,18 @@ async fn each_gateway_must_make_one_selection_per_completed_request() {
             Decisions::from_metrics(&format!(
                 "smg_worker_selection_total{{policy=\"controller\"}} {}\n\
                  smg_worker_selection_total{{policy=\"default\"}} {}",
-                controlled[n],
+                controlled[n] + 9,
                 if n == 0 { local } else { 0 }
             ))
             .expect("gateway selections")
         });
-        let writes = gateways
-            .into_iter()
-            .zip([21, 20])
-            .flat_map(|(gateway, n)| repeat_n((gateway, start..=start), n));
+        let writes = gateways.into_iter().zip([21, 20]).flat_map(|(gateway, n)| {
+            repeat_n((gateway, start..=start), 9).chain(repeat_n((gateway, killed..=killed), n))
+        });
         let result = check_traffic(
             gateways,
-            start..start + Duration::from_secs(1),
+            killed,
+            killed..killed + Duration::from_secs(1),
             writes,
             &totals,
         );
@@ -708,12 +748,46 @@ fn only_the_requested_takeover_finishes_each_kill_phase() {
             (Replication::Refused, true, 1, 6_000, Some(Confirmed)),
             (Replication::Refused, true, 1, 6_001, None),
         ] {
-            let outcome = check_takeover(lease, replication, unsynced, age, ms(led), attempt)
-                .ok()
-                .map(|(_, takeover)| takeover);
+            let outcome = check_takeover(
+                lease,
+                replication,
+                unsynced,
+                age,
+                ms(led)..=ms(led),
+                attempt,
+            )
+            .ok()
+            .map(|(_, takeover)| takeover);
             assert_eq!(
                 outcome, expected,
                 "{replication:?}, unsynced={unsynced}, attempt {attempt}, age={age:?}, led={led} ms"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_lease_must_be_acquired_in_bounds_even_when_leading_is_logged_later() {
+    let ms = Duration::from_millis;
+    for (acquired, logged, valid) in [
+        (2_989, 3_010, false),
+        (2_990, 3_010, true),
+        (3_998, 4_000, true),
+        (3_998, 4_001, false),
+        (3_200, 3_199, false),
+    ] {
+        for (mode, unsynced, extra) in [
+            (Replication::Copying, false, 0),
+            (Replication::Off, false, 0),
+            (Replication::Refused, true, 2_000),
+        ] {
+            let span = ms(acquired + extra)..=ms(logged + extra);
+            let result =
+                check_takeover(ElectionSettings::default(), mode, unsynced, ms(10), span, 1);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{mode:?}, acquired {acquired}, logged {logged}"
             );
         }
     }

@@ -21,7 +21,7 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::{bed::PACE, net::loopback, replicas::ROOM};
+use crate::{bed::PACE, by_deadline, net::loopback, replicas::ROOM};
 
 pub(crate) const MODEL: &str = "mock-model";
 
@@ -89,12 +89,15 @@ impl Load {
                     break;
                 }
                 let gateway = gateways[gateway_index(id)];
+                let deadline = Instant::now() + REQUEST_WAIT;
                 let request = send(gateway, id);
                 let replies = Arc::clone(&kept);
                 sends.spawn(async move {
-                    let answer = time::timeout(REQUEST_WAIT, request)
-                        .await
-                        .unwrap_or_else(|_| Err(format!("no answer in {REQUEST_WAIT:?}")));
+                    let answer = by_deadline(deadline, request).await.unwrap_or_else(|| {
+                        Err(format!(
+                            "request {id} at {gateway} had no answer in {REQUEST_WAIT:?}"
+                        ))
+                    });
                     let (status, route) = match answer {
                         Ok((200, None, _)) => (
                             Err(format!("{gateway} named no worker for request {id}")),
@@ -149,8 +152,12 @@ impl Load {
         Ok(())
     }
 
-    /// Sends no more, waits for the requests in flight, and returns every
-    /// request's outcome.
+    pub async fn stop_after(self, count: usize) -> Result<Outcomes, String> {
+        self.until_answered(count).await?;
+        Ok(self.stop().await)
+    }
+
+    /// Stop sending and return every outcome once all outstanding requests finish.
     pub async fn stop(mut self) -> Outcomes {
         self.stop.store(true, Ordering::Relaxed);
         while let Some(result) = self.driver.join_next().await {
@@ -427,15 +434,7 @@ async fn the_worker_receives_the_chat_id_and_returns_a_complete_reply() {
     let empty = Decisions::default();
     let mut recovery = [Recovery::new(ended, empty, empty); 2];
     let usage = fleet
-        .usage(
-            routes,
-            ended,
-            UNIX_EPOCH,
-            ended..ended,
-            &mut recovery,
-            async |_, _, _| Ok(None),
-        )
-        .await
+        .usage(routes, ended, UNIX_EPOCH, ended..ended, &mut recovery)
         .expect("the worker received request 42");
     assert_eq!(usage.peaks(started..ended, 1), Ok((1, 1)));
 }
@@ -455,14 +454,42 @@ async fn a_stalled_write_keeps_both_ends_of_the_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_ready_200_only_counts_through_the_request_deadline() {
+    use tokio::sync::Notify;
+
+    for (elapsed, failed) in [
+        (REQUEST_WAIT - PACE, 0),
+        (REQUEST_WAIT, 0),
+        (REQUEST_WAIT + PACE, 1),
+    ] {
+        let started = Arc::new(Notify::new());
+        let notice = Arc::clone(&started);
+        let load = Load::drive([loopback(); 2], 1, move |_, _| {
+            let notice = Arc::clone(&notice);
+            async move {
+                let at = Instant::now().into_std();
+                notice.notify_one();
+                time::sleep(PACE).await;
+                Ok((200, Some("worker".to_owned()), at..=at))
+            }
+        });
+        started.notified().await;
+        // Resume the client once, with the reply ready even when the timer has expired.
+        let (outcomes, ()) = tokio::join!(biased; load.stop(), time::advance(elapsed));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes.failed().len(), failed, "reply after {elapsed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
     let sent = Instant::now().into_std();
     let write = sent..=sent + PACE;
     for (reply, failed) in [
         (Ok((200, Some("worker".to_owned()), write.clone())), 0),
-        (Ok((200, None, write.clone())), 2),
-        (Ok((503, None, write.clone())), 2),
-        (Err("connection closed".to_owned()), 2),
+        (Ok((200, None, write.clone())), 3),
+        (Ok((503, None, write.clone())), 3),
+        (Err("connection closed".to_owned()), 3),
     ] {
         let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         let load = Load::drive(gateways, 1, move |_, _| ready(reply.clone()));
@@ -473,11 +500,14 @@ async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
                 .expect("one reply");
             assert_eq!(load.answered(), phase);
         }
-        let outcomes = load.stop().await;
-        assert_eq!(outcomes.len(), 2);
+        let outcomes = load
+            .stop_after(1)
+            .await
+            .expect("one more reply before draining");
+        assert_eq!(outcomes.len(), 3);
         assert_eq!(outcomes.failed().len(), failed);
         if failed == 0 {
-            let routes = [0, 1].map(|id| (id, (gateways[id], "worker", write.clone())));
+            let routes = [0, 1, 2].map(|id| (id, (gateways[id % 2], "worker", write.clone())));
             assert_eq!(outcomes.routes(), HashMap::from(routes));
         }
     }

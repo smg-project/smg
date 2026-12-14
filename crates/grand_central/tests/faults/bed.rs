@@ -7,7 +7,7 @@ use std::{
     future::{ready, Future},
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    ops::{AsyncFnMut, Range},
+    ops::{AsyncFnMut, Range, RangeInclusive},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     pin::pin,
@@ -37,10 +37,11 @@ use smg_grand_central::service::{
         register_worker_request::Mode, worker_event::Event,
     },
 };
-use tokio::{net::TcpListener as Listener, task::JoinSet, time};
+use tokio::{net::TcpListener as Listener, sync::Notify, task::JoinSet, time};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Status};
 
 use crate::{
+    by_deadline,
     load::{gateway_index, WriteTimes, MODEL},
     net::{http_get, loopback},
     pair,
@@ -182,7 +183,7 @@ where
 
 pub struct Fleet {
     urls: Vec<String>,
-    requests: Arc<Mutex<Vec<Receipt>>>,
+    requests: Arc<Receipts>,
     servers: JoinSet<io::Result<()>>,
 }
 
@@ -190,16 +191,123 @@ struct Worker {
     number: usize,
     hold: Duration,
     running: WorkerInFlight,
-    requests: Arc<Mutex<Vec<Receipt>>>,
+    requests: Arc<Receipts>,
     log: File,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
+struct Receipts {
+    rows: Mutex<Vec<Receipt>>,
+    arrived: Notify,
+}
+
+impl Receipts {
+    async fn next(&self, slot: usize, drained: bool) -> Option<Receipt> {
+        loop {
+            let row = self.rows.lock().get(slot).cloned();
+            if row.is_some() || drained {
+                return row;
+            }
+            self.arrived.notified().await;
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Receipt {
     worker: usize,
     id: usize,
     entered: Instant,
     left: Option<Instant>,
+    pick: Result<Option<Pick>, String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pick {
+    Local(SystemTime),
+    Controller(SystemTime),
+}
+
+impl Receipt {
+    async fn lookup(
+        &self,
+        source: &str,
+        deadline: time::Instant,
+        reply: impl Future<Output = PickTime>,
+    ) -> Result<PickTime, String> {
+        by_deadline(deadline, reply)
+            .await
+            .ok_or_else(|| format!("{source} explanation timed out for request {}", self.id))
+    }
+
+    async fn explain(
+        &mut self,
+        acquired: Instant,
+        deadline: time::Instant,
+        local: impl Future<Output = PickTime>,
+        controller: impl Future<Output = PickTime>,
+    ) -> Result<(), String> {
+        self.pick = match self.lookup("gateway", deadline, local).await? {
+            Ok(None) if self.entered >= acquired => self
+                .lookup("controller", deadline, controller)
+                .await?
+                .map(|at| at.map(Pick::Controller)),
+            local => local.map(|at| at.map(Pick::Local)),
+        };
+        Ok(())
+    }
+
+    // Only a pre-exit write can carry a pick from the baseline, and no decision may contradict it.
+    fn record_interval(
+        self,
+        write: WriteTimes,
+        killed: Instant,
+        killed_wall: SystemTime,
+        outage: &Range<Instant>,
+        recovery: &mut Recovery,
+    ) -> Result<Interval, String> {
+        let Self {
+            worker,
+            id,
+            entered,
+            left,
+            pick,
+        } = self;
+        let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
+        let pick = pick?;
+        let decision = match pick {
+            Some(Pick::Local(at)) => at
+                .duration_since(killed_wall)
+                .ok()
+                .map(|age| (killed + age, true)),
+            Some(Pick::Controller(at)) => {
+                let age = at
+                    .duration_since(killed_wall)
+                    .map_err(|_| format!("new leader picked request {id} before SIGKILL"))?;
+                Some((killed + age, false))
+            }
+            None => None,
+        };
+        let local = match decision {
+            Some((at, local)) if entered >= outage.end && at >= outage.end => {
+                recovery.record(at, local);
+                local
+            }
+            None if *write.start() < outage.start => false,
+            _ => {
+                return Err(format!(
+                    "request {id} reached worker {worker} at {entered:?} without a valid pick \
+                     (write {write:?}, exit to lease acquisition {outage:?}, decision {pick:?})"
+                ));
+            }
+        };
+        Ok(Interval {
+            worker,
+            entered,
+            left,
+            local,
+        })
+    }
 }
 
 impl Worker {
@@ -220,7 +328,7 @@ impl Worker {
         };
         // Guard changes and timestamps must have the same order across the fleet.
         let (slot, guard) = {
-            let mut requests = worker.requests.lock();
+            let mut requests = worker.requests.rows.lock();
             let guard = InFlight::enter_on(&worker.running);
             let slot = requests.len();
             requests.push(Receipt {
@@ -228,9 +336,11 @@ impl Worker {
                 id,
                 entered: time::Instant::now().into_std(),
                 left: None,
+                pick: Ok(None),
             });
             (slot, guard)
         };
+        worker.requests.arrived.notify_one();
         time::sleep(worker.hold).await;
         let response = Json(json!({
             "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
@@ -239,7 +349,7 @@ impl Worker {
         }))
         .into_response();
         let (entered, left) = {
-            let mut requests = worker.requests.lock();
+            let mut requests = worker.requests.rows.lock();
             drop(guard);
             let left = time::Instant::now().into_std();
             requests[slot].left = Some(left);
@@ -290,119 +400,102 @@ impl Fleet {
         self.urls.iter().map(String::as_str).collect()
     }
 
-    /// A pre-kill pick can reach a worker on either side of promotion. Only a pick
-    /// in the new term for this request and worker, with no local send, counts.
-    pub async fn first_placements(
+    /// Capture picks through drain before the shared decision history evicts them.
+    pub async fn observe<T>(
         &self,
-        promoted: Instant,
+        kill_to_acquisition: Range<Instant>,
         gateways: [SocketAddr; 2],
+        mut local: impl AsyncFnMut(SocketAddr, usize, &str) -> PickTime,
         mut picked: impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime,
-    ) -> Result<[Instant; 2], String> {
+        drain: impl Future<Output = Result<T, String>>,
+    ) -> Result<([Instant; 2], T), String> {
         let mut next = self
             .requests
+            .rows
             .lock()
-            .partition_point(|row| row.entered < promoted);
+            .partition_point(|row| row.entered < kill_to_acquisition.start);
         let mut first = [None; 2];
+        let mut first_error = None;
         let deadline = time::Instant::now() + ROOM;
-        while time::Instant::now() < deadline {
-            let receipt = self.requests.lock().get(next).copied();
-            let Some(Receipt {
-                id,
-                worker,
-                entered,
-                ..
-            }) = receipt
-            else {
-                time::sleep(PACE).await;
-                continue;
-            };
-            next += 1;
-            let n = gateway_index(id);
-            if first[n].is_some() {
-                continue;
-            }
-            let gateway = gateways[n];
-            if picked(gateway, id, worker).await?.is_some()
-                && local_pick(gateway, id, &self.urls[worker]).await?.is_none()
-            {
-                first[n] = Some(entered);
-                if let [Some(left), Some(right)] = first {
-                    return Ok([left, right]);
+        let mut drain = pin!(drain);
+        let mut drained = None;
+        loop {
+            let waiting = first.contains(&None);
+            let receipt = tokio::select! {
+                biased;
+                () = time::sleep_until(deadline), if waiting => {
+                    return Err(first_error.unwrap_or_else(|| {
+                        format!("missing a placement from the new leader in {ROOM:?}: {first:?}")
+                    }));
                 }
+                result = &mut drain, if !waiting && drained.is_none() => {
+                    drained = Some(result?);
+                    continue;
+                }
+                row = self.requests.next(next, drained.is_some()) => row,
+            };
+            let Some(mut row) = receipt else {
+                return Ok((
+                    first.map(|at| at.expect("both gateways recovered")),
+                    drained.expect("load drained"),
+                ));
+            };
+            let n = gateway_index(row.id);
+            let gateway = gateways[n];
+            let until = if waiting {
+                deadline
+            } else {
+                time::Instant::now() + ROOM
+            };
+            row.explain(
+                kill_to_acquisition.end,
+                until,
+                local(gateway, row.id, &self.urls[row.worker]),
+                picked(gateway, row.id, row.worker),
+            )
+            .await?;
+            match &row.pick {
+                Ok(Some(Pick::Controller(_))) => {
+                    first[n].get_or_insert(row.entered);
+                }
+                Err(error) if waiting && first_error.is_none() => first_error = Some(error.clone()),
+                _ => {}
             }
+            // The handler may have filled in the release time during the lookups.
+            self.requests.rows.lock()[next].pick = row.pick;
+            next += 1;
         }
-        Err(format!(
-            "missing a placement from the new leader in {ROOM:?}: {first:?}"
-        ))
     }
 
-    pub async fn usage(
+    pub fn usage(
         self,
         mut routes: HashMap<usize, (SocketAddr, &str, WriteTimes)>,
         killed: Instant,
         killed_wall: SystemTime,
         after_exit: Range<Instant>,
         recovery: &mut [Recovery; 2],
-        mut picked: impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime,
     ) -> Result<Usage, String> {
-        let requests = std::mem::take(&mut *self.requests.lock());
+        let requests = std::mem::take(&mut *self.requests.rows.lock());
         let mut intervals = Vec::with_capacity(requests.len());
-        for Receipt {
-            worker,
-            id,
-            entered,
-            left,
-        } in requests
-        {
+        for receipt in requests {
+            let id = receipt.id;
             let (gateway, named, write) = routes
                 .remove(&id)
                 .ok_or_else(|| format!("unexpected or repeated request {id}"))?;
-            // A write begun before exit can carry an old pick even if write_all returns later.
-            let sent = *write.start();
-            if sent >= after_exit.start && entered < after_exit.end {
+            let url = &self.urls[receipt.worker];
+            if named != url {
                 return Err(format!(
-                    "request {id} to {gateway} started at {sent:?} after leader exit and \
-                     reached worker {worker} at {entered:?} before promotion at {:?}",
-                    after_exit.end
+                    "request {id} to {gateway} reached {url} but named {named}"
                 ));
             }
-            if named != self.urls[worker] {
-                return Err(format!(
-                    "request {id} reached {} but named {named}",
-                    self.urls[worker]
-                ));
-            }
-            let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
             let counts = &mut recovery[gateway_index(id)];
-            // A selection in the baseline can fall on either side of SIGKILL.
-            let local = if entered >= killed && counts.drained.alone > 0 {
-                local_pick(gateway, id, named).await?
-            } else {
-                None
-            };
-            // The decision lies between the write and receipt. Only a request
-            // spanning recovery needs the controller's timestamp to count.
-            let stamp = match local {
-                None if sent < counts.first && entered >= counts.first => {
-                    picked(gateway, id, worker).await?
-                }
-                _ => local,
-            };
-            let decided = stamp.and_then(|at| at.duration_since(killed_wall).ok());
-            let local = local.is_some() && decided.is_some();
-            let at = decided.map_or(sent, |age| killed + age);
-            if local && at < after_exit.end {
-                return Err(format!(
-                    "{gateway} placed request {id} locally at {at:?} without a leader"
-                ));
-            }
-            counts.record(at, local);
-            intervals.push(Interval {
-                worker,
-                entered,
-                left,
-                local,
-            });
+            intervals.push(receipt.record_interval(
+                write,
+                killed,
+                killed_wall,
+                &after_exit,
+                counts,
+            )?);
         }
         if !routes.is_empty() || recovery.iter().any(|counts| !counts.reconciled()) {
             return Err(format!(
@@ -439,20 +532,22 @@ fn leader_picks(
             Err(status) if status.code() == Code::NotFound => return Ok(None),
             Err(status) => return Err(format!("explain request {id} from {gateway}: {status}")),
         };
-        let Some(Outcome::Pick(pick)) = record.decision.and_then(|decision| decision.outcome)
-        else {
-            return Ok(None);
-        };
-        if pick.targets.iter().any(|target| target.id == ids[worker]) {
-            pick_time(id, record.at_unix_micros.try_into().ok())
-        } else {
-            Ok(None)
+        match record.decision.and_then(|decision| decision.outcome) {
+            Some(Outcome::Pick(pick))
+                if pick.targets.iter().any(|target| target.id == ids[worker]) =>
+            {
+                pick_time(id, record.at_unix_micros.try_into().ok())
+            }
+            other => Err(format!(
+                "request {id} from {gateway} reached worker {}, controller decision {other:?}",
+                ids[worker]
+            )),
         }
     }
 }
 
 // Only local decisions enter the gateway's ring.
-async fn local_pick(gateway: SocketAddr, id: usize, worker: &str) -> PickTime {
+pub async fn local_pick(gateway: SocketAddr, id: usize, worker: &str) -> PickTime {
     let (status, body) = http_get(gateway, &format!("/policy/explain/{id}")).await?;
     let record: Value =
         serde_json::from_str(&body).map_err(|error| format!("request {id}: {error}"))?;
@@ -487,6 +582,12 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> bool {
+        self.intervals
+            .iter()
+            .any(|request| request.entered < *signal.start() && *signal.end() < request.left)
+    }
+
     /// Count each guard from entry until release. Only a local send still active
     /// on that worker can account for an excess, and only after the kill.
     pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
@@ -718,19 +819,36 @@ impl Gateway {
     }
 }
 
-/// A leader and a standby over one lease file, under the lease's default
-/// settings, each running the spec file the case wrote, and the record of
-/// who said it led.
+/// Both replicas share the case's spec and a default file lease.
 pub struct Controllers {
-    /// The leader, then the standby.
-    replicas: Vec<Replica>,
+    processes: ControllerProcesses,
     record: Record,
-    /// The place in `replicas` of the replica that leads.
+    /// Index of the leader in the order the replicas started.
     leads: usize,
     election: ElectionSettings,
     lease_file: FileLease,
     latest: LeaseRead,
     _lease: tempfile::TempDir,
+}
+
+// Keep logs even if the replicas never agree on the first term.
+struct ControllerProcesses {
+    replicas: Vec<Replica>,
+    log_dir: PathBuf,
+}
+
+impl Drop for ControllerProcesses {
+    fn drop(&mut self) {
+        for (n, replica) in self.replicas.iter_mut().enumerate() {
+            let path = self.log_dir.join(format!("controller-{n}.log"));
+            if let Err(error) = replica.kill().and_then(|()| replica.exited()) {
+                let _ = writeln!(io::stderr(), "closing {}: {error}", path.display());
+            }
+            if let Err(error) = std::fs::write(&path, replica.log()) {
+                let _ = writeln!(io::stderr(), "{}: {error}", path.display());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -799,6 +917,31 @@ impl LeaseRead {
         Self::agreed(file, holder, term)
     }
 
+    fn confirm(&self, answer: Option<&proto::LeaderInfo>) -> Result<(), String> {
+        let lease = &self.record;
+        if answer.is_some_and(|info| {
+            info.is_leader
+                && info.term == lease.term
+                && format!("{}@{}", info.controller_id, info.address) == lease.holder
+        }) {
+            return Ok(());
+        }
+        Err(format!(
+            "expected a live leader for {lease:?}, got {answer:?}"
+        ))
+    }
+
+    // The fence can open between the lease write and the leading log.
+    fn acquired_after(&self, killed: SystemTime) -> Result<Duration, String> {
+        let acquired = UNIX_EPOCH + Duration::from_micros(self.record.acquired_at_micros);
+        acquired.duration_since(killed).map_err(|_| {
+            format!(
+                "lease {:?} acquired before SIGKILL at {killed:?}",
+                self.record
+            )
+        })
+    }
+
     // From agreement through exit only the renewal stamp may advance.
     fn advance(&mut self, next: Self) -> Result<bool, String> {
         let old = self.record.renewed_at_micros;
@@ -823,7 +966,7 @@ impl LeaseRead {
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
         kill: impl Future<Output = Result<(), String>>,
-    ) -> Result<Option<(Instant, SystemTime, Duration)>, String> {
+    ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
         // Keep rejected reads so a retry must see a fresh renewal.
         let previous = self.started;
         let renewed = self.advance(read()?)?;
@@ -854,7 +997,11 @@ impl LeaseRead {
                 sent - latest
             ));
         }
-        Ok(Some((killed.into_std(), wall, killed - previous)))
+        Ok(Some((
+            killed.into_std()..=sent.into_std(),
+            wall,
+            killed - previous,
+        )))
     }
 }
 
@@ -909,20 +1056,25 @@ impl Controllers {
             Replication::Off => (with_replication, "control"),
             Replication::Refused => ("control", with_replication),
         };
-        let leader_flags = flags(spec, leader_told);
-        let (mut leader, port) = start_leader(
+        let (leader, port) = start_leader(
             |port| {
                 Replica::start_on(
                     "faults-leader",
                     (LEADER, port),
                     Lease::File(&file),
                     election,
-                    &leader_flags,
+                    &flags(spec, leader_told),
                 )
             },
             |port| pair::free(STANDBY, port),
         )?;
+        let mut processes = ControllerProcesses {
+            replicas: vec![leader],
+            log_dir: spec.parent().expect("the policy directory").to_owned(),
+        };
+        let replicas = &mut processes.replicas;
         // Started beside an empty lease, the standby could take it first.
+        let leader = &mut replicas[0];
         let asked = Instant::now();
         while !leader.leader().await.is_some_and(|info| info.is_leader) {
             if asked.elapsed() > ROOM {
@@ -930,23 +1082,22 @@ impl Controllers {
             }
             time::sleep(PACE).await;
         }
-        let standby = Replica::start_on(
+        replicas.push(Replica::start_on(
             "faults-standby",
             (STANDBY, port),
             Lease::File(&file),
             election,
             &flags(spec, standby_told),
-        )?;
-        let mut replicas = vec![leader, standby];
+        )?);
         let mut record = Record::default();
-        let (leads, term) = record.agreed(&mut replicas).await?;
+        let (leads, term) = record.agreed(replicas).await?;
         if leads != 0 {
             return Err("the replica started second leads".to_owned());
         }
         let mut lease_file = FileLease::new(file);
         let latest = LeaseRead::agreed(&mut lease_file, &replicas[leads].identity(), term)?;
         Ok(Self {
-            replicas,
+            processes,
             record,
             leads,
             election,
@@ -963,11 +1114,11 @@ impl Controllers {
     /// Where a gateway dials, as it would dial a service's address: the
     /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
-        self.replicas[1].gateway
+        self.processes.replicas[1].gateway
     }
 
     async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
-        let control = self.replicas[self.leads].control;
+        let control = self.processes.replicas[self.leads].control;
         let channel = Channel::from_shared(format!("http://{control}"))
             .map_err(|error| error.to_string())?
             .connect()
@@ -981,7 +1132,7 @@ impl Controllers {
         &self,
         ids: Vec<u64>,
     ) -> Result<impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime, String> {
-        snapshot_at(&self.replicas[self.leads], &ids).await?;
+        snapshot_at(&self.processes.replicas[self.leads], &ids).await?;
         let mut door = self.control().await?;
         let explain = async move |ask: proto::ExplainRequest| {
             door.explain(stating(ask))
@@ -1032,7 +1183,7 @@ impl Controllers {
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            match snapshot_at(&self.replicas[1], workers).await {
+            match snapshot_at(&self.processes.replicas[1], workers).await {
                 Ok(()) => return Ok(()),
                 Err(_) if started.elapsed() < ROOM => time::sleep(PACE).await,
                 Err(error) => return Err(format!("standby still behind in {ROOM:?}: {error}")),
@@ -1040,18 +1191,18 @@ impl Controllers {
         }
     }
 
-    /// Return the signal time and the oldest the last renewal could be then.
+    /// Bracket the signal and date the oldest the last renewal could be then.
     /// A missed window can be retried only before sending SIGKILL.
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
-    ) -> Result<(Instant, SystemTime, Duration), String> {
+    ) -> Result<(RangeInclusive<Instant>, SystemTime, Duration), String> {
         let delay = at.delay(self.election);
         let mut read = || LeaseRead::read(&mut self.lease_file);
         let last = &mut self.latest;
         last.advance(read()?)?;
         let deadline = last.started + ROOM;
-        let leader = &mut self.replicas[0];
+        let leader = &mut self.processes.replicas[0];
         while time::Instant::now() < deadline {
             time::sleep(LEASE_LOOK).await;
             if let Some(sample) = last
@@ -1068,24 +1219,25 @@ impl Controllers {
     }
 
     /// The RPC proves the new term is live. Polling and delivery take time.
-    pub async fn wait_for_leader(&mut self) -> Result<(), String> {
+    pub async fn wait_for_leader(&mut self, killed: SystemTime) -> Result<Duration, String> {
         let term = self.latest.record.term;
         let answer = self
             .record
-            .promoted(&mut self.replicas[1..], term, ROOM)
+            .promoted(&mut self.processes.replicas[1..], term, ROOM)
             .await?;
         self.latest = self.latest.promoted(
             &mut self.lease_file,
-            &self.replicas[1].identity(),
+            &self.processes.replicas[1].identity(),
             answer.info.term,
         )?;
+        self.latest.confirm(Some(&answer.info))?;
         self.leads = 1;
-        Ok(())
+        self.latest.acquired_after(killed)
     }
 
     /// The time and sync state must come from the same term's first leading line.
     pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
-        let replica = &self.replicas[self.leads];
+        let replica = &self.processes.replicas[self.leads];
         let term = self.latest.record.term;
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
@@ -1094,8 +1246,14 @@ impl Controllers {
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
 
-    /// No two replicas answered as the leader at once over the run.
-    pub fn check(&mut self) -> Result<(), String> {
+    /// A crashed controller leaves its lease in place, so ask again after drain.
+    pub async fn check(&mut self) -> Result<(), String> {
+        let answers = self
+            .record
+            .sample(&mut self.processes.replicas[self.leads..])
+            .await;
+        self.latest
+            .confirm(answers.first().map(|answer| &answer.info))?;
         self.latest
             .advance(LeaseRead::read(&mut self.lease_file)?)?;
         self.record.check()
@@ -1164,11 +1322,15 @@ async fn snapshot_at(replica: &Replica, registered: &[u64]) -> Result<(), String
 }
 
 fn lease_read(value: u64) -> LeaseRead {
+    lease_at(10, 10 + value)
+}
+
+fn lease_at(acquired: u64, renewed: u64) -> LeaseRead {
     let mut record = LeaseRecord::default();
     "leader".clone_into(&mut record.holder);
     record.term = 1;
-    record.acquired_at_micros = 10;
-    record.renewed_at_micros = 10 + value;
+    record.acquired_at_micros = acquired;
+    record.renewed_at_micros = renewed;
     record.duration_ms = 3_000;
     LeaseRead {
         started: time::Instant::now(),
@@ -1317,304 +1479,99 @@ async fn a_late_wakeup_counts_in_both_the_worker_report_and_the_receipt() {
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
+    time::timeout(PACE, worker.requests.arrived.notified())
+        .await
+        .expect("guard entry must wake the observer");
     let elapsed = Duration::from_millis(410);
     time::advance(elapsed).await;
     assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 1);
     assert_eq!(request.await.status(), StatusCode::OK);
     assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 0);
-    let recorded = worker.requests.lock();
+    let recorded = worker.requests.rows.lock();
     let request = &recorded[0];
     assert_eq!(request.id, 17);
     assert_eq!(request.left, Some(request.entered + elapsed));
 }
 
+fn receipt((id, entered): (usize, Instant)) -> Receipt {
+    Receipt {
+        worker: 0,
+        id,
+        entered,
+        left: Some(entered + Duration::from_millis(400)),
+        pick: Ok(None),
+    }
+}
+
 fn received(url: &str, arrivals: impl IntoIterator<Item = (usize, Instant)>) -> Fleet {
-    let mut requests: Vec<_> = arrivals
-        .into_iter()
-        .map(|(id, entered)| Receipt {
-            worker: 0,
-            id,
-            entered,
-            left: Some(entered + Duration::from_millis(400)),
-        })
-        .collect();
+    let mut requests: Vec<_> = arrivals.into_iter().map(receipt).collect();
     requests.sort_by_key(|row| row.entered);
     Fleet {
         urls: vec![url.to_owned()],
-        requests: Arc::new(Mutex::new(requests)),
+        requests: Arc::new(Receipts {
+            rows: Mutex::new(requests),
+            arrived: Notify::new(),
+        }),
         servers: JoinSet::new(),
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_requests_sent_before_exit_can_reach_a_worker_before_promotion() {
-    let url = "http://127.0.0.1:9010";
-    let killed = time::Instant::now().into_std();
-    let ms = Duration::from_millis;
-    let exited = killed + ms(5);
-    let promoted = killed + ms(3_000);
-    for (issued, completed, arrival, allowed) in [
-        (4, 4, 1_000, true),
-        (4, 6, 1_000, true),
-        (5, 5, 1_000, false),
-        (6, 7, 2_999, false),
-        (6, 7, 3_000, true),
-        (6, 7, 3_001, true),
-    ] {
-        let fleet = received(url, [(7, killed + ms(arrival))]);
-        let write = killed + ms(issued)..=killed + ms(completed);
-        let routes = HashMap::from([(7, (loopback(), url, write))]);
-        let empty = Decisions::default();
-        let mut recovery = [Recovery::new(promoted, empty, empty); 2];
-        let result = fleet
-            .usage(
-                routes,
-                killed,
-                UNIX_EPOCH,
-                exited..promoted,
-                &mut recovery,
-                async |_, _, _| Ok(None),
-            )
-            .await;
-        assert_eq!(
-            result.is_ok(),
-            allowed,
-            "request 7 issued at +{issued} ms, exit {exited:?}, arrived at +{arrival} ms"
-        );
-    }
-}
+async fn receipts_keep_their_explanations_through_history_rollover_and_drain() {
+    use std::cell::Cell;
 
-fn pick_at(target: &str, at: &str) -> Value {
-    json!({
-        "at_unix_micros": at,
-        "decision": {"pick": {"targets": [{"url": target}]}}
-    })
-}
-
-async fn explain_gateway(servers: &mut JoinSet<io::Result<()>>, router: Router) -> SocketAddr {
-    let listener = Listener::bind(loopback()).await.expect("the gateway port");
-    let gateway = listener.local_addr().expect("the gateway");
-    let router = router.fallback(|| async {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"code": "DECISION_NOT_KEPT"})),
-        )
-    });
-    servers.spawn(async move { axum::serve(listener, router).await });
-    gateway
-}
-
-fn explained_id(ask: &proto::ExplainRequest) -> Option<usize> {
-    let Key::RequestId(key) = ask.key.as_ref()? else {
-        return None;
-    };
-    std::str::from_utf8(key).ok()?.parse().ok()
-}
-
-fn controller_pick(worker: u64, micros: i64) -> proto::DecisionRecord {
-    let mut target = proto::Target::default();
-    target.id = worker;
-    let mut pick = proto::Pick::default();
-    pick.targets.push(target);
-    let mut decision = proto::Decision::default();
-    decision.outcome = Some(Outcome::Pick(pick));
-    let mut record = proto::DecisionRecord::default();
-    record.decision = Some(decision);
-    record.at_unix_micros = micros;
-    record
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_a_receipt_explained_by_the_promoted_leader_dates_recovery() {
     let url = "http://worker";
-    let mut gateways = [loopback(); 2];
-    let mut servers = JoinSet::new();
-    for gateway in &mut gateways {
-        let local = get(move || async move { Json(pick_at(url, "1")) });
-        let router = Router::new().route("/policy/explain/3", local);
-        *gateway = explain_gateway(&mut servers, router).await;
-    }
-    let promoted = time::Instant::now().into_std();
-    for (old, first) in [(0, 2), (1, 3), (3, 4), (4, 3)] {
-        let arrivals = [(1, 0), (2, old), (3, 1), (5, 2), (7, 3), (4, first), (6, 5)];
-        let fleet = received(
-            url,
-            arrivals.map(|(id, step)| (id, promoted + PACE * step - PACE)),
-        );
-        let explain = async |ask: proto::ExplainRequest| {
-            let id = explained_id(&ask).expect("numeric request ID");
-            assert_eq!(
-                ask.gateway_id,
-                format!("faults-{}", gateways[id % 2].port())
-            );
-            assert_ne!(id, 1, "the worker received this request before promotion");
-            if id == 2 {
-                return Err(Status::not_found("old leader"));
+    let killed = time::Instant::now().into_std();
+    let led = killed + PACE;
+    for batch in [1, 1_024] {
+        let fleet = received(url, [(0, led), (2, led), (1, led)]);
+        fleet.requests.rows.lock()[0].left = None;
+        let oldest = Cell::new(0);
+        let read = Notify::new();
+        let picked = async |_, id: usize, _| {
+            if id == 0 {
+                fleet.requests.rows.lock()[0].left = Some(led + PACE);
             }
-            Ok(controller_pick(if id == 5 { 99 } else { 42 }, 1))
+            if id == 2 + batch {
+                read.notify_one();
+            }
+            Ok((id >= oldest.get()).then_some(UNIX_EPOCH + PACE))
         };
-        let actual = fleet
-            .first_placements(promoted, gateways, leader_picks(vec![42], explain))
-            .await;
-        assert_eq!(
-            actual,
-            Ok([promoted + PACE * (first - 1), promoted + PACE * 2]),
-            "old pick at step {old}, first new pick at {first}"
+        let drain = async {
+            oldest.set(3);
+            let rows = (3..3 + batch).map(|id| receipt((id, led)));
+            fleet.requests.rows.lock().extend(rows);
+            fleet.requests.arrived.notify_one();
+            read.notified().await;
+            oldest.set(3 + batch);
+            fleet.requests.rows.lock().push(receipt((3 + batch, led)));
+            Ok(())
+        };
+        let observe = fleet.observe(
+            killed..led,
+            [loopback(); 2],
+            async |_, _, _: &str| Ok(None),
+            picked,
+            drain,
         );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
-    let url = "http://127.0.0.1:9010";
-    let missing = json!({"code": "DECISION_NOT_KEPT"});
-    let sent = time::Instant::now().into_std();
-    // Request 9 can use the last counted send before the earlier pick for 7 arrives.
-    let signal = sent + Duration::from_secs(1);
-    let killed = UNIX_EPOCH + Duration::from_secs(1);
-    let promoted = signal + Duration::from_secs(3);
-    let arrival = promoted + Duration::from_millis(1);
-    for (named, status, record, count, expected) in [
-        (url, StatusCode::OK, pick_at(url, "999999"), 1, Some(false)),
-        (url, StatusCode::OK, pick_at(url, "1000000"), 1, None),
-        (url, StatusCode::OK, pick_at(url, "3999999"), 2, None),
-        (url, StatusCode::OK, pick_at(url, "4000000"), 2, Some(true)),
-        (url, StatusCode::OK, pick_at(url, "4000000"), 1, None),
-        (url, StatusCode::OK, pick_at(url, "bad"), 2, None),
-        (url, StatusCode::NOT_FOUND, missing.clone(), 1, Some(false)),
-        (url, StatusCode::NOT_FOUND, missing, 2, None),
-        (
-            url,
-            StatusCode::NOT_FOUND,
-            json!({"code": "EXPLAIN_SAMPLE_OFF"}),
-            1,
-            None,
-        ),
-        ("other", StatusCode::OK, pick_at(url, "4000001"), 2, None),
-        (url, StatusCode::OK, pick_at("other", "4000001"), 2, None),
-        (
-            url,
-            StatusCode::OK,
-            json!({"decision": {"shed": {}}}),
-            2,
-            None,
-        ),
-    ] {
-        let explain = get(move || async move { (status, Json(record)) });
-        let router = Router::new().route("/policy/explain/7", explain).route(
-            "/policy/explain/9",
-            get(move || async move { Json(pick_at(url, "4000002")) }),
-        );
-        let mut servers = JoinSet::new();
-        let gateway = explain_gateway(&mut servers, router).await;
-        let fleet = received(url, [(9, arrival), (7, arrival)]);
-        let routes = HashMap::from([
-            (7, (gateway, named, sent..=sent)),
-            (9, (gateway, url, sent..=sent)),
-        ]);
-        let empty = Decisions::default();
-        let mut recovery = [Recovery::new(arrival, empty, empty); 2];
-        recovery[1].drained.alone = count;
-        let result = fleet
-            .usage(
-                routes,
-                signal,
-                killed,
-                signal..promoted,
-                &mut recovery,
-                async |_, _, _| Ok(None),
-            )
+        let (first, ()) = time::timeout(ROOM, observe)
             .await
-            .map(|usage| {
-                assert!(usage.intervals[0].local);
-                usage.intervals[1].local
-            });
-        assert_eq!(result.ok(), expected, "request 7 named {named}, {status}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn both_gateways_count_decisions_at_recovery_even_when_receipts_and_scrapes_lag() {
-    let killed = time::Instant::now().into_std();
-    let at = |ms| killed + Duration::from_millis(ms);
-    let url = "http://worker";
-    for (placed, [left, right], after) in [
-        (4, [10, 10], [0, 0]),
-        (5, [5, 7], [1, 0]),
-        (5, [10, 10], [1, 0]),
-        (6, [10, 10], [1, 0]),
-        (7, [7, 7], [1, 1]),
-        (7, [10, 10], [1, 1]),
-        (9, [10, 10], [1, 1]),
-    ] {
-        let mut servers = JoinSet::new();
-        let mut gateways = [loopback(); 2];
-        for (n, gateway) in gateways.iter_mut().enumerate() {
-            let decision = pick_at(url, &(placed * 1000).to_string());
-            let local = get(move || async move { Json(decision) });
-            let router = Router::new().route(&format!("/policy/explain/{n}"), local);
-            *gateway = explain_gateway(&mut servers, router).await;
-        }
-        let arrivals = [12, 12, 5, 7, left, right, 9, 9, 11, 11, 12, 12].map(at);
-        let fleet = received(url, arrivals.into_iter().enumerate());
-        let routes = (0..arrivals.len())
-            .map(|id| {
-                let sent = match id {
-                    0..=5 => at(1),
-                    6..=9 => killed,
-                    _ => at(8),
-                };
-                (id, (gateways[gateway_index(id)], url, sent..=sent))
-            })
+            .expect("the observer keeps reading during drain")
+            .expect("both gateways recovered");
+        let routes = (0..batch + 4)
+            .map(|id| (id, (loopback(), url, led..=led)))
             .collect();
-        // 4 and 5 started after exit. Only 8 and 9 of the older requests were reissued.
-        let mut picked = leader_picks(vec![42], async |ask| {
-            let ms = match explained_id(&ask).expect("numeric request ID") {
-                2 => 4,
-                3 => 6,
-                4 | 5 | 8 | 9 => placed,
-                6 | 7 => return Err(Status::not_found("old leader")),
-                _ => return Err(Status::invalid_argument("no controller timestamp needed")),
-            };
-            Ok(controller_pick(42, ms * 1_000))
-        });
-        let first = fleet
-            .first_placements(at(3), gateways, &mut picked)
-            .await
-            .expect("a new placement for each gateway");
-        assert_eq!(first, [at(5), at(7)]);
-        let final_counts = Decisions::from_metrics(
-            "smg_worker_selection_total{policy=\"controller\"} 5\n\
-             smg_worker_selection_total{policy=\"default\"} 1\n\
-             smg_policy_placed_without_controller_total{reason=\"no-target-held\"} 1",
-        )
-        .expect("drained gateway");
-        let mut recovery =
-            first.map(|entry| Recovery::new(entry, Decisions::default(), final_counts));
+        let empty = Decisions::default();
+        let mut recovery = first.map(|at| Recovery::new(at, empty, empty));
         fleet
-            .usage(
-                routes,
-                killed,
-                UNIX_EPOCH,
-                at(1)..at(3),
-                &mut recovery,
-                picked,
-            )
-            .await
-            .expect("all placements match");
-        for (counts, local) in recovery.iter().zip(after) {
-            assert_eq!(
-                counts.after(),
-                (1 + 2 * local, local),
-                "picks at +{placed} ms, receipts at +{left} and +{right} ms"
-            );
-            assert_eq!(counts.alone_during(), 1 - local);
-            assert_eq!(counts.held(Replication::Copying), local == 1);
-            assert!(counts.held(Replication::Off));
-            assert!(counts.held(Replication::Refused));
-        }
+            .usage(routes, killed, UNIX_EPOCH, killed..led, &mut recovery)
+            .expect("an expired decision was captured at receipt");
+        let count: u64 = recovery.iter().map(|result| result.after().0).sum();
+        assert_eq!(usize::try_from(count), Ok(batch + 4));
     }
 }
+
+mod receipts;
 
 fn measured(
     requests: &[(usize, u64, u64, bool)],
@@ -1838,6 +1795,29 @@ fn only_sigkill_with_the_same_lease_counts_as_the_fault() {
 }
 
 #[test]
+fn a_lease_alone_cannot_prove_the_leader_survived_drain() {
+    let mut lease = lease_read(1);
+    "standby@127.0.0.2:9000".clone_into(&mut lease.record.holder);
+    lease.record.term = 2;
+    assert!(lease.confirm(None).is_err());
+    for (id, address, term, leads, valid) in [
+        ("standby", "127.0.0.2:9000", 2, true, true),
+        ("standby", "127.0.0.2:9000", 2, false, false),
+        ("standby", "127.0.0.2:9000", 1, true, false),
+        ("standby", "127.0.0.2:9000", 3, true, false),
+        ("other", "127.0.0.2:9000", 2, true, false),
+        ("standby", "127.0.0.1:9000", 2, true, false),
+    ] {
+        let mut info = proto::LeaderInfo::default();
+        id.clone_into(&mut info.controller_id);
+        address.clone_into(&mut info.address);
+        info.term = term;
+        info.is_leader = leads;
+        assert_eq!(lease.confirm(Some(&info)).is_ok(), valid, "{info:?}");
+    }
+}
+
+#[test]
 fn the_lease_file_must_match_the_leader_rpc_on_both_sides_of_the_kill() {
     let dir = tempfile::tempdir().expect("lease directory");
     let mut file = FileLease::new(dir.path().join("lease"));
@@ -1975,6 +1955,9 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
                 time::advance(delay + ms(late))
             );
             assert_eq!(sent, expected != Ok(None));
+            if let Ok(Some((call, _, _))) = &result {
+                assert_eq!(*call.end() - *call.start(), ms(signal));
+            }
             assert_eq!(
                 result
                     .map_err(|_| ())
