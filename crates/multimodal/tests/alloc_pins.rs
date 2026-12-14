@@ -179,6 +179,26 @@ fn rgba_png() -> Vec<u8> {
     out
 }
 
+/// A 640x480 GIF of one frame over the whole screen, of 256 colours, the first index
+/// transparent, made here: the decode reads it by its palette indices. Its size is the RGBA
+/// PNG's, so the processor is handed the same RGB8 frame.
+fn gif() -> Vec<u8> {
+    let image = RgbaImage::from_fn(640, 480, |x, y| {
+        let index = ((x / 40) + 16 * (y / 30)) as u8;
+        Rgba([
+            index,
+            !index,
+            index ^ 0x5A,
+            if index == 0 { 0 } else { 255 },
+        ])
+    });
+    let mut out = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Gif)
+        .expect("gif");
+    out
+}
+
 fn classes() -> Vec<Class> {
     vec![
         Class {
@@ -204,6 +224,10 @@ fn classes() -> Vec<Class> {
         Class {
             name: "png-rgba",
             bytes: rgba_png(),
+        },
+        Class {
+            name: "gif",
+            bytes: gif(),
         },
     ]
 }
@@ -533,6 +557,28 @@ const PINS: &[Pin] = &[
         },
         serialize_calls: 0,
     },
+    // The GIF's palette indices and its pixels both come from the pool, where the warm pass
+    // left them.
+    Pin {
+        class: "gif",
+        decode_large: Frames {
+            fallback: 0,
+            turbo: 0,
+        },
+        copy: (1, 1),
+        preprocess_calls: Calls {
+            scalar: 15,
+            neon: 15,
+            portable: 15,
+            avx2: 15,
+            avx512: 15,
+        },
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
+        serialize_calls: 0,
+    },
 ];
 
 #[test]
@@ -610,6 +656,25 @@ fn every_stage_allocates_what_it_allocates_today() {
         "allocation pins moved (a copy came back, or one went: re-pin on purpose with MM_PINS_RECORD=1):\n{}",
         failures.join("\n")
     );
+}
+
+/// A GIF of an 11,000 by 11,000 screen (484 MB of RGBA, under the allocation limit) whose
+/// first frame has no columns: the decode refuses it before it takes a buffer of the
+/// screen's size, where the `image` crate's decoder takes one, zeroed, before refusing it.
+/// The pool is trimmed first, so a buffer it keeps idle cannot serve the take unseen.
+#[test]
+fn a_gif_frame_of_no_pixels_is_refused_before_a_large_buffer_is_taken() {
+    let _window = window();
+    let mut file = b"GIF89a".to_vec();
+    file.extend(11_000_u16.to_le_bytes());
+    file.extend(11_000_u16.to_le_bytes());
+    file.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+    file.extend([0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0x3B]);
+    let frame = frame(&file);
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (decoded, decode) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)));
+    assert!(decoded.is_err(), "a frame of no pixels is refused");
+    assert_eq!(decode.large, 0, "no large buffer before the refusal");
 }
 
 /// The clip's output returns its buffer to the pool, as a sent request's does.
