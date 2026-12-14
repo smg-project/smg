@@ -5118,7 +5118,7 @@ fn the_end_reads_by_the_table_behind_one_stage_that_rewrites_fffd() {
 /// sent without this change: seven `\u{FFFD}`, special tokens skipped.
 #[test]
 fn a_stream_end_behind_an_id_with_no_token_reads_by_the_table() {
-    let definition = r###"
+    let definition = r#"
         {
          "version": "1.0",
          "added_tokens": [
@@ -5271,7 +5271,7 @@ fn a_stream_end_behind_an_id_with_no_token_reads_by_the_table() {
           ]
          }
         }
-    "###;
+    "#;
     let native = tokenizers::Tokenizer::from_bytes(definition.as_bytes()).unwrap();
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
