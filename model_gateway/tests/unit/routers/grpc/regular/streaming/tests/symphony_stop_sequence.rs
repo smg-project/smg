@@ -1129,7 +1129,7 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
         }
     };
     // A frame may send no scores. A later list may fill in earlier rows, so
-    // only rows after the previous list's last row can be its chunk's.
+    // only rows after the whole previous list, in order, can be its chunk's.
     for (chunks, expected) in [
         (
             &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abd")][..],
@@ -1137,6 +1137,7 @@ async fn a_cumulative_score_list_publishes_only_the_rows_of_its_chunk() {
         ),
         (&[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")], "abd"),
         (&[("abc", "a"), ("d", "ad"), ("d!x", "abcd")], "ad"),
+        (&[("abc", "ac"), ("c", "acc"), ("c!x", "abcc")], "acc"),
         (&[("ab", "b"), ("c", "abc")], "bc"),
         (&[("ab", "a"), ("c", "abc")], "ac"),
         (&[("a", "a"), ("b", "ab"), ("c", "xc")], "ab"),
@@ -1401,8 +1402,8 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
     // Rows with no second chunk count the prompt on the Complete alone. A
-    // Complete of 4 counts an end token trimmed past the stop. In the last
-    // two rows the stop's chunk reports a count of one for its three IDs.
+    // Complete of 4 counts an end token trimmed past the stop, one of 2 lags
+    // the IDs. In the last three rows the stop's chunk reports one for its three.
     let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
@@ -1422,6 +1423,7 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
         (3, None, 4, 1, true),
         (1, None, 3, 1, true),
         (1, None, 4, 1, true),
+        (1, None, 2, 1, true),
     ] {
         let prompt = u32::from(next.is_some());
         let mut frames = vec![frame("a</think><", reported, 1, prompt)];
@@ -1474,7 +1476,7 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                     );
                 }
                 // A Complete that counts no output past the stop settles the predictions too.
-                let [accepted, rejected] = if count == 3 { [2, 1] } else { [0, 0] };
+                let [accepted, rejected] = if count <= 3 { [2, 1] } else { [0, 0] };
                 let details = &events.last().expect("usage")["usage"]["completion_tokens_details"];
                 assert_eq!(details["accepted_prediction_tokens"], accepted, "{next:?}");
                 assert_eq!(details["rejected_prediction_tokens"], rejected, "{next:?}");

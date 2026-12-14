@@ -3895,7 +3895,7 @@ impl<'a> ChatStream<'a> {
     }
 
     /// Speculative counts exist only on Complete. Both usage views take its
-    /// counts unless it counts output past the choice's local stop.
+    /// counts, or settle a local string stop at its chunk (`ChunkEnds::settle`).
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
@@ -3910,8 +3910,10 @@ impl<'a> ChatStream<'a> {
         let (flushed, through) = choice.finish_decoding(&mut self.tail_tokens)?;
         let local = through
             .filter(|_| choice.stopped)
-            .and_then(|end| choice.chunk_ends.settle(end, complete));
-        if local.is_none() {
+            .map(|end| choice.chunk_ends.settle(end, complete));
+        if let Some(end) = local {
+            self.record_usage(index, end);
+        } else {
             choice.prompt_tokens = Some(complete.prompt_tokens());
             choice.cached_tokens = complete.cached_tokens();
             choice.reasoning_tokens = complete.reasoning_tokens();
@@ -3920,13 +3922,9 @@ impl<'a> ChatStream<'a> {
             self.completion_tokens.record_complete(complete);
             if let Some(usage) = &mut self.continuous_usage {
                 usage.record_complete(complete);
-            }
-        }
-        if let Some(end) = local {
-            self.record_usage(index, end);
-        } else if let Some(end) = through.filter(|_| complete.chunk_semantics().is_delta()) {
-            if let Some(usage) = &mut self.continuous_usage {
-                usage.record(index, |counts| counts.completion = end.output().0);
+                if let Some(end) = through.filter(|_| complete.chunk_semantics().is_delta()) {
+                    usage.record(index, |counts| counts.completion = end.output().0);
+                }
             }
         }
 
@@ -4106,10 +4104,13 @@ impl<'a> ChatStream<'a> {
         let choice = &mut self.choices[index as usize];
         let (completion, reasoning) = through.output();
         let (prompt, cached) = through.input();
+        let (accepted, drafted) = through.predictions();
         if choice.stopped {
             choice.prompt_tokens = Some(prompt);
             choice.cached_tokens = cached;
             choice.reasoning_tokens = reasoning;
+            choice.spec_accepted = accepted;
+            choice.spec_drafted = drafted;
             self.completion_tokens
                 .record_local_stop(index, Some(completion));
         }
@@ -4119,6 +4120,8 @@ impl<'a> ChatStream<'a> {
                 counts.cached = cached;
                 counts.completion = completion;
                 counts.reasoning = reasoning;
+                counts.spec_accepted = accepted;
+                counts.spec_drafted = drafted;
             });
         }
     }
@@ -4557,7 +4560,7 @@ impl<'a> MessagesStream<'a> {
                 .finish(&self.stop_decoder, &mut self.tail_tokens)
         });
         let through = match complete {
-            Some(complete) => through.and_then(|end| self.chunk_ends.settle(end, complete)),
+            Some(complete) => through.map(|end| self.chunk_ends.settle(end, complete)),
             None => through,
         };
         if let Some(through) = through {
