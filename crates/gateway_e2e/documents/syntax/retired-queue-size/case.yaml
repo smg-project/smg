@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.queue_size"
+  - "a queue under `scheduler.queues` states its `size`"
+  - "the cap over all queues is `scheduler.size`"

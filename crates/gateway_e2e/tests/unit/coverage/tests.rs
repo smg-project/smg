@@ -255,6 +255,72 @@ fn a_row_names_the_cells_that_use_it_and_a_kind_no_cell_writes_names_none() {
 }
 
 #[test]
+fn every_kind_has_a_row_that_counts_each_cell_once() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells/scorers");
+    let cells = [
+        cell_with("basic", "{}"),
+        cell::load(&root, &root.join("fewest-sessions"))?,
+        cell::load(&root, &root.join("least-cost"))?,
+    ];
+    let empty = Coverage::of(&schema(), "", &[])?;
+    let coverage = Coverage::read(&cells)?;
+    assert!(empty.cells_by_kind.values().all(Vec::is_empty));
+    assert!(empty.cells_by_kind.keys().eq(coverage.cells_by_kind.keys()));
+    let all = &["basic", "fewest-sessions", "least-cost"];
+    let scorers = &["fewest-sessions", "least-cost"];
+    let rows: &[(&str, &[&str])] = &[
+        ("script[].send", all),
+        ("script[].wait", &["basic"]),
+        ("script[].until", &["least-cost"]),
+        ("script[].state_load", &["least-cost"]),
+        ("expect[].answers", all),
+        ("expect[].received", scorers),
+        ("expect[].metric", scorers),
+    ];
+    let unsupported: Cell = serde_yaml::from_str(
+        "
+shows: Kinds the harness can read but cannot run.
+workers: [{ name: a }]
+script:
+  - mark: start
+  - join: a
+  - leave: a
+  - restart: a
+  - pause: a
+  - resume: a
+  - kill: a
+  - health: { worker: a, serving: false }
+  - reports: { worker: a, muted: true }
+  - spec: { file: other.yaml }
+  - load: { as: traffic, rate: 1 }
+  - load_rate: { of: traffic, rate: 2 }
+  - end_load: traffic
+  - together: [{ send: { as: one } }]
+expect: [{ peak: { a: 1 } }]
+",
+    )?;
+    let steps = unsupported
+        .script
+        .iter()
+        .map(|step| format!("script[].{}", step.word()));
+    let expectations = unsupported
+        .expect
+        .iter()
+        .map(|entry| format!("expect[].{}", entry.word()));
+    assert_eq!(
+        coverage.cells_by_kind.len(),
+        rows.len() + unsupported.script.len() + unsupported.expect.len()
+    );
+    for kind in steps.chain(expectations) {
+        assert!(coverage.cells_by_kind[&kind].is_empty(), "{kind}");
+    }
+    for &(kind, names) in rows {
+        assert_eq!(coverage.cells_by_kind[kind].as_slice(), names, "{kind}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_table_row_counts_the_cells_and_names_the_first_three() {
     let cells = ["a", "b", "c", "d", "e"].map(|name| cell_with(name, "mode: enforce"));
     let tables = Coverage::of(&schema(), "", &cells).unwrap().tables();
