@@ -201,9 +201,30 @@ def _http_response(status: int, body: bytes, length: int | None = None):
     return response
 
 
-def _rejected(length: int | None = None):
-    body = _http_response(422, b'{"message": "Validation Failed"}', length)
+VALIDATION_FAILED = b'{"message": "Validation Failed"}'
+
+
+def _rejected(body=None):
+    body = body or _http_response(422, VALIDATION_FAILED)
     return urllib.error.HTTPError("https://api", 422, "Unprocessable Entity", {}, body)
+
+
+class FailingBody(BytesIO):
+    """An error reply whose read times out or whose close fails."""
+
+    def __init__(self, fails: str) -> None:
+        super().__init__(VALIDATION_FAILED)
+        self.fails = fails
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self.fails == "read":
+            raise TimeoutError("timed out")
+        return super().read(size)
+
+    def close(self) -> None:
+        super().close()
+        if self.fails == "close":
+            raise OSError("connection reset")
 
 
 class StalledBody(BytesIO):
@@ -218,26 +239,36 @@ class StalledBody(BytesIO):
         return super().read(size)
 
 
-# Each failure with the HTTP status of its error reply.
+# Each failure, the HTTP status of its error reply and what GitHub quotes of that reply.
 TRANSPORT_FAILURES = {
-    "refused": (lambda: ConnectionRefusedError("connection refused"), None),
-    "timeout": (lambda: TimeoutError("timed out"), None),
-    "bad status line": (lambda: http.client.BadStatusLine("bad"), None),
-    "disconnected": (lambda: http.client.RemoteDisconnected("closed"), None),
-    "truncated body": (lambda: _http_response(200, b'{"items": []}', length=50), None),
-    "truncated by 422 bytes": (lambda: _http_response(201, b"{}", length=424), None),
-    "invalid JSON": (lambda: _http_response(200, b"<html>"), None),
-    "rejected": (_rejected, 422),
-    "rejected, truncated reason": (lambda: _rejected(length=100), 422),
+    "refused": (lambda: ConnectionRefusedError("connection refused"), None, None),
+    "timeout": (lambda: TimeoutError("timed out"), None, None),
+    "bad status line": (lambda: http.client.BadStatusLine("bad"), None, None),
+    "disconnected": (lambda: http.client.RemoteDisconnected("closed"), None, None),
+    "truncated body": (lambda: _http_response(200, b'{"items": []}', length=50), None, None),
+    "truncated by 422 bytes": (lambda: _http_response(201, b"{}", length=424), None, None),
+    "invalid JSON": (lambda: _http_response(200, b"<html>"), None, None),
+    "rejected": (_rejected, 422, VALIDATION_FAILED),
+    "rejected, reply read times out": (
+        lambda: _rejected(FailingBody("read")),
+        422,
+        "Unprocessable Entity",
+    ),
+    "rejected, reply close fails": (
+        lambda: _rejected(FailingBody("close")),
+        422,
+        VALIDATION_FAILED,
+    ),
     "unavailable, body stalls": (
         lambda: urllib.error.HTTPError("https://api", 503, "Unavailable", {}, StalledBody()),
         503,
+        b"x" * 200,
     ),
 }
 
 
-def _serve(mod, monkeypatch, failure: str) -> int | None:
-    make, status = TRANSPORT_FAILURES[failure]
+def _serve(mod, monkeypatch, failure: str) -> tuple[int | None, bytes | str | None]:
+    make, status, quoted = TRANSPORT_FAILURES[failure]
     outcome = make()
 
     def urlopen(request, timeout):
@@ -246,13 +277,13 @@ def _serve(mod, monkeypatch, failure: str) -> int | None:
         return outcome
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
-    return status
+    return status, quoted
 
 
 @pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
 @pytest.mark.parametrize("client", ["prometheus", "github"])
 def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, client, failure):
-    status = _serve(mod, monkeypatch, failure)
+    status, quoted = _serve(mod, monkeypatch, failure)
     error, request = {
         "prometheus": (mod.PromError, lambda: mod.Prom("http://prometheus").query("up")),
         "github": (mod.GitHubError, lambda: mod.GitHub("x/y", None).get("issues")),
@@ -263,13 +294,14 @@ def test_every_transport_failure_raises_the_client_error(mod, monkeypatch, clien
     assert reply is not None
     assert (reply.code if isinstance(reply, urllib.error.HTTPError) else None) == status
     if status:
-        # GitHub quotes the body's bytes. Prometheus, which shares a budget, quotes the reason.
-        assert (f"-> {status}: b'" in str(raised.value)) == (client == "github")
+        # Prometheus shares a budget, so it quotes the reason phrase without reading the body.
+        expected = quoted if client == "github" else reply.reason
+        assert str(raised.value).endswith(f"-> {status}: {expected!r}")
 
 
 @pytest.mark.parametrize("failure", TRANSPORT_FAILURES)
 def test_only_a_422_reply_means_the_label_exists(mod, monkeypatch, failure):
-    status = _serve(mod, monkeypatch, failure)
+    status, _ = _serve(mod, monkeypatch, failure)
     gh = mod.GitHub("x/y", "token")
     if status == 422:
         mod.ensure_label(gh, dry_run=False)

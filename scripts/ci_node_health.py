@@ -238,19 +238,18 @@ def _read_json(
     *,
     quote_error_body: bool,
 ) -> object:
-    """Raise ``error``, chained to its cause, for every transport failure, a truncated body or
-    error reply included. An error reply is quoted by its reason phrase, or by at most 200 bytes
-    of its body when asked, and then closed.
+    """Raise only ``error``, chained to its cause, for every transport failure: a truncated body,
+    or an error reply even when reading or closing it fails. An error reply is quoted by at most
+    200 bytes of its body when asked and readable, otherwise by its reason phrase.
     """
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        with contextlib.closing(exc):
-            reason = exc.reason
+        reason = exc.reason
+        with contextlib.suppress(OSError, http.client.HTTPException), contextlib.closing(exc):
             if quote_error_body:
-                with contextlib.suppress(OSError, http.client.HTTPException):
-                    reason = exc.read(200)
+                reason = exc.read(200)
         raise error(f"{what} -> {exc.code}: {reason!r}") from exc
     except (OSError, ValueError, http.client.HTTPException) as exc:
         raise error(f"{what} failed: {exc}") from exc
