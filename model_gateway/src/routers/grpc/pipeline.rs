@@ -1193,6 +1193,7 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute the complete pipeline for a completion request
     #[expect(clippy::too_many_arguments)]
     pub async fn execute_completion(
         &self,
@@ -1488,6 +1489,8 @@ impl RequestPipeline {
         }
     }
 
+    /// Execute chat pipeline for responses endpoint
+    ///
     /// Used by ALL non-streaming /v1/responses requests, once per iteration
     /// of a tool loop. Same stages as execute_chat(), the tenant rate-limit
     /// reservation included: every iteration is a generation of its own, so
@@ -1516,6 +1519,7 @@ impl RequestPipeline {
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
         let result = match run.await {
             Ok(RunOutcome::Early(_)) => {
+                // Streaming not supported for responses sync mode
                 error!(
                     function = "execute_chat_for_responses",
                     "Streaming attempted in responses context"

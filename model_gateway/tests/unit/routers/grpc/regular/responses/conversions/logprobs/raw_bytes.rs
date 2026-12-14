@@ -514,7 +514,7 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
             Some(2)
         );
         let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
-        let reads = std::cell::Cell::new(0);
+        let reads = Cell::new(0);
         assert_eq!(windows.ranges.len(), ids.len());
         for window in &windows.ranges[1..] {
             let window = windows.context[window.clone()]
@@ -566,17 +566,35 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
         ]}),
         json!({"p": 0, "<0xEF>": 1, "<0xBF>": 2, "<0xBD>": 3, "t": 4, " there": 5, "[UNK]": 6}),
     );
+    let counted = Arc::new(Counted {
+        inner: tokenizer,
+        decoded: AtomicUsize::new(0),
+        panic_outside: None,
+    });
+    let scorer: Arc<dyn TokenizerTrait> = counted.clone();
     let mut ids = vec![0];
     ids.extend([1, 2, 3].repeat(1365));
     ids.push(4);
     let source = format!("p{}t", "�".repeat(1365));
-    let (text, _, windows) = token_boundaries(&ids, &tokenizer, true, &source, source.len())
+    let mut stream = create_stop_decoder(&scorer, None, None, true, false, false);
+    for &id in &ids {
+        stream.process_token(id).expect("a decode step");
+    }
+    stream.finish().expect("the held text");
+    let streamed = counted.decoded.swap(0, Ordering::Relaxed);
+    let (text, _, windows) = token_boundaries(&ids, &scorer, true, &source, source.len())
         .await
         .expect("boundaries");
+    // The stop decoder renders this same held window at every step.
+    let replay = counted.decoded.swap(0, Ordering::Relaxed);
+    assert!(
+        replay <= streamed + 2 * ids.len(),
+        "{replay} IDs replayed beside {streamed} streamed"
+    );
     assert_eq!(text, source);
     assert_eq!(windows.ranges.len(), ids.len());
-    let chain = decoder_chain(tokenizer.as_ref()).expect("a decoder chain");
-    let reads = std::cell::Cell::new(0);
+    let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
+    let reads = Cell::new(0);
     // Every token here adds one byte, so position `index` starts at byte `index`.
     for (index, window) in windows.ranges.iter().enumerate().skip(1) {
         let window = windows.context[window.clone()]
@@ -590,14 +608,12 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
     assert!(reads <= 3 * ids.len(), "{reads} pieces");
 
     let (request, spec) = scoring_request(1);
-    let counted = Arc::new(Counted {
-        inner: tokenizer,
-        decoded: AtomicUsize::new(0),
-        panic_outside: None,
-    });
     let choice = counted_choice(&spec, &counted, ids.clone(), 5).await;
     let decoded = counted.decoded.load(Ordering::Relaxed);
-    assert!(decoded <= 16 * ids.len(), "{decoded} IDs decoded");
+    assert!(
+        decoded <= replay + 16 * ids.len(),
+        "{decoded} IDs decoded beside a replay of {replay}"
+    );
     let output = scored_output(choice, &request);
     let rows = output[0]["content"][0]["logprobs"]
         .as_array()

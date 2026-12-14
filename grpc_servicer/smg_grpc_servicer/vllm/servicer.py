@@ -1488,6 +1488,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         # Opaque connector params, passed to the engine verbatim (NIXL/Mooncake)
         extra_args = {"kv_transfer_params": kv_transfer_params} if kv_transfer_params else None
 
+        # Create SamplingParams
         # output_kind=DELTA: Return only new tokens in each chunk (for streaming)
         return SamplingParams(
             temperature=params.temperature if params.HasField("temperature") else 1.0,

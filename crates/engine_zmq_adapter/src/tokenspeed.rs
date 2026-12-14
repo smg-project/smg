@@ -284,7 +284,7 @@ fn slim_record(output: TokenSpeedOutput, requested_ranks: usize) -> SglangOutput
         ..SglangOutput::default()
     };
     // Remove scheduler padding before a chunk and its cumulative completion
-    // share the row. Padding hides no width mismatch: such a row pairs nothing.
+    // share the row. A row whose ids and scores differ in width pairs nothing.
     let outputs = record
         .output_top_logprobs_idx
         .iter_mut()
