@@ -1678,9 +1678,9 @@ mod tests {
     /// task, which runs on the calling thread, by that thread's own counters,
     /// so no other test's splits reach the count. The bands of the pool run
     /// the same writer, its split a type parameter fixed for the whole image,
-    /// and write the bytes of one task in 2, 4 and 8 bands. (Which split runs
-    /// is the choice on every target; only on x86-64 with AVX2 does the short
-    /// one run in place.)
+    /// and write the bytes of one task in 2, 4 and 8 bands, the last band of
+    /// each a short one. (Which split runs is the choice on every target;
+    /// only on x86-64 with AVX2 does the short one run in place.)
     #[test]
     fn an_image_takes_the_split_its_patch_side_chooses() {
         use crate::vision::rgb_runs::split_counts;
@@ -1701,7 +1701,9 @@ mod tests {
             ))
             .unwrap();
             let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
-            let (width, height) = (8 * patch as u32, 6 * patch as u32);
+            // Ten by six sub-patches: fifteen merged blocks, which 2, 4 and 8
+            // tasks write in that many bands.
+            let (width, height) = (10 * patch as u32, 6 * patch as u32);
             let image = crate::test_support::lcg_rgb_image(width, height, patch as u32);
             let label = format!("patch {patch}");
             assert_the_one_pass_wire_is_the_written_bytes(&processor, &[&image], &label);
@@ -1736,7 +1738,12 @@ mod tests {
             write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
                 .unwrap();
             assert!(wire == one_task, "{label}: the short split's bytes");
+            let blocks = whole / 4;
+            assert_eq!(blocks, 15, "{label}: merged blocks");
             for tasks in [2, 4, 8] {
+                let band_blocks = blocks.div_ceil(tasks);
+                assert_eq!(blocks.div_ceil(band_blocks), tasks, "{label}: bands");
+                assert_ne!(blocks % band_blocks, 0, "{label}: a short last band");
                 wire.fill(0);
                 write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks)
                     .unwrap();
