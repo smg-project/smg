@@ -1133,9 +1133,6 @@ impl Engine {
         let decode_set = decode_set
             .filter(|_| tests_room)
             .and_then(|set| set.with_open_count(decodes.0.len()));
-        if matches!(prefill_set, Some((_, 0))) || matches!(decode_set, Some((_, 0))) {
-            return false;
-        }
         scratch.shed_over = None;
         scratch.single.no_lift();
         // Reuse the prefill facts to save a second copy of the whole record.

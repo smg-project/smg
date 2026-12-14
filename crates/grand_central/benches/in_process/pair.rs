@@ -88,7 +88,7 @@
 //! other place stays open, and each pair goes to a decode that has one.
 //! `--live-gates 1` checks workers for prefills and decodes outside the closed range
 //! ([`Gates`]). `--refused-set 1` also tracks refusals ([`KeptGates`]).
-//! With one caller, `--flips 1` marks the last prefill refused and then open before each decision.
+//! With one caller, `--flips 1` marks the first prefill refused and then open before each decision.
 //! `--classes 2` pairs each prefill with the decodes of its own parity:
 //! two partner classes a side, where every other run holds one.
 //! The result's `conversions=` counts the two lists together.
@@ -414,7 +414,7 @@ impl PairAdmission for Gates {
     }
 }
 
-/// [`Gates`] keeping each list's refused places. A side whose set holds none is open.
+/// [`Gates`] with a draw hint for each list.
 #[derive(Debug)]
 struct KeptGates {
     gates: Gates,
@@ -439,11 +439,6 @@ impl PairAdmission for KeptGates {
 
     fn has_room(&self, decode: usize) -> bool {
         self.gates.has_room(decode)
-    }
-
-    fn open_sides(&self) -> (bool, bool) {
-        let [prefills, decodes] = &self.refused;
-        (prefills.count() == 0, decodes.count() == 0)
     }
 
     fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
@@ -914,7 +909,7 @@ pub(super) fn shadow_each_side(document: &mut PolicySpec) {
     document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
 }
 
-/// The engine can skip the set callback. Time both transitions in the caller instead.
+/// The engine can skip the set callback. The first place exercises any block counters.
 fn measure_pair(
     run: &Run,
     host: &Host,
@@ -925,10 +920,9 @@ fn measure_pair(
     decide: impl Fn(u64) -> Option<u32> + Sync,
 ) {
     if let Some(prefills) = flip {
-        let last = run.workers - 1;
         super::measure(run, host, upkeep, publish, converted, |seed| {
-            assert!(prefills.refuse(last));
-            assert!(prefills.open(last));
+            assert!(prefills.refuse(0));
+            assert!(prefills.open(0));
             decide(seed)
         });
     } else {
@@ -1084,8 +1078,8 @@ pub(super) fn runs(run: &Run) -> bool {
     let rule = document.bindings.first();
     let rule = rule.and_then(|binding| document.sessions.get(binding.sessions.as_ref()?));
     assert!(
-        run.live_gates || !(run.refused_set || run.flips),
-        "--refused-set and --flips: a host with live gates (--live-gates 1)"
+        !run.refused_set || (run.live_gates && run.refused != Refused::Limit),
+        "--refused-set needs --live-gates 1 and cannot run with --refused limit"
     );
     let mut flip = None;
     let decode_side = Decodes {

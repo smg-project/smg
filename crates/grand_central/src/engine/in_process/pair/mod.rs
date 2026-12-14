@@ -225,10 +225,9 @@ pub trait PairAdmission: fmt::Debug {
         (false, false)
     }
 
-    /// Prefill and decode refusals, each sized and indexed by its list. Only a pick
-    /// of two whose filters test the gate uses its set. The host flips the bit
-    /// at a limit crossing and rechecks the counter. It owns any lag when it
-    /// answers [`Self::open_sides`] from a zero count.
+    /// Prefill and decode draw hints, each sized and indexed by its list.
+    /// A draw uses a hint only for a gate it tests, then checks the live gate.
+    /// `open_sides` requires an authoritative answer independently of these hints.
     fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
         (None, None)
     }
@@ -248,7 +247,7 @@ pub(super) struct GatesRead {
     decodes: Vec<(u32, bool)>,
 }
 
-/// A gate refusal or a lost rank can spend the values the whole pass
+/// A refused row or a lost rank can spend the values the whole pass
 /// would pick by. Reusing them biases the pick among the open places.
 /// Only that pass masks the seed. The trace keeps the request's seed.
 /// [`Draw`](crate::Draw) lists every stream a decision opens.

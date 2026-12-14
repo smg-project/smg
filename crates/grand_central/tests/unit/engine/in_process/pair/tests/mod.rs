@@ -953,24 +953,49 @@ mod refused_places {
         host
     }
 
-    /// The decision of `seed`, its records written, and the whole pass's.
-    fn both_roads(host: &Host, kept: &Kept, seed: u64) -> (Decision, u32, Decision) {
+    /// The draw, its records written, and the whole pass under the stated seeds.
+    fn both_roads(
+        host: &Host,
+        kept: &Kept,
+        [seed, whole_seed]: [u64; 2],
+    ) -> (Decision, u32, Decision) {
         let every_prefill: Vec<u32> = (0..host.prefills.len() as u32).collect();
-        let decide = |places| {
+        let decide = |seed, places| {
             let cx = Constraints::default();
             host.decide_vetoed(kept, (seed, None), cx, places, UNMASKED)
         };
         RECORDS_WRITTEN.with(|written| written.set(0));
-        let drawn = decide([None, None]);
+        let drawn = decide(seed, [None, None]);
         let written = RECORDS_WRITTEN.with(Cell::get);
-        (drawn, written, decide([Some(&every_prefill), None]))
+        (
+            drawn,
+            written,
+            decide(whole_seed, [Some(&every_prefill), None]),
+        )
     }
 
     fn check_exact(host: &Host, kept: &Kept, open: [usize; 2], seed: u64, case: &str) {
-        let (mut drawn, written, whole) = both_roads(host, kept, seed);
+        // Start each case beyond the previous draw's refusal window.
+        {
+            let mut stamped = host.stamped.lock();
+            *stamped = Some(stamped.unwrap_or_else(Instant::now) + Duration::from_secs(1));
+        }
+        let fallback = open.contains(&0);
+        let whole_seed = if fallback {
+            seed ^ REFUSED_DRAW_STREAM
+        } else {
+            seed
+        };
+        let (mut drawn, written, mut whole) = both_roads(host, kept, [seed, whole_seed]);
         let prefills = host.prefills.len();
-        if open.contains(&0) {
-            assert_eq!(written as usize, prefills + host.decodes.len(), "{case}");
+        if fallback {
+            assert!(written as usize > prefills + host.decodes.len(), "{case}");
+            assert_eq!(whole.trace().seed, whole_seed, "{case}");
+            match &mut whole {
+                Decision::Pick(pick) => pick.trace.seed = seed,
+                Decision::Shed(shed) => shed.trace.seed = seed,
+                Decision::Queue(queue) => queue.trace.seed = seed,
+            }
         } else {
             let [left, right] = open.map(|places| places.min(2));
             assert_eq!(written as usize, left + right, "{case}");
@@ -1490,7 +1515,7 @@ mod refused_places {
             let kept = Kept::new([PLACES, PLACES], [&|_| false, &full], [&|_| false, held]);
             let mut decided = 0;
             for seed in 0..512 {
-                let (drawn, written, _) = both_roads(&host, &kept, seed);
+                let (drawn, written, _) = both_roads(&host, &kept, [seed; 2]);
                 decided += u32::from(written < 2 * PLACES as u32);
                 let pick = drawn.pick().expect("a pick");
                 for target in pick.targets.iter() {
@@ -1508,7 +1533,24 @@ mod refused_places {
     }
 
     #[test]
-    fn a_set_that_holds_every_place_refused_leaves_the_side_to_the_whole_pass() {
+    fn a_fully_refused_hint_still_lets_either_open_side_draw() {
+        const PLACES: usize = 64;
+        let open = |_: usize| false;
+        let refused = |_: usize| true;
+        let hints: [[Pattern<'_>; 2]; 3] = [[&refused, &open], [&open, &refused], [&refused; 2]];
+        for (_, spec) in both_pickers([true; 2]) {
+            let host = host_of(spec, PLACES, PLACES);
+            for held in hints {
+                let kept = Kept::new([PLACES; 2], [&open; 2], held);
+                for seed in 0..16 {
+                    check_exact(&host, &kept, [PLACES; 2], seed, "gates reopened");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fully_refused_hint_with_one_live_place_can_use_the_whole_pass() {
         const PLACES: usize = 64;
         let host = drawing(PLACES, PLACES, false);
         let kept = Kept::new(
@@ -1517,10 +1559,11 @@ mod refused_places {
             [&|_| false, &|_| true],
         );
         for seed in 0..64 {
-            let (drawn, written, whole) = both_roads(&host, &kept, seed);
-            assert_eq!(written, 2 * PLACES as u32, "seed {seed}");
+            let (drawn, written, whole) = both_roads(&host, &kept, [seed; 2]);
+            assert!(written >= 2 * PLACES as u32, "seed {seed}");
             assert_eq!(host.picked(&drawn).1, 5, "seed {seed}");
-            assert_eq!(drawn, whole, "seed {seed}");
+            assert_eq!(host.picked(&whole).1, 5, "seed {seed}");
+            assert_eq!(drawn.trace().seed, seed);
         }
     }
 }

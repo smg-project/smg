@@ -864,7 +864,8 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    Each side draws among the places left open and still checks each drawn place at the gate.
 
    If the sets match the gates and no other filter rejects a row, the draws match the whole pass for that seed.
-   One open place goes alone, and a side with none sends the pair to the whole pass.
+   A hint with one open place draws that place alone.
+   A hint with no usable ranks leaves that side to the ordinary draw and its live gate checks.
    With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
 
    Prefills draw from the request seed and decodes from a stream seeded by its first value.

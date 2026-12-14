@@ -187,17 +187,19 @@ mod refused_places {
             true
         }
 
-        /// How many places are held refused. The count may briefly lag the bits.
+        /// A sampling hint. Concurrent updates can make it disagree with the bits.
+        #[cfg(any(test, feature = "in-process"))]
         #[must_use]
-        pub fn count(&self) -> u32 {
+        pub(crate) fn count(&self) -> u32 {
             self.count.load(Ordering::Relaxed)
         }
 
+        /// A hint can narrow a draw only when it leaves a usable range of ranks.
         #[cfg(feature = "in-process")]
         pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
             let refused = self.count() as usize;
-            (places == self.places as usize && refused != 0)
-                .then(|| (self, places.saturating_sub(refused)))
+            (places == self.places as usize && (1..places).contains(&refused))
+                .then(|| (self, places - refused))
         }
 
         /// The open place of rank `rank` in list order, leaving out `except`.

@@ -34,6 +34,7 @@ type DrawnWorkers<'a> = (
 );
 
 impl PoolRecords {
+    /// Keeps the later deadline if a failed draw met a refusal at a gate its side tests.
     pub(crate) fn refused_draw(&self, fallback: &PairFallback, now_micros: u64) {
         if matches!(fallback, PairFallback::GateRefused) {
             let until = now_micros.saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);
@@ -47,13 +48,10 @@ impl PoolRecords {
     /// byte ([`Engine::pairs_drawn`]) and ahead of the road to its draws
     /// ([`Self::decide_pair_drawn`]). The engine's own word comes first,
     /// of the kind of decision, the lists' sizes, the request and the
-    /// lists' classes ([`Engine::pairs_drawn_over`]). The prefill list's
-    /// stands behind it: no draws over the list gave up behind its host's
-    /// refusal within the last window
-    /// ([`NO_DRAW_BEHIND_A_REFUSAL_MICROS`]). It is one load and one
-    /// compare with the request's own instant, which its decision
-    /// stamped already: no clock is read. A decision told no is the whole
-    /// pass's, pick for pick, and writes nothing shared.
+    /// lists' classes ([`Engine::pairs_drawn_over`]). One load checks the
+    /// prefill list's pause ([`Self::refused_draw`]) against the request's own
+    /// instant. The decision stamped it already, so this reads no clock.
+    /// A decision told no is the whole pass's, pick for pick, and writes nothing shared.
     ///
     /// Out of line: no value of it lives in the pair's own function,
     /// which keeps a list's stamp loop in registers.

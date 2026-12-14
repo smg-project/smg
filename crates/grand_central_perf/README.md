@@ -73,7 +73,7 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `rate-limit-refused` | A request that a rate limit sheds. |
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
-| `has-capacity-set` | That host, keeping each list's refused places as a set: a side whose set holds none is open. |
+| `has-capacity-set` | The same whole pass with a host that supplies refusal hints to draws. |
 | `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
 | `half-full`, `all-but-one-full` | That pair with half the decodes full, or all but the first. |
 | `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |

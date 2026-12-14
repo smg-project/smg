@@ -72,7 +72,7 @@ control = "pair"
 
 [[cell]]
 name = "has-capacity-set"
-part = "That pair under a host that keeps each list's refused places as a set, and says a side open where its set holds none."
+part = "The same whole pass with a host that supplies refusal hints to draws."
 program = "in_process"
 args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1"
 control = "pair"
