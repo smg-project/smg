@@ -1,32 +1,10 @@
-//! The access log's line formats, written without the work the stock
-//! formats repeat per line.
+//! With file and line numbers enabled, [`JsonLine`] matches `tracing_subscriber`'s
+//! `flatten_event` output byte for byte. [`TextLine`] matches the full format with ANSI on
+//! or off except for escaping. When sanitizing, escape CR and LF in values to keep events
+//! on one line and extend stock message and error escaping to other fields.
 //!
-//! `tracing_subscriber`'s JSON format keeps a span's fields as a serialized
-//! JSON object and, every time a field is recorded after the span opened (a
-//! request span records its request id, trace id, status and latency), parses
-//! the object back, inserts the field and serializes it again; every event
-//! written under the span parses the object once more to copy it into the
-//! line's `span` and `spans` members; and the chrono timestamp formatter
-//! parses its strftime pattern on every line. [`SpanFields`] keeps a span's
-//! fields as entries it appends to and never parses, [`JsonLine`] writes the
-//! line from those entries directly, and [`UtcSeconds`] writes the timestamp
-//! from the clock's fields. The lines are byte for byte those of the stock
-//! JSON format with `flatten_event`, file and line number on (the tests run
-//! both formats over the same callsites), so nothing that reads the log
-//! changes.
-//!
-//! The stock text format writes every styled piece of a line (the span
-//! names, the field names, the `=` and `:` signs, the target, the file) as a
-//! painted `Display` of its own, each a formatting call with the style's
-//! prefix and suffix formatted around it, whether or not ANSI is on, and a
-//! span's first fields reach its field string piece by piece, so the string
-//! is reallocated at every doubling. [`TextFields`] and [`TextLine`] write
-//! the same bytes (the tests run both formats over the same callsites, with
-//! ANSI on and off) with direct writes, and a span's first fields in one,
-//! but for the characters the text format spells out in a value where the
-//! stock format writes them as they are: a line feed and a carriage return
-//! in any value, and the start of an escape sequence in a field value other
-//! than a message or an error, so that every event stays one line.
+//! Write span entries directly to avoid reparsing JSON on updates and events, and write text
+//! styles directly to avoid formatting each styled fragment separately.
 
 use std::{fmt, fmt::Write as _, io};
 
@@ -46,29 +24,20 @@ use tracing_subscriber::{
     registry::{LookupSpan, SpanRef},
 };
 
-/// The timestamp pattern of every line, as chrono spells it.
 pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
-/// Separates a span's entries in its [`FormattedFields`]. JSON never emits
-/// a raw control character (they are escaped), so the byte cannot occur
-/// inside an entry.
+/// JSON escapes control characters, so this separator cannot occur inside a span entry.
 const ENTRY_SEPARATOR: char = ENTRY_SEPARATOR_BYTE as char;
 
-/// [`ENTRY_SEPARATOR`] as the one byte it is in the entries.
 const ENTRY_SEPARATOR_BYTE: u8 = 0x1f;
 
-/// The size past which a span's entries are compacted. A request's span
-/// records each of its fields once or twice and stays well under it, so it
-/// is never compacted.
+/// Ordinary request spans record each field once or twice and stay below this byte threshold.
 const COMPACTED_ABOVE: usize = 2048;
 
-/// The keys a span's entry lists are sized for. A hint, not a bound: a span
-/// with more keys regrows them.
+/// Initial capacity only. Spans may have more keys.
 const MOST_KEYS: usize = 32;
 
-/// The timestamp of every line: [`TIME_FORMAT`] of the UTC clock, written
-/// from the clock's fields, digit by digit, instead of through a pattern
-/// parsed per line.
+/// Write UTC in [`TIME_FORMAT`] without parsing a pattern per line.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UtcSeconds;
 
@@ -78,10 +47,7 @@ impl FormatTime for UtcSeconds {
     }
 }
 
-/// The nineteen characters of a timestamp in one write. Padding six numbers
-/// through the formatting machinery took a third of a line's work, and every
-/// line carries a timestamp. A year outside 0 to 9999 keeps the formatter,
-/// whose text this writes for every year inside that range.
+/// For years 0 through 9999, match the fallback in one write without formatting six numbers.
 fn write_utc_seconds(w: &mut impl fmt::Write, time: DateTime<Utc>) -> fmt::Result {
     let (month, day) = (time.month(), time.day());
     let (hour, minute, second) = (time.hour(), time.minute(), time.second());
@@ -108,18 +74,11 @@ fn write_utc_seconds(w: &mut impl fmt::Write, time: DateTime<Utc>) -> fmt::Resul
 
 /// The two decimal digits of `value`, which is under 100.
 fn two_digits(value: u32) -> [u8; 2] {
-    // Both operands are under 10, so the casts keep them.
     [b'0' + (value / 10 % 10) as u8, b'0' + (value % 10) as u8]
 }
 
-/// The span-field format of the JSON layer: a span's entries, each
-/// `"name":value` serialized as the stock format serializes it, separated by
-/// `ENTRY_SEPARATOR` in the order they were recorded. A field recorded
-/// again is appended again; [`JsonLine`] keeps the last value and writes the
-/// entries in key order, which is what the stock format's map did. A span
-/// that records the same fields over and over does not keep every value it
-/// held: past `COMPACTED_ABOVE` bytes its entries are cut to the last of
-/// each key whenever they outgrow their allocation.
+/// Append serialized `"name":value` entries in recording order. [`JsonLine`] must match the
+/// stock map's key order and keep the last value for each key.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpanFields;
 
@@ -145,9 +104,7 @@ impl<'writer> FormatFields<'writer> for SpanFields {
         let mut visitor = SpanEntries::new(&mut writer, first);
         fields.record(&mut visitor);
         visitor.result?;
-        // The entries outgrew their allocation. Before a long text grows
-        // on, drop what later records replaced; it then has room to double
-        // again, so the walk is paid once per doubling.
+        // Compact large spans only on allocation growth so each doubling pays for one scan.
         if current.fields.capacity() != room && current.fields.len() > COMPACTED_ABOVE {
             keep_last_entries(&mut current.fields);
         }
@@ -155,10 +112,6 @@ impl<'writer> FormatFields<'writer> for SpanFields {
     }
 }
 
-/// The event format of the JSON layer: the stock JSON line (timestamp,
-/// level, the event's fields flattened, target, file, line number, the
-/// current span and the span list), with the span members written from
-/// [`SpanFields`]' entries.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JsonLine<T = UtcSeconds> {
     timer: T,
@@ -188,8 +141,7 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        // A record from the `log` facade carries its own target, file and
-        // line; the stock format reads them the same way.
+        // Use the bridged `log` record's own target, file and line when available.
         let normalized = event.normalized_metadata();
         let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
 
@@ -217,9 +169,8 @@ where
             write!(writer, ",\"line_number\":{line}")?;
         }
 
-        // The event's span: its explicit parent, else the current span; the
-        // list is the current span's scope, root first (the stock format
-        // reads both this way).
+        // Stock `span` prefers a resolved explicit parent. `spans` still follows the current
+        // span's scope from the root.
         let current = event
             .parent()
             .and_then(|id| ctx.span(id))
@@ -244,8 +195,6 @@ where
     }
 }
 
-/// One span as a JSON object: its entries, the last value of each key in key
-/// order, then its name.
 fn write_span<S>(writer: &mut Writer<'_>, span: &SpanRef<'_, S>) -> fmt::Result
 where
     S: for<'a> LookupSpan<'a>,
@@ -276,25 +225,17 @@ where
     writer.write_char('}')
 }
 
-/// The key of an entry. Field names are identifiers (the macro spells
-/// them), so it is the text up to the quote that closes it and sorts as the
-/// name sorted in the stock format's map.
+/// Macro-generated identifiers need no unescaping, so the next quote ends the key.
 fn entry_key(entry: &str) -> &str {
     entry[1..].split('"').next().unwrap_or("")
 }
 
-/// Cuts a span's entries to the last entry of each key, in the order those
-/// were recorded, with room for as much again. [`write_span`] writes the
-/// same members from either text.
-///
-/// The walk goes over the bytes from the last entry to the first. A span
-/// that records the same fields in the same order has every replaced entry
-/// where the walk expects its key, so such an entry costs one comparison.
+/// Preserve [`write_span`] output and recording order among surviving entries. Scanning
+/// backwards lets repeated fields in the same order match the expected key in one comparison.
 fn keep_last_entries(stored: &mut String) {
     let compact = {
         let text = stored.as_bytes();
-        // The last entry of each key, the latest first: where it starts,
-        // where its key ends (the closing quote included) and where it ends.
+        // Newest first. The key range includes the closing quote.
         let mut kept: Vec<(usize, usize, usize)> = Vec::with_capacity(MOST_KEYS);
         let key_of = |&(from, key_end, _): &(usize, usize, usize)| &text[from..key_end];
         let mut expected = 0;
@@ -345,19 +286,15 @@ fn keep_last_entries(stored: &mut String) {
     *stored = compact;
 }
 
-/// Where the last separator before `end` stands in `text`.
 fn last_separator(text: &[u8], end: usize) -> Option<usize> {
     memchr::memrchr(ENTRY_SEPARATOR_BYTE, &text[..end])
 }
 
-/// `value` as JSON, through the same serializer and escaping as the stock
-/// format.
 fn write_json<T: Serialize + ?Sized>(writer: &mut impl fmt::Write, value: &T) -> fmt::Result {
     serde_json::to_writer(FmtWriter(writer), value).map_err(|_| fmt::Error)
 }
 
-/// `std::io::Write` over a `fmt::Write`: serde_json writes whole UTF-8
-/// sequences, so every chunk converts.
+/// `serde_json` writes whole UTF-8 sequences, so each chunk can be forwarded as `str`.
 struct FmtWriter<'a, W: fmt::Write>(&'a mut W);
 
 impl<W: fmt::Write> io::Write for FmtWriter<'_, W> {
@@ -373,9 +310,7 @@ impl<W: fmt::Write> io::Write for FmtWriter<'_, W> {
     }
 }
 
-/// Writes a span's fields as entries (the stock span visitor's values: a
-/// `Debug` field as its debug text, `r#` stripped from a raw name, a
-/// `log.*` field of a bridged record skipped).
+/// Like the stock span visitor, strip `r#` and skip bridged `log.*` fields in `record_debug`.
 struct SpanEntries<'a, W: fmt::Write> {
     out: &'a mut W,
     first: bool,
@@ -441,8 +376,7 @@ impl<W: fmt::Write> Visit for SpanEntries<'_, W> {
     }
 }
 
-/// Writes an event's fields flattened into the line (the stock event
-/// visitor's values: a `Debug` field as its debug text, names as spelled).
+/// Keep event field names as spelled, including for `Debug` values.
 struct EventEntries<'a, W: fmt::Write> {
     out: &'a mut W,
     result: fmt::Result,
@@ -488,15 +422,12 @@ impl<W: fmt::Write> Visit for EventEntries<'_, W> {
     }
 }
 
-// The bytes of the stock text format's styles (nu_ansi_term's for bold,
-// dimmed, italic and the reset), written as they are.
+// Match the stock formatter's `nu_ansi_term` styles.
 const BOLD: &str = "\x1b[1m";
 const DIMMED: &str = "\x1b[2m";
 const ITALIC: &str = "\x1b[3m";
 const RESET: &str = "\x1b[0m";
 
-/// The level column of the stock text format: five characters, and the
-/// colour it is painted in when ANSI is on.
 fn level_column(level: Level) -> (&'static str, &'static str) {
     match level {
         Level::TRACE => ("\x1b[35m", "TRACE"),
@@ -507,8 +438,6 @@ fn level_column(level: Level) -> (&'static str, &'static str) {
     }
 }
 
-/// `text` under `style` when ANSI is on (the style's bytes, the text, the
-/// reset), the text alone otherwise.
 fn styled<W: fmt::Write + ?Sized>(out: &mut W, ansi: bool, style: &str, text: &str) -> fmt::Result {
     if ansi {
         out.write_str(style)?;
@@ -519,7 +448,6 @@ fn styled<W: fmt::Write + ?Sized>(out: &mut W, ansi: bool, style: &str, text: &s
     }
 }
 
-/// [`styled`] as a `Display`, for a piece inside a `format_args!`.
 struct Styled<'a>(bool, &'static str, &'a str);
 
 impl fmt::Display for Styled<'_> {
@@ -528,11 +456,7 @@ impl fmt::Display for Styled<'_> {
     }
 }
 
-/// Writes through to its writer with the characters a terminal could read as
-/// the start of an escape sequence spelled out, as the stock format sanitizes
-/// a message and an error: ESC, BEL, BS, FF and DEL as `\xNN`, the C1 range
-/// as `\u{NN}`. A line feed and a carriage return are spelled out as `\n` and
-/// `\r`, so every event stays one line.
+/// Match stock message and error escaping for ESC, BEL, BS, FF, DEL and C1 controls.
 struct Sanitizing<'a, W: fmt::Write + ?Sized>(&'a mut W);
 
 impl<W: fmt::Write + ?Sized> fmt::Write for Sanitizing<'_, W> {
@@ -565,8 +489,7 @@ impl<W: fmt::Write + ?Sized> fmt::Write for Sanitizing<'_, W> {
     }
 }
 
-/// A value's `Display` text, sanitized when the format sanitizes; as a
-/// `Debug` the same text (the stock lists an error's sources this way).
+/// The stock error source list uses `Display` text even in `Debug`.
 struct Sanitized<T> {
     value: T,
     sanitize: bool,
@@ -588,8 +511,6 @@ impl<T: fmt::Display> fmt::Debug for Sanitized<T> {
     }
 }
 
-/// An error's sources as the stock format lists them: `[source, its source,
-/// ...]`, each its sanitized text.
 struct Sources<'a> {
     error: &'a (dyn std::error::Error + 'static),
     sanitize: bool,
@@ -610,23 +531,13 @@ impl fmt::Display for Sources<'_> {
     }
 }
 
-/// Whether `str`'s `Debug` form is the string itself between quotes: every
-/// character printable ASCII and neither a quote nor a backslash.
 fn debug_is_quoted_verbatim(text: &str) -> bool {
     text.bytes()
         .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
 }
 
-/// Writes fields in the form of the stock text format's visitor: `name=value`
-/// entries with a space between them, the name italic and the `=` dimmed
-/// when ANSI is on, `r#` stripped from a raw name, a bridged record's `log.*`
-/// fields skipped; a `message` as its text (sanitized), a string in its
-/// `Debug` form, an error as its text with its sources listed, anything else
-/// in its `Debug` form, sanitized as the message is. The stock visitor spells
-/// out the start of an escape sequence in a message and an error alone and
-/// writes a line feed and a carriage return as they are; this one spells out
-/// all of them in every value, the message and an error among them
-/// ([`Sanitizing`]).
+/// Match the stock text visitor's field layout. Messages omit the key, other strings use `Debug`
+/// and errors list any sources. See the module docs for escaping differences.
 struct TextVisitor<'a, W: fmt::Write + ?Sized> {
     out: &'a mut W,
     ansi: bool,
@@ -646,7 +557,6 @@ impl<'a, W: fmt::Write + ?Sized> TextVisitor<'a, W> {
         }
     }
 
-    /// One entry: the space before it (not before the first), then `write`.
     fn entry(&mut self, write: impl FnOnce(&mut W, bool) -> fmt::Result) {
         if self.result.is_err() {
             return;
@@ -661,9 +571,7 @@ impl<'a, W: fmt::Write + ?Sized> TextVisitor<'a, W> {
         })();
     }
 
-    /// A `Debug` entry: a `message` as its text, sanitized when the format
-    /// sanitizes; any other field as `name=` and its value, sanitized when
-    /// `sanitize_value` holds.
+    /// Messages follow the writer's setting. `sanitize_value` applies to other fields.
     fn debug_entry(&mut self, field: &Field, value: &dyn fmt::Debug, sanitize_value: bool) {
         let name = field.name();
         if name.starts_with("log.") {
@@ -689,7 +597,6 @@ impl<'a, W: fmt::Write + ?Sized> TextVisitor<'a, W> {
     }
 }
 
-/// `name=` as the stock writes it.
 fn key<W: fmt::Write + ?Sized>(out: &mut W, ansi: bool, name: &str) -> fmt::Result {
     let name = name.strip_prefix("r#").unwrap_or(name);
     styled(out, ansi, ITALIC, name)?;
@@ -719,8 +626,7 @@ impl<W: fmt::Write + ?Sized> Visit for TextVisitor<'_, W> {
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
         let (ansi, sanitize) = (self.ansi, self.sanitize);
-        // The text and the sources are sanitized as they enter; the styling
-        // around them is the entry's own and is written as it stands.
+        // When sanitizing, escape error text and sources separately to preserve ANSI styling.
         let text = Sanitized { value, sanitize };
         match value.source() {
             Some(source) => self.debug_entry(
@@ -747,13 +653,10 @@ impl<W: fmt::Write + ?Sized> Visit for TextVisitor<'_, W> {
     }
 }
 
-/// The room on the stack for a span's first fields.
 const PIECE_BYTES: usize = 512;
 
-/// A span's first fields, formatted on the stack so that they reach the
-/// span's field string in one write, which sizes the string once (written
-/// piece by piece from empty, the string was reallocated at every doubling);
-/// a longer set spills to the heap.
+/// Buffer a span's initial fields for one write so its field string allocates once.
+/// Spill to the heap if the fields exceed the stack buffer.
 struct Piece {
     stack: [u8; PIECE_BYTES],
     len: usize,
@@ -798,10 +701,6 @@ impl fmt::Write for Piece {
     }
 }
 
-/// The span-field format of the text layer: the entries of the stock
-/// format's default field format, byte for byte but for the line breaks and
-/// escape sequence starts a value spells out, written without a styled
-/// `Display` per piece, and a span's first fields written in one piece.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextFields;
 
@@ -837,12 +736,6 @@ impl<'writer> FormatFields<'writer> for TextFields {
     }
 }
 
-/// The event format of the text layer: the stock full format's line
-/// (timestamp, level, the span scope with each span's fields, target, file
-/// and line number, the event's fields) with file and line number on, byte
-/// for byte but for the line breaks and escape sequence starts a value
-/// spells out, with ANSI on or off, written with direct writes instead of a
-/// styled `Display` per piece.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextLine<T = UtcSeconds> {
     timer: T,
