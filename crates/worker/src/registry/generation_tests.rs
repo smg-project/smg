@@ -203,7 +203,8 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
 }
 
 /// The fleet's count is the published fleet's models, plus the index's while
-/// a batch holds that fleet back; the index's count is its keys.
+/// a batch holds back a model that fleet does not show; the index's count is
+/// its keys.
 #[test]
 fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
@@ -213,13 +214,21 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
     // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
     // case states (fleet, index) inside the batch and after it.
-    let cases: [(&str, Write, [(usize, usize); 2]); 6] = [
+    let cases: [(&str, Write, [(usize, usize); 2]); 7] = [
         (
             "a model's last worker leaving",
             |registry, ids| {
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(3, 1), (1, 1)],
+            [(2, 1), (1, 1)],
+        ),
+        (
+            "another worker of a model the fleet shows",
+            |registry, _| {
+                let replica = ready_worker("http://d:8000", "m");
+                registry.register(replica).expect("registered");
+            },
+            [(2, 2), (2, 2)],
         ),
         (
             "a model emptied and served again",
@@ -228,7 +237,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 let again = ready_worker("http://d:8000", "n");
                 registry.register(again).expect("registered");
             },
-            [(4, 2), (2, 2)],
+            [(2, 2), (2, 2)],
         ),
         (
             "another writer emptying a model the batch left",
@@ -239,7 +248,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| {
                         let update = registry.global_routing_update.lock();
                         registry.workers.remove(&ids[0]);
-                        registry.membership_changed(update, false);
+                        registry.membership_changed(update, None, false);
                     });
                 });
                 registry.remove(&ids[1]).expect("removed");
@@ -247,7 +256,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
                 });
             },
-            [(3, 1), (1, 1)],
+            [(2, 1), (1, 1)],
         ),
         (
             "a new model's first worker entering",
@@ -264,7 +273,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 registry.refresh_models(&c, vec![ModelCard::new("m")]);
                 registry.remove(&ids[2]).expect("removed");
             },
-            [(3, 1), (1, 1)],
+            [(2, 1), (1, 1)],
         ),
         (
             "an untagged worker whose refreshed cards name a model",
