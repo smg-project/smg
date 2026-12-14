@@ -97,19 +97,6 @@ pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
 }
 
-#[test]
-fn a_routed_address_names_its_worker() {
-    let bed = bed_of(&[
-        ("idle", "http://127.0.0.1:7001"),
-        ("busy", "http://127.0.0.1:7002"),
-    ]);
-    assert_eq!(bed.name_of("http://127.0.0.1:7002"), Some("busy"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7001/"), Some("idle"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
-    assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
-    assert!(bed.worker("gone").is_err());
-}
-
 #[tokio::test]
 async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -331,6 +318,78 @@ async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_t
         fs::read_to_string(&target).unwrap(),
         "apiVersion: smg.policy/v1\n"
     );
+}
+
+#[tokio::test]
+async fn a_cell_changed_past_its_check_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let mut only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let cell::Step::Send(send) = &mut only.cell.script[0] else {
+        panic!("the first step is a send");
+    };
+    send.at_once = cell::AtOnce::AtMost(1);
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(
+        format!("{refused:#}"),
+        "step 1 of the script: `send.at_once` as a number is not supported yet"
+    );
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn an_invalid_selected_cell_leaves_all_run_folders_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec");
+    let mut changed = cell_in(&cells.join("changed"), "new spec");
+    changed.cell.controller = Some(None);
+    let cells = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &cells {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let fresh = root.path().join("fresh");
+    let settings = |out: &Path| suite::Settings {
+        programs: stand_ins(),
+        out: out.to_path_buf(),
+        jobs: 1,
+    };
+    for (folder, names) in [
+        (&out, vec!["changed".to_string()]),
+        (&out, vec![]),
+        (&fresh, vec![]),
+    ] {
+        let refused = suite::run(cells.clone(), &names, settings(folder)).await;
+        for (path, text) in &previous {
+            let saved = fs::read_to_string(path);
+            assert_eq!(saved.as_ref().ok(), Some(text), "{}", path.display());
+        }
+        assert!(!fresh.exists());
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "the cell changed: `controller` is not supported yet"
+        );
+    }
+    let ran = suite::run(cells, &["first".to_string()], settings(&out))
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
 }
 
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's

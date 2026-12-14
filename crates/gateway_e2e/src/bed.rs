@@ -30,6 +30,7 @@ use self::ports::{Ports, HANDED};
 pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
+pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
     files::{self, make_way},
@@ -93,28 +94,6 @@ pub fn program(path: &Path) -> Result<PathBuf> {
     })
 }
 
-/// One mock worker of a bed that is up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worker {
-    /// The cell's name of the worker.
-    pub name: String,
-    /// The address the gateway knows the worker by.
-    pub url: String,
-    /// The mock worker's admin API: its scripts and its own counts.
-    admin: String,
-    /// The worker's name in its own process, which the admin API calls it by.
-    listener: String,
-}
-
-/// What a load report counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Load {
-    /// The requests that run.
-    pub running: u64,
-    /// The requests that wait in the worker's own queue.
-    pub waiting: u64,
-}
-
 /// One program of the bed.
 struct Program {
     name: String,
@@ -142,6 +121,7 @@ impl Bed {
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
+    /// A cell that does not pass its check starts no program.
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
@@ -154,6 +134,7 @@ impl Bed {
             dir.display(),
             cell.name
         );
+        cell.cell.check()?;
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
@@ -194,12 +175,20 @@ impl Bed {
             _ports: ports,
         };
         for worker in &cell.workers {
-            bed.start_worker(&programs.mock_worker, worker, dir, (port()?, port()?))?;
+            let worker_ports = (port()?, port()?);
+            bed.start_worker(&programs.mock_worker, worker, worker_ports, dir)?;
         }
-        bed.until_workers_answer(client, deadline).await?;
-        let ports = (gateway_port, metrics_port);
-        bed.start_gateway(&programs.gateway, cell, dir, ports, client, deadline)
-            .await?;
+        bed.until_workers_ready(client, deadline).await?;
+        let gateway_ports = (gateway_port, metrics_port);
+        bed.start_gateway(
+            &programs.gateway,
+            cell,
+            dir,
+            gateway_ports,
+            client,
+            deadline,
+        )
+        .await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
         // the ports it was given.
@@ -311,24 +300,6 @@ impl Bed {
         for program in &mut self.programs {
             let _ = program.child.wait().await;
         }
-    }
-
-    /// The worker of that name in the cell.
-    pub fn worker(&self, name: &str) -> Result<&Worker> {
-        self.workers
-            .iter()
-            .find(|worker| worker.name == name)
-            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
-    }
-
-    /// The cell's name of the worker the gateway names in an answer's
-    /// routed-worker header.
-    pub fn name_of(&self, routed: &str) -> Option<&str> {
-        let routed = routed.trim_end_matches('/');
-        self.workers
-            .iter()
-            .find(|worker| worker.url == routed)
-            .map(|worker| worker.name.as_str())
     }
 }
 

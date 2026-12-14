@@ -23,8 +23,9 @@
 mod axes;
 mod bound;
 mod expectations;
-mod steps;
+mod step;
 mod topology;
+mod worker;
 
 use std::{
     collections::BTreeSet,
@@ -35,27 +36,28 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::header::HeaderName;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::Value;
 
-use self::expectations::COUNT_WORDS;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
-    steps::{
+    step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
         Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
         UntilCount, Wait,
     },
-    topology::{Controller, Gateway, Joins, Provider, Role, Wire, Worker},
+    topology::{Controller, Gateway},
+    worker::{Joins, Provider, Role, Wire, Worker},
 };
 use crate::{
     files,
-    metrics::{Metric, COUNTED_AT_DECISION},
+    metrics::COUNTED_AT_DECISION,
     suite,
+    written::{key_written, Written},
 };
 
 /// The file of a cell's workers, script and expected answers.
@@ -79,11 +81,14 @@ pub struct Cell {
     #[serde(default)]
     pub gateway: Gateway,
     /// The controller the gateways ask for each decision.
-    pub controller: Option<Controller>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub controller: Written<Controller>,
     /// The gateways' names.
-    pub gateways: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub gateways: Written<Vec<String>>,
     /// The cases the cell is not run in.
-    pub not_under: Option<Vec<NotUnder>>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub not_under: Written<Vec<NotUnder>>,
     /// The mock workers the gateway is started with, in order.
     pub workers: Vec<Worker>,
     /// The traffic, step by step.
@@ -104,21 +109,28 @@ fn first_written<const N: usize>(words: [(bool, &'static str); N]) -> Option<&'s
         .find_map(|(written, word)| written.then_some(word))
 }
 
-/// The one kind a map of kinds holds, or `refusal` where it holds none or
-/// several, a kind written as null among them.
-fn only_one<T, const N: usize>(kinds: [Option<Option<T>>; N], refusal: &str) -> Result<T, String> {
-    let mut written = kinds.into_iter().flatten();
-    match (written.next(), written.next()) {
-        (Some(Some(kind)), None) => Ok(kind),
-        _ => Err(refusal.to_string()),
-    }
+fn kind<T, K>(written: Written<T>, wrap: fn(T) -> K) -> Written<K> {
+    written.map(|value| value.map(wrap))
 }
 
-/// A field of a map of kinds that is written, null included.
-fn kind_written<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    field: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(field).map(Some)
+/// A null kind still counts. Name an unsupported one only when it is the sole choice.
+fn only_one<T, const N: usize, const M: usize>(
+    supported: [Written<T>; N],
+    unsupported: [(&str, Written<T>); M],
+    refusal: &str,
+) -> Result<T, String> {
+    let supported = supported
+        .into_iter()
+        .flatten()
+        .map(|value| value.ok_or_else(|| refusal.to_string()));
+    let unsupported = unsupported.into_iter().filter_map(|(word, written)| {
+        written.map(|value| value.ok_or_else(|| format!("`{word}` is not supported yet")))
+    });
+    let mut written = supported.chain(unsupported);
+    match (written.next(), written.next()) {
+        (Some(kind), None) => kind,
+        _ => Err(refusal.to_string()),
+    }
 }
 
 /// A cell read from its folder. Every file of a cell is read whole at
@@ -313,33 +325,7 @@ impl Cell {
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
-            let name = worker.name.as_str();
-            ensure!(
-                is_plain_name(name),
-                "the worker name `{name}` is not small letters, digits and dashes"
-            );
-            ensure!(
-                name != REQUEST_NUMBER,
-                "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
-            );
-            ensure!(
-                !COUNT_WORDS.contains(&name),
-                "the worker name `{name}` is a word of the format"
-            );
-            if let Some(word) = worker.unsupported() {
-                return Err(not_supported_yet(word))
-                    .with_context(|| format!("the worker `{name}`"));
-            }
-            ensure!(workers.insert(name), "two workers are named `{name}`");
-            // The worker's address, ports and listeners are the harness's:
-            // every flag that moves or opens one ends in one of these.
-            let listener = |word: &&String| {
-                word.starts_with("--")
-                    && (*word == "--host" || word.ends_with("-port") || word.ends_with("-count"))
-            };
-            if let Some(word) = worker.args.iter().find(listener) {
-                bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
-            }
+            worker.check(&mut workers)?;
         }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
@@ -411,7 +397,12 @@ impl Cell {
                     Condition::ReportRead(ReportRead::Every) => {
                         return Err(not_supported_yet("`report_read: every`")).with_context(at);
                     }
-                    Condition::Metric(metric) => check_metric(metric, &filled).with_context(at)?,
+                    Condition::Metric(metric) => {
+                        if let Some(word) = metric.unsupported() {
+                            return Err(not_supported_yet(word)).with_context(at);
+                        }
+                        metric.check(&filled).with_context(at)?;
+                    }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -436,9 +427,6 @@ impl Cell {
             }
             match &entry.expectation {
                 Expectation::Answers(answers) => {
-                    if let Some(word) = answers.unsupported() {
-                        return Err(not_supported_yet(word)).with_context(at);
-                    }
                     let of = answers.of.as_str();
                     ensure!(
                         !open.contains(of),
@@ -515,13 +503,6 @@ impl Cell {
                     }
                 }
                 Expectation::Received(received) => {
-                    let unsupported = first_written([
-                        (received.since.is_some(), "`received.since`"),
-                        (received.until.is_some(), "`received.until`"),
-                    ]);
-                    if let Some(word) = unsupported {
-                        return Err(not_supported_yet(word)).with_context(at);
-                    }
                     let counts = &received.counts;
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
                     if let Some(held) = held_at {
@@ -541,7 +522,7 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    check_metric(metric, &filled).with_context(at)?;
+                    metric.check(&filled).with_context(at)?;
                     let name = metric.name.as_str();
                     if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
                         bail!(
@@ -562,14 +543,6 @@ impl Cell {
     }
 }
 
-/// A series held against the cell's names, once the harness can read it.
-fn check_metric(metric: &Metric, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
-    if let Some(word) = metric.unsupported() {
-        return Err(not_supported_yet(word));
-    }
-    metric.check(filled)
-}
-
 /// Calls `read` with every text of a JSON value, at any depth.
 pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
     match value {
@@ -578,14 +551,6 @@ pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Re
         Value::Object(fields) => fields.values().try_for_each(|item| each_text(item, read)),
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
-}
-
-/// Small letters, digits and dashes, and at least one of them.
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[cfg(test)]

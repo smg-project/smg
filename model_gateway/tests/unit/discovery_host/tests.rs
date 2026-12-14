@@ -16,7 +16,7 @@ use smg_worker::{
     identity::basic::{ConnectionMode, DEFAULT_BOOTSTRAP_PORT},
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     registry::{RemoteWorkerState, WorkerId, WorkerOrigin},
-    workflow::{CreateLocalWorkerStep, WorkerKind},
+    workflow::{CreateLocalWorkerStep, WorkerKind, WorkflowHost},
 };
 use tokio::time;
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
@@ -52,6 +52,31 @@ fn the_context_stamps_its_credential_and_the_discovered_budget() {
             .connection_attempt_budget(RouterConfig::DISCOVERED_WORKER_ATTEMPTS_PER_SUCCESS)
     );
     assert_eq!(spec.max_connection_attempts, 40);
+}
+
+/// The context withholds its key from a `grpc://` address only. Each URL decides for itself, so
+/// a gRPC sibling takes no key from an HTTP worker, and a bare address is decided when probed.
+#[test]
+fn the_context_withholds_its_key_from_a_grpc_address_only() {
+    let grpc = RouterConfig::builder()
+        .api_key("router-key")
+        .grpc_connection()
+        .build_unchecked();
+    let http = RouterConfig::builder()
+        .api_key("router-key")
+        .build_unchecked();
+    for (router_config, url, key) in [
+        (http.clone(), "grpc://10.0.0.1:50051", None),
+        (http, "10.0.0.1:50051", Some("router-key")),
+        (grpc.clone(), "10.0.0.1:50051", Some("router-key")),
+        (grpc, "http://10.0.0.1:50051", Some("router-key")),
+    ] {
+        let context = app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()));
+        let mut spec = WorkerSpec::new(url);
+        context.stamp(&mut spec);
+        assert_eq!(spec.api_key.as_deref(), key, "{url}");
+        assert!(context.withholds_its_key_from_grpc());
+    }
 }
 
 /// The context answers a worker's origin as the registry holds it: `Local`

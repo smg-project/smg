@@ -309,12 +309,12 @@ fn held_over(
         loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
         let (bare, _) = whole.expect("the decision");
         let first = picked(&bare.decision).and_then(|pick| {
-            let first = pick.targets.first();
-            first.copied().ok_or(Unplaced::NoWorkers)
+            let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+            Ok((*first, pick.trace.lifted))
         });
         assert_eq!(target, first, "seed {seed}");
         match target {
-            Ok(target) => {
+            Ok((target, _)) => {
                 placed.insert(target.position as usize);
             }
             Err(Unplaced::Shed { emptied_by, .. }) => {

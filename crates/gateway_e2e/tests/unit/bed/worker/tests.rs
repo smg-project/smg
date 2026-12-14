@@ -1,4 +1,18 @@
 use super::*;
+use crate::bed::tests::bed_of;
+
+#[test]
+fn a_routed_address_names_its_worker() {
+    let bed = bed_of(&[
+        ("idle", "http://127.0.0.1:7001"),
+        ("busy", "http://127.0.0.1:7002"),
+    ]);
+    assert_eq!(bed.name_of("http://127.0.0.1:7002"), Some("busy"));
+    assert_eq!(bed.name_of("http://127.0.0.1:7001/"), Some("idle"));
+    assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
+    assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
+    assert!(bed.worker("gone").is_err());
+}
 
 #[test]
 fn a_mock_workers_command_binds_it_to_loopback() {

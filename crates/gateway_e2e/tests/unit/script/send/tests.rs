@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     bed::tests::{hanging_up, serving, with_admin},
-    script::{stream::held_open, tests::bed},
+    script::tests::bed,
 };
 
 #[test]

@@ -2,8 +2,71 @@ package smg
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestGatewayAnswerWaitRejectsOutOfRangeValues(t *testing.T) {
+	for _, wait := range []int{-1, 0, 51} {
+		config := GatewayConfig{GrandCentralAnswerWaitMs: &wait}
+		if _, err := config.Command(t.Context(), "controller:30100"); err == nil || !strings.Contains(err.Error(), "1 to 50") {
+			t.Errorf("gateway wait %d: expected the allowed range, got %v", wait, err)
+		}
+	}
+}
+
+func TestGatewayAnswerWaitReachesGatewayLaunch(t *testing.T) {
+	low, custom, high := 1, 37, 50
+	for _, tc := range []struct {
+		wait *int
+		want string
+	}{
+		{nil, ""},
+		{&low, "1"},
+		{&custom, "37"},
+		{&high, "50"},
+	} {
+		config := GatewayConfig{GrandCentralAnswerWaitMs: tc.wait}
+		cmd, err := config.Command(t.Context(), "controller:30100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"smg", "launch", "--grand-central", "on", "--grand-central-address", "controller:30100"}
+		if tc.want != "" {
+			want = append(want, "--grand-central-answer-wait-ms", tc.want)
+		}
+		if !slices.Equal(cmd.Args, want) {
+			t.Errorf("gateway arguments = %q, want %q", cmd.Args, want)
+		}
+	}
+}
+
+func TestGatewayAnswerWaitIsOmittedUnlessSet(t *testing.T) {
+	zero, low, high := 0, 1, 50
+	for _, tc := range []struct {
+		wait *int
+		want string
+	}{
+		{nil, ""},
+		{&zero, "0"},
+		{&low, "1"},
+		{&high, "50"},
+	} {
+		data, err := json.Marshal(GatewayConfig{GrandCentralAnswerWaitMs: tc.wait})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(fields["grand_central_answer_wait_ms"]); got != tc.want {
+			t.Errorf("grand_central_answer_wait_ms = %q, want %q", got, tc.want)
+		}
+	}
+}
 
 // TestClientConfig tests ClientConfig validation
 func TestClientConfig(t *testing.T) {

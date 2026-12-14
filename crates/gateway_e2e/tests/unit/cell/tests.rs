@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::*;
-use crate::metrics::Label;
 
 /// A cell file that uses every word once.
 const CELL: &str = r#"
@@ -140,18 +139,18 @@ fn a_cell_file_reads_into_its_words() {
         HeaderRule::Is("true".to_string())
     );
     assert!(answers.one_worker);
+    let Expectation::Received(received) = &cell.expect[1].expectation else {
+        panic!("the second expectation is of worker counts");
+    };
+    assert!(received.since.is_none() && received.until.is_none());
     assert_eq!(
-        cell.expect[1].expectation,
-        Expectation::Received(WorkerCounts {
-            since: None,
-            until: None,
-            counts: BTreeMap::from([("idle".to_string(), Bound::exactly(20))]),
-        })
+        received.counts,
+        BTreeMap::from([("idle".to_string(), Bound::exactly(20))])
     );
     let Expectation::Metric(metric) = &cell.expect[2].expectation else {
         panic!("the third expectation is of a metric");
     };
-    assert_eq!(metric.labels["worker"], Label::Is("${idle}".to_string()));
+    assert_eq!(metric.labels["worker"], "${idle}");
     assert_eq!(
         (metric.is, metric.min, metric.max),
         (Some(20.0), None, None)
@@ -232,16 +231,41 @@ fn a_wait_on_gateway_reads_reads_as_report_read() {
 }
 
 #[test]
-fn a_step_or_an_expectation_of_two_kinds_or_of_none_is_refused() {
+fn steps_conditions_and_expectations_require_one_kind_with_a_value() {
+    let step = "- wait: { ms: 5 }";
+    let entry = "- received: { idle: 20 }";
     for (from, to, said) in [
         (
-            "- wait: { ms: 5 }",
+            step,
             "- { wait: { ms: 5 }, send: { as: two } }",
             "a step is one of `send`, `wait`, `until`, `state_load`, ",
         ),
-        ("- wait: { ms: 5 }", "- {}", "a step is one of"),
+        (step, "- {}", "a step is one of"),
+        (step, "- wait: null", "a step is one of"),
         (
-            "- received: { idle: 20 }",
+            step,
+            "- { wait: { ms: 5 }, mark: null }",
+            "a step is one of",
+        ),
+        (step, "- { mark: null, join: ~ }", "a step is one of"),
+        (
+            step,
+            "- until: { gateway_reads: ~ }",
+            "`until` waits for one of",
+        ),
+        (
+            step,
+            "- until: { leader: ~, metric: { name: jobs, is: 1 } }",
+            "`until` waits for one of",
+        ),
+        (entry, "- received: ~", "an expectation is one of"),
+        (
+            entry,
+            "- { received: { idle: 20 }, peak: null }",
+            "an expectation is one of",
+        ),
+        (
+            entry,
             "- {}",
             "an expectation is one of `answers`, `received`, `peak` and `metric`",
         ),
@@ -351,6 +375,11 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: 20 }",
             "- received: {}",
             "it names no worker",
+        ),
+        (
+            "- received: { idle: 20 }",
+            "- received: { idle: ~ }",
+            "a count, or a map of `min` and `max`",
         ),
         (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
         (
@@ -1272,7 +1301,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (
             edited("worker: \"${idle}\" }", "policy: { not: controller } }"),
-            "entry 3 of the expected answers: `metric.labels` with `not`",
+            "the map `{ not: x }`",
         ),
         (
             answers("stream: { events: { min: 40 }, done: false, error: false }"),
@@ -1317,24 +1346,183 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             received("- received: { idle: 20 }\n    why: A reason."),
             "entry 2 of the expected answers: `why`",
         ),
+        (
+            received("- received: { idle: 20, each: { max: 3 } }"),
+            "entry 2 of the expected answers: `received.each`",
+        ),
+        (
+            received("- received: { idle: 20, fleet: 20 }"),
+            "entry 2 of the expected answers: `received.fleet`",
+        ),
+        // Written as `null`, a key is still written.
+        (top("controller:"), "`controller`"),
+        (top("gateways: ~"), "`gateways`"),
+        (top("not_under: null"), "`not_under`"),
+        (worker("wire: ~"), "the worker `idle`: `workers[].wire`"),
+        (worker("role: ~"), "the worker `idle`: `workers[].role`"),
+        (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
+        (
+            worker("provider: ~"),
+            "the worker `idle`: `workers[].provider`",
+        ),
+        (worker("joins: ~"), "the worker `idle`: `workers[].joins`"),
+        (
+            step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
+            "step 3 of the script: `state_load.rank`",
+        ),
+        (
+            edited("      count: 20\n", "      count: 20\n      via: ~\n"),
+            "step 4 of the script: `send.via`",
+        ),
+        (
+            edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
+            "step 4 of the script: `send.cancel`",
+        ),
+        (
+            edited("open: true }", "open: true, ends: ~ }"),
+            "step 1 of the script: `send.ends`",
+        ),
+        (
+            until("metric: { name: smg_held, of: ~, is: 1 }"),
+            "step 2 of the script: `metric.of`",
+        ),
+        (
+            metric("since: ~"),
+            "entry 3 of the expected answers: `metric.since`",
+        ),
+        (
+            metric("until: ~"),
+            "entry 3 of the expected answers: `metric.until`",
+        ),
+        (
+            metric("rose: ~"),
+            "entry 3 of the expected answers: `metric.rose`",
+        ),
+        (
+            answers("stream: ~"),
+            "entry 1 of the expected answers: `answers.stream`",
+        ),
+        (
+            answers("ended_before: ~"),
+            "entry 1 of the expected answers: `answers.ended_before`",
+        ),
+        (
+            answers("ended_after: ~"),
+            "entry 1 of the expected answers: `answers.ended_after`",
+        ),
+        (
+            answers("still_open: ~"),
+            "entry 1 of the expected answers: `answers.still_open`",
+        ),
+        (
+            edited(
+                "retry-after: { min: 1, max: 15 }",
+                "retry-after: { min: 1, max: 15, less_seconds_since: ~ }",
+            ),
+            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
+        ),
+        (
+            received("- received: { idle: 20 }\n    under: null"),
+            "entry 2 of the expected answers: `under`",
+        ),
+        (
+            received("- received: { idle: 20 }\n    why: ~"),
+            "entry 2 of the expected answers: `why`",
+        ),
     ];
-    for (text, key) in cases {
+    let check = |text: String, key: &str| {
         let refused = refusal(&text);
         assert!(
             refused.contains(&format!("{key} is not supported yet")),
             "{key}: {refused}"
         );
+    };
+    for (text, key) in cases {
+        check(text, key);
     }
+    for word in [
+        "mark",
+        "join",
+        "leave",
+        "restart",
+        "pause",
+        "resume",
+        "kill",
+        "health",
+        "reports",
+        "spec",
+        "load",
+        "load_rate",
+        "end_load",
+        "together",
+    ] {
+        check(step(&format!("{word}: null")), &format!("`{word}`"));
+    }
+    for word in ["overloaded", "leader", "answered", "ended"] {
+        check(until(&format!("{word}: ~")), &format!("`{word}`"));
+    }
+    check(received("- peak: null"), "`peak`");
 }
 
-/// The words a worker's counts are keyed beside are no worker's name.
+/// The later value would stand, and a word of the earlier one never be checked.
 #[test]
-fn a_worker_named_as_a_word_of_its_counts_is_refused() {
+fn a_header_or_a_label_written_twice_is_refused() {
+    let headers = |rules: &str| edited("retry-after: { min: 1, max: 15 }", rules);
+    let labels = |pairs: &str| edited("worker: \"${idle}\"", pairs);
+    let repeated = "expect[0].answers.headers: `retry-after` is written twice";
+    let cases = [
+        (
+            headers("retry-after: { min: 1, less_seconds_since: start }, retry-after: { min: 1 }"),
+            repeated,
+        ),
+        (headers("Retry-After: \"7\", retry-after: \"8\""), repeated),
+        (headers("retry-after: \"7\", RETRY-AFTER: \"8\""), repeated),
+        (headers("Retry-After: \"7\", RETRY-AFTER: \"7\""), repeated),
+        (headers("Retry-After: \"7\", retry-after: false"), repeated),
+        (
+            labels("worker: busy, worker: idle"),
+            "expect[2].metric.labels: `worker` is written twice",
+        ),
+        (
+            labels("worker: { not: busy }, worker: idle"),
+            "the map `{ not: x }` is not supported yet",
+        ),
+    ];
+    for (text, refused) in cases {
+        let got = refusal(&text);
+        assert!(got.contains(refused), "{refused}: {got}");
+    }
+    assert_eq!(
+        parse(&edited("retry-after:", "Retry-After:")).unwrap(),
+        parse(CELL).unwrap()
+    );
+    let cell = parse(&labels("worker: idle, Worker: busy")).unwrap();
+    let Expectation::Metric(metric) = &cell.expect[2].expectation else {
+        panic!("the third expectation is of a metric");
+    };
+    assert_eq!(metric.labels["worker"], "idle");
+    assert_eq!(metric.labels["Worker"], "busy");
+}
+
+#[test]
+fn reserved_count_keys_never_name_workers_even_when_null() {
     for name in ["since", "until", "each", "fleet"] {
         let refused = refusal(&edited("- name: idle", &format!("- name: {name}")));
         assert!(
             refused.contains(&format!("the worker name `{name}` is a word of the format")),
             "{name}: {refused}"
         );
+        for counts in [
+            format!("{{ idle: 20, {name}: ~ }}"),
+            format!("{{ {name}: null }}"),
+            format!("\n      {name}:"),
+        ] {
+            let text = edited("received: { idle: 20 }", &format!("received: {counts}"));
+            assert_eq!(
+                refusal(&text),
+                format!("entry 2 of the expected answers: `received.{name}` is not supported yet"),
+                "{counts}"
+            );
+        }
     }
 }

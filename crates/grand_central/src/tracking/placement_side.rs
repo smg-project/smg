@@ -537,6 +537,18 @@ impl PlacementSide {
         request: &PlaceRequest<'_>,
         wait: Duration,
     ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
+        self.decode_asked_with_cancel(objects, request, wait, None)
+    }
+
+    /// Like [`Self::decode_asked`]. If this wait is dropped after queuing
+    /// the frame, the callback receives the supplied start time.
+    pub fn decode_asked_with_cancel<'k, G: Generation>(
+        &self,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+        cancelled: Option<(Instant, fn(Instant))>,
+    ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
         let call = |of: &Of| match (self.side, of) {
             (Side::Decode, Of::Shared(pair)) => {
                 let mut pair = pair.lock();
@@ -549,7 +561,7 @@ impl PlacementSide {
             Kept::Own(of) => call(of),
             Kept::Told(told) => call(&told.lock().of),
         };
-        call.answered()
+        call.answered_with_cancel(cancelled)
     }
 
     /// [`Placement::decode_placed`], the call of the pair's decode side:
