@@ -2288,8 +2288,8 @@ mod tests {
         config
     }
 
-    /// The road production takes, read through its one choice: the formula
-    /// on x86-64 with AVX2 for `bfloat16` samples of the CLIP normalization
+    /// The road each constructor's processor takes, read through its one
+    /// choice: the formula on x86-64 with AVX2 for `bfloat16` samples of the CLIP normalization
     /// that are squares of whole sixteen-pixel steps (336, the release, and
     /// 16, 32, 48), the table for `float16`, `float32`, the other sides and
     /// crops, and a normalization the formula does not reproduce.
@@ -2298,6 +2298,10 @@ mod tests {
         let formula = cfg!(target_arch = "x86_64") && vector_unit();
         for (case, processor) in [
             ("default", LlavaNextProcessor::new()),
+            (
+                "model config alone",
+                LlavaNextProcessor::from_config(&serde_json::json!({})),
+            ),
             (
                 "reference",
                 LlavaNextProcessor::new().with_preprocessor_config(&reference_config()),
@@ -2330,6 +2334,57 @@ mod tests {
                 !processor.takes_patch_formula(EncoderDtype::BFloat16),
                 "{case}"
             );
+        }
+    }
+
+    /// The road production takes: the registry's `LlavaNextSpec` builds the
+    /// image processor once a model, with `LlavaNextProcessor::from_configs`
+    /// and then `validate`, from the model's config and its preprocessor
+    /// config. A released LLaVA-NeXT preprocessor config read by
+    /// `PreProcessorConfig::from_json`, and the same config serialized with
+    /// an engine's processor kwargs laid over it and read back by plain serde
+    /// (the gateway's second road), each give a processor whose `bfloat16`
+    /// wire takes the formula on x86-64 with AVX2.
+    #[test]
+    fn the_registry_road_settles_the_patch_formula_on_both_config_roads() {
+        let model = serde_json::json!({
+            "model_type": "llava_next",
+            "image_token_index": 32000,
+            "image_grid_pinpoints": [[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]],
+            "vision_config": {"model_type": "clip_vision_model", "image_size": 336, "patch_size": 14},
+        });
+        let released = PreProcessorConfig::from_json(
+            r#"{"aspect_ratio_setting": "anyres", "crop_size": {"height": 336, "width": 336},
+                "do_center_crop": true, "do_convert_rgb": true, "do_normalize": true,
+                "do_pad": true, "do_rescale": true, "do_resize": true,
+                "image_grid_pinpoints": [[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]],
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_processor_type": "LlavaNextImageProcessor",
+                "image_std": [0.26862954, 0.26130258, 0.27577711],
+                "processor_class": "LlavaNextProcessor", "resample": 3,
+                "rescale_factor": 0.00392156862745098, "size": {"shortest_edge": 336}}"#,
+        )
+        .unwrap();
+        let mut overlaid = serde_json::to_value(&released).unwrap();
+        overlaid["do_pad"] = serde_json::json!(true);
+        overlaid["image_mean"] = Value::Null;
+        overlaid["image_std"] = Value::Null;
+        overlaid["media_proc_cfg"] = serde_json::json!({
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+        });
+        let overlaid: PreProcessorConfig = serde_json::from_value(overlaid).unwrap();
+        for (case, config) in [("parsed", released), ("kwargs laid over", overlaid)] {
+            let processor = LlavaNextProcessor::from_configs(&model, &config);
+            processor.validate().unwrap();
+            assert_eq!(processor.sample_size(), (336, 336), "{case}");
+            assert_eq!(
+                processor.takes_patch_formula(EncoderDtype::BFloat16),
+                vector_unit(),
+                "{case}"
+            );
+            let image = lcg_rgb_image(97, 31, 38);
+            assert_the_next_wire_is_the_written_tensor(&processor, &[&image], case);
         }
     }
 
@@ -2388,6 +2443,47 @@ mod tests {
         assert_eq!(processor.sample_size(), (24, 24));
         let image = lcg_rgb_image(97, 31, 35);
         assert_the_next_wire_is_the_written_tensor(&processor, &[&image], "image size 24");
+    }
+
+    /// A processor settled for the formula at 336 whose crop then changes in
+    /// place, its stored side left as it was, writes the new sample through
+    /// the table: the formula road reads a sample size that is not its side.
+    /// Its wire is the float tensor written, in every dtype.
+    #[test]
+    fn a_crop_changed_after_the_processor_was_made_is_written_by_the_table() {
+        let mut processor = LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
+        let settled = processor.base.transforms.formula_side;
+        assert_eq!(settled.is_some(), vector_unit());
+        processor.base.transforms.crop_size = Some((24, 24));
+        assert_eq!(processor.sample_size(), (24, 24));
+        assert_eq!(processor.base.transforms.formula_side, settled);
+        let image = lcg_rgb_image(97, 31, 36);
+        assert_the_next_wire_is_the_written_tensor(&processor, &[&image], "crop 24 in place");
+    }
+
+    /// A processor settled for the formula whose base is given another
+    /// config through `LlavaProcessor::with_preprocessor_config`, the public
+    /// road that replaces the transforms, takes the table for it: that road
+    /// settles no side. The wire is the new config's float tensor written,
+    /// for a crop of 24, a normalization the formula does not reproduce, and
+    /// one it does (ImageNet's), in every dtype.
+    #[test]
+    fn a_base_given_another_config_after_the_processor_was_made_is_written_by_the_table() {
+        let mut imagenet = reference_config();
+        imagenet.image_mean = Some(vec![0.485, 0.456, 0.406]);
+        imagenet.image_std = Some(vec![0.229, 0.224, 0.225]);
+        let image = lcg_rgb_image(97, 31, 37);
+        for (case, config) in [
+            ("crop 24", crop_config(24, 24)),
+            ("tie normalization", tie_config()),
+            ("ImageNet normalization", imagenet),
+        ] {
+            let mut processor =
+                LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
+            processor.base = processor.base.with_preprocessor_config(&config);
+            assert_eq!(processor.base.transforms.formula_side, None, "{case}");
+            assert_the_next_wire_is_the_written_tensor(&processor, &[&image], case);
+        }
     }
 
     /// A normalization whose formula parts from the table in some words
