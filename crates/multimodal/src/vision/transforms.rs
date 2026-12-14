@@ -5177,7 +5177,9 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
-/// multiply-add body where the processor has the instruction.
+/// multiply-add body where the processor has the instruction and on the
+/// portable passes elsewhere; either leaves the width pass out where
+/// [`torch_aa_width_is_kept`].
 fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
@@ -5189,14 +5191,7 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        torch_aa_passes(data, in_w, x, &mut y, sample)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        torch_aa_passes_chosen(data, in_w, x, &mut y, sample)
-    }
+    torch_aa_passes_chosen(data, in_w, x, &mut y, sample)
 }
 
 /// Whether the width pass of the torch-style resize over rows of `in_w`
@@ -5222,11 +5217,9 @@ fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
 }
 
 /// [`torch_aa_passes`], or the passes that leave the width pass out where
-/// [`torch_aa_width_is_kept`]: the portable passes off x86-64. On x86-64 the
-/// fused multiply-add body chooses ([`torch_aa_passes_fma`]), and a processor
-/// without the instruction runs the width pass; this is built there for its
-/// test alone.
-#[cfg(any(not(target_arch = "x86_64"), test))]
+/// [`torch_aa_width_is_kept`]: the passes of every processor without the
+/// fused multiply-add body ([`torch_aa_passes_fma`]), which chooses the same
+/// way.
 #[inline(always)]
 fn torch_aa_passes_chosen<F: FnMut(&[f32])>(
     data: &[u8],
@@ -5554,8 +5547,7 @@ fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
 /// [`torch_aa_passes_fma`] where [`torch_aa_width_is_kept`]: the passes that
 /// leave the width pass out, out of line. A caller cannot inline the body
 /// that chooses, so the code of a caller of [`torch_aa_resize`] does not
-/// depend on the choice; a processor without the instruction runs the width
-/// pass at every width.
+/// depend on the choice.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 #[inline(never)]
@@ -10137,11 +10129,10 @@ mod tests {
 
     /// Each call site of the choice takes the passes that leave the width pass
     /// out exactly where the width is kept: through `torch_aa_resize` on the
-    /// fused multiply-add body, and with the instruction hidden, where off
-    /// x86-64 the portable passes choose and on x86-64 the width pass runs
-    /// whatever the width. A site that decides for itself fails here. The
-    /// first half needs a host with the instruction: an x86-64 host without
-    /// it runs only the second half, and there no test holds the FMA site.
+    /// fused multiply-add body, and with the instruction hidden, where the
+    /// portable passes choose. A site that decides for itself fails here. The
+    /// first half needs a host with the instruction: a host without it runs
+    /// only the second half, and there no test holds the FMA site.
     #[test]
     fn torch_aa_resize_takes_the_kept_body_where_the_width_is_kept() {
         #[cfg(target_arch = "x86_64")]
@@ -10165,10 +10156,9 @@ mod tests {
                     "{changed:?} on the FMA body"
                 );
             }
-            let without = !cfg!(target_arch = "x86_64");
             assert_eq!(
                 torch_aa_test::without_fma(|| resize(kept)).1,
-                Some(without),
+                Some(true),
                 "{kept:?} without FMA"
             );
             assert_eq!(
@@ -10179,9 +10169,9 @@ mod tests {
         }
     }
 
-    /// The portable site (`torch_aa_passes_chosen`, the passes off x86-64)
-    /// takes the kept body exactly where the width is kept, with the width
-    /// pass's bits; on x86-64 it is built for this test, which CI runs there.
+    /// The portable site (`torch_aa_passes_chosen`, the passes without the
+    /// fused multiply-add body) takes the kept body exactly where the width
+    /// is kept, with the width pass's bits.
     #[test]
     fn the_portable_passes_take_the_kept_body_where_the_width_is_kept() {
         let bytes = |_: usize, byte: u8| f32::from(byte);
