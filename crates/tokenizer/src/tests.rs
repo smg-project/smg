@@ -4431,10 +4431,9 @@ fn a_seed_s_completed_run_is_not_rewritten_by_a_later_byte() {
 
 /// Seeded sequences whose seed's decode ends in U+FFFD (a trailing byte run
 /// the decode renders as replacement characters) keep that run as decode
-/// context, and what follows streams from the whole decode. On `[Replace(▁ -> " "), ByteFallback]` a seed of `😀` and
-/// `<0xEF> <0xBF>`, then `<0xBD>`, generates `😀\u{FFFD}`; on the piece
-/// chain a seed of `€` and `<0xE2> <0x82>`, then `<0xAC>`, generates `€€`;
-/// kept and skipped.
+/// context, and what follows streams from the whole decode. On `[Replace(▁ -> " "), ByteFallback]`
+/// a seed of `😀` and `<0xEF> <0xBF>`, then `<0xBD>`, generates `😀\u{FFFD}`; on the piece chain a
+/// seed of `€` and `<0xE2> <0x82>`, then `<0xAC>`, generates `€€`; kept and skipped.
 #[test]
 fn a_seed_whose_decode_ends_in_a_replacement_character_keeps_its_run() {
     let b = |value: u8| u32::from(value) + 2;
@@ -5117,7 +5116,7 @@ fn the_end_reads_by_the_table_behind_one_stage_that_rewrites_fffd() {
 /// the end reads the run by the table, as the steps did, and sends what it
 /// sent without this change: seven `\u{FFFD}`, special tokens skipped.
 #[test]
-fn a_stream_end_behind_an_id_with_no_token_reads_by_the_table() {
+fn a_skipped_special_between_a_byte_and_an_id_with_no_token_reads_by_the_table() {
     let definition = r#"
         {
          "version": "1.0",

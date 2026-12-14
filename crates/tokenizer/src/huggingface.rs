@@ -3616,8 +3616,8 @@ impl HuggingFaceTokenizer {
     /// bytes cannot rewrite it (a literal U+FFFD in bytes among them), on
     /// every modeled chain: under a trailing `Strip(" ", 1, 0)` a generated
     /// token may then be the window's first and lose its leading space, as
-    /// it does without this change. A trailing run that is already invalid starts the
-    /// window at its first invalid byte, as the window
+    /// on a window that starts there. A trailing run that is already invalid
+    /// starts the window at its first invalid byte, as the window
     /// [`Self::lost_pending_run`] leaves for a lost run.
     fn modeled_seed_window(
         &self,
@@ -3789,15 +3789,12 @@ impl HuggingFaceTokenizer {
             .rposition(|entry| matches!(entry, Some(None)))
             .map_or(0, |index| index + 1);
         // A run that reaches the start of `held` may continue in the id
-        // before it (a byte through the decoder, or an id with no token,
-        // across which the decode joins bytes further back) or in ids the
-        // window never saw (nothing before it).
+        // before it (a byte through the decoder) or in ids the window never
+        // saw (nothing before it).
         if start == 0 {
             let continues = before.is_none_or(|id| {
-                self.has_no_token(id)
-                    || self
-                        .bytes_by_decoder(&[id], skip_special_tokens)
-                        .is_none_or(|view| matches!(view[0], Some(Some(_))))
+                self.bytes_by_decoder(&[id], skip_special_tokens)
+                    .is_none_or(|view| matches!(view[0], Some(Some(_))))
             });
             if continues {
                 return None;
