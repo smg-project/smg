@@ -160,7 +160,7 @@ commands_of() {
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.
-            echo "-p smg-grand-central --lib --features smg-grand-central/discovery"
+            echo "-p smg-grand-central --lib --features smg-grand-central/discovery,smg-grand-central/follower"
             # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
             # first line turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"

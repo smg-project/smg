@@ -63,17 +63,18 @@ use std::{
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
 use smg_peer_tls::{Connector, Peer, Refusal};
+use smg_worker::worker::{EngineDial, GrpcSendPolicy};
 use tokio::time::Instant;
 use tonic::{
     codegen::{
         http::{
-            header::{HeaderName, HeaderValue, USER_AGENT},
+            header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            Request, Response, Version,
+            HeaderMap, Request, Response, Version,
         },
         Body as _, Bytes, Service,
     },
-    ConnectError,
+    Code, ConnectError,
 };
 use tracing::{debug, info, warn};
 
@@ -118,6 +119,7 @@ const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSI
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
+    policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
 /// The response's body: h2's receive stream as an HTTP body, each data
@@ -161,11 +163,23 @@ impl Service<Request<tonic::body::Body>> for Channel {
             .headers
             .entry(USER_AGENT)
             .or_insert(HeaderValue::from_static(USER_AGENT_VALUE));
+        if let Some(authorization) = &self.shared.authorization {
+            parts.headers.insert(AUTHORIZATION, authorization.clone());
+        }
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
+        let policy = self.policy.clone();
         Box::pin(async move {
             let mut connection = shared.ready().await?;
+            // A queued call or a retained client's Abort can outlive plaintext permission.
+            if let Some(policy) = policy {
+                policy.check().map_err(|reason| {
+                    let mut status = tonic::Status::unavailable(reason);
+                    status.set_source(Arc::new(PolicyRefusal(reason)));
+                    status
+                })?;
+            }
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -200,7 +214,17 @@ pub async fn connect_channel_with_timeout(
     endpoint: &str,
     connect_timeout: Duration,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected(endpoint, connect_timeout)?;
+    connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
+}
+
+/// Like [`connect_channel_with_timeout`], with one sensitive bearer header for every call.
+/// An empty key clears it. An invalid key fails before dialing without exposing the key.
+pub async fn connect_channel_with(
+    endpoint: &str,
+    connect_timeout: Duration,
+    dial: &EngineDial,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let channel = Channel::unconnected_with(endpoint, connect_timeout, dial)?;
     channel.shared.dial(false).await?;
     Ok(channel)
 }
@@ -214,7 +238,8 @@ pub async fn connect_channel_with_tls(
     connect_timeout: Duration,
     tls: &Connector,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected_with(endpoint, connect_timeout, Some(tls))?;
+    let channel =
+        Channel::unconnected_by(endpoint, connect_timeout, &EngineDial::default(), Some(tls))?;
     channel.shared.dial(false).await?;
     Ok(channel)
 }
@@ -373,16 +398,45 @@ pub fn keep_alive_timeout_status() -> tonic::Status {
     status
 }
 
-/// The message of `status` less the peer's address, when the status is the
-/// channel's own for a dial that failed: the peer refused, the connect ran
-/// into its timeout, the host did not resolve. The status itself names the
-/// peer, so the log line of a failed call says which worker it was; an
-/// answer to a client takes this form. `None` for every other status, the
-/// worker's own included.
+#[derive(Debug)]
+struct PolicyRefusal(&'static str);
+
+impl fmt::Display for PolicyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PolicyRefusal {}
+
+/// Only the local dial's policy can supply this source. An engine can send the same words.
+pub fn policy_refusal(status: &tonic::Status) -> Option<&'static str> {
+    sources(status).find_map(|error| error.downcast_ref::<PolicyRefusal>().map(|cause| cause.0))
+}
+
+/// A worker can echo the gateway's credential in a refusal, including in stream trailers.
+pub fn credential_refusal(code: Code) -> Option<&'static str> {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
+        .then_some("the worker refused the gateway's credentials")
+}
+
+fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
+    let Some(status) = fields.get(&GRPC_STATUS) else {
+        return false;
+    };
+    if let Some(message) = credential_refusal(Code::from_bytes(status.as_bytes())) {
+        fields.insert("grpc-message", HeaderValue::from_static(message));
+        fields.remove("grpc-status-details-bin");
+    }
+    true
+}
+
+/// The client gets a local dial or policy failure without the peer address kept for logs.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
         .find_map(DialFailure::of)
         .map(DialFailure::without_peer)
+        .or_else(|| policy_refusal(status))
 }
 
 /// Why this side refused the worker's certificate, when that is what
@@ -439,10 +493,16 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 
 // --- the channel's own machinery --------------------------------------------
 
-struct Shared {
+pub(crate) struct Shared {
     /// The origin: the scheme (`http`, or `https` under TLS) and authority
     /// of every call's URI.
     origin: Uri,
+    /// The worker's API key as every call's `authorization` header, made
+    /// once and marked sensitive (HPACK never indexes it, and its debug
+    /// form holds no part of it); `None` for a worker that states no key.
+    /// It replaces an `authorization` a call's own metadata carries: the
+    /// worker's key is the channel's.
+    authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     /// The dial of an `https` origin; `None` for a plain one.
     tls: Option<Connector>,
@@ -499,53 +559,41 @@ impl Drop for RenewalDialOver {
 impl Channel {
     /// A channel to `endpoint` that dials on its first call, a TLS endpoint
     /// by the process's dial.
+    #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
-        Self::unconnected_with(endpoint, connect_timeout, tls_dial().as_ref())
+        Self::unconnected_with(endpoint, connect_timeout, &EngineDial::default())
     }
 
-    /// A channel to `endpoint` that dials on its first call, a TLS endpoint
-    /// by `tls`. A TLS endpoint without a dial is refused here, before any
-    /// dial, in words that say what is missing.
+    /// A channel to `endpoint` that dials on its first call, every call
+    /// carrying the API key of `dial`, a TLS endpoint by the process's
+    /// dial.
     pub(crate) fn unconnected_with(
         endpoint: &str,
         connect_timeout: Duration,
+        dial: &EngineDial,
+    ) -> Result<Self, BoxError> {
+        Self::unconnected_by(endpoint, connect_timeout, dial, tls_dial().as_ref())
+    }
+
+    /// [`Self::unconnected_with`], a TLS endpoint by `tls`. A TLS endpoint
+    /// without a dial is refused here, before any dial, in words that say
+    /// what is missing.
+    pub(crate) fn unconnected_by(
+        endpoint: &str,
+        connect_timeout: Duration,
+        dial: &EngineDial,
         tls: Option<&Connector>,
     ) -> Result<Self, BoxError> {
-        let origin = origin_of(endpoint)?;
-        if origin.scheme_str() != Some("https") && TLS_ONLY.load(Ordering::Acquire) {
-            return Err(format!(
-                "{}: the process dials its engines under TLS alone, and the endpoint is not \
-                 grpcs:// (https://)",
-                peer_of(&origin)
-            )
-            .into());
+        let key = checked_key(dial)?.map(Arc::as_ref);
+        let shared = Shared::unconnected_by(endpoint, connect_timeout, key, tls)?;
+        Ok(Self::from_shared(shared, dial))
+    }
+
+    pub(crate) fn from_shared(shared: Arc<Shared>, dial: &EngineDial) -> Self {
+        Self {
+            shared,
+            policy: dial.policy_guard().cloned(),
         }
-        let tls = if origin.scheme_str() == Some("https") {
-            let Some(tls) = tls else {
-                return Err(format!(
-                    "{}: a grpcs (https) endpoint is dialled under TLS and no TLS dial is set: \
-                     it needs a client certificate, its key and the trust roots",
-                    peer_of(&origin)
-                )
-                .into());
-            };
-            Some(tls.clone())
-        } else {
-            None
-        };
-        Ok(Self {
-            shared: Arc::new(Shared {
-                origin,
-                connect_timeout,
-                tls,
-                refused: Mutex::new(None),
-                models: Mutex::new(None),
-                live: Mutex::new(None),
-                dial: tokio::sync::Mutex::new(None),
-                dials: AtomicU64::new(0),
-                renewal_dial: Mutex::default(),
-            }),
-        })
     }
 
     /// The peer as the diagnostics name it: host and port.
@@ -685,6 +733,28 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
     Ok(Uri::from_parts(parts)?)
 }
 
+const INVALID_KEY: &str = "the worker's API key is not a valid header value";
+
+pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
+    if dial.key_unsent() {
+        return Err(INVALID_KEY);
+    }
+    Ok(dial.shared_api_key())
+}
+
+/// `key` as an `authorization` header value, `Bearer KEY`, as an HTTP
+/// worker's key goes on every request to it, marked sensitive. The error
+/// names no part of the key.
+fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
+    // A field value ends in no space or tab (RFC 9113 8.2.1).
+    if key.ends_with([' ', '\t']) {
+        return Err(INVALID_KEY.into());
+    }
+    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID_KEY)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// What the diagnostics call `origin`'s peer: host and port, never the
 /// origin whole (a worker URL may carry userinfo, which no log line or
 /// error gets).
@@ -703,6 +773,63 @@ fn port_of(origin: &Uri) -> u16 {
 }
 
 impl Shared {
+    /// What a channel to `endpoint` shares, before its first dial: every
+    /// call carries `key`, and a TLS endpoint is dialled by the process's
+    /// dial.
+    pub(crate) fn unconnected(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+    ) -> Result<Arc<Self>, BoxError> {
+        Self::unconnected_by(endpoint, connect_timeout, key, tls_dial().as_ref())
+    }
+
+    /// [`Self::unconnected`], a TLS endpoint by `tls`. The key is read
+    /// first: one that no header carries fails before the endpoint is
+    /// looked at, in words that hold no part of it.
+    fn unconnected_by(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+        tls: Option<&Connector>,
+    ) -> Result<Arc<Self>, BoxError> {
+        let authorization = key.map(bearer).transpose()?;
+        let origin = origin_of(endpoint)?;
+        if origin.scheme_str() != Some("https") && TLS_ONLY.load(Ordering::Acquire) {
+            return Err(format!(
+                "{}: the process dials its engines under TLS alone, and the endpoint is not \
+                 grpcs:// (https://)",
+                peer_of(&origin)
+            )
+            .into());
+        }
+        let tls = if origin.scheme_str() == Some("https") {
+            let Some(tls) = tls else {
+                return Err(format!(
+                    "{}: a grpcs (https) endpoint is dialled under TLS and no TLS dial is set: \
+                     it needs a client certificate, its key and the trust roots",
+                    peer_of(&origin)
+                )
+                .into());
+            };
+            Some(tls.clone())
+        } else {
+            None
+        };
+        Ok(Arc::new(Self {
+            origin,
+            authorization,
+            connect_timeout,
+            tls,
+            refused: Mutex::new(None),
+            models: Mutex::new(None),
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            renewal_dial: Mutex::default(),
+        }))
+    }
+
     /// The connection the clones share, if there is one.
     fn live(&self) -> Option<Connection> {
         self.live
@@ -972,8 +1099,8 @@ async fn exchange(
     })
     .await?
     .map_err(|e| end.failure(e))?;
-    let (parts, stream) = head.into_parts();
-    if stream.is_end_stream() || parts.headers.contains_key(&GRPC_STATUS) {
+    let (mut parts, stream) = head.into_parts();
+    if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
     Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
@@ -1159,7 +1286,10 @@ impl http_body::Body for RecvBody {
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
-            Some(trailers) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+            Some(mut trailers) => {
+                redact_grpc_status(&mut trailers);
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+            }
             None => Poll::Ready(None),
         }
     }

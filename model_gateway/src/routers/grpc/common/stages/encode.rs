@@ -50,8 +50,12 @@ use smg_grpc_client::{
 #[cfg(test)]
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
+    connection::http_client::STALE_POOL_TLS_POLICY,
+    identity::basic::{
+        is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
+    },
     pd::prepared_input,
+    worker::EngineDial,
 };
 use tracing::error;
 use uuid::Uuid;
@@ -319,11 +323,16 @@ impl PreparedEncodeItem {
                     .unwrap_or_default();
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
+                    // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
+                    EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
+                        Err(STALE_POOL_TLS_POLICY.to_string())
+                    }
                     EncodeTarget::Grpc => {
                         let models: Vec<&str> = worker.metadata().spec.model_names().collect();
                         send_tokenspeed_encode_rpc(
-                            worker.url().to_string(),
+                            worker.base_url(),
                             &models,
+                            EngineDial::for_worker(worker)?,
                             request,
                             count,
                         )

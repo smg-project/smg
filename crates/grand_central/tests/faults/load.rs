@@ -64,7 +64,11 @@ pub struct Load {
 
 impl Load {
     pub fn start(gateways: [SocketAddr; 2], rate: u32) -> Self {
-        Self::drive(gateways, rate, chat)
+        Self::drive(gateways, rate, |gateway, id| chat(gateway, Some(id)))
+    }
+
+    pub fn through(proxy: SocketAddr, rate: u32) -> Self {
+        Self::drive([proxy; 2], rate, |gateway, _| chat(gateway, None))
     }
 
     fn drive<F>(
@@ -189,6 +193,19 @@ impl Outcomes {
             .collect()
     }
 
+    pub fn unnamed(&self, fleet: &[&str]) -> Vec<&Outcome> {
+        self.0
+            .iter()
+            .filter(|outcome| outcome.status == Ok(200))
+            .filter(|outcome| {
+                outcome
+                    .route
+                    .as_ref()
+                    .is_none_or(|(_, _, worker, _)| !fleet.contains(&worker.as_str()))
+            })
+            .collect()
+    }
+
     pub fn routes(&self) -> HashMap<usize, (SocketAddr, &str, WriteTimes)> {
         self.0
             .iter()
@@ -197,6 +214,21 @@ impl Outcomes {
                 (*id, (*gateway, worker.as_str(), write.clone()))
             })
             .collect()
+    }
+}
+
+/// The requests `admission` holds on the controller's metrics `page`, and an error for
+/// none: the driver skips sends it misses, so only a held request shows overload.
+pub fn held_over_room(page: &str, admission: &str) -> Result<u32, String> {
+    let gauge = format!("smg_policy_admission_held{{admission=\"{admission}\"}} ");
+    let held = page
+        .lines()
+        .find_map(|line| line.strip_prefix(gauge.as_str()))
+        .ok_or_else(|| format!("the leader reported no held gauge for {admission}"))?;
+    match held.parse::<u32>() {
+        Ok(0) => Err(format!("the leader held no request for {admission}")),
+        Ok(count) => Ok(count),
+        Err(_) => Err(format!("invalid held count for {admission}: {held:?}")),
     }
 }
 
@@ -213,15 +245,20 @@ async fn write_request(
     Ok(started..=Instant::now().into_std())
 }
 
-async fn chat(gateway: SocketAddr, id: usize) -> Result<(u16, Option<String>, WriteTimes), String> {
+async fn chat(
+    gateway: SocketAddr,
+    request_id: Option<usize>,
+) -> Result<(u16, Option<String>, WriteTimes), String> {
     let body = format!(
         r#"{{"model":"{MODEL}","max_tokens":4,"messages":[{{"role":"user","content":"hello"}}]}}"#
     );
     let mut stream = TcpStream::connect(gateway)
         .await
         .map_err(|error| format!("connect {gateway}: {error}"))?;
+    let request_header =
+        request_id.map_or_else(String::new, |id| format!("X-Request-Id: {id}\r\n"));
     let request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\nX-Request-Id: {id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\n{request_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let write = write_request(&mut stream, request.as_bytes()).await?;
@@ -230,12 +267,12 @@ async fn chat(gateway: SocketAddr, id: usize) -> Result<(u16, Option<String>, Wr
         .read_to_end(&mut response)
         .await
         .map_err(|error| error.to_string())?;
-    let (status, worker) = answer_of(&response, id)?;
+    let (status, worker) = answer_of(&response, request_id)?;
     Ok((status, worker, write))
 }
 
-/// A 200 needs the whole framed assistant reply for this request.
-fn answer_of(response: &[u8], id: usize) -> Result<(u16, Option<String>), String> {
+/// A 200 needs the whole framed assistant reply and must match a supplied request ID.
+fn answer_of(response: &[u8], request_id: Option<usize>) -> Result<(u16, Option<String>), String> {
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -252,7 +289,7 @@ fn answer_of(response: &[u8], id: usize) -> Result<(u16, Option<String>), String
         let body = framed_body(&head, &response[split + 4..])?;
         let chat: ChatCompletionResponse = serde_json::from_slice(&body)
             .map_err(|error| format!("a 200 with no chat completion: {error}"))?;
-        if chat.id != format!("chatcmpl-{id}") {
+        if let Some(id) = request_id.filter(|id| chat.id != format!("chatcmpl-{id}")) {
             return Err(format!("request {id} got completion {}", chat.id));
         }
         let answered = chat.object == "chat.completion"
@@ -336,19 +373,21 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
     const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"mock"},"finish_reason":"stop"}]}"#;
     const TEXT: &str = r#"{"id":"chatcmpl-7","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
+    let another_id = CHAT.replace("chatcmpl-7", "chatcmpl-8");
+    let another_reply = format!(
+        "{HEAD}content-length: {}\r\n\r\n{another_id}",
+        another_id.len()
+    );
+    assert_eq!(
+        answer_of(another_reply.as_bytes(), None),
+        Ok((200, Some("http://127.0.0.1:9".to_owned())))
+    );
     let rows = [
         (
             format!("{HEAD}content-length: {}\r\n\r\n{CHAT}", CHAT.len()),
             Some(200),
         ),
-        (
-            format!(
-                "{HEAD}content-length: {}\r\n\r\n{}",
-                CHAT.len(),
-                CHAT.replace("chatcmpl-7", "chatcmpl-8")
-            ),
-            None,
-        ),
+        (another_reply, None),
         (
             format!(
                 "{HEAD}content-length: {}\r\n\r\n{}",
@@ -398,7 +437,7 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
         ),
     ];
     assert_eq!(
-        answer_of(rows[0].0.as_bytes(), 7).map(|(_, worker)| worker),
+        answer_of(rows[0].0.as_bytes(), Some(7)).map(|(_, worker)| worker),
         Ok(Some("http://127.0.0.1:9".to_owned()))
     );
     for (field, replacement) in [
@@ -413,10 +452,10 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
     ] {
         let body = CHAT.replace(&format!(r#""{field}""#), replacement);
         let response = format!("{HEAD}content-length: {}\r\n\r\n{body}", body.len());
-        assert!(answer_of(response.as_bytes(), 7).is_err(), "{body}");
+        assert!(answer_of(response.as_bytes(), Some(7)).is_err(), "{body}");
     }
     for (response, expected) in rows {
-        let counted = answer_of(response.as_bytes(), 7)
+        let counted = answer_of(response.as_bytes(), Some(7))
             .ok()
             .map(|(status, _)| status);
         assert_eq!(counted, expected, "{response:?}");
@@ -440,7 +479,7 @@ async fn the_worker_receives_the_chat_id_and_returns_a_complete_reply() {
         .parse()
         .expect("the worker address");
     let started = Instant::now().into_std();
-    let (status, worker, write) = chat(addr, 42).await.expect("a complete reply");
+    let (status, worker, write) = chat(addr, Some(42)).await.expect("a complete reply");
     assert_eq!((status, worker), (200, None));
     let ended = Instant::now().into_std();
     assert!((started..ended).contains(write.start()));
@@ -491,6 +530,33 @@ async fn the_driver_skips_sends_missed_during_a_stall() {
             "replayed a send after {periods} periods"
         );
         load.stop().await;
+    }
+}
+
+#[test]
+fn only_a_request_the_admission_holds_shows_a_load_beyond_the_room() {
+    use std::fmt::Write as _;
+
+    for (gauge, expected) in [
+        (Some("1"), Some(1)),
+        (Some("42"), Some(42)),
+        (Some("0"), None),
+        (Some("-1"), None),
+        (Some("unknown"), None),
+        (None, None),
+    ] {
+        let mut page = String::from(
+            "smg_policy_admission_held{admission=\"other\"} 4\n\
+             smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 80\n",
+        );
+        if let Some(gauge) = gauge {
+            writeln!(
+                page,
+                "smg_policy_admission_held{{admission=\"gate\"}} {gauge}"
+            )
+            .expect("write the gauge");
+        }
+        assert_eq!(held_over_room(&page, "gate").ok(), expected, "{page}");
     }
 }
 

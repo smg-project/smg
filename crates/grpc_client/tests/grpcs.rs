@@ -31,6 +31,7 @@ use smg_peer_tls::{
     testing::{check_dates_ahead, lines, Authority, Pair, ENGINE, GATEWAY, ROUTER},
     Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM, RETIRE_GRACE,
 };
+use smg_worker::worker::EngineDial;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -312,7 +313,11 @@ async fn a_grpcs_worker_serves_a_streamed_call() {
     // channel of the pool; the one named for the worker's model answers
     // the call itself (the mock serves no encoder).
     let encode = |models: &'static [&'static str]| {
-        let client = TokenSpeedEncoderClient::connect_cached_for(&engine.url, models);
+        let client = TokenSpeedEncoderClient::connect_cached_for(
+            &engine.url,
+            models,
+            &EngineDial::default(),
+        );
         async move {
             client
                 .expect("a pooled channel")

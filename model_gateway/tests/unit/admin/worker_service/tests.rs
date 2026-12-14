@@ -1302,13 +1302,15 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
 }
 
 #[tokio::test]
-async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_body_states() {
+async fn a_keyed_grpc_worker_requires_a_grpc_url_on_post_put_and_patch() {
     use openai_protocol::worker::ConnectionMode;
-    use smg_worker::identity::metadata::KEYED_GRPC_NEEDS_TLS;
 
     let registry = Arc::new(WorkerRegistry::new());
-    let url = "grpc://engine:50051";
-    register_worker(&registry, url, Some("m"));
+    let url = "engine:50051";
+    let bare = BasicWorkerBuilder::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    registry.register(Arc::new(bare)).expect("bare gRPC worker");
     let id = registry.reserve_id_for_url(url);
     let dial_url = "http://scheduler:50051";
     let scheduler = BasicWorkerBuilder::new(dial_url)
@@ -1334,11 +1336,13 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_bod
     let patch = || serde_json::from_value(json!({"api_key": "worker-secret"})).expect("PATCH");
     let mut declared = keyed(dial_url);
     declared.connection_mode = ConnectionMode::Grpc;
+    let mut ranked = keyed("grpc://other:50051@0");
+    ranked.dp_base_url = Some("http://other:50051".to_owned());
     for error in [
         service
-            .create_worker(keyed("grpc://other:50051"))
+            .create_worker(ranked)
             .await
-            .expect_err("POST"),
+            .expect_err("POST with an HTTP dial URL"),
         service
             .replace_worker(id.as_str(), keyed(url))
             .await
@@ -1365,13 +1369,122 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_bod
             .expect_err("PATCH of a gRPC data-parallel group"),
     ] {
         assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
-        assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
+        assert!(
+            error.to_string().contains("explicit grpc:// URL"),
+            "{error}"
+        );
         assert!(!error.to_string().contains("worker-secret"));
     }
-    assert!(matches!(
-        service.create_worker(keyed("https://other:50051")).await,
-        Err(WorkerServiceError::QueueNotInitialized)
-    ));
+    for url in ["https://other:50051", "grpc://other:50051"] {
+        assert!(matches!(
+            service.create_worker(keyed(url)).await,
+            Err(WorkerServiceError::QueueNotInitialized)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn malformed_grpc_keys_reach_neither_reservations_nor_jobs() {
+    use openai_protocol::worker::ConnectionMode;
+
+    use crate::app_context::testing::create_test_app_context;
+
+    let context = create_test_app_context();
+    let (queue, mut next) = QueueTest::recording(&context);
+    context.worker_job_queue.set(queue).expect("empty queue");
+    let registry = &context.worker_registry;
+    let service = &context.worker_service;
+    let new = "grpc://new:50051";
+    let live = "grpc://live:50051";
+    let worker = BasicWorkerBuilder::new(live)
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("working")
+        .build();
+    let id = registry.register(Arc::new(worker)).expect("live worker");
+    for key in ["secret ", "secret\t", "sec\nret", "secret\u{7f}"] {
+        let spec = |url: &str| {
+            let mut spec = worker_spec(url);
+            spec.api_key = Some(key.to_owned());
+            spec
+        };
+        let patch = serde_json::from_value(json!({"api_key": key})).expect("PATCH");
+        for error in [
+            service.create_worker(spec(new)).await.expect_err("POST"),
+            service
+                .replace_worker(id.as_str(), spec(live))
+                .await
+                .expect_err("PUT"),
+            service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("PATCH"),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+            assert!(error.to_string().contains("gRPC header"), "{error}");
+            assert!(!error.to_string().contains("sec"));
+        }
+        assert!(registry.get_id_by_url_or_reservation(new).is_none());
+        assert!(next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_key_patch_is_checked_before_queueing() {
+    use openai_protocol::worker::ConnectionMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "grpc://encoder:50051";
+    let rank = BasicWorkerBuilder::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .api_key("working")
+        .build();
+    let rank_id = registry.register(Arc::new(rank)).expect("rank");
+    let group_id = registry.reserve_id_for_url(url);
+    let bare_group_id = registry.reserve_id_for_url("encoder:50051");
+    let http_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://encoder:50051").build(),
+        ))
+        .expect("HTTP worker");
+    assert_eq!(
+        registry.get_id_by_url("encoder:50051"),
+        Some(http_id.clone())
+    );
+    let zmq = BasicWorkerBuilder::new("tcp://scheduler:50052")
+        .connection_mode(ConnectionMode::Zmq)
+        .build();
+    let zmq_id = registry.register(Arc::new(zmq)).expect("ZMQ worker");
+    let service = make_service(registry);
+    for (id, needs_grpc_header) in [
+        (rank_id, true),
+        (group_id, true),
+        (bare_group_id, true),
+        (http_id, false),
+        (zmq_id, false),
+    ] {
+        for (key, valid) in [
+            ("replacement ", false),
+            ("replacement\t", false),
+            ("replacement\n", false),
+            ("replacement\u{7f}", false),
+            ("replacement", true),
+            ("", true),
+        ] {
+            let patch = serde_json::from_value(json!({"api_key": key})).expect("PATCH");
+            let error = service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("no job queue");
+            if valid || !needs_grpc_header {
+                assert!(matches!(error, WorkerServiceError::QueueNotInitialized));
+            } else {
+                assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+                assert!(error.to_string().contains("gRPC header"), "{error}");
+                assert!(!error.to_string().contains("replacement"));
+            }
+        }
+    }
 }
 
 /// A discovered worker's spec and labels are changed at its discovery

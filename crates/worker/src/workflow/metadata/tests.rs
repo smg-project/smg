@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use super::*;
 use crate::{
-    identity::metadata::KEYED_GRPC_NEEDS_TLS,
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
         host::testing::{serve_json_routes, serve_router, worker_client},
@@ -611,17 +610,30 @@ const GRPC_RUNTIME: RuntimeType = HTTP_RUNTIMES[0].runtime;
 const GRPC_URL: &str = "grpc://worker-a:9000";
 
 #[tokio::test]
-async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
+async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
     let connector = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
     let client = worker_client();
     let port = RefusedAddress::reserve();
     let grpc = format!("grpc://{}", port.addr());
     let grpcs = format!("GRPCS://{}", port.addr());
-    for (url, mode) in [
-        (GRPC_URL, ConnectionMode::Grpc),
-        ("http://worker-a:9000", ConnectionMode::Grpc),
-        (grpc.as_str(), ConnectionMode::Http),
-        (grpcs.as_str(), ConnectionMode::Http),
+    for (url, mode, reason) in [
+        (
+            "http://worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (
+            "worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
+        (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            "authenticated TLS",
+        ),
     ] {
         let error = discover_engine_labels(
             &client,
@@ -633,11 +645,8 @@ async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
             true,
         )
         .await
-        .expect_err("the gRPC read takes no key");
-        assert!(
-            error.contains(KEYED_GRPC_NEEDS_TLS),
-            "{url} {mode}: {error}"
-        );
+        .expect_err("the requested transport is refused");
+        assert!(error.contains(reason), "{url} {mode}: {error}");
         assert!(!error.contains("worker-secret"));
         assert_eq!(connector.connects(), 0);
     }

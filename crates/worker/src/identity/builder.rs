@@ -9,7 +9,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::DecodingLabels,
+    metadata::{DecodingLabels, WorkerKeyCheck},
 };
 use crate::{
     connection::{
@@ -51,6 +51,7 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
+    key_check: WorkerKeyCheck,
     /// Resolved health config (router defaults + per-worker overrides).
     /// If not set, falls back to `HealthCheckConfig::default()`.
     health_config: Option<HealthCheckConfig>,
@@ -118,6 +119,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            key_check: WorkerKeyCheck::default(),
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
@@ -138,6 +140,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
         }
+    }
+
+    /// A rebuild keeps the discovery address even when detection added a scheme to the URL.
+    pub fn check_replacement_key(worker: &dyn Worker, key: &str) -> Result<(), &'static str> {
+        let default = WorkerKeyCheck::default();
+        let previous = worker.as_any().downcast_ref::<BasicWorker>();
+        let policy = previous.map_or(&default, |worker| &worker.key_check);
+        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
     }
 
     /// A builder over a live worker's resolved state: the spec, HTTP/2, the
@@ -165,6 +175,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // `from_spec` starts on the built-in breaker config; with the live one
         // the registry's replacement adopts the live breaker and its state.
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             builder
@@ -204,6 +215,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.spec.api_key = Some(api_key.into());
         self
+    }
+
+    /// Detection can add a scheme to a bare address. Only the original can authorize the key.
+    pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
+        self.key_check = WorkerKeyCheck::discovered_at(original);
+        self.api_key(key)
     }
 
     /// Set the worker type (Regular, Prefill, or Decode)
@@ -482,6 +499,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
+        self.key_check.validate(&mut self.spec);
+
         // bootstrap_host is a PD/TCP-disaggregation concept (a host:port peer),
         // so derive it only for transports that carry a host. An ipc:// ZMQ
         // worker has no host; leave bootstrap_host empty rather than forcing the
@@ -515,7 +534,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: Arc::new(self.discovered_labels),
         };
 
-        let engine_connector = if metadata.spec.check_key().is_ok() {
+        let engine_connector = if self.key_check.result().is_ok() {
             self.engine_connector.or_else(D::default_connector)
         } else {
             self.engine_connection = None;
@@ -567,6 +586,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
+            grpc_dial: Default::default(),
+            key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
@@ -644,40 +665,132 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{
-        connection::client_factory::http_client,
-        identity::{basic::Worker, metadata::KEYED_GRPC_NEEDS_TLS},
-    };
+    use crate::{connection::client_factory::http_client, identity::basic::Worker};
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
 
-    /// A key is refused at a `grpcs://` worker as at a `grpc://` one. The
-    /// reason says the rule and what to do. It asks for no TLS: a worker
-    /// dialled under TLS has it, and one dialled in plain text would gain
-    /// nothing by it.
     #[test]
-    fn a_keyed_grpc_worker_is_told_to_register_without_its_key() {
+    fn a_rebuild_checks_the_new_key_against_the_original_address() {
+        use crate::test_support::NoEngine;
+
+        let grpc = "grpc://worker:50051";
+        let bare = "worker:50051";
+        for (original, first, next, allowed) in [
+            (Some(grpc), "bad ", "valid", true),
+            (None, "bad ", "valid", true),
+            (None, "bad ", "", true),
+            (None, "valid", "bad ", false),
+            (Some(bare), "bad ", "valid", false),
+            (Some(bare), "first", "valid", false),
+            (Some(bare), "", "valid", false),
+            (Some(bare), "first", "", true),
+        ] {
+            let builder = BasicWorkerBuilder::new(grpc).connection_mode(ConnectionMode::Grpc);
+            let initial = match original {
+                Some(address) => builder.discovery_api_key(address, first),
+                None => builder.api_key(first),
+            };
+            let worker: Arc<dyn Worker> = Arc::new(initial.build());
+            assert_eq!(
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), next).is_ok(),
+                allowed,
+                "{original:?}, {first:?} -> {next:?}"
+            );
+            let corrected: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::carrying(&worker)
+                    .api_key(next)
+                    .engine_connection(NoEngine)
+                    .build(),
+            );
+            let carried = BasicWorkerBuilder::carrying(&corrected)
+                .engine_connection(NoEngine)
+                .build();
+            for held in [corrected.as_ref(), &carried] {
+                assert_eq!(
+                    held.engine_connection_if_initialized().is_some(),
+                    allowed,
+                    "{original:?}, {first:?} -> {next:?}"
+                );
+                if allowed && !next.is_empty() {
+                    assert_eq!(held.api_key().map(String::as_str), Some(next));
+                } else if original.is_some() || next.is_empty() {
+                    assert!(held.api_key().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+        use crate::{test_support::NoEngine, worker::EngineDial};
+
+        let grpc = "grpc://worker:50051";
+        for (original, key, allowed) in [
+            (grpc, "key", true),
+            ("worker:50051", "key", false),
+            (grpc, "bad ", false),
+            ("worker:50051", "", true),
+        ] {
+            let builder = || BasicWorkerBuilder::new(grpc).engine_connection(NoEngine);
+            for worker in [
+                builder()
+                    .discovery_api_key(original, key)
+                    .connection_mode(ConnectionMode::Grpc),
+                builder()
+                    .connection_mode(ConnectionMode::Grpc)
+                    .discovery_api_key(original, key),
+            ] {
+                let worker: Arc<dyn Worker> = Arc::new(worker.build());
+                let rebuilt = BasicWorkerBuilder::carrying(&worker)
+                    .engine_connection(NoEngine)
+                    .build();
+                for held in [worker.as_ref(), &rebuilt] {
+                    assert_eq!(EngineDial::for_worker(held).is_ok(), allowed, "{original}");
+                    assert_eq!(
+                        held.api_key().is_some(),
+                        allowed && !key.is_empty(),
+                        "{original}"
+                    );
+                    assert_eq!(
+                        held.engine_connection_if_initialized().is_some(),
+                        allowed,
+                        "{original}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A key is refused at a worker dialled under TLS. The reason says the
+    /// rule and what to do. It asks for no TLS: such a worker has it.
+    #[test]
+    fn a_keyed_worker_under_tls_is_told_to_register_without_its_key() {
         use crate::identity::metadata::{check_worker_key, KEYED_GRPC_NEEDS_TLS};
 
-        for url in ["grpc://worker:50051", "grpcs://worker:50051"] {
-            let reason = check_worker_key(url, None, true).expect_err("a keyed gRPC worker");
+        for (url, mode) in [
+            ("grpcs://worker:50051", None),
+            ("grpcs://worker:50051", Some(ConnectionMode::Grpc)),
+            ("https://worker:50051", Some(ConnectionMode::Grpc)),
+        ] {
+            let reason = check_worker_key(url, mode, true).expect_err("a keyed worker under TLS");
             assert_eq!(reason, KEYED_GRPC_NEEDS_TLS, "{url}");
-            assert!(reason.contains("takes no API key"), "{url}: {reason}");
+            assert!(reason.contains("sends no API key"), "{url}: {reason}");
             assert!(reason.contains("without one"), "{url}: {reason}");
             assert!(!reason.contains("requires"), "{url}: {reason}");
-            assert!(!reason.contains("plaintext"), "{url}: {reason}");
+            assert!(!reason.contains("does not support"), "{url}: {reason}");
         }
+        check_worker_key("grpc://worker:50051", None, true).expect("a keyed grpc:// worker");
         check_worker_key("grpcs://worker:50051", Some(ConnectionMode::Grpc), false)
             .expect("a grpcs:// worker without a key");
     }
 
     #[tokio::test]
-    async fn a_keyed_grpc_worker_cannot_reuse_an_unverified_connection() {
+    async fn a_keyed_grpc_worker_with_an_http_url_cannot_reuse_a_connection() {
         use crate::test_support::{CountingConnector, NoEngine};
 
         let builder =
-            || BasicWorkerBuilder::new("grpc://worker:50051").connection_mode(ConnectionMode::Grpc);
+            || BasicWorkerBuilder::new("http://worker:50051").connection_mode(ConnectionMode::Grpc);
         let plain = builder().engine_connection(NoEngine).build();
         assert!(plain.engine_connection_if_initialized().is_some());
         let connector = Arc::new(CountingConnector::default());
@@ -690,7 +803,10 @@ mod tests {
         assert!(keyed.inherit_shared_state_from(&plain));
         assert!(keyed.engine_connection_if_initialized().is_none());
         let error = keyed.engine_connection().await.err().expect("refused");
-        assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
+        assert!(
+            error.to_string().contains("explicit grpc:// URL"),
+            "{error}"
+        );
         assert_eq!(connector.connects(), 0);
     }
 

@@ -24,8 +24,19 @@ use tokio::sync::OnceCell;
 
 use crate::{
     common_proto::KvEventBatch,
-    worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    worker::{
+        EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
+    },
 };
+
+impl GrpcSendPolicy for PoolTlsPolicyGuard {
+    fn check(&self) -> Result<(), &'static str> {
+        (self.expected_digest().is_none() && self.is_current())
+            .then_some(())
+            .ok_or(STALE_POOL_TLS_POLICY)
+    }
+}
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
 
@@ -289,6 +300,23 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String>;
+
+    /// [`Self::connect_grpc`] with what the dial brings beside the address:
+    /// the worker's API key, which the connection sends on every call.
+    ///
+    /// The default connects as [`Self::connect_grpc`] does and sends no
+    /// key, so a host's own connector that does not answer this call dials
+    /// as before: an engine it reaches today, which asks for no key, is not
+    /// refused for a key the connector cannot send. A connector that wraps
+    /// another forwards this call by hand.
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        _dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connect_grpc(base_url, runtime).await
+    }
 
     /// Run the ZMQ handshake for `link` and check the role each engine
     /// declared against the worker's. An error is the reason as the worker

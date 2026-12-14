@@ -37,7 +37,10 @@ use crate::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
         CircuitBreakerConfig, RouterConfig,
     },
-    routers::{common::snapshot::WorkerRegistry, provider_support},
+    routers::{
+        common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
+        provider_support,
+    },
     workflow::{
         job_queue::{add_worker_in_flight, cancel_registration},
         Job, JobQueue, WorkerRegistrationMode,
@@ -865,7 +868,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
-        self.check_key_for(&url, config.api_key.is_some())?;
+        self.check_key_for(&url, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
         // A data-parallel engine registers as one worker per rank, each
@@ -1116,16 +1119,17 @@ impl WorkerService {
 
     /// A key is checked against the transport of every worker a write replaces, each rank of a
     /// data-parallel group included.
-    fn check_key_for(&self, url: &str, has_key: bool) -> Result<(), WorkerServiceError> {
-        if !has_key {
+    fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
+        let Some(key) = key else {
             return Ok(());
-        }
-        let workers = find_workers_by_url(&self.worker_registry, url);
-        check_worker_key(url, None, true)
+        };
+        check_worker_key(url, None, !key.is_empty())
             .and_then(|()| {
-                workers.iter().try_for_each(|worker| {
-                    check_worker_key(worker.url(), Some(*worker.connection_mode()), true)
-                })
+                find_workers_by_url(&self.worker_registry, url)
+                    .iter()
+                    .try_for_each(|worker| {
+                        BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
+                    })
             })
             .map_err(|why| bad_request(why.to_owned()))
     }
@@ -1152,7 +1156,10 @@ impl WorkerService {
             refuse_discovery_owned(worker.as_ref())?;
         }
         validate_update(&update)?;
-        self.check_key_for(&url, update.api_key.is_some())?;
+        update
+            .check_grpc_key(&url)
+            .map_err(|why| bad_request(why.to_owned()))?;
+        self.check_key_for(&url, update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }

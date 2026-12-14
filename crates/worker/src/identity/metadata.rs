@@ -14,8 +14,8 @@ use crate::{
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConnectionMode, ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType,
-        TagVocabulary, WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -123,40 +123,148 @@ impl DecodingLabels {
     }
 }
 
-/// Why a keyed gRPC worker is refused: a gRPC worker takes no API key. The
-/// worker channel sends none on a gRPC call, over `grpc://` or `grpcs://`,
-/// so a key kept for the worker would never reach it. The text reaches the
-/// caller as it is (the admin API's 400, a failed detection), so it says
-/// what to do: register the worker without one.
+/// Why a keyed gRPC worker that asks for TLS is refused: the worker channel
+/// sends a key in clear text alone, over an explicit `grpc://` URL. A worker
+/// dialled under TLS (`grpcs://`, or `https://` read as gRPC) gets none. The
+/// text reaches the caller as it is (the admin API's 400, a failed
+/// detection), so it says what to do: register the worker without one.
 pub const KEYED_GRPC_NEEDS_TLS: &str =
-    "a gRPC worker takes no API key: the worker channel sends none, over grpc:// or grpcs://. Register the worker without one.";
+    "the gRPC worker channel sends no API key under authenticated TLS. Register the worker without one.";
 
-/// A gRPC dial can use an HTTP URI. Check both the address and the worker's transport.
+/// A keyed gRPC worker must explicitly select the plaintext worker channel.
+pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
+    "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
+
+pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkerKeyCheck {
+    original: Option<Arc<str>>,
+    refusal: Option<&'static str>,
+}
+
+impl WorkerKeyCheck {
+    pub(crate) fn discovered_at(address: &str) -> Self {
+        Self {
+            original: Some(Arc::from(address)),
+            refusal: None,
+        }
+    }
+
+    pub(crate) fn validate(&mut self, spec: &mut WorkerSpec) {
+        // A withheld discovery key leaves only its refusal until a caller supplies a new key.
+        let Some(key) = spec.api_key.as_deref() else {
+            return;
+        };
+        let mode = spec.key_transport();
+        self.refusal = self.check(spec, mode, key).err();
+        if (mode == ConnectionMode::Grpc && key.is_empty())
+            || (self.original.is_some() && self.refusal.is_some())
+        {
+            spec.api_key = None;
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        spec: &WorkerSpec,
+        mode: ConnectionMode,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        if mode == ConnectionMode::Grpc && key.is_empty() {
+            return Ok(());
+        }
+        if let Some(original) = &self.original {
+            check_worker_key(original, Some(mode), true)?;
+        }
+        check_worker_key(&spec.url, Some(mode), true)?;
+        if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
+            check_worker_key(base, Some(mode), true)?;
+        }
+        check_grpc_header(Some(mode), Some(key))
+    }
+
+    pub(crate) fn result(&self) -> Result<(), &'static str> {
+        self.refusal.map_or(Ok(()), Err)
+    }
+}
+
+impl ConnectionMode {
+    /// A gRPC worker with a local key cannot be advertised to hosts that receive no credentials.
+    pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
+        self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
+    }
+}
+
+impl EngineDial {
+    /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
+    pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
+        if self.key_unsent() {
+            return Err(UNSENT_KEY);
+        }
+        check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+    }
+}
+
+fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<(), &'static str> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if matches!(mode, None | Some(ConnectionMode::Grpc)) && EngineDial::header_rejects(key) {
+        return Err(UNSENT_KEY);
+    }
+    Ok(())
+}
+
+impl WorkerUpdateRequest {
+    /// A bare group can select gRPC ranks even when its plain registration uses HTTP.
+    pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
+        let mode = ConnectionMode::from_url(url);
+        check_grpc_header(mode, self.api_key.as_deref())
+    }
+}
+
+/// Check the address and the worker's transport before sending a key.
 pub fn check_worker_key(
     url: &str,
     mode: Option<ConnectionMode>,
     has_key: bool,
 ) -> Result<(), &'static str> {
-    if has_key
-        && (mode == Some(ConnectionMode::Grpc)
-            || matches!(
-                Scheme::split_from(url),
-                Some((Scheme::Grpc | Scheme::Grpcs, _))
-            ))
-    {
-        return Err(KEYED_GRPC_NEEDS_TLS);
+    if !has_key {
+        return Ok(());
     }
-    Ok(())
+    if url.starts_with("grpc://") {
+        return match mode {
+            None | Some(ConnectionMode::Grpc) => Ok(()),
+            _ => Err("a grpc:// URL requires gRPC to send the API key."),
+        };
+    }
+    match (Scheme::split_from(url), mode) {
+        (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_TLS)
+        }
+        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl WorkerSpec {
-    /// Check the transport before probing or reusing a worker connection.
+    // A registration spec defaults to HTTP before connection detection.
+    pub(crate) fn key_transport(&self) -> ConnectionMode {
+        if self.url.starts_with("grpc://") {
+            ConnectionMode::Grpc
+        } else {
+            self.connection_mode
+        }
+    }
+
+    /// Check the transport and header before queuing, probing or reusing a connection.
     pub fn check_key(&self) -> Result<(), &'static str> {
-        check_worker_key(
-            &self.url,
-            Some(self.connection_mode),
-            self.api_key.is_some(),
-        )
+        self.api_key.as_deref().map_or(Ok(()), |key| {
+            WorkerKeyCheck::default().check(self, self.key_transport(), key)
+        })
     }
 }
 

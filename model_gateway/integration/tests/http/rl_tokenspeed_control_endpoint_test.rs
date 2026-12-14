@@ -195,13 +195,13 @@ async fn post_worker(app: &axum::Router, spec: Value) -> axum::response::Respons
 }
 
 #[tokio::test]
-async fn a_keyed_grpc_worker_is_refused_before_the_url_is_reserved() {
+async fn a_keyed_grpcs_url_is_refused_before_it_is_reserved() {
     let ctx = grpc_rl_context().await;
     let router = RouterFactory::create_router(&ctx)
         .await
         .expect("gRPC router");
     let app = create_test_app_with_context(Arc::from(router), Arc::clone(&ctx));
-    let url = "grpc://127.0.0.1:50051";
+    let url = "grpcs://127.0.0.1:50051";
     let spec = json!({"url": url, "runtime_type": "tokenspeed", "api_key": "ts-secret"});
     let resp = post_worker(&app, spec).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -446,6 +446,79 @@ async fn proxy_reaches_the_control_endpoint_without_the_callers_bearer() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(f.control_recorder.only_body(), json!({"mode": "keep"}));
     assert_eq!(f.control_recorder.authorizations(), vec![None]);
+}
+
+#[tokio::test]
+async fn clearing_a_grpc_key_restores_http_control_without_a_bearer() {
+    use smg_worker::registry::event::WorkerEvent;
+
+    let mut control = MockWorker::new(mock_http(0));
+    let url = control.start().await.expect("HTTP control endpoint");
+    let recorder = RequestRecorder::new();
+    set_request_recorder(port_of(&url), recorder.clone());
+    let ctx = grpc_rl_context().await;
+    let port = start_mock_grpc_engine(advertisement(&url)).await;
+    let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .label("rl.control_url", url)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .api_key("worker-key")
+        .build();
+    let id = ctx
+        .worker_registry
+        .register(Arc::new(worker))
+        .expect("worker");
+    let router = RouterFactory::create_router(&ctx)
+        .await
+        .expect("gRPC router");
+    let app = create_test_app_with_context(Arc::from(router), Arc::clone(&ctx));
+    let pause = || {
+        app.clone().oneshot(
+            Request::post(format!(
+                "/v1/rl/workers/{}/engine/pause_generation",
+                id.as_str()
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"mode":"keep"}"#))
+            .expect("control request"),
+        )
+    };
+    assert_eq!(
+        pause().await.expect("keyed control").status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut events = ctx.worker_registry.subscribe_events();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/workers/{}", id.as_str()))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"api_key":""}"#))
+                .expect("clear key"),
+        )
+        .await
+        .expect("PATCH");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("worker event");
+            if matches!(event, WorkerEvent::Replaced { worker_id, .. } if worker_id == id) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the PATCH replaced the worker");
+    assert_eq!(
+        pause().await.expect("cleared control").status(),
+        StatusCode::OK
+    );
+    assert_eq!(recorder.authorizations(), vec![None]);
 }
 
 #[tokio::test]

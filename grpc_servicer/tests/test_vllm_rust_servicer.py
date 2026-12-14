@@ -1380,6 +1380,30 @@ def test_launch_engine_cores_builds_the_manager_in_this_process_as_run_headless_
     )
 
 
+class _ManagerFromVllm035(_FakeManager):
+    """`CoreEngineProcManager` from vLLM 0.35 (vllm-project/vllm#68674): its
+    stats keyword is `collect_stats`, no longer `log_stats`."""
+
+    def __init__(self, *, collect_stats, **kwargs):
+        super().__init__(collect_stats=collect_stats, **kwargs)
+
+
+def test_launch_engine_cores_passes_the_stats_switch_as_collect_stats_on_vllm_035(monkeypatch):
+    """vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`: the
+    launch passes `not disable_log_stats` under the new name, so the cores
+    start. The run_headless test above covers `log_stats` on older vLLM."""
+    _stub_engine_core_launch(monkeypatch, _parallel())
+    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=_ManagerFromVllm035)
+    args = argparse.Namespace(model="org/m", host=None, port=50051)
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+
+    rust.launch_engine_cores(ns)
+
+    (started,) = _FakeManager.instances
+    assert "log_stats" not in started.kwargs
+    assert started.kwargs["collect_stats"] is True
+
+
 @pytest.mark.parametrize(
     "overrides", [{"node_rank_within_dp": 1}, {"data_parallel_backend": "ray"}]
 )

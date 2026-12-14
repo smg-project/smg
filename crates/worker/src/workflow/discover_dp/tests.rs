@@ -708,11 +708,8 @@ async fn a_worker_that_is_not_local_is_skipped() {
     assert!(ctx.data.dp_info.is_none());
 }
 
-/// Revoking a plaintext `InferencePool` policy while the vLLM DP fallback's
-/// `connect_grpc` is in flight must abort before sending `get_loads` and fail
-/// `DiscoverDpInfoStep` with a non-retryable `POOL_TLS_SUPERSEDED` error.
 #[tokio::test]
-async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_during_connect() {
+async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
     use std::collections::HashSet;
 
     use crate::{
@@ -730,13 +727,15 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
         worker::{ProfileOptions, WorkerLoadResponse},
     };
 
-    #[derive(Debug)]
-    struct CountingLoadEngine {
+    #[derive(Clone, Debug)]
+    struct Probe {
+        registry: Arc<PoolBackendTlsRegistry>,
         load_calls: Arc<AtomicUsize>,
+        revoke_on_connect: bool,
     }
 
     #[async_trait]
-    impl EngineConnection for CountingLoadEngine {
+    impl EngineConnection for Probe {
         fn carries_admin_calls(&self) -> bool {
             false
         }
@@ -751,9 +750,8 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
 
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
             self.load_calls.fetch_add(1, Ordering::SeqCst);
-            Err(tonic::Status::unimplemented(
-                "must not be called after policy revocation",
-            ))
+            self.registry.replace(HashMap::new());
+            Err(tonic::Status::unavailable("rank check failed"))
         }
 
         async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
@@ -790,24 +788,17 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
         }
     }
 
-    #[derive(Debug)]
-    struct RevokingConnector {
-        registry: Arc<PoolBackendTlsRegistry>,
-        load_calls: Arc<AtomicUsize>,
-    }
-
     #[async_trait]
-    impl EngineConnector for RevokingConnector {
+    impl EngineConnector for Probe {
         async fn connect_grpc(
             &self,
             _: &str,
             _: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, String> {
-            self.registry
-                .replace_snapshot(HashMap::new(), HashSet::new());
-            Ok(Arc::new(CountingLoadEngine {
-                load_calls: Arc::clone(&self.load_calls),
-            }))
+            if self.revoke_on_connect {
+                self.registry.replace(HashMap::new());
+            }
+            Ok(Arc::new(self.clone()))
         }
 
         async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -853,56 +844,57 @@ async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_durin
         }
     }
 
-    let inner = ProbingHost::new(false, ScriptedConnector::default());
-    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
-    inner
-        .pool_backend_tls()
-        .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
-    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(inner.pool_backend_tls()), pool_key);
+    type Registration = WorkerRegistrationWorkflowData<RevokingHost>;
 
-    let load_calls = Arc::new(AtomicUsize::new(0));
-    let connector: Arc<dyn EngineConnector> = Arc::new(RevokingConnector {
-        registry: Arc::clone(inner.pool_backend_tls()),
-        load_calls: Arc::clone(&load_calls),
-    });
-    let host = Arc::new(RevokingHost { inner, connector });
+    for (revoke_on_connect, calls) in [(true, 0), (false, 1)] {
+        let inner = ProbingHost::new(false, ScriptedConnector::default());
+        let pool_key = InferencePoolKey::new("ml", "grpc-pool").expect("a pool");
+        inner
+            .pool_backend_tls()
+            .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(inner.pool_backend_tls()), pool_key);
 
-    let mut spec = WorkerSpec::new("grpc://10.0.0.9:50051");
-    spec.dp_size = Some(2);
-    spec.labels.insert(
-        DISCOVERY_PROVIDER_LABEL.to_string(),
-        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
-    );
-    spec.labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/grpc-pool".to_string());
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let connector = Arc::new(Probe {
+            registry: Arc::clone(inner.pool_backend_tls()),
+            load_calls: Arc::clone(&load_calls),
+            revoke_on_connect,
+        });
+        let host = Arc::new(RevokingHost { inner, connector });
 
-    let mut data = WorkerRegistrationWorkflowData::new(
-        spec,
-        WorkerRegistrationMode::Upsert,
-        Arc::clone(&host),
-        WorkerJobAsker::Api,
-    );
-    data.worker_kind = Some(WorkerKind::Local);
-    data.connection_mode = Some(ConnectionMode::Grpc);
-    data.detected_runtime_type = Some("vllm".to_string());
-    data.pool_tls_policy_guard = Some(guard);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let mut spec = WorkerSpec::new("grpc://10.0.0.9:50051");
+        spec.dp_size = Some(2);
+        spec.labels.insert(
+            DISCOVERY_PROVIDER_LABEL.to_string(),
+            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+        );
+        spec.labels
+            .insert(INFERENCE_POOL_LABEL.to_string(), "ml/grpc-pool".to_string());
 
-    let err = DiscoverDpInfoStep
-        .execute(&mut ctx)
-        .await
-        .expect_err("revoking plaintext during vLLM DP fallback connect must fail closed");
-    assert!(err.to_string().contains(POOL_TLS_SUPERSEDED), "{err}");
-    assert!(
-        !<DiscoverDpInfoStep as StepExecutor<WorkerRegistrationWorkflowData<RevokingHost>>>::is_retryable(
-            &DiscoverDpInfoStep,
-            &err
-        ),
-        "superseded error in DiscoverDpInfoStep must be non-retryable"
-    );
-    assert_eq!(
-        load_calls.load(Ordering::SeqCst),
-        0,
-        "get_loads RPC must never be sent after mid-connect policy revocation"
-    );
+        let mut data = WorkerRegistrationWorkflowData::new(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&host),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        data.detected_runtime_type = Some("vllm".to_string());
+        data.pool_tls_policy_guard = Some(guard);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+        let err = DiscoverDpInfoStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("a revoked policy forbids the single-worker fallback");
+        assert!(err.to_string().contains(POOL_TLS_SUPERSEDED), "{err}");
+        assert!(
+            !<DiscoverDpInfoStep as StepExecutor<Registration>>::is_retryable(
+                &DiscoverDpInfoStep,
+                &err
+            ),
+            "superseded error in DiscoverDpInfoStep must be non-retryable"
+        );
+        assert_eq!(load_calls.load(Ordering::SeqCst), calls);
+    }
 }

@@ -51,6 +51,7 @@ use smg_grand_central::{
         },
     },
     store::{WorkerRow, WorkerStatus},
+    tracking::LeaseId,
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request};
@@ -188,13 +189,6 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     .expect("an answer that carries a row")
 }
 
-/// The number of the life the door makes `writes` membership writes after
-/// the one it numbered `first`, by the contract's sentence on `incarnation`:
-/// within one run and one term the count moves with the store's writes.
-fn later(first: u64, writes: u64) -> u64 {
-    first + writes
-}
-
 /// The value of a counter in a scrape, by its series as the page writes
 /// it: its name, and its label where it has one.
 fn counter(scrape: &str, name: &str) -> Option<u64> {
@@ -280,12 +274,12 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         // The count starts at the process's draw: the first answer says
         // where, under the leader's term.
         let first = *counted_from.get_or_insert(row.incarnation);
-        assert_eq!(first >> 40, term);
+        assert_eq!(first >> (u64::BITS - LeaseId::TERM_BITS), term);
         assert_eq!(
             (row.url.as_str(), row.incarnation, row.revision, row.status),
             (
                 phantom(n).as_str(),
-                later(first, u64::from(n) - 1),
+                first + (u64::from(n) - 1),
                 1,
                 proto::WorkerStatus::Pending as i32
             )
@@ -364,7 +358,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     let new = replaced.new.expect("the new row");
     assert_eq!(
         (new.incarnation, new.revision),
-        (later(rows[0].incarnation, 6), 1)
+        (rows[0].incarnation + 4, 1)
     );
     assert_ne!(new.id, rows[1].id);
 

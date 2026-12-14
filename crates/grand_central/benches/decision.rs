@@ -1,20 +1,7 @@
-//! The engine's cost per decision: the view build and the decision at 8, 64
-//! and 512 candidates, per preset, the least-load decision with a credit
-//! held per row, the steer of a pool over its thresholds on every row, a
-//! keyed decision on its pin and off it, and the spec's parse-and-validate
-//! time at apply. Ids: `engine/view_build/<n>`,
-//! `engine/decide/<preset>/<n>`,
-//! `engine/decide/least_load_credited/<n>`,
-//! `engine/decide/all_vetoed/<n>`,
-//! `engine/decide/manual_keyed_hit/8`,
-//! `engine/decide/manual_keyed_miss/8` and
-//! `engine/spec/parse_validate`. The view is built from the synthetic
-//! per-worker state of `common` the way a host reads its routing state; the
-//! decision runs with a fresh seed per iteration so the drawing pickers draw.
-//! This file is the pull-request gate's (`.github/bench-gates/grand-central-engine.toml`
-//! runs the whole binary three times a side): the `epd` plan's encode
-//! decisions and the ring's membership costs are the `epd` bench target, and
-//! the `bucket` preset's rows the `bucket` bench target.
+//! The gate times view builds and decisions, plus spec parsing and validation at apply time.
+//! Its synthetic fleet models a host's routing state. Fresh seeds exercise drawing pickers.
+//! `.github/bench-gates/grand-central-engine.toml` runs this binary three times per side.
+//! See `epd` for encode decisions and ring membership, and `bucket` for its separate gate.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -49,9 +36,7 @@ fn view_build(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/view_build");
     for &n in &SIZES {
         let fleet = fleet(n);
-        // Where a page boundary falls in the rows' buffer is an input of
-        // the build's time (`placed`): the timed buffer stands on a page's
-        // start, on both sides of the gate.
+        // Page boundaries affect timing. Start both gate buffers on a page boundary.
         let mut out = page_start_buffer(n);
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
@@ -67,17 +52,11 @@ fn view_build(c: &mut Criterion) {
 
 fn decide(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/decide");
-    // The `bucket` preset's rows stand in the `bucket` bench target with the
-    // rest of its cells. This binary runs at its gate's bound, and a preset
-    // more here is three rows more in every pull request's gate. The two
-    // binaries build a preset's rows by one body (`common/preset.rs`).
     for &name in PRESETS.iter().filter(|&&name| name != "bucket") {
         preset::rows(&mut group, name);
     }
-    // The least-load decision with one dispatch credit per row in the tally,
-    // as between two reports under load: every decision reads and ages each
-    // reporting row's entry. The credits date after every sample instant, so
-    // no decision releases them.
+    // Model the interval between reports. Each reporting row's credit postdates its sample,
+    // so every decision reads and ages the credit without releasing it.
     let engine = engine_of("least_load");
     for &n in &SIZES {
         let fleet = fleet(n);
@@ -112,15 +91,9 @@ fn decide(c: &mut Criterion) {
             });
         });
     }
-    // The all-vetoed rule's own path: every row over its thresholds, so the
-    // profile's filters leave nobody, run once more with the overload veto
-    // lifted, and the decision steers to the fewest requests in flight.
-    //
-    // The ids stand only on an engine that steers such a pool. The bench
-    // gate builds its base side from the base's engine and these sources;
-    // an engine without the rule sheds the pool, and a shed is no base to
-    // time a steer against. That side lists no such id, and the gate reads
-    // an id with no base as new.
+    // With all rows overloaded, retrying with the veto lifted steers to the fewest
+    // requests in flight. The gate uses these sources for both engines. Omit the row
+    // if an engine fails to steer so a base that sheds leaves the row marked new.
     let engine = engine_of("least_load");
     for &n in &SIZES {
         let fleet = fleet(n);
@@ -159,19 +132,12 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// A model name of an ordinary length; every other cell's name is one byte.
-/// Both keyed cells carry its fingerprint, as a host that keeps its models
-/// does, so neither reads the name's bytes. A host that carries none pays a
-/// pass over the name at each keyed decision, which no cell here times.
+/// Both keyed rows supply a fingerprint. Without it, the host pays for a pass over
+/// the model name per keyed decision, a cost these rows exclude.
 const KEYED_MODEL: &str = "acme/assistant-large-instruct-v2";
 
-/// A keyed request under the manual preset's sessions rule, at 8 candidates.
-/// The hit decides for one key on the pin its dispatch wrote. The miss
-/// decides for 64 keys in turn under an idle time and a sweep of one second,
-/// the clock 40 ms on at each decision, so a key is past its end by its next
-/// turn: the rule's assignment places it and the table records the claim. A
-/// host's pass walks this table, and none is part of the cell. Both
-/// carry the model's fingerprint, as a host that keeps its models does.
+/// A hit uses the pin written at dispatch. At 40 ms per miss, each of 64 keys recurs
+/// after 2.56 s, past the one-second idle limit. Misses time assignment and the claim.
 fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
     let n = 8;
     let fleet = fleet(n);
@@ -218,10 +184,9 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
     rule.ttl_s = 1;
     rule.sweep_s = 1;
     let engine = spec.validate().expect("the preset validates");
-    // A host's own pass sweeps this table from here on: no read walks it.
+    // Let the host sweep so timed reads never walk the table.
     engine.sessions().sweep_due(0);
-    // The clock runs on over the whole cell, the warm-up included: a turn
-    // that began again at its first instant would find every key pinned.
+    // Keep time advancing through warm-up. Restarting the clock would find every key pinned.
     let mut turn = 0u64;
     group.bench_with_input(BenchmarkId::new("manual_keyed_miss", n), &n, |b, _| {
         b.iter(|| {
@@ -238,10 +203,7 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 }
 
-/// A full document of this build's stages, the size of the largest
-/// acceptance-corpus item, less its pair binding: the view, two index
-/// entries, three profiles, the plan rules and the binding of every other
-/// model with its overload default. [`spec_document`] adds the pair's.
+/// Sized like the largest acceptance case, minus the pair binding added by [`spec_document`].
 const SPEC_DOCUMENT: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "generation": 4,
@@ -258,11 +220,8 @@ const SPEC_DOCUMENT: &str = r#"{
   ]
 }"#;
 
-/// [`SPEC_DOCUMENT`] with a pair binding ahead of its own, as this build
-/// writes one: the pair preset's binding for the models under `pd/`, over
-/// the document's own `prefill` and `decode` profiles. The two sides of
-/// the pull-request gate may read other layouts of a pair's binding, and
-/// each side times the document in its own.
+/// The gate's two builds may use different pair binding layouts. Each supplies its own
+/// binding for `pd/*` ahead of the default, using this spec's prefill and decode profiles.
 fn spec_document() -> String {
     let mut spec: PolicySpec = serde_json::from_str(SPEC_DOCUMENT).expect("the document parses");
     let pair = PolicySpec::pair_presets("least_load", "least_load").expect("the pair presets");
