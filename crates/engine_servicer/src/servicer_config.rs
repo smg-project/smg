@@ -255,8 +255,10 @@ pub(crate) struct Publisher<'a> {
 pub(crate) enum OneAddress {
     /// The engine binds it, or its rule is not known here.
     Binds,
-    /// The engine connects to it, always: vLLM and TokenSpeed. The name is
-    /// the engine's, as a refusal says it.
+    /// The engine connects to it: vLLM and TokenSpeed. One whose publisher
+    /// binds IPv6 binds an address with `::` in it all the same
+    /// ([`Publisher::binds_ipv6`]). The name is the engine's, as a refusal
+    /// says it.
     Connects(&'static str),
     /// SGLang. It connects, unless its `--kv-events-config` says
     /// `"bind": true` on a release that reads the flag (0.5.23 and later).
@@ -278,11 +280,17 @@ impl Publisher<'_> {
         const UNDER_TLS: &str = "when the servicer serves under TLS";
         const NEXT_PORT: &str = "use a loopback tcp:// address: each rank takes the next port";
         const NO_EVENTS: &str = "leave --kv-events-config out to serve without KV events";
+        const IPV6_LOOPBACK: &str = "tcp://[::1]:<port>";
         // What the refusals of `endpoint` name: the addresses that work for
         // one rank, and for several, where an `ipc://` path is refused
-        // below. vLLM and TokenSpeed have none for several.
+        // below. A publisher that binds IPv6 binds the loopback address of
+        // IPv6 for the `::` in it, and gives each rank the next port there:
+        // TokenSpeed's. vLLM's binds no IPv6, and has none for several.
         let (bound, bound_for_ranks) = match self.one_address {
             OneAddress::Binds => (ON_THIS_HOST, Some(LOOPBACK)),
+            OneAddress::Connects(_) if self.binds_ipv6 => {
+                ("ipc://<path> or tcp://[::1]:<port>", Some(IPV6_LOOPBACK))
+            }
             OneAddress::Connects(_) => ("ipc://<path>", None),
             OneAddress::BindsWhenTold { .. } => (
                 "ipc://<path>, or a loopback tcp:// address with \"bind\": true,",
@@ -379,7 +387,12 @@ impl Publisher<'_> {
             !self.endpoint.starts_with("tcp://") || self.endpoint.contains("::");
         let connects = match self.one_address {
             OneAddress::Connects(engine) if !bound_by_its_form => Some(format!(
-                "{engine}'s publisher connects to a tcp:// address of one host"
+                "{engine}'s publisher connects to a tcp:// address of one host{unless}",
+                unless = if self.binds_ipv6 {
+                    ", unless the address has :: in it"
+                } else {
+                    ""
+                }
             )),
             OneAddress::BindsWhenTold { told: None } if !bound_by_its_form => Some(
                 "SGLang's publisher connects to a tcp:// address of one host, unless told to \
@@ -406,6 +419,9 @@ impl Publisher<'_> {
         // address of every interface serves them, as before.
         let endpoint_instead = match self.one_address {
             OneAddress::Binds => NEXT_PORT,
+            OneAddress::Connects(_) if self.binds_ipv6 => {
+                "use tcp://[::1]:<port>: each rank takes the next port"
+            }
             OneAddress::Connects(_) => NO_EVENTS,
             OneAddress::BindsWhenTold { .. } => {
                 "use a loopback tcp:// address with \"bind\": true (SGLang 0.5.23 and later): \

@@ -367,8 +367,8 @@ fn a_servicer_under_tls_refuses_one_ipc_path_for_several_ranks() {
 /// A refusal names the addresses that work, and with several
 /// data-parallel ranks an `ipc://` path is not one: the launch after it
 /// would be refused for the path. So the refusal of an address for several
-/// ranks names what is left for them. vLLM and TokenSpeed have nothing
-/// left, and are told to serve without KV events at the first refusal.
+/// ranks names what is left for them. vLLM has nothing left, and is told
+/// to serve without KV events at the first refusal.
 #[test]
 fn a_refusal_under_tls_names_what_works_for_several_ranks() {
     const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
@@ -471,6 +471,77 @@ fn a_refusal_under_tls_names_what_works_for_several_ranks() {
             Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
             other => panic!("{endpoint} with {replay_endpoint} for {ranks} ranks: {other:?}"),
         }
+    }
+}
+
+/// TokenSpeed's publisher binds an address with `::` in it, and gives each
+/// rank the port after its predecessor's. Under TLS the loopback address of
+/// IPv6 serves its several ranks: it passes, and every refusal of another
+/// address for them names it. Nothing tells such a launch to serve without
+/// KV events. vLLM's publisher binds no IPv6, and has no address left.
+#[test]
+fn a_refusal_under_tls_names_the_ipv6_loopback_for_several_ranks_of_tokenspeed() {
+    const UNDER_TLS: &str = "when the servicer serves under TLS with 2 data-parallel ranks";
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |endpoint, replay_endpoint, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            ranks: 2,
+            one_address,
+            binds_ipv6: binds_ipv6(one_address),
+        })
+    };
+    let tokenspeed = OneAddress::Connects("TokenSpeed");
+
+    check("tcp://[::1]:5557", "", tokenspeed).unwrap();
+    check("tcp://[::1]:5557", "tcp://[::1]:5567", tokenspeed).unwrap();
+
+    for (endpoint, said) in [
+        (
+            "tcp://*:5557",
+            format!(
+                "kv_events_endpoint must be tcp://[::1]:<port> {UNDER_TLS}: the publisher \
+                 sends the token ids of cached prompts in plain text"
+            ),
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            format!(
+                "kv_events_endpoint must be tcp://[::1]:<port> {UNDER_TLS}: TokenSpeed's \
+                 publisher connects to a tcp:// address of one host, unless the address has \
+                 :: in it, and binds nothing there, so no KV event would reach the servicer"
+            ),
+        ),
+        (
+            "ipc:///tmp/kv-events.sock",
+            format!(
+                "kv_events_endpoint cannot be an ipc:// path {UNDER_TLS}: each rank has a \
+                 publisher of its own, and the servicer reaches the first alone on an ipc:// \
+                 path; use tcp://[::1]:<port>: each rank takes the next port"
+            ),
+        ),
+    ] {
+        match check(endpoint, "", tokenspeed) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
+            other => panic!("{endpoint}: {other:?}"),
+        }
+    }
+
+    // vLLM's publisher would not bind that address.
+    match check("tcp://[::1]:5557", "", OneAddress::Connects("vLLM")) {
+        Err(ServicerError::InvalidConfig(message)) => assert!(
+            message.starts_with(&format!(
+                "kv_events_endpoint has no address left {UNDER_TLS}: vLLM's publisher turns \
+                 no IPv6 on"
+            )),
+            "{message}"
+        ),
+        other => panic!("vLLM at the loopback address of IPv6: {other:?}"),
     }
 }
 
@@ -698,8 +769,9 @@ fn a_publisher_told_not_to_bind_is_told_what_works_for_several_ranks() {
 /// An engine's publisher connects to a `tcp://` address of one host, and
 /// binds nothing there. The servicer's relay connects too, so no event
 /// would flow, and nothing would say so. Under TLS such an `endpoint` is
-/// refused, and the refusal names what works: for vLLM and TokenSpeed an
-/// `ipc://` path, for SGLang that or a loopback address it is told to bind.
+/// refused, and the refusal names what works: for vLLM an `ipc://` path,
+/// for TokenSpeed that or the loopback address of IPv6, which it binds,
+/// for SGLang the path or a loopback address it is told to bind.
 /// The replay address is bound whatever it names. Without TLS nothing
 /// changes.
 #[test]
@@ -752,9 +824,10 @@ fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to(
         (
             "tcp://localhost:5557",
             OneAddress::Connects("TokenSpeed"),
-            "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
-             TokenSpeed's publisher connects to a tcp:// address of one host, and binds \
-             nothing there, so no KV event would reach the servicer"
+            "kv_events_endpoint must be ipc://<path> or tcp://[::1]:<port> when the \
+             servicer serves under TLS: TokenSpeed's publisher connects to a tcp:// address \
+             of one host, unless the address has :: in it, and binds nothing there, so no \
+             KV event would reach the servicer"
                 .to_string(),
         ),
         (

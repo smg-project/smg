@@ -1905,9 +1905,11 @@ Under TLS:
   The engines' publishers connect to an address of one host and bind
   nothing there, and the servicer's relay connects too, so no event would
   flow. SGLang 0.5.23 and later bind such an address with `"bind": true`
-  in `--kv-events-config`, and it is taken then. With `"bind": false` they
-  connect to every `endpoint`, an `ipc://` path too, and each is refused:
-  leave `"bind"` out for an `ipc://` path. A `replay_endpoint` is bound
+  in `--kv-events-config`, and it is taken then. TokenSpeed's publisher
+  binds an address with `::` in it, so `tcp://[::1]:5557` is taken for its
+  `endpoint`. With `"bind": false` SGLang 0.5.23 and later connect to
+  every `endpoint`, an `ipc://` path too, and each is refused: leave
+  `"bind"` out for an `ipc://` path. A `replay_endpoint` is bound
   whatever it names: an `ipc://` path or a loopback `tcp://` address.
   The loopback address is `127.0.0.1` for vLLM and SGLang: their publishers
   turn no IPv6 on for an address they are given, so `tcp://[::1]:5557` is
@@ -1916,10 +1918,10 @@ Under TLS:
   and an `ipc://` path reaches the first rank's alone: it is refused, for
   the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later
   take a loopback `tcp://` endpoint with `"bind": true`, and each rank
-  publishes on the port after its predecessor's. vLLM and TokenSpeed have
-  no `endpoint` left for several ranks under TLS: such a worker runs
-  without `--kv-events-config`, and a cache-aware router gets no events
-  from it.
+  publishes on the port after its predecessor's. TokenSpeed takes
+  `tcp://[::1]:<port>` the same way. vLLM has no `endpoint` left for
+  several ranks under TLS: such a worker runs without
+  `--kv-events-config`, and a cache-aware router gets no events from it.
 - The planned warm-up does not run: it dials the servicer's own listener with
   no certificate. The launcher logs one warning, and the first use of a prompt
   length during serving compiles then.

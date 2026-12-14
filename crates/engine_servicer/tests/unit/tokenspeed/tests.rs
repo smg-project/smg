@@ -428,7 +428,9 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
         panic!("a servicer under TLS starts beside a publisher on every interface");
     };
     assert!(
-        reason.starts_with("kv_events_endpoint must be ipc://<path> when the servicer"),
+        reason.starts_with(
+            "kv_events_endpoint must be ipc://<path> or tcp://[::1]:<port> when the servicer"
+        ),
         "{reason}"
     );
 }
