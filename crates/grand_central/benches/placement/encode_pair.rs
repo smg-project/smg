@@ -1,4 +1,4 @@
-//! Compare `epd` with `pair_alone` on the same pools to isolate encode cost. With
+//! Compare `<preset>/<items>` with `pair_alone` on the same pools to isolate encode cost. With
 //! zero items and no decode image requirement, the decision skips the encode pass
 //! and reads no encode membership.
 //!
