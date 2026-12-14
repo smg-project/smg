@@ -33,6 +33,7 @@ def mod():
 
 NOW = datetime(2026, 9, 20, 6, 17, tzinfo=UTC)
 H100 = {"10.0.121.183", "10.0.98.28"}
+NODE_INFO_QUERY = "max by (node) (kube_node_info)"
 
 
 def _sample(metric: dict, value: float) -> dict:
@@ -44,13 +45,16 @@ def _discovered(nodes) -> list[dict]:
 
 
 class FakeProm:
-    def __init__(self, table: dict[str, list[dict]]):
+    def __init__(self, table: dict[str, list[dict] | Exception]):
         self.table = table
         self.queries: list[str] = []
 
     def query(self, promql: str) -> list[dict]:
         self.queries.append(promql)
-        return self.table.get(promql, [])
+        result = self.table.get(promql, [])
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 def _healthy_prom(mod) -> FakeProm:
@@ -120,7 +124,7 @@ def test_prom_findings_filters_to_h100_nodes(mod):
             ]
         }
     )
-    findings = mod.prom_findings(prom, H100)
+    findings, _ = mod.prom_findings(prom, H100)
     assert [(f.check.key, f.scope) for f in findings] == [("node_cordoned", "10.0.98.28")]
 
 
@@ -136,14 +140,17 @@ def test_prom_findings_detail_uses_metric_labels(mod):
             ],
         }
     )
-    details = {f.check.key: f.detail for f in mod.prom_findings(prom, H100)}
+    findings, _ = mod.prom_findings(prom, H100)
+    details = {f.check.key: f.detail for f in findings}
     assert details["npd_condition"] == "GpuEcc"
     assert details["gpu_xid"] == "gpu3: 2 XID change(s) in the last hour"
     assert details["disk_full"] == "/ 91% used"
 
 
 def test_prom_findings_empty_when_healthy(mod):
-    assert mod.prom_findings(FakeProm({}), H100) == []
+    findings, completed = mod.prom_findings(FakeProm({}), H100)
+    assert findings == []
+    assert completed == {pc.check.key for pc in mod.PROM_CHECKS}
 
 
 def test_every_prom_check_has_a_registered_check(mod):
@@ -560,7 +567,11 @@ def test_plan_ops_reconciles_current_findings_with_partial_coverage(mod, key, op
     assert ops[0].body.count("| active |") == 1
     assert "| active | current finding" in ops[0].body
     assert "| unchecked | Previously failed." in ops[0].body
-    assert ("| recovered | Previously failed." in ops[0].body) == ("recovered" in listed)
+    if "recovered" in listed:
+        assert "| recovered | Previously failed. Review before closing." in ops[0].body
+        assert updated.firing == ["active"]
+    else:
+        assert "| recovered |" not in ops[0].body
     for op in ops[1:]:
         assert op.body.splitlines()[1:] == ["- active: current finding"]
 
@@ -592,6 +603,66 @@ def test_plan_ops_recreates_event_issue_for_a_new_scope_during_grace(mod):
     ]
 
 
+@pytest.mark.parametrize(
+    "firing,reported,expected",
+    [
+        (["B"], ["A"], ["A"]),
+        (["B"], ["B"], []),
+        (["B"], ["A", "B", "C"], ["A", "C"]),
+        (["A", "B"], ["A", "B"], []),
+        ([], ["A"], ["A"]),
+    ],
+)
+def test_manual_close_suppresses_only_the_last_firing_xid_nodes(mod, firing, reported, expected):
+    def events(nodes):
+        return mod.group_by_check([_finding(mod, "gpu_xid", node) for node in nodes])
+
+    first = NOW - timedelta(hours=2)
+    last = NOW - timedelta(hours=1)
+    (created,) = mod.plan_ops([], events(["A"]), first, "run")
+    state = mod.parse_issue({"number": 7, "body": created.body})
+    (update,) = mod.plan_ops([state], events(firing), last, "run")
+    issue = {"number": 7, "body": update.body, "closed_at": _ts(last + timedelta(minutes=8))}
+    assert mod.parse_issue(issue).nodes["A"] == first
+    gh = FakeGitHub({"issues?state=closed": [issue]})
+    opened, closed = mod.issue_states(gh)
+    ops = mod.plan_ops(opened, events(reported), NOW, "run", recently_closed=closed)
+    assert [op.kind for op in ops] == (["create"] if expected else [])
+    if expected:
+        assert ops[0].title.partition(": ")[2] == ", ".join(expected)
+
+
+@pytest.mark.parametrize("reported", [[], ["A"]], ids=["quiet", "acknowledged-only"])
+def test_a_quiet_xid_check_clears_grace_once_and_keeps_the_last_report(mod, reported):
+    first = NOW - timedelta(days=2)
+    active = {"gpu_xid": [_finding(mod, "gpu_xid", "B", "gpu3: 1 XID change(s) in the last hour")]}
+    (created,) = mod.plan_ops([], active, first, "first-run")
+    state = mod.parse_issue({"number": 7, "body": created.body})
+    findings = mod.group_by_check([_finding(mod, "gpu_xid", node) for node in reported])
+    closed = {"gpu_xid": {"A": NOW - timedelta(minutes=20)}}
+    checked = {("gpu_xid", "A")}
+    assert (
+        mod.plan_ops([state], findings, NOW, "run", evaluated=checked, recently_closed=closed) == []
+    )
+    checked.add(("gpu_xid", "B"))
+    ops = mod.plan_ops([state], findings, NOW, "run", evaluated=checked, recently_closed=closed)
+    assert [op.kind for op in ops] == ["update"]
+    assert ops[0].title == created.title
+    assert (
+        ops[0].body.partition(mod.MARKER_PREFIX)[0] == created.body.partition(mod.MARKER_PREFIX)[0]
+    )
+    issue = {"number": 7, "body": ops[0].body, "closed_at": _ts(NOW + timedelta(minutes=8))}
+    updated = mod.parse_issue(issue)
+    assert updated.last_seen == updated.last_comment == first
+    assert updated.nodes == {"B": first}
+    assert updated.firing == []
+    later = NOW + timedelta(hours=1)
+    assert mod.plan_ops([updated], {}, later, "run") == []
+    opened, closed = mod.issue_states(FakeGitHub({"issues?state=closed": [issue]}))
+    fresh = mod.plan_ops(opened, active, later, "run", recently_closed=closed)
+    assert [op.kind for op in fresh] == ["create"]
+
+
 def test_render_body_links_docs_when_given(mod):
     check = mod.CHECKS["node_cordoned"]
     state = mod.IssueState(0, "node_cordoned", NOW, NOW, None, {})
@@ -620,20 +691,6 @@ def test_plan_ops_preserves_event_acknowledgement_on_update(mod, closed_minutes)
     assert ("10.0.1.1" in parsed.nodes) == (closed_minutes == 60)
 
 
-def test_plan_ops_skips_update_when_all_event_scopes_are_suppressed(mod):
-    """Acknowledged findings must not refresh or comment on an open event issue."""
-    first = NOW - timedelta(days=2)
-    state = mod.parse_issue(
-        _issue(mod, 7, "gpu_xid", first, first, last_comment=first, nodes=["10.0.1.2"])
-    )
-    active = mod.group_by_check([_finding(mod, "gpu_xid", "10.0.1.1")])
-    closed = {"gpu_xid": {"10.0.1.1": NOW - timedelta(minutes=20)}}
-    assert mod.plan_ops([state], active, NOW, "https://run/11", recently_closed=closed) == []
-    assert state.last_seen == first
-    assert state.last_comment == first
-    assert state.nodes == {"10.0.1.2": first}
-
-
 @pytest.mark.parametrize("nodes", [None, 42, "10.0.1.1", ["10.0.1.1"]])
 def test_issue_states_ignores_closed_markers_with_invalid_nodes(mod, nodes):
     """Malformed closed markers must not crash or contribute suppression scopes."""
@@ -649,6 +706,14 @@ def test_issue_states_ignores_closed_markers_with_invalid_nodes(mod, nodes):
     states, recently_closed = mod.issue_states(gh)
     assert states == []
     assert recently_closed == {"gpu_xid": {"10.0.1.2": NOW - timedelta(minutes=30)}}
+
+
+@pytest.mark.parametrize("firing", [None, "A", ["B"], [{}]])
+def test_invalid_firing_scopes_cannot_suppress_xids(mod, firing):
+    marker = json.dumps({"key": "gpu_xid", "nodes": {"A": NOW.isoformat()}, "firing": firing})
+    closed = {"closed_at": _ts(NOW), "body": f"{mod.MARKER_PREFIX}{marker}{mod.MARKER_SUFFIX}"}
+    _, recent = mod.issue_states(FakeGitHub({"issues?state=closed": [closed]}))
+    assert not recent.get("gpu_xid")
 
 
 def test_issue_states_reads_open_state_and_latest_close_per_key(mod):
@@ -787,8 +852,12 @@ def _run_main(mod, monkeypatch, prom, issues):
         ("discovery", "down", []),
         ("empty discovery", "no H100 nodes", []),
         ("unlabeled discovery", "no H100 nodes", []),
-        ("check", "down", []),
-        ("summary", None, [("update", "node_cordoned"), ("close", "disk_full")]),
+        (
+            "summary",
+            None,
+            [("update", "node_cordoned"), ("close", "disk_full"), ("close", "node_not_ready")],
+        ),
+        ("node list", None, [("update", "node_cordoned"), ("close", "disk_full")]),
     ],
 )
 def test_main_keeps_completed_prometheus_coverage(
@@ -797,39 +866,42 @@ def test_main_keeps_completed_prometheus_coverage(
     failing, recovered = sorted(H100)
     queries = {
         "discovery": mod.H100_NODES_QUERY,
-        "check": _promql(mod, "gpu_hot"),
         "summary": mod.FLEET_QUERIES["ready"],
+        "node list": NODE_INFO_QUERY,
     }
-
-    class FailingProm(FakeProm):
-        def query(self, promql):
-            if promql == queries.get(failed_query):
-                raise mod.PromError("down")
-            return super().query(promql)
-
     discovered = {"empty discovery": [], "unlabeled discovery": [_sample({}, 8)]}.get(
         failed_query, _discovered(sorted(H100))
     )
-    prom = FailingProm(
+    prom = FakeProm(
         {
             mod.H100_NODES_QUERY: discovered,
+            NODE_INFO_QUERY: [_sample({"node": node}, 1) for node in H100],
             _promql(mod, "node_cordoned"): [_sample({"node": failing}, 1)],
         }
     )
+    if failed_query in queries:
+        prom.table[queries[failed_query]] = mod.PromError("down")
     first = NOW - timedelta(hours=4)
     issues = [
         _issue(mod, 7, "node_cordoned", first, first, nodes=[failing, recovered]),
         _issue(mod, 8, "disk_full", first, first, nodes=[recovered]),
+        _issue(mod, 9, "node_not_ready", first, first, nodes=["10.0.77.7"]),
     ]
     code, ops, summary = _run_main(mod, monkeypatch, prom, issues)
 
     assert code == 1
     blind = [op for op in ops if op.key == "monitor_blind"]
-    if blind_detail is None:
+    if failed_query == "node list":
+        assert blind == []
+        assert "::error::cannot confirm node departures: down" in capsys.readouterr().out
+        assert "Cannot confirm departures for 10.0.77.7." in summary
+        assert "Fleet table unavailable" not in summary
+    elif failed_query == "summary":
         assert blind == []
         assert "::error::fleet table skipped, node checks ran: down" in capsys.readouterr().out
         assert "Fleet table unavailable, node checks ran: down" in summary
     else:
+        assert NODE_INFO_QUERY not in prom.queries
         assert [op.kind for op in blind] == ["create"]
         assert f"| prometheus | {blind_detail}" in blind[0].body
         assert "Fleet table unavailable" not in summary
@@ -844,22 +916,83 @@ def test_main_keeps_completed_prometheus_coverage(
 
 
 @pytest.mark.parametrize(
-    "discovered,operations",
+    "failed,created,closed",
     [
-        (sorted(H100), ["close"]),
-        # A node that lost a GPU drops out of the 8-GPU inventory: it is unchecked, not clear.
-        (["10.0.121.183"], []),
+        (["gpu_hot"], ["gpu_xid"], ["disk_full", "node_not_ready"]),
+        (["node_not_ready"], ["gpu_xid"], ["disk_full", "gpu_hot"]),
+        (["gpu_xid"], [], ["disk_full", "gpu_hot", "node_not_ready"]),
+        (["disk_full", "gpu_hot"], ["gpu_xid"], ["node_not_ready"]),
     ],
 )
-def test_main_resolves_an_alert_only_for_a_node_the_inventory_names(
-    mod, monkeypatch, discovered, operations
+def test_main_keeps_findings_and_coverage_from_each_successful_query(
+    mod, monkeypatch, failed, created, closed
+):
+    node = "10.0.121.183"
+    prom = _healthy_prom(mod)
+    prom.table[NODE_INFO_QUERY] = [_sample({"node": n}, 1) for n in H100]
+    prom.table[_promql(mod, "gpu_xid")] = [_sample({"Hostname": node, "gpu": "3"}, 1)]
+    for key in failed:
+        prom.table[_promql(mod, key)] = mod.PromError("down")
+    first = NOW - timedelta(hours=4)
+    issues = [
+        _issue(mod, 7, "disk_full", first, first, nodes=[node]),
+        _issue(mod, 8, "gpu_hot", first, first, nodes=[node]),
+        _issue(mod, 9, "node_not_ready", first, first, nodes=["10.0.77.7"]),
+    ]
+    code, ops, summary = _run_main(mod, monkeypatch, prom, issues)
+
+    assert code == 1
+    assert [op.key for op in ops if op.key != "monitor_blind" and op.kind != "close"] == created
+    assert [op.key for op in ops if op.kind == "close"] == closed
+    (blind,) = [op for op in ops if op.key == "monitor_blind"]
+    assert blind.kind == "create"
+    assert "every node check was skipped" not in blind.body
+    for key in failed:
+        assert f"{key}: down" in blind.body and f"{key}: down" in summary
+    if created:
+        (event,) = [op for op in ops if op.key == "gpu_xid"]
+        assert event.kind == "create"
+        assert f"| {node} | gpu3: 1 XID change" in event.body
+        assert f"`gpu_xid` {node}: gpu3: 1 XID change" in summary
+
+
+@pytest.mark.parametrize(
+    "discovered,listed,operations,unverified",
+    [
+        (sorted(H100), [], [("close", 7)], False),
+        (["10.0.121.183"], ["10.0.121.183"], [("close", 7)], False),
+        (["10.0.121.183"], sorted(H100), [], False),
+        (["10.0.121.183"], [], [], True),
+        (["10.0.121.183"], ["10.0.77.7"], [], True),
+        (["10.0.121.183"], ["10.0.121.183", ""], [], True),
+    ],
+)
+def test_main_resolves_an_alert_only_for_a_checked_or_departed_node(
+    mod, monkeypatch, discovered, listed, operations, unverified
 ):
     first = NOW - timedelta(hours=4)
-    issue = _issue(mod, 7, "npd_condition", first, first, nodes=["10.0.98.28"])
-    prom = FakeProm({mod.H100_NODES_QUERY: _discovered(discovered)})
-    code, ops, _ = _run_main(mod, monkeypatch, prom, [issue])
+    issues = [
+        _issue(mod, 7, "npd_condition", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 8, "gpu_xid", first, first, nodes=["10.0.77.7"]),
+        _issue(mod, 9, "runner_failed", first, first, nodes=["smg-org-review"]),
+    ]
+    prom = FakeProm(
+        {
+            mod.H100_NODES_QUERY: _discovered(discovered),
+            NODE_INFO_QUERY: [_sample({"node": node}, 1) for node in listed],
+        }
+    )
+    code, ops, summary = _run_main(mod, monkeypatch, prom, issues)
     assert code == 0
-    assert [op.kind for op in ops] == operations
+    assert [(op.kind, op.number) for op in ops] == operations
+    assert prom.queries.count(NODE_INFO_QUERY) == int("10.0.98.28" not in discovered)
+    if unverified:
+        assert "Incomplete kube_node_info. Cannot confirm departures for 10.0.98.28." in summary
+        assert "No active findings." not in summary
+    else:
+        assert "Cannot confirm departures" not in summary
+    for op in ops:
+        assert "Last detected 2026-09-20 02:17 UTC. Resolved 2026-09-20 06:17 UTC" in op.body
 
 
 def test_npd_unknown_does_not_open_issues(mod):

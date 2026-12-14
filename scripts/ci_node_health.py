@@ -163,8 +163,8 @@ CHECKS: dict[str, Check] = {
             "monitor_blind",
             "CRIT",
             "Monitor cannot reach Prometheus",
-            "Prometheus did not answer or listed no H100 nodes, so every node check was "
-            "skipped this run.",
+            "Prometheus listed no H100 nodes or a query failed. Checks that completed "
+            "still count. Alerts for skipped checks stay open.",
             "`kubectl -n monitoring get pods | grep prometheus`. If the detail says "
             "`no H100 nodes found`, Prometheus answered: check kube-state-metrics, then the "
             "`nvidia.com/gpu` capacity in `kubectl describe node`.",
@@ -321,6 +321,7 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
         lambda m, v: f"gpu{m['gpu']}: {v:.0f}C for 15m",
     ),
 )
+PROM_CHECK_KEYS = {pc.check.key for pc in PROM_CHECKS}
 
 
 def h100_nodes(prom: Prom) -> set[str]:
@@ -335,17 +336,64 @@ def h100_nodes(prom: Prom) -> set[str]:
     return nodes
 
 
-def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
-    """Run every PromQL check and keep the samples that belong to H100 nodes."""
+def _prom_failure(detail: str) -> Finding:
+    print(f"::error::{detail}")
+    return Finding(CHECKS["monitor_blind"], "prometheus", detail[:200])
+
+
+def prom_findings(prom: Prom, nodes: set[str]) -> tuple[list[Finding], set[str]]:
+    """Each successful query covers the discovered nodes even when it returns no findings."""
     findings: list[Finding] = []
+    completed = set()
     for pc in PROM_CHECKS:
-        for sample in prom.query(pc.promql):
+        try:
+            samples = prom.query(pc.promql)
+        except PromError as exc:
+            findings.append(_prom_failure(f"{pc.check.key}: {exc}"))
+            continue
+        completed.add(pc.check.key)
+        for sample in samples:
             node = node_of(sample["metric"])
             if node not in nodes:
                 continue
             value = float(sample["value"][1])
             findings.append(Finding(pc.check, node, pc.detail(sample["metric"], value)))
-    return findings
+    return findings, completed
+
+
+@dataclass
+class NodeCoverage:
+    checked: set[tuple[str, str]]
+    unverified: set[str] = field(default_factory=set)
+    error: PromError | None = None
+
+
+def node_coverage(
+    prom: Prom, nodes: set[str], completed: set[str], open_states: list[IssueState]
+) -> NodeCoverage:
+    """A completed check covers discovered nodes and confirmed departures.
+
+    Losing a GPU can hide a node from discovery, so verify departures against all nodes.
+    """
+    coverage = NodeCoverage({(key, node) for key in completed for node in nodes})
+    missing = {
+        (state.key, node)
+        for state in open_states
+        if state.key in completed and not CHECKS[state.key].event
+        for node in state.nodes.keys() - nodes
+    }
+    if not missing:
+        return coverage
+    try:
+        listed = {node_of(s["metric"]) for s in prom.query("max by (node) (kube_node_info)")}
+    except PromError as exc:
+        coverage.error = exc
+    else:
+        if "" not in listed and nodes <= listed:
+            coverage.checked.update((key, node) for key, node in missing if node not in listed)
+            return coverage
+    coverage.unverified = {node for _, node in missing}
+    return coverage
 
 
 # --- runner status supplied by the read-only cluster trigger -----------------
@@ -589,7 +637,7 @@ def github_findings(gh: GitHub, now: datetime) -> tuple[list[Finding], QueueStat
 
 @dataclass
 class IssueState:
-    """What the marker in an open monitor issue remembers between runs."""
+    """The last issue report and the state its marker carries between runs."""
 
     number: int
     key: str
@@ -597,6 +645,8 @@ class IssueState:
     last_seen: datetime
     last_comment: datetime | None
     nodes: dict[str, datetime]
+    firing: list[str] = field(default_factory=list)
+    previous_body: str = ""
 
 
 @dataclass(frozen=True)
@@ -623,7 +673,16 @@ def _marker(body: str | None) -> dict | None:
         marker = json.loads(body[start + len(MARKER_PREFIX) : end])
     except ValueError:
         return None
-    return marker if isinstance(marker, dict) else None
+    if not isinstance(marker, dict):
+        return None
+    nodes = marker.get("nodes", {})
+    if not isinstance(nodes, dict):
+        return None
+    # Older markers used the node list for reopen suppression.
+    firing = marker.setdefault("firing", list(nodes))
+    if not isinstance(firing, list) or not all(isinstance(n, str) and n in nodes for n in firing):
+        return None
+    return marker
 
 
 def parse_issue(issue: dict) -> IssueState | None:
@@ -643,6 +702,8 @@ def parse_issue(issue: dict) -> IssueState | None:
                 else None
             ),
             nodes={n: datetime.fromisoformat(t) for n, t in marker.get("nodes", {}).items()},
+            firing=marker["firing"],
+            previous_body=issue["body"],
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -680,10 +741,6 @@ def render_body(
     docs_url: str = "",
 ) -> str:
     """Issue body: meaning, per-scope table, first action, links, and the marker."""
-    rows = "\n".join(
-        f"| {f.scope} | {f.detail} | {_fmt(state.nodes.get(f.scope, now))} |"
-        for f in sorted(findings, key=lambda f: (f.scope, f.detail))
-    )
     marker = {
         "key": check.key,
         "first_seen": state.first_seen.isoformat(),
@@ -691,10 +748,20 @@ def render_body(
         "last_comment": state.last_comment.isoformat() if state.last_comment else None,
         "nodes": {n: t.isoformat() for n, t in state.nodes.items()},
     }
+    if check.event:
+        marker["firing"] = state.firing
+    marker_line = f"{MARKER_PREFIX}{json.dumps(marker, sort_keys=True)}{MARKER_SUFFIX}\n"
+    if check.event and not state.firing and state.previous_body:
+        return state.previous_body.rpartition(MARKER_PREFIX)[0] + marker_line
+    rows = "\n".join(
+        f"| {f.scope} | {f.detail} | {_fmt(state.nodes.get(f.scope, now))} |"
+        for f in sorted(findings, key=lambda f: (f.scope, f.detail))
+    )
     lifecycle = (
         "Closed by a human once the GPU is reset or the XID is confirmed benign."
         if check.event
-        else "Closed automatically once the condition has been clear for two consecutive runs."
+        else "Closes automatically when all affected scopes are clear at least "
+        f"{CLOSE_AFTER // timedelta(minutes=1)} minutes after the last finding."
     )
     links = f"[monitor run]({run_url})"
     if docs_url:
@@ -705,8 +772,7 @@ def render_body(
         f"| Scope | Detail | First seen |\n|---|---|---|\n{rows}\n\n"
         f"**First action:** {check.first_action}\n\n"
         f"{lifecycle}\n\n"
-        f"Last checked {_fmt(now)} · {links}\n\n"
-        f"{MARKER_PREFIX}{json.dumps(marker, sort_keys=True)}{MARKER_SUFFIX}\n"
+        f"Last checked {_fmt(now)} · {links}\n\n{marker_line}"
     )
 
 
@@ -721,15 +787,12 @@ def plan_ops(
 ) -> list[Op]:
     """Diff active findings against open issues and return the issue operations.
 
-    ``evaluated`` contains a check key for a complete check or (key, scope)
-    pairs for partial coverage. Current findings take precedence over coverage.
-    Unchecked scopes stay open. A state issue drops checked, clear scopes when a
-    finding fires or after CLOSE_AFTER; an event issue keeps every scope until a
-    human closes it. Only current findings advance last_seen.
-    ``recently_closed`` maps a check key to the scopes of its closed issues
-    and when each was closed. An event finding for
-    a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
-    lookback still sees the same event. A new scope always opens an issue.
+    ``evaluated`` contains check keys for full coverage or (key, scope) pairs.
+    Current findings take precedence over coverage. State issues keep unchecked
+    scopes and drop clear ones on a new finding or after CLOSE_AFTER.
+    Event issues keep all scopes for human review. The lookback can repeat an
+    acknowledged event, so only current, unacknowledged findings advance
+    last_seen, enter comments or receive grace after closure.
     """
     ops: list[Op] = []
     by_key = {s.key: s for s in open_states}
@@ -748,58 +811,54 @@ def plan_ops(
                 for f in findings
                 if f.scope not in closed or now - closed[f.scope] >= EVENT_REOPEN_GRACE
             ]
+        number = state.number if state else None
+        if state is None:
             if not findings:
                 continue
-        if state is None:
-            nodes = {scope: now for scope in _scopes(findings)}
-            fresh = IssueState(0, key, now, now, now if check.event else None, nodes)
-            ops.append(
-                Op(
-                    "create",
-                    None,
-                    key,
-                    render_title(check, findings),
-                    render_body(check, findings, fresh, now, run_url, docs_url),
-                )
-            )
-            continue
-        unchecked = set()
-        if not _was_checked(evaluated, key):
-            unchecked = {
-                scope
-                for scope in state.nodes.keys() - {f.scope for f in findings}
-                if not _was_checked(evaluated, key, scope)
-            }
-            if not findings and unchecked == state.nodes.keys():
-                continue
+            state = IssueState(0, key, now, now, now if check.event else None, {})
+        firing = _scopes(findings)
+        carried = {
+            scope
+            for scope in state.nodes.keys() - firing
+            if check.event or not _was_checked(evaluated, key, scope)
+        }
         if findings:
             state.last_seen = now
+        elif check.event:
+            if not any(_was_checked(evaluated, key, scope) for scope in state.firing):
+                continue
         elif now - state.last_seen < CLOSE_AFTER:
             continue
-        elif not unchecked:
+        elif not _was_checked(evaluated, key) and carried == state.nodes.keys():
+            continue
+        elif not carried:
             body = (
-                f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
+                f"Last detected {_fmt(state.last_seen)}. Resolved {_fmt(now)} "
                 f"([run]({run_url})).\n\n"
                 f"{MARKER_PREFIX}{json.dumps({'key': key, 'closed': now.isoformat()})}"
                 f"{MARKER_SUFFIX}\n"
             )
             ops.append(Op("close", state.number, key, "", body))
             continue
-        carried = state.nodes.keys() - {f.scope for f in findings} if check.event else unchecked
-        issue_findings = findings + [
-            Finding(check, scope, "Previously failed. Not confirmed clear in this run.")
-            for scope in carried
-        ]
-        state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(issue_findings)}
-        comment = check.event and (
-            state.last_comment is None or now - state.last_comment >= COMMENT_EVERY
+        state.firing = firing
+        state.nodes = {scope: state.nodes.get(scope, now) for scope in (*firing, *carried)}
+        detail = (
+            "Previously failed. Review before closing."
+            if check.event
+            else "Previously failed. Not confirmed clear in this run."
+        )
+        issue_findings = findings + [Finding(check, scope, detail) for scope in carried]
+        comment = (
+            check.event
+            and bool(findings)
+            and (state.last_comment is None or now - state.last_comment >= COMMENT_EVERY)
         )
         if comment:
             state.last_comment = now
         ops.append(
             Op(
-                "update",
-                state.number,
+                "create" if number is None else "update",
+                number,
                 key,
                 render_title(check, issue_findings),
                 render_body(check, issue_findings, state, now, run_url, docs_url),
@@ -877,13 +936,11 @@ def issue_states(gh: GitHub) -> tuple[list[IssueState], dict[str, dict[str, date
     )
     for issue in closed:
         marker = _marker(issue.get("body"))
-        key = marker.get("key") if marker else None
-        nodes = marker.get("nodes", {}) if marker else {}
-        if not isinstance(key, str) or not isinstance(nodes, dict) or not issue.get("closed_at"):
+        if not marker or not isinstance(marker.get("key"), str) or not issue.get("closed_at"):
             continue
         closed_at = parse_ts(issue["closed_at"])
-        per_scope = recently_closed.setdefault(key, {})
-        for scope in nodes:
+        per_scope = recently_closed.setdefault(marker["key"], {})
+        for scope in marker["firing"]:
             if scope not in per_scope or closed_at > per_scope[scope]:
                 per_scope[scope] = closed_at
     return open_states, recently_closed
@@ -955,6 +1012,7 @@ def render_summary(
     now: datetime,
     runner_evaluated: CheckCoverage,
     fleet_error: str = "",
+    unverified_nodes: Set[str] = frozenset(),
 ) -> str:
     """Markdown for the job summary: fleet table, queue numbers, active findings."""
     lines = [
@@ -987,6 +1045,9 @@ def render_summary(
     lines.append("")
     if fleet_error:
         lines.extend([f"Fleet table unavailable, node checks ran: {fleet_error}", ""])
+    if unverified_nodes:
+        names = ", ".join(sorted(unverified_nodes))
+        lines.extend([f"Incomplete kube_node_info. Cannot confirm departures for {names}.", ""])
     unchecked = sorted(
         pool for pool in RUNNER_POOLS if not _was_checked(runner_evaluated, "runner_failed", pool)
     )
@@ -997,7 +1058,7 @@ def render_summary(
         for f in sorted(findings, key=lambda f: (f.check.severity, f.check.key, f.scope)):
             lines.append(f"- **{f.check.severity}** `{f.check.key}` {f.scope}: {f.detail}")
     else:
-        lines.append("No active findings.")
+        lines.append("No active findings in completed checks.")
     lines.append("")
     return "\n".join(lines)
 
@@ -1027,7 +1088,7 @@ def _write_summary(text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run every check once and reconcile the issues. Exit 1 if Prometheus was down, 2 on GitHub errors."""
+    """Reconcile the issues. Exit 1 on monitoring failures, 2 on GitHub errors."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true", help="print issue ops, write nothing")
     parser.add_argument("--prom-url", default=os.environ.get("PROM_URL", DEFAULT_PROM_URL))
@@ -1043,38 +1104,40 @@ def main(argv: list[str] | None = None) -> int:
 
     findings: list[Finding] = []
     rows: list[dict] = []
-    prom_checks = {pc.check.key for pc in PROM_CHECKS}
-    evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS - prom_checks
+    evaluated: CheckCoverage = set(CHECKS) - RUNNER_FAILURE_CHECKS - PROM_CHECK_KEYS
     runner_findings, runner_evaluated = runner_failure_findings(
         os.environ.get("RUNNER_FAILURES_JSON", ""), now
     )
     findings.extend(runner_findings)
     evaluated |= runner_evaluated
     runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
-    prom_ok = True
+    completed: set[str] = set()
     fleet_error = ""
     try:
         nodes = h100_nodes(prom)
-        findings.extend(prom_findings(prom, nodes))
     except PromError as exc:
-        prom_ok = False
-        print(f"::error::{exc}")
-        findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+        nodes = set()
+        findings.append(_prom_failure(str(exc)))
     else:
-        # A check covers the nodes the inventory names; an alert on any other node stays open.
-        evaluated |= {(pc.check.key, node) for pc in PROM_CHECKS for node in nodes}
+        node_findings, completed = prom_findings(prom, nodes)
+        findings.extend(node_findings)
         try:
             rows = fleet_rows(prom, nodes)
         except PromError as exc:
-            prom_ok = False
             fleet_error = str(exc)[:200]
             print(f"::error::fleet table skipped, node checks ran: {exc}")
 
+    prom_ok = completed == PROM_CHECK_KEYS and not fleet_error
     try:
         gh_findings, stats = github_findings(gh, now)
         findings.extend(gh_findings)
         ensure_label(gh, args.dry_run)
         open_states, recently_closed = issue_states(gh)
+        coverage = node_coverage(prom, nodes, completed, open_states)
+        evaluated |= coverage.checked
+        if coverage.error:
+            prom_ok = False
+            print(f"::error::cannot confirm node departures: {coverage.error}")
         ops = plan_ops(
             open_states,
             group_by_check(findings),
@@ -1089,7 +1152,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::{exc}")
         return 2
 
-    _write_summary(render_summary(rows, stats, findings, now, runner_evaluated, fleet_error))
+    _write_summary(
+        render_summary(
+            rows, stats, findings, now, runner_evaluated, fleet_error, coverage.unverified
+        )
+    )
     return 0 if prom_ok and runner_ok else 1
 
 

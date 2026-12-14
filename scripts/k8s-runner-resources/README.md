@@ -456,13 +456,16 @@ its existing issues.
 - Slack: `/github subscribe smg-project/smg issues +label:"ci-node-health"` in the channel.
   Only "opened" and "closed" reach Slack; body updates while a problem persists do not.
 - Acknowledge a known problem (for example a deliberate cordon) by assigning the issue to
-  yourself and leaving it open. It closes on its own two runs after the condition clears.
-- `GPU XID error` issues are never auto-closed, and keep every node they listed. Close them
-  after looking at each GPU.
-- Every run writes a fleet table (per-node ready, GPUs, NPD, disk, runner pods, 24 h XID and
-  OOM counts) and queue-wait percentiles to the run's job summary. If only the table's queries
-  fail, the run fails and the summary says the table is unavailable, but the node checks count
-  and no `Monitor cannot reach Prometheus` issue opens.
+  yourself and leaving it open. The monitor closes it once all affected nodes are clear
+  and 90 minutes have passed since the last finding.
+- `GPU XID error` issues never auto-close and keep every node they listed. A quiet check
+  leaves the last GPU report visible. Close the issue after looking at each GPU.
+- The job summary shows queue waits and a fleet table with readiness, GPUs, NPD, disk,
+  runner pods and 24 h XID and OOM counts. If only a table query fails, the run fails
+  and the summary marks the table unavailable. No Prometheus issue opens for that failure.
+- If a node check fails, the run fails and `Monitor cannot reach Prometheus` names the
+  failed check. The monitor keeps findings from every successful query and leaves alerts
+  for skipped checks open.
 - Dry run from a laptop:
   `kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 19090:9090 &`
   then `GITHUB_TOKEN=$(gh auth token) python3 scripts/ci_node_health.py --dry-run --repo smg-project/smg --prom-url http://127.0.0.1:19090`.
@@ -527,7 +530,7 @@ One issue per check, never per node; the issue body lists the affected nodes.
 | CRIT | GPU row-remap failure | `DCGM_FI_DEV_ROW_REMAP_FAILURE > 0` |
 | CRIT | Node disk over 85% | root (runner emptyDirs, dind) or `/raid` (model cache) |
 | CRIT | GPU runner label starved | an H100 job queued over 60 min in any unfinished run |
-| CRIT | Monitor cannot reach Prometheus | the node checks were skipped this run |
+| CRIT | Monitor cannot reach Prometheus | H100 discovery fails or finds no nodes, or a node check fails |
 | WARN | H100 node cordoned | unschedulable for over 2 h |
 | WARN | GPU jobs waiting for runners | median H100 queue wait over 30 min in the last 2 h |
 | WARN | GPU memory held by no pod | over 2 GiB allocated with no pod attached for 30 min |
@@ -588,13 +591,16 @@ with the set's floor at zero.
   constantly and cleared on their own. The count is still in the run summary's fleet table.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
-- A state finding closes only after it has been absent for two consecutive runs. Checks that
-  were not evaluated (Prometheus down) are never closed, nor is an alert on a node outside the
-  8-GPU inventory, such as one that lost a GPU. A node that left the cluster keeps its issue until
-  a human closes it.
-- Event findings (XID) never auto-close and get at most one comment per 24 h. After a human
-  closes an XID issue, the same nodes are not re-reported for the hour the lookback still sees
-  the event; an XID on another node opens a new issue immediately.
+- A state issue can close 90 minutes after the last finding if every affected scope is clear.
+  Skipped checks leave their alerts open.
+- Losing a GPU can hide a node from the 8-GPU inventory. A state check counts a missing
+  node as gone only if `kube_node_info` lists every discovered H100 node and omits that node.
+- An incomplete or unavailable `kube_node_info` result leaves those alerts open. The
+  summary names the nodes whose departure could not be verified. A query error also fails
+  the run.
+- XID issues get at most one comment per 24 h. After manual closure, the one-hour grace
+  applies only to nodes still firing at the last check. A quiet check clears that status
+  even when other nodes repeat acknowledged events.
 - Kernel OOM kills appear in the job summary only: container-limit OOMs match too.
 - The GitHub side reads one page of recent runs (capped at 40 for wait statistics) plus one
   page each of queued and in-progress runs for starvation, with one jobs page per run: normally
