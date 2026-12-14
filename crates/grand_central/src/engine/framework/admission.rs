@@ -423,9 +423,10 @@ pub(crate) enum OwnLimit {
 }
 
 /// A worker's running window: what its report no older than
-/// `max_age_micros` states (a zero states none), else its registration's
-/// ([`Worker::max_running_requests`]), which has no age; `None` where
-/// neither states one. Out of line: only a load limit of the window asks it.
+/// `max_age_micros` states (a zero states none), else its labels'
+/// (`WorkerMetadata::running_window`), which have no age; `None` where
+/// neither states one. Not `Worker::max_running_requests`: it keeps the
+/// window of a report of any age. Out of line: only a load limit of the window asks it.
 #[inline(never)]
 fn running_window(
     worker: &dyn Worker,
@@ -438,7 +439,7 @@ fn running_window(
     });
     let reported = fresh.map(|(row, _)| row.max_running);
     let reported = reported.filter(|&window| window != 0);
-    reported.or_else(|| worker.max_running_requests().map(u32::from))
+    reported.or_else(|| worker.metadata().running_window.map(u32::from))
 }
 
 /// One load limit as its document writes it.

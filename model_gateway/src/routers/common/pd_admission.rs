@@ -269,8 +269,11 @@ pub(crate) async fn admit_decode(
     // included.
     let place = Place::take(decode.as_ref(), rooms);
     let wake = place.wake();
+    // Each try reads the window again: a load record may narrow it meanwhile.
     let claim = claim_within(wait, wake.as_deref(), || {
-        place.may_claim() && decode.try_admit_pd(rooms, window)
+        place.may_claim()
+            && admission_window(decode.as_ref())
+                .is_some_and(|window| decode.try_admit_pd(rooms, usize::from(window)))
     })
     .await;
     drop(place);

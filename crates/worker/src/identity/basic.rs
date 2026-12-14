@@ -18,7 +18,10 @@ use tokio::{
 };
 
 use super::{metadata::http_route_url, running_window::ReportedWindow};
-pub use super::{metadata::WorkerMetadata, running_window::WINDOW_LABELS};
+pub use super::{
+    metadata::WorkerMetadata,
+    running_window::{running_window, WINDOW_LABELS},
+};
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
@@ -431,10 +434,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Worker-reported in-flight capacity: the window the newest complete
-    /// load record states (see [`Self::record_running_window`]), else the
-    /// window the labels name ([`WorkerMetadata::running_window`]). `None`
-    /// when neither states one.
+    /// Worker-reported in-flight capacity: the window the labels name
+    /// ([`WorkerMetadata::running_window`]), which a hand-set label makes the
+    /// operator's, else the window the newest complete load record states
+    /// (see [`Self::record_running_window`]). `None` when neither states one.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
@@ -1881,7 +1884,9 @@ impl Worker for BasicWorker {
     }
 
     fn max_running_requests(&self) -> Option<u16> {
-        self.reported_window.get().or(self.metadata.running_window)
+        self.metadata
+            .running_window
+            .or_else(|| self.reported_window.get())
     }
 
     fn record_running_window(&self, load: &WorkerLoadResponse) {

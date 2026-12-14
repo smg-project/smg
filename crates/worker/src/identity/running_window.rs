@@ -45,21 +45,28 @@ impl ReportedWindow {
         NonZeroU16::new(self.0.load(Ordering::Relaxed)).map(NonZeroU16::get)
     }
 
-    /// Keep the sum of the ranks' windows `load` states, when it lists every
-    /// rank and the sum is above zero.
+    /// Keep the window `load` states; a record that states none leaves the
+    /// window kept before.
     pub(crate) fn record(&self, load: &WorkerLoadResponse) {
-        if !load.lists_every_rank() {
-            return;
-        }
-        let window: i64 = load
-            .loads
-            .iter()
-            .map(|rank| i64::from(rank.max_running_requests))
-            .sum();
-        if let Ok(window @ 1..) = u64::try_from(window) {
-            self.0.store(saturated(window), Ordering::Relaxed);
+        if let Some(window) = stated_window(load) {
+            self.0.store(window, Ordering::Relaxed);
         }
     }
+}
+
+/// The sum of the ranks' windows, when `load` lists every rank and each rank
+/// states one: a zero is a rank whose window is unknown, so no sum is whole.
+fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
+    if !load.lists_every_rank() {
+        return None;
+    }
+    let mut window = 0;
+    for rank in &load.loads {
+        window += u64::try_from(rank.max_running_requests)
+            .ok()
+            .filter(|&n| n > 0)?;
+    }
+    Some(saturated(window))
 }
 
 impl Clone for ReportedWindow {
@@ -73,4 +80,52 @@ impl Clone for ReportedWindow {
 /// capacity sum can use, not no window at all.
 fn saturated(window: u64) -> u16 {
     u16::try_from(window).unwrap_or(u16::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::SchedulerLoadSnapshot;
+
+    fn record(windows: &[i32], ranks: i32) -> WorkerLoadResponse {
+        WorkerLoadResponse {
+            dp_rank_count: ranks,
+            loads: windows
+                .iter()
+                .map(|&max_running_requests| SchedulerLoadSnapshot {
+                    max_running_requests,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_record_states_a_window_only_when_every_rank_states_one() {
+        for (windows, ranks, stated) in [
+            (&[4, 4][..], 2, Some(8)),
+            (&[4], 1, Some(4)),
+            (&[], 0, None),
+            (&[4], 2, None),
+            (&[4, 0], 2, None),
+            (&[0, 0], 2, None),
+            (&[4, -1], 2, None),
+            (&[70_000], 1, Some(u16::MAX)),
+        ] {
+            assert_eq!(
+                stated_window(&record(windows, ranks)),
+                stated,
+                "{windows:?} of {ranks} ranks"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_that_states_no_window_keeps_the_window_kept_before() {
+        let window = ReportedWindow::default();
+        window.record(&record(&[4, 4], 2));
+        window.record(&record(&[4, 0], 2));
+        assert_eq!(window.get(), Some(8));
+    }
 }

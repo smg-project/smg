@@ -6,7 +6,10 @@ use std::sync::{
 use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::future::join_all;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use openai_protocol::model_card::ModelCard;
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+};
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType},
     test_support::no_health_check,
@@ -402,6 +405,32 @@ async fn a_freed_room_admits_the_waiting_request() {
     let ((), claim) = tokio::join!(free_a_room, gate);
 
     assert_eq!(claim, Claim::Waited);
+}
+
+/// A record that narrows the window while a request waits binds its claim.
+#[tokio::test(start_paused = true)]
+async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
+    let decode = decode_worker("http://d-narrowed:8000", None);
+    let stating = |max_running_requests| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    decode.record_running_window(&stating(2));
+    let first = admit_alone(&decode, 1).await;
+    let _second = admit_alone(&decode, 1).await;
+
+    let narrow_then_free = async {
+        tokio::task::yield_now().await;
+        decode.record_running_window(&stating(1));
+        drop(first);
+    };
+    let (claim, ()) = tokio::join!(admit_alone(&decode, 1), narrow_then_free);
+
+    assert!(claim.is_err(), "one room held under a window of one");
 }
 
 /// A window that never frees sheds at the deadline, not before it.

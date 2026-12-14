@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn the_label_stands_until_a_complete_record_states_a_window() {
+    fn a_window_label_stands_over_the_window_a_record_states() {
         let (registry, state) = setup();
         let worker = BasicWorkerBuilder::new("http://w1:8080")
             .labels(HashMap::from([(
@@ -1402,15 +1402,8 @@ mod tests {
         let worker: Arc<dyn Worker> = Arc::new(worker);
         registry.register(Arc::clone(&worker)).unwrap();
 
-        for (record, window) in [
-            (windows(&[0, 0], 2), 16),
-            (windows(&[4], 2), 16),
-            (windows(&[2, 2], 2), 4),
-            (windows(&[0, 0], 2), 4),
-        ] {
-            let _ = state.publish(vec![(Arc::clone(&worker), record)]);
-            assert_eq!(worker.max_running_requests(), Some(window));
-        }
+        let _ = state.publish(vec![(Arc::clone(&worker), windows(&[2, 2], 2))]);
+        assert_eq!(worker.max_running_requests(), Some(16));
     }
 
     #[test]
