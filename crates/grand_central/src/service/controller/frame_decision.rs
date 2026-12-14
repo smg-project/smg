@@ -682,7 +682,7 @@ fn taken_of<'a>(
 ) -> Taken<'a> {
     // Each place a veto or a hold states is one of `records`, and it is
     // read in `reach`.
-    debug_assert_eq!(reach.workers().len(), records.len(), "one list");
+    debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
         None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),

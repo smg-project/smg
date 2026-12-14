@@ -4,6 +4,7 @@ use axum::response::Response;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
 use smg_grpc_client::{
+    channel::{credential_refusal, policy_refusal},
     dial_failure_without_peer, is_constraint_failure, is_constraint_refusal, is_keep_alive_timeout,
     is_request_timeout, is_transport_failure, WorkerMediaFault,
 };
@@ -74,10 +75,7 @@ pub(crate) trait TonicStatusExt {
     /// it answered no keep-alive ping.
     fn is_no_answer(&self) -> bool;
 
-    /// This status's message as an answer to a client carries it: the
-    /// message itself, except for a dial that failed. That status names the
-    /// worker's address, for the gateway's own log line, and a client reads
-    /// the same failure without it.
+    /// A client sees neither the worker address in a dial failure nor credentials a worker echoes.
     fn client_message(&self) -> &str;
 
     /// The `reason` label of a router error this status ends a request with:
@@ -253,6 +251,9 @@ pub(crate) fn is_receive_bound_refusal(status: &tonic::Status) -> bool {
 
 impl TonicStatusExt for tonic::Status {
     fn http_status(&self) -> StatusCode {
+        if credential_refusal(self.code()).is_some() {
+            return StatusCode::BAD_GATEWAY;
+        }
         if is_constraint_failure(self) {
             return StatusCode::UNPROCESSABLE_ENTITY;
         }
@@ -293,8 +294,6 @@ impl TonicStatusExt for tonic::Status {
             // under it or a server that reset the stream produce, nothing the
             // request did (the liveness monitor reads the code the same way).
             Code::Cancelled => StatusCode::BAD_GATEWAY,
-            Code::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Code::PermissionDenied => StatusCode::FORBIDDEN,
             Code::NotFound => StatusCode::NOT_FOUND,
             Code::AlreadyExists | Code::Aborted => StatusCode::CONFLICT,
             Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
@@ -334,7 +333,10 @@ impl TonicStatusExt for tonic::Status {
     }
 
     fn client_message(&self) -> &str {
-        dial_failure_without_peer(self).unwrap_or_else(|| self.message())
+        match credential_refusal(self.code()) {
+            Some(message) => message,
+            None => dial_failure_without_peer(self).unwrap_or_else(|| self.message()),
+        }
     }
 
     fn error_reason(&self) -> &'static str {
@@ -404,7 +406,8 @@ impl TonicStatusExt for tonic::Status {
     }
 
     fn breaker_status(&self) -> Option<u16> {
-        if is_constraint_failure(self)
+        if policy_refusal(self).is_some()
+            || is_constraint_failure(self)
             || is_constraint_refusal(self)
             || self.media_fault().is_some()
             || is_receive_bound_refusal(self)

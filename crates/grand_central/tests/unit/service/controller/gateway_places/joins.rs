@@ -274,7 +274,7 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
         let reach = objects.reach(&generation, Role::Single);
         let list = List {
             ids: records.by_id().to_vec(),
-            reach: ListReach::new(reach.workers().iter().copied()),
+            reach: reach.clone(),
             of: Arc::clone(&generation),
         };
         (list, records.ids().to_vec())
