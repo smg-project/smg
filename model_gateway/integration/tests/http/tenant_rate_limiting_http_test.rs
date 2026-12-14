@@ -1,20 +1,8 @@
-//! Integration tests for tenant rate limiting on the regular HTTP router
-//! (`routers/http/router.rs`'s `route_typed_request`, the reservation
-//! resolved in `routers/http/tenant_rate_limit.rs`), against a real (mock)
-//! HTTP worker whose answer -- its status, its usage body, JSON or SSE --
-//! each test sets.
-//!
-//! Like the gRPC suite (`tenant_rate_limiting_grpc_test.rs`), most cases
-//! call `RouterTrait` methods directly with a tenant identity of their own;
-//! one goes through the full app, to prove the body-path layer does not
-//! stream a request past the typed route that holds it to its budget.
-//!
-//! This router has no tokenizer: the reserve-time estimate is a request's
-//! own token ids, or 1.3 tokens per word of its text, rounded up, so
-//! [`PROMPT_TEXT`]'s two words reserve [`ESTIMATED_INPUT_TOKENS`]. The budget cases run on the in-memory
-//! backend a policy YAML configures; the cases that check exactly what a
-//! request reserved and how its answer resolved it run on a backend that
-//! records every call ([`RecordingBackend`]).
+//! For requests subject to tenant limits, `route_typed_request` reserves once before dispatch.
+//! Retries share that reservation. Failures and buffered successes without readable usage keep
+//! the estimate. This router has no tokenizer, so it counts input IDs or uses `ceil(words * 1.3)`
+//! for text. `PROMPT_TEXT` therefore reserves `ESTIMATED_INPUT_TOKENS`.
+//! In the full app case, tenant limits force buffering for the typed route.
 
 #![expect(
     clippy::unwrap_used,
@@ -76,29 +64,19 @@ use uuid::Uuid;
 
 use crate::common;
 
-/// Two words: the reserve-time estimate is `ceil(2 * 1.3)` tokens.
 pub(super) const PROMPT_TEXT: &str = "Hello world";
 pub(super) const ESTIMATED_INPUT_TOKENS: u32 = 3;
 const TEN_WORDS: &str = "one two three four five six seven eight nine ten";
 pub(super) const MODEL: &str = "tenant-rl-http-test-model";
 
-// ---------------------------------------------------------------------------
-// The mock worker.
-// ---------------------------------------------------------------------------
-
-/// What the mock worker answers and what it was asked.
 #[derive(Clone, Default)]
 struct WorkerState {
-    /// The answer's body: sent as JSON, or, to a request that asks to
-    /// stream, as one SSE event followed by `[DONE]`.
     body: Arc<Mutex<Value>>,
     /// How many of the next requests are answered 503 instead.
     failures: Arc<AtomicUsize>,
-    /// How many requests arrived.
     requests: Arc<AtomicUsize>,
 }
 
-/// A mock HTTP worker serving every route the tests call; stopped on drop.
 pub(super) struct MockWorker {
     pub(super) url: String,
     state: WorkerState,
@@ -178,19 +156,13 @@ pub(super) async fn mock_worker() -> MockWorker {
     MockWorker { url, state, task }
 }
 
-// ---------------------------------------------------------------------------
-// The limiter and the router under test.
-// ---------------------------------------------------------------------------
-
-/// What a reservation asked for, kept past the call (the request borrows
-/// its model id).
+/// Own the model ID because `ReserveRequest` borrows it.
 struct Reserved {
     estimated_input_tokens: u32,
     model_id: Option<String>,
 }
 
-/// A backend that admits every reservation and records every call made to
-/// it: what was reserved, settled, closed unsettled and abandoned.
+/// Admits every reservation so tests can inspect how the router resolves it.
 #[derive(Default)]
 pub(super) struct RecordingBackend {
     reserves: Mutex<Vec<Reserved>>,
@@ -208,7 +180,6 @@ impl RecordingBackend {
             .collect()
     }
 
-    /// The model each reservation was keyed by.
     pub(super) fn models(&self) -> Vec<Option<String>> {
         self.reserves
             .lock()
@@ -229,8 +200,7 @@ impl RecordingBackend {
         self.abandons.load(Ordering::SeqCst)
     }
 
-    /// Wait for `n` abandons: a dropped body's abandon runs on a task of
-    /// its own.
+    /// Dropping a streamed body schedules abandonment of its open reservation on another task.
     pub(super) async fn await_abandons(&self, n: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self.abandons() < n {
@@ -265,21 +235,17 @@ impl RateLimitBackend for RecordingBackend {
     }
 }
 
-/// How the router under test limits its tenants.
 pub(super) enum Limiter {
     Off,
-    /// The in-memory backend under a policy of this many tokens per minute,
-    /// and more requests per minute than any test makes.
+    /// In-memory tokens per minute. The request limit exceeds each test's request count.
     Tokens(u32),
-    /// The in-memory backend under a default policy of 1,000 tokens per
-    /// minute and a rule of this many for the one model named exactly.
+    /// Tokens per minute for an exact model match. The in-memory default is 1,000.
     ModelRule(&'static str, u32),
     Recording(Arc<RecordingBackend>),
 }
 
-/// The context of a router under `limiter`, its retries on or off (on, they
-/// back off for a millisecond), routing at random, with no worker yet, and
-/// the tempdir of its policy YAML (kept for the test's duration).
+/// Random routing without workers. Enabled retries back off 1 ms.
+/// Keep the returned directory alive for the test so the policy YAML stays available.
 pub(super) async fn limited_context(
     limiter: Limiter,
     retries: bool,
@@ -297,10 +263,7 @@ pub(super) async fn limited_context_with_policy(
     limited_context_over(regular, limiter, retries).await
 }
 
-/// [`limited_context_with_policy`] for a gateway of prefill and decode
-/// pairs: the configuration says pair mode, as the configuration of a
-/// gateway that builds a pair router does, and each side routes by
-/// `policy`.
+/// Like [`limited_context`], with the gateway in pair mode and `policy` on both sides.
 pub(super) async fn limited_pair_context_with_policy(
     limiter: Limiter,
     retries: bool,
@@ -312,8 +275,6 @@ pub(super) async fn limited_pair_context_with_policy(
     limited_context_over(pair, limiter, retries).await
 }
 
-/// The context of the configuration `routing` states the mode and the
-/// policy of, under `limiter`, its retries on or off.
 async fn limited_context_over(
     routing: RouterConfigBuilder,
     limiter: Limiter,
@@ -396,7 +357,6 @@ pub(super) async fn context(
     (ctx, dir)
 }
 
-/// The regular HTTP router over `worker` (see [`context`]).
 pub(super) async fn router(
     limiter: Limiter,
     worker: &MockWorker,
@@ -415,10 +375,6 @@ pub(super) async fn body_of(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// The requests.
-// ---------------------------------------------------------------------------
-
 /// An endpoint the HTTP router reserves on.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Endpoint {
@@ -432,7 +388,6 @@ pub(super) enum Endpoint {
 }
 
 impl Endpoint {
-    /// The endpoints that stream when asked.
     pub(super) const STREAMING: [Self; 5] = [
         Self::Generate,
         Self::Chat,
@@ -441,7 +396,6 @@ impl Endpoint {
         Self::Responses,
     ];
 
-    /// One request of [`PROMPT_TEXT`] through `router`, streamed or not.
     pub(super) async fn call(self, router: &dyn RouterTrait, stream: bool) -> Response {
         let tenant = tenant();
         match self {
@@ -499,10 +453,7 @@ impl Endpoint {
         }
     }
 
-    /// The usage body a worker answers this endpoint with, reporting
-    /// `input` and `output` tokens in the endpoint's own shape. Embeddings
-    /// and classify generate nothing and report no `output`, as OpenAI's
-    /// embeddings usage has no `completion_tokens`.
+    /// Embeddings and classify generate no output. OpenAI embeddings omit `completion_tokens`.
     pub(super) fn usage_body(self, input: u32, output: u32) -> Value {
         match self {
             Self::Generate => json!({
@@ -546,14 +497,7 @@ pub(super) fn usage(input: u32, output: u32) -> UsageSettlement {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Admission.
-// ---------------------------------------------------------------------------
-
-/// A denial the tenant can wait out carries `Retry-After`, and never
-/// reaches the worker. A fresh bucket starts full, so the first request
-/// spends the budget: it reserves 3 of 6 and settles the worker's 1 + 4,
-/// leaving 1, short of the second request's 3.
+/// A fresh bucket starts full. Settling 5 of 6 leaves just 1 for the next 3-token reservation.
 #[tokio::test]
 async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     let worker = mock_worker().await;
@@ -572,9 +516,7 @@ async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     assert_eq!(worker.requests(), 1, "a denied request is not dispatched");
 }
 
-/// A request whose estimate exceeds the tenant's whole budget can never be
-/// admitted: its denial carries no `Retry-After` (the backend's "never"
-/// sentinel must not leak into the header), whichever path dispatch takes.
+/// Above the whole budget, the backend's "never" sentinel must stay out of `Retry-After`.
 #[tokio::test]
 async fn an_impossible_request_is_denied_without_retry_after() {
     for retries in [false, true] {
@@ -595,10 +537,7 @@ async fn an_impossible_request_is_denied_without_retry_after() {
     }
 }
 
-/// A request reserves every input it carries, past what routing reads: each
-/// sequence of a tokenized batch, the token ids of embeddings and classify,
-/// a Responses request's instructions and custom tool calls, a chat
-/// history's tool-call arguments, a Messages history's tool results.
+/// The estimate includes inputs that routing skips.
 #[tokio::test]
 async fn every_input_the_request_carries_is_reserved() {
     let worker = mock_worker().await;
@@ -667,21 +606,10 @@ async fn every_input_the_request_carries_is_reserved() {
         .route_messages(None, &tenant, Arc::new(tool_result), MODEL)
         .await;
 
-    // Ten words of instructions and two of input: ceil(12 * 1.3). Two words
-    // of input and ten of a custom tool's input and ten of its output:
-    // ceil(22 * 1.3). Two words and ten of a tool call or a tool result.
+    // The text cases count 12 words each except the custom tool's input and output case (22).
     assert_eq!(backend.estimates(), vec![6, 4, 3, 16, 29, 16, 16]);
 }
 
-// ---------------------------------------------------------------------------
-// Settlement.
-// ---------------------------------------------------------------------------
-
-/// A buffered success settles the counts the worker's body reports, in each
-/// endpoint's own shape, once, over the request's one reservation of its
-/// estimate; the client receives the worker's body unchanged. On both
-/// dispatch paths: the one attempt of a request without retries, and the
-/// retry loop.
 #[tokio::test]
 async fn a_buffered_success_settles_the_usage_its_body_reports() {
     for retries in [false, true] {
@@ -720,9 +648,7 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// A `/generate` answer of several entries settles every completion and
-/// each prompt once: the prompts of a batch sum, and the `n` samples of one
-/// prompt repeat its count.
+/// Sum prompt counts across a batch. The `n` samples of one prompt repeat its count.
 #[tokio::test]
 async fn a_generate_batch_settles_each_prompt_once_and_every_completion() {
     for (body, answer, settled) in [
@@ -755,8 +681,7 @@ async fn a_generate_batch_settles_each_prompt_once_and_every_completion() {
     }
 }
 
-/// A Messages answer's `input_tokens` leave out the cached prefix: it
-/// settles them with the tokens read from the cache and written to it.
+/// Messages `input_tokens` excludes both cache reads and cache writes.
 #[tokio::test]
 async fn a_cached_messages_prompt_settles_whole() {
     let worker = mock_worker().await;
@@ -775,9 +700,7 @@ async fn a_cached_messages_prompt_settles_whole() {
     assert_eq!((backend.closes(), backend.abandons()), (0, 0));
 }
 
-/// A success whose body reports no usage this router can read whole closes
-/// its reservation at the estimate: no settlement, one close, nothing left
-/// open for the cell's drop to abandon. The client still gets the body.
+/// Closing at the estimate leaves no open reservation for the cell to abandon on drop.
 #[tokio::test]
 async fn usage_the_answer_does_not_report_whole_closes_at_the_estimate() {
     for (endpoint, answer) in [
@@ -809,10 +732,7 @@ async fn usage_the_answer_does_not_report_whole_closes_at_the_estimate() {
     }
 }
 
-/// The same on the in-memory backend: an answer with no usage keeps
-/// exactly its 3-token estimate. A budget of 6 admits two such requests
-/// and refuses the third: had a request kept nothing (an open reservation
-/// refunded) the third would fit, had it kept more the second would not.
+/// A full refund would admit the third request. Charging over 3 tokens would block the second.
 #[tokio::test]
 async fn an_answer_without_usage_keeps_exactly_its_estimate() {
     let worker = mock_worker().await;
@@ -827,10 +747,7 @@ async fn an_answer_without_usage_keeps_exactly_its_estimate() {
     assert_eq!(third.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
-/// A streamed answer is relayed as the worker sent it and never parsed: it
-/// settles nothing, even with a usage chunk in the stream, and its
-/// reservation resolves when the body drops, keeping its estimate (the
-/// abandon of an open reservation keeps the debit).
+/// The router relays SSE without parsing usage. Abandoning the open reservation keeps the debit.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     for endpoint in Endpoint::STREAMING {
@@ -863,10 +780,7 @@ async fn a_streamed_answer_resolves_when_its_body_drops() {
     }
 }
 
-/// The same on the in-memory backend: each streamed request keeps exactly
-/// its 3-token estimate, whatever usage its stream reports. A budget of 9
-/// admits three and refuses the fourth: kept more, the third would not fit;
-/// kept less than 3 (2 or under), the fourth would.
+/// At most 2 tokens per stream would let four fit. Above 3 each, the third would fail.
 #[tokio::test]
 async fn a_streamed_answer_keeps_exactly_its_estimate() {
     let worker = mock_worker().await;
@@ -882,12 +796,6 @@ async fn a_streamed_answer_keeps_exactly_its_estimate() {
     assert_eq!(fourth.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
-// ---------------------------------------------------------------------------
-// Retries and failures.
-// ---------------------------------------------------------------------------
-
-/// A request the router retries reserves once, before its first attempt,
-/// and its final answer settles that one reservation.
 #[tokio::test]
 async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     let worker = mock_worker().await;
@@ -904,8 +812,6 @@ async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     assert_eq!((backend.closes(), backend.abandons()), (0, 0));
 }
 
-/// A request whose every attempt fails closes its one reservation at the
-/// estimate, on both dispatch paths.
 #[tokio::test]
 async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     for retries in [false, true] {
@@ -935,12 +841,6 @@ async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scope.
-// ---------------------------------------------------------------------------
-
-/// Without a tenant policy every request is served as before, streamed or
-/// not.
 #[tokio::test]
 async fn without_a_tenant_policy_requests_are_served_as_before() {
     let worker = mock_worker().await;
@@ -956,7 +856,6 @@ async fn without_a_tenant_policy_requests_are_served_as_before() {
     }
 }
 
-/// The endpoints outside the limiter's scope dispatch without reserving.
 #[tokio::test]
 async fn an_opted_out_endpoint_never_reserves() {
     let worker = mock_worker().await;
@@ -983,10 +882,7 @@ async fn an_opted_out_endpoint_never_reserves() {
     assert!(backend.estimates().is_empty(), "neither reserved");
 }
 
-/// Through the full app, a request the body-path layer would otherwise
-/// stream to the worker unread (retries off, one model, a policy that needs
-/// no text, a known length) is buffered for the typed route, which holds it
-/// to the tenant's budget: one token a minute refuses it.
+/// One model, known length, retries off and no need for text otherwise allow unread streaming.
 #[tokio::test]
 async fn the_app_does_not_stream_a_request_past_the_tenant_budget() {
     let worker = mock_worker().await;
