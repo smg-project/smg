@@ -305,10 +305,11 @@ fn validate_strict_tool_schemas(
 /// need. In each phase only tools with work left share it, in rounds: smallest
 /// remaining demand first, each walk adds an equal share of what is left to its
 /// grant, capped at what its values buy. Equal demands share one cut, so no
-/// verdict depends on the order of tools. A walk its grant stopped spends that
+/// verdict depends on the order of tools. A walk its grant stopped holds that
 /// grant and reads the phase again from its start in the next round, so it
-/// stays unchecked only when no round can add to its grant. Only that start
-/// state is kept, and reading again costs at most one more request's work.
+/// stays unchecked only when no round can add to its grant. Each step a walk
+/// runs is charged once, to the request or, when read again, to one more
+/// request's work, where each restart also costs a step so rounds end.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     fn finish(graph: &mut Option<Box<SchemaGraph>>, verdict: &mut Option<bool>) {
         if let Some(graph) = graph.take_if(|graph| graph.stopped || !graph.has_work(PHASES)) {
@@ -332,26 +333,29 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                     .as_ref()
                     .is_none_or(|graph| graph.has_work(phases))
             })
-            .map(|at| (demands[at] - spent[at], at, 0))
+            .map(|at| (demands[at] - spent[at], at, 0, 0))
             .collect();
         waiting.sort_unstable();
         while !waiting.is_empty() {
             let mut cut = Vec::new();
             let mut count = waiting.len();
             for equal in waiting.chunk_by(|a, b| (a.0, a.2) == (b.0, b.2)) {
-                let (demand, _, granted) = equal[0];
+                let (demand, _, granted, _) = equal[0];
                 let budget = demand.min(granted + left / count);
-                let reread = granted * equal.len();
+                let reread: usize = equal.iter().map(|&(.., used)| used + 1).sum();
                 count -= equal.len();
-                if budget == granted || reread > rereads {
-                    for &(_, at, _) in equal {
+                if budget == granted || (granted > 0 && reread > rereads) {
+                    for &(_, at, granted, used) in equal {
+                        left += granted - used;
                         let graph = graphs[at].take();
                         verdicts[at] = Some(graph.is_some_and(|graph| graph.has_endless_schema()));
                     }
                     continue;
                 }
-                rereads -= reread;
-                for &(_, at, granted) in equal {
+                if granted > 0 {
+                    rereads -= reread;
+                }
+                for &(_, at, granted, _) in equal {
                     left += granted;
                     let start = if budget < demand {
                         graphs[at].clone()
@@ -364,7 +368,7 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
                     if budget < demand && graph.stopped && !graph.has_endless_schema() {
                         graphs[at] = start;
                         left -= budget;
-                        cut.push((demand, at, budget));
+                        cut.push((demand, at, budget, used));
                     } else {
                         spent[at] += used;
                         left -= used;
@@ -2031,7 +2035,7 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         // A partial set of optional declarations would depend on key order.
-        if self.stopped {
+        if self.stopped || self.has_work(PHASES) {
             return gates.first().is_some_and(|gate| gate.outcome().is_none());
         }
         let mut seen = vec![false; self.nodes.len()];

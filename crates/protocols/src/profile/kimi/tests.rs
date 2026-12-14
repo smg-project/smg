@@ -636,6 +636,11 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
                               "properties": {"next": {"$ref": "#"}}, "items": {"$ref": "#"},
                               "allOf": vec![json!({}); 8_000]});
     let wide_either = json!({"type": ["object", "array"], "allOf": vec![json!({}); 6_000]});
+    let names = |count: usize, examples| {
+        let names: Vec<_> = (0..count).map(|i| format!("n{i}")).collect();
+        json!({"type": "object", "required": names, "examples": vec![json!({}); examples]})
+    };
+    let idle_object = json!({"type": "object", "examples": vec![json!({}); 25_000]});
     let needs_wide_either = json!({"type": "object", "required": ["x"],
                                    "properties": {"x": wide_either},
                                    "allOf": vec![json!({}); 22_000]});
@@ -647,6 +652,8 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
         (vec![idle_either(19_000)], either.clone()),
         (vec![idle_either(21_000)], either),
         (vec![idle_either(30_000), needs_wide_either], small_either),
+        (vec![names(10_000, 0)], cycle(22_000)),
+        (vec![names(8_000, 16_000), idle_object], cycle(23_000)),
     ] {
         for at in 0..=others.len() {
             let mut tools: Vec<_> = others.iter().collect();
@@ -670,6 +677,16 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
             assert_eq!(error.params["field"], field.as_str(), "{cycle}");
         }
     }
+}
+
+/// A walk no round could fund again is judged by its proven cycles alone.
+#[test]
+fn an_abandoned_reread_declares_nothing() {
+    let item = json!({"type": "object", "minProperties": 1, "properties": {"x": {"$ref": "#/items"}},
+                      "allOf": [{"additionalProperties": false}]});
+    let finite = json!({"type": "array", "contains": {"type": "null"}, "minContains": 0,
+                        "maxContains": 1, "items": item, "allOf": vec![json!({}); 43_685]});
+    assert_eq!(endless_schemas(&[&finite]), [false]);
 }
 
 /// Each match clause alone bounds the tail before any clauses combine: its
