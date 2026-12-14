@@ -830,6 +830,12 @@ fn an_unproven_product_is_never_a_proven_half() {
     let proven = proven.expect("the warm-up passes the sample");
     for token in [&xxx, &x.repeat(7)] {
         let id = bpe.token_to_id(token).expect("a product");
+        let bytes = vec![0xE2; token.chars().count()];
+        assert_ne!(
+            table_ids(&table, &bytes),
+            [id],
+            "not the merge of its bytes"
+        );
         assert!(!proven.holds(id), "{} bytes proven", token.chars().count());
     }
     assert!(proven.holds(bpe.token_to_id(&xxxx).expect("xxxx")));
@@ -1166,7 +1172,7 @@ fn a_pair_listed_again_counts_at_its_later_rank() {
     let (a, b) = pairs[34].clone();
     let ab = format!("{a}{b}");
     let c = pairs[35].1.clone();
-    // Listed again after its first listing proved: proven at the later.
+    // Listed again after its first listing: proven at the later.
     let mut list = pairs.clone();
     list.push((a.clone(), b.clone()));
     let bpe = model_any_order(&list);
@@ -1187,6 +1193,24 @@ fn a_pair_listed_again_counts_at_its_later_rank() {
     let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
     let proven = proven.expect("an unproven pair listed again");
     assert!(proven.holds(bpe.token_to_id(&format!("{ab}{c}")).expect("abc")));
+    assert_proven_merge_whole(&bpe, &table, &proven);
+    // `ab` listed, then `b` + `c`, `ab` + `c`, and `ab` again: the table
+    // keeps `a` + `b` under `b` + `c`, so `abc` merges to `a` `bc`. Taken at
+    // its first listing, `ab` would prove `abc` at `ab` + `c`.
+    let (b2, c2) = (pairs[34].1.clone(), pairs[36].1.clone());
+    let mut list = pairs[..34].to_vec();
+    list.push(pairs[34].clone());
+    list.push((b2.clone(), c2.clone()));
+    list.push((ab.clone(), c2.clone()));
+    list.push(pairs[34].clone());
+    let bpe = model_any_order(&list);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let proven = proven.expect("a pair listed again");
+    let abc = format!("{ab}{c2}");
+    let id = bpe.token_to_id(&abc).expect("abc");
+    let (_, alphabet) = alphabet_vocab();
+    assert_ne!(table_ids(&table, &unmapped(&alphabet, &abc)), [id]);
+    assert!(!proven.holds(id), "proven by the earlier listing");
     assert_proven_merge_whole(&bpe, &table, &proven);
 }
 
