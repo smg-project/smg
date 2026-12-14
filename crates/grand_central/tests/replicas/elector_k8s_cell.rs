@@ -15,13 +15,12 @@
 //! stack, the HTTP round trips and the precondition cross real process
 //! boundaries.
 //!
-//! With the `controller` feature, four more cells run the stock
-//! binary over the same stand-in: two replicas named the `Lease` by flag, one
-//! leader, a hand-over at its stop, the stopped process gone only after
-//! its release was stored; a release the stand-in refuses once, written
-//! again a renew period later; a release stored while the stopped leader
-//! still answers, ahead of its settle window; a read the stand-in never
-//! answers, failed at the renew deadline.
+//! With the `controller` feature, the stock binary uses the same stand-in.
+//! A holder of a term ahead of its clock serves at once. A leader refuses a
+//! future gateway floor and keeps serving. Two replicas elect over a Lease named
+//! by flag. A stopping leader that still holds it waits for release before
+//! exiting, retries a refused release a renew period later and can release
+//! while its listeners still answer. An unanswered read fails at the renew deadline.
 #![expect(
     clippy::expect_used,
     reason = "the cell's helpers run inside the test and its child processes; a failure there is the test's failure"
@@ -454,6 +453,47 @@ fn three_processes_over_one_lease_object_hand_over_once_per_term() {
     );
 }
 
+#[test]
+fn lease_transitions_count_acquisitions_even_when_terms_jump() {
+    let shared = Shared::default();
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    let check = |term: u64, transitions| {
+        let stored = shared.lock();
+        let object = stored.object.as_ref().expect("a Lease");
+        let annotations = object.metadata.annotations.as_ref().expect("annotations");
+        assert_eq!(annotations.get(TERM_ANNOTATION), Some(&term.to_string()));
+        assert_eq!(
+            object.spec.as_ref().expect("a spec").lease_transitions,
+            Some(transitions),
+            "term {term}"
+        );
+    };
+    let mut replica = candidate(&url, HOLDER);
+    let elector = &mut replica.elector;
+    let mut now = Instant::now() + Duration::from_secs(60);
+    assert!(!elector.step_down(Some(99_999), now).expect("initial floor"));
+    for (term, floor, transitions) in [
+        (100_000, 186_399, 0),
+        (186_400, 186_401, 1),
+        (186_402, 186_403, 2),
+    ] {
+        assert_eq!(
+            elector.tick(now).expect("take"),
+            TickOutcome::Acquired { term }
+        );
+        check(term, transitions);
+        now += settings().renew_deadline;
+        assert_eq!(
+            elector.tick(now).expect("renew"),
+            TickOutcome::Renewed { term }
+        );
+        check(term, transitions);
+        assert!(elector.step_down(Some(floor), now).expect("release"));
+        check(floor, transitions);
+        now += settings().duration;
+    }
+}
+
 // The binary over the stand-in.
 
 #[cfg(feature = "controller")]
@@ -480,18 +520,75 @@ fn client_configuration(kubeconfig: &Path, url: &str) {
     .expect("the client configuration");
 }
 
-/// The binary over the same stand-in (design 10.1): two replicas named the
-/// `Lease` by flag, both given one client configuration that names the
-/// stand-in and its namespace, asked who leads by the generated client.
-/// One leads and the other names it; the leader is stopped, releases the
-/// object and the other takes it under the next term. The stand-in's record
-/// of changes ends with that order: the leader, its release, the successor.
-/// A leader the host held back past the duration has lost the object by
-/// the time it reads its stop: the record then ends with the leader and the
-/// successor, and the successor is stopped alone and releases in its turn.
-/// The stand-in stores a release late and the replicas close their
-/// listeners at the signal, so the stopped leader's way out is shorter than
-/// its release: it leaves once the release is stored all the same.
+#[cfg(feature = "controller")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binary_leads_a_term_ahead_of_its_clock_at_once() {
+    use replicas::{Lease as Place, Replica};
+    use smg_grand_central::service::elector::TERM_CEILING;
+
+    let shared = Shared::default();
+    let mut released = Lease::default();
+    released.metadata.name = Some(NAME.to_owned());
+    released.metadata.namespace = Some(NAMESPACE.to_owned());
+    let term = TERM_CEILING - 1;
+    released.metadata.annotations =
+        Some([(TERM_ANNOTATION.to_owned(), (term - 1).to_string())].into());
+    store(&mut shared.lock(), released);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let kubeconfig = dir.path().join("kubeconfig");
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    client_configuration(&kubeconfig, &url);
+    let place = Place::Object {
+        name: NAME,
+        kubeconfig: &kubeconfig,
+    };
+    let mut replica = Replica::start("replica-a", place, settings(), 0).expect("a replica");
+    assert!(
+        replica.logs(|_| shared.lock().version >= 3).await,
+        "expected a take and renewal after the release\n{}",
+        replica.log()
+    );
+    let leader = replica.leader().await.expect("Leader answered");
+    assert_eq!(leader.term, term);
+    assert!(leader.is_leader, "{leader:?}");
+    assert_eq!(replica.hello("gateway-a").await, Ok(term));
+    replica.terminate().expect("SIGTERM");
+    assert!(replica.exited().expect("the replica exits").success());
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_future_gateway_floor_leaves_the_kubernetes_leader_serving() {
+    use replicas::{Lease as Place, Record, Replica};
+
+    let shared = Shared::default();
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let kubeconfig = dir.path().join("kubeconfig");
+    client_configuration(&kubeconfig, &url);
+    let place = Place::Object {
+        name: NAME,
+        kubeconfig: &kubeconfig,
+    };
+    let start = |id| Replica::start(id, place, ElectionSettings::default(), 0).expect("a replica");
+    let mut replicas = [start("replica-a"), start("replica-b")];
+    let mut record = Record::default();
+    let (leader, term) = record.agreed(&mut replicas).await.expect("one leader");
+    let current = &replicas[leader];
+    assert_eq!(
+        current.hello_under("gateway-a", term + 65_536).await,
+        Err("FailedPrecondition".to_owned())
+    );
+    // A renewal may already be in flight when the refusal arrives.
+    let version = shared.lock().version;
+    assert!(current.logs(|_| shared.lock().version >= version + 2).await);
+    assert!(shared.lock().releases.is_empty());
+    assert_eq!(current.hello_under("gateway-b", term).await, Ok(term));
+    assert_eq!(record.agreed(&mut replicas).await, Ok((leader, term)));
+    record.check().expect("one leader per term");
+}
+
+/// A leader that still holds the Lease waits for its delayed release even after its listeners close.
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
@@ -536,12 +633,11 @@ async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
         .expect("the stopped leader exits")
         .success());
     assert_eq!(successor.replica, replicas[0].id);
-    assert_eq!(successor.info.term, term + 1);
 
     // The stop is read from the stand-in's record of changes: the leader,
     // its release and the successor, in that order.
     let second = replicas[0].identity();
-    let taken = format!("{second}@{}", term + 1);
+    let taken = format!("{second}@{}", successor.info.term);
     let changes = shared.lock().changes.clone();
     if changes.ends_with(&[format!("{first}@{term}"), format!("@{term}"), taken.clone()]) {
         // The release is in the record. The leader's log holds its line,
@@ -769,7 +865,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
     let signalled = Instant::now();
     stopped.terminate().expect("SIGTERM");
     let within = settings.duration + settings.renew_period + ROOM;
-    record
+    let successor = record
         .promoted(&mut replicas, term, within)
         .await
         .expect("the other replica takes the lease");
@@ -780,7 +876,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
     // The stop is read from the stand-in's record of changes: the leader,
     // its release and the successor, in that order.
     let second = replicas[0].identity();
-    let taken = format!("{second}@{}", term + 1);
+    let taken = format!("{second}@{}", successor.info.term);
     let changes = shared.lock().changes.clone();
     if changes.ends_with(&[format!("{first}@{term}"), format!("@{term}"), taken.clone()]) {
         floor(0, signalled);

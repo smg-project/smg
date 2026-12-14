@@ -43,16 +43,53 @@ fn a_lease_names_its_place() {
 }
 
 #[tokio::test]
+async fn an_embedded_controller_uses_only_its_configured_last_shared_term() {
+    use std::{env, process::Command};
+
+    const SETTING: &str = "SMG_GRAND_CENTRAL_LAST_SHARED_TERM";
+    const NAME: &str = "an_embedded_controller_uses_only_its_configured_last_shared_term";
+    if env::var(SETTING).ok().as_deref() != Some("invalid") {
+        let output = Command::new(env::current_exe().expect("the test binary"))
+            .arg(NAME)
+            .env(SETTING, "invalid")
+            .output()
+            .expect("an isolated process");
+        let lines = [output.stdout, output.stderr].concat();
+        let log = String::from_utf8_lossy(&lines);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    let mut config = ElectionConfig::default();
+    elector(&config, "embedded".to_owned())
+        .await
+        .expect("the environment belongs to the binary");
+    config.last_shared_term = Some(TERM_CEILING);
+    assert!(matches!(
+        elector(&config, "embedded".to_owned()).await,
+        Err(LeaseError::InvalidSharedTerm)
+    ));
+}
+
+#[tokio::test]
 async fn the_process_place_makes_an_elector_alone_that_leads_at_its_take() {
+    use std::time::UNIX_EPOCH;
+
     let mut alone = elector(
         &ElectionConfig::default(),
         "controller-0@127.0.0.1:1".to_owned(),
     )
     .await
     .expect("the process place needs nothing");
+    alone
+        .starts_at(40, || UNIX_EPOCH + TERMS_FROM + Duration::from_secs(41))
+        .expect("the start second has passed");
     let now = Instant::now();
     alone.tick(now).expect("the take");
-    assert_eq!(alone.fence().leader_term(now), Some(1));
+    let term = alone
+        .fence()
+        .leader_term(now)
+        .expect("it leads at its take");
+    assert_eq!(term, alone.highest_term());
 }
 
 /// What the client library gives a client by itself is read first, so a
