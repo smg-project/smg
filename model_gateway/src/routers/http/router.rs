@@ -4181,13 +4181,9 @@ where
         };
         // A plain chat can carry a budget in its last frame. The streaming path
         // already hands gzip to the extractor and forwards other codings unchanged.
-        if route == "/v1/chat/completions"
-            && openai_protocol::validated::undecodable_content_encoding(&req).is_none()
-        {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, "chat_validation");
-            return Either::Left(self.inner.call(req));
-        }
-        let wasm_request_hooks = self.state.wasm_request_hooks();
+        let validate_chat = route == "/v1/chat/completions"
+            && openai_protocol::validated::undecodable_content_encoding(&req).is_none();
+        let wasm_request_hooks = !validate_chat && self.state.wasm_request_hooks();
         let cancel = PreemptionGuard::from_extensions(req.extensions());
         // The route service a declined request is handed to is the one that
         // reported ready, as tower's contract has it; the clone stays here.
@@ -4196,6 +4192,10 @@ where
         Either::Right(Box::pin(async move {
             let response = cancel
                 .guard(async move {
+                    if validate_chat {
+                        Metrics::record_request_body_path(BODY_PATH_BUFFERED, "chat_validation");
+                        return route_request(inner, req).await;
+                    }
                     let Some(http) = resolved.as_any().downcast_ref::<Router>() else {
                         return route_request(inner, req).await;
                     };
@@ -10093,6 +10093,32 @@ mod tests {
         assert_eq!(body.as_ref(), br#"{"text":"ok"}"#);
         let (_headers, forwarded) = captured.lock().await.take().unwrap();
         assert_eq!(forwarded.as_ref(), b"{\"text\":\"hello\"}");
+    }
+
+    #[tokio::test]
+    async fn preemption_interrupts_buffered_chat_body_extraction() {
+        use futures_util::poll;
+        use tokio_util::sync::CancellationToken;
+
+        let router = streaming_router(least_load_policy(), 1024, vec![]);
+        let app = echo_app(StreamBodyState::new(
+            Arc::new(router),
+            create_test_app_context(),
+        ));
+        let cancel = CancellationToken::new();
+        let body = stream::pending::<Result<Bytes, Infallible>>();
+        let req = Request::post("/v1/chat/completions")
+            .extension(cancel.clone())
+            .body(Body::from_stream(body))
+            .unwrap();
+        let response = posted(app, req);
+        tokio::pin!(response);
+        assert!(poll!(response.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            poll!(response),
+            Poll::Ready((StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
     }
 
     /// A request preempted while its streamed forward is in flight gets the
