@@ -27,6 +27,7 @@
 
 use std::{
     fmt,
+    hash::{BuildHasher, RandomState},
     os::raw::{c_int, c_uchar, c_ulong, c_void},
     str::FromStr,
     sync::OnceLock,
@@ -507,8 +508,8 @@ fn spread_levels(buf: &mut [u8]) {
 
 /// Pixels `from` onwards of [`spread_levels`]: blocks of 64 levels copied
 /// out of the buffer, then written as overlapping four-byte words
-/// (`level * 0x010101`) into a row that is copied to the pixels, so the
-/// compiler moves a word a pixel; the last pixels one at a time. A block of
+/// (`level * 0x010101`) into a row that is copied to the pixels, a word a
+/// pixel; the last pixels one at a time. A block of
 /// 64 pixels from `p` writes `3 p..3 p + 192`, which ends at or before the
 /// first level after the block, `2 n + p + 64`.
 fn spread_pixels(buf: &mut [u8], from: usize) {
@@ -986,18 +987,19 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   `decoded_buffer_len`, so `2*w*h` neither overflows nor passes the
     //   end, and the pointer stays inside the buffer. Before the call the
     //   last row of levels, the `w` bytes at `3*w*h - w` (inside the levels'
-    //   third, as `w <= w*h`), carries the sentinel. The levels are read
-    //   when the call returns 0, or -1 with the warning reading, the file's
-    //   end served and that row overwritten: the rule of the RGB call below,
-    //   asked of the row of levels. A row of levels the library wrote can
-    //   read as the sentinel by chance (an RGB row of a gray frame cannot:
-    //   each pixel repeats one byte, and the sentinel alternates two), so a
-    //   warned frame whose row still reads as the sentinel, a fatal error
-    //   after a warning among them, is never read here: it takes the
-    //   `TJPF_RGB` call, sentinel first, which decides as for every other
-    //   frame. Any other return is refused, as that call refuses it: the
-    //   warning and the file's end come from the data, not from the pixel
-    //   format asked for.
+    //   third, as `w <= w*h`), is filled with the levels' sentinel, bytes
+    //   drawn from a value chosen once a process. What happens next is
+    //   `after_levels` of the call's return, the library's warning reading,
+    //   whether the file's end is served and whether that row still holds
+    //   the sentinel: the rule of the RGB call below, asked of the row of
+    //   levels. The levels are read only on `Keep`: a return of 0, or -1
+    //   with the warning reading, the end served and the row overwritten.
+    //   A row still holding the sentinel after a warning is a write that a
+    //   fatal error stopped short, or a written row that equals it; that
+    //   frame takes the `TJPF_RGB` call, sentinel first, which decides as
+    //   for every other frame. Any other return is refused, as that call
+    //   refuses it: the return and the warning reading are the same for
+    //   either pixel format, as the entropy decode is.
     unsafe {
         let handle = (tj.init)();
         if handle.is_null() {
@@ -1084,7 +1086,7 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         // sentinel takes that call.
         if gray {
             let last_levels = nbytes - wu;
-            write_sentinel(&mut buf[last_levels..]);
+            write_levels_sentinel(&mut buf[last_levels..]);
             let rc = (tj.decompress)(
                 handle,
                 bytes.as_ptr(),
@@ -1096,15 +1098,23 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
                 TJPF_GRAY,
                 TJFLAG_LIMITSCANS,
             );
-            let warned = rc != 0 && tj.warned(handle) && end_is_served(bytes);
-            if rc == 0 || (warned && !holds_sentinel(&buf[last_levels..])) {
-                (tj.destroy)(handle);
-                return levels_to_rgb(w, h, buf);
-            }
-            if !warned {
-                (tj.destroy)(handle);
-                buffer_pool::recycle(buf);
-                return None;
+            let failed = rc != 0;
+            match after_levels(
+                rc,
+                failed && tj.warned(handle),
+                failed && end_is_served(bytes),
+                failed && holds_levels_sentinel(&buf[last_levels..]),
+            ) {
+                AfterLevels::Keep => {
+                    (tj.destroy)(handle);
+                    return levels_to_rgb(w, h, buf);
+                }
+                AfterLevels::Refuse => {
+                    (tj.destroy)(handle);
+                    buffer_pool::recycle(buf);
+                    return None;
+                }
+                AfterLevels::DecodeRgb => {}
             }
         }
         // The frame's last row carries a sentinel into the call: the library
@@ -1148,9 +1158,82 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     }
 }
 
+/// What the decode does after the call for a gray frame's levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterLevels {
+    /// Spread the levels to RGB and serve them.
+    Keep,
+    /// Decode the frame again as `TJPF_RGB` into the same buffer, which
+    /// decides as for every other frame.
+    DecodeRgb,
+    /// Serve nothing, as the `TJPF_RGB` call would.
+    Refuse,
+}
+
+/// The rule the `TJPF_RGB` call keeps a frame by, asked of a frame of levels:
+/// `rc` the call's return, `warned` the library's reading of warning,
+/// `end_served` whether the file ends where the reference decoder serves it,
+/// and `holds_sentinel` whether the last row of levels still holds the
+/// sentinel written before the call (the three are false when `rc` is 0).
+/// A row still holding it after a warning cannot tell a write that a fatal
+/// error stopped short (which the RGB call refuses) from a written row that
+/// equals the sentinel (which it keeps), so that frame alone is decoded
+/// again.
+fn after_levels(rc: c_int, warned: bool, end_served: bool, holds_sentinel: bool) -> AfterLevels {
+    if rc == 0 {
+        AfterLevels::Keep
+    } else if !(warned && end_served) {
+        AfterLevels::Refuse
+    } else if holds_sentinel {
+        AfterLevels::DecodeRgb
+    } else {
+        AfterLevels::Keep
+    }
+}
+
+/// The seed of the levels' sentinel: a value from the standard library's
+/// randomly keyed hasher, drawn once a process, so that no file can be made
+/// to hold the sentinel in its last row on purpose.
+fn levels_sentinel_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x6772_6179_u64))
+}
+
+/// The levels' sentinel for a row of `row.len()` bytes, a byte stream
+/// (SplitMix64) from [`levels_sentinel_seed`], handed in words of eight
+/// bytes to `each` with the row's chunk it covers.
+fn levels_sentinel(row_len: usize, mut each: impl FnMut(usize, [u8; 8]) -> bool) -> bool {
+    let mut state = levels_sentinel_seed();
+    for chunk in 0..row_len.div_ceil(8) {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        if !each(chunk * 8, (z ^ (z >> 31)).to_le_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_levels_sentinel(row: &mut [u8]) {
+    let len = row.len();
+    levels_sentinel(len, |at, word| {
+        let end = (at + 8).min(len);
+        row[at..end].copy_from_slice(&word[..end - at]);
+        true
+    });
+}
+
+fn holds_levels_sentinel(row: &[u8]) -> bool {
+    levels_sentinel(row.len(), |at, word| {
+        let end = (at + 8).min(row.len());
+        row[at..end] == word[..end - at]
+    })
+}
+
 /// The frame of `w` x `h` gray levels in the last third of `buf`, spread to
-/// RGB in place ([`spread_levels`]). Out of line, so the decode of every
-/// other frame keeps its own code.
+/// RGB in place ([`spread_levels`]), as an RGB8 image.
 #[inline(never)]
 fn levels_to_rgb(w: c_int, h: c_int, mut buf: Vec<u8>) -> Option<DynamicImage> {
     spread_levels(&mut buf);
@@ -2423,8 +2506,8 @@ mod gray_tests {
     }
 
     /// The FNV-1a 64 hash of the RGB frame the `TJPF_RGB` road writes for
-    /// [`gray_jpeg`] at each size: the decode of the crate before the gray
-    /// road, on libjpeg-turbo 3.1.
+    /// [`gray_jpeg`] at each size, the `TJPF_RGB` call's frame, on
+    /// libjpeg-turbo 3.1.
     const RGB_ROAD: [(u32, u32, u64); 14] = [
         (1, 1, 0xd94d12186c0f2fb7),
         (1, 37, 0xb1ab8d16bed0224b),
@@ -2525,7 +2608,7 @@ mod gray_tests {
     /// with a pitch of its width, and keeps them when that call returns 0,
     /// with no second call; a gray decode that fails with no warning is
     /// refused after that one call, as the RGB call refuses it; every other
-    /// frame asks for RGB (or CMYK) alone, as before; a gray header the
+    /// frame asks for RGB (or CMYK) alone; a gray header the
     /// library warned about goes to RGB at once.
     #[test]
     fn a_gray_jpeg_asks_for_its_levels_and_every_other_frame_for_rgb() {
@@ -2553,9 +2636,17 @@ mod gray_tests {
             }],
             "a gray JPEG asks for its levels once, in the last third"
         );
-        // The stand-in writes nothing and raises nothing: the library's
-        // reading of the handle after its clean header is no warning.
-        let (asked, decoded) = calls(&gray, -1);
+        // A failure the library reads as fatal: refused after the one call,
+        // which a decode that made the RGB call regardless would not be.
+        let (asked, decoded) = {
+            let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
+            tj.decompress = standing_in;
+            tj.error_code = Some(fatal);
+            ASKED.with_borrow_mut(Vec::clear);
+            ANSWER.with_borrow_mut(|held| *held = -1);
+            let decoded = decode_with(&tj, &gray, 0);
+            (ASKED.with_borrow(Vec::clone), decoded)
+        };
         assert!(decoded.is_none(), "a failed decode is not served");
         assert_eq!(
             asked
@@ -2621,6 +2712,60 @@ mod gray_tests {
         static READINGS: Cell<usize> = const { Cell::new(0) };
     }
 
+    /// The library's reading of a call that ended with a fatal error
+    /// (`TJERR_FATAL`).
+    extern "C" fn fatal(_handle: TjHandle) -> c_int {
+        1
+    }
+
+    /// Every row of `after_levels`' table: a return of 0 keeps the levels
+    /// whatever else is read; a failure without both the warning and a
+    /// served end is refused; a warned failure with a served end keeps the
+    /// levels when the last row was overwritten and decodes again as RGB
+    /// when it still holds the sentinel.
+    #[test]
+    fn after_levels_answers_by_the_rgb_calls_rule() {
+        use AfterLevels::{DecodeRgb, Keep, Refuse};
+        for warned in [false, true] {
+            for served in [false, true] {
+                for holds in [false, true] {
+                    assert_eq!(after_levels(0, warned, served, holds), Keep);
+                    let want = match (warned && served, holds) {
+                        (false, _) => Refuse,
+                        (true, true) => DecodeRgb,
+                        (true, false) => Keep,
+                    };
+                    assert_eq!(
+                        after_levels(-1, warned, served, holds),
+                        want,
+                        "-1, warned {warned}, served {served}, holds {holds}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The levels' sentinel is read back from the row it was written to at
+    /// every width (one byte, two, three, either side of a word of eight,
+    /// a wide row), is the same at each writing, and is not read from a row
+    /// that differs from it in any one byte.
+    #[test]
+    fn the_levels_sentinel_is_read_back_and_only_whole() {
+        for width in [1, 2, 3, 7, 8, 9, 16, 17, 1024] {
+            let mut row = vec![0; width];
+            write_levels_sentinel(&mut row);
+            assert!(holds_levels_sentinel(&row), "{width} wide");
+            let mut again = vec![0xFF; width];
+            write_levels_sentinel(&mut again);
+            assert_eq!(row, again, "{width} wide: the same sentinel");
+            for at in 0..width {
+                let mut changed = row.clone();
+                changed[at] ^= 1;
+                assert!(!holds_levels_sentinel(&changed), "{width} wide, byte {at}");
+            }
+        }
+    }
+
     /// The library's reading of a call that ended with a warning, counted.
     /// The decode asks it once for each decompress call that returns -1,
     /// so on a file whose every call ends with a warning it counts the
@@ -2642,12 +2787,15 @@ mod gray_tests {
     }
 
     /// A gray frame whose decode the library ends with a warning (one
-    /// flipped byte in the scan, near its end) is kept from its levels in
-    /// one decompress call (one reading, where the RGB call after it would
-    /// ask a second), with the pixels the RGB call keeps for it, as the
-    /// reference decoder serves it.
+    /// flipped byte in the scan, near its end) is kept with the pixels the
+    /// RGB call keeps for it, as the reference decoder serves it, and with
+    /// one reading of the warning: each road reads it once after a call
+    /// that returns -1 (the sentinel test below holds two readings for two
+    /// calls), so no second call was made. That the one call was the call
+    /// for levels is the calls test's for a clean gray header, and
+    /// `after_levels`' table's for a warned call whose row was written.
     #[test]
-    fn a_warned_gray_frame_is_kept_from_one_decode_with_the_rgb_roads_pixels() {
+    fn a_warned_gray_frame_is_kept_with_no_second_call_and_the_rgb_roads_pixels() {
         if !warned_decode_or_skip("the warned gray decode test") {
             return;
         }
@@ -2665,13 +2813,14 @@ mod gray_tests {
         );
     }
 
-    /// A warned gray frame whose last row of levels still reads as the
-    /// sentinel takes the RGB call into the same buffer: a decompress entry
-    /// that writes nothing and returns -1, beside a reading of warning,
-    /// leaves the sentinel in place, as a fatal error after a warning does
-    /// and as a written row of levels can by chance (the pattern is two
-    /// levels alternating). Its RGB call writes nothing either, so the
-    /// frame is refused.
+    /// A warned gray frame whose last row of levels still holds the
+    /// sentinel takes the RGB call into the same buffer, and each call reads
+    /// the warning once: a decompress entry that writes nothing and returns
+    /// -1, beside a reading of warning, leaves the sentinel in place, as a
+    /// fatal error after a warning does. Its RGB call writes nothing either,
+    /// so the frame is refused. A decode that asks for RGB alone, or that
+    /// makes the second call without reading the first call's warning,
+    /// fails it.
     #[test]
     fn a_warned_gray_frame_whose_last_row_reads_as_the_sentinel_takes_the_rgb_call() {
         if !turbojpeg_or_skip("the sentinel road's calls test") {
@@ -2683,9 +2832,11 @@ mod gray_tests {
         tj.error_code = Some(warning);
         ASKED.with_borrow_mut(Vec::clear);
         ANSWER.with_borrow_mut(|held| *held = -1);
+        READINGS.set(0);
         let decoded = decode_with(&tj, &gray_jpeg(w, h), 0);
         let asked = ASKED.with_borrow(Vec::clone);
         assert!(decoded.is_none(), "neither call wrote a frame");
+        assert_eq!(READINGS.get(), 2, "one reading after each call");
         assert_eq!(asked.len(), 2, "the levels, then RGB: {asked:?}");
         assert_eq!(asked[0].pixel_format, TJPF_GRAY);
         assert_eq!(
@@ -2770,7 +2921,7 @@ mod gray_tests {
     }
 
     /// A gray frame is held to the cap on its RGB size, before any buffer
-    /// is taken: 13,378 squared levels are 179 MB, their RGB 536,930,652
+    /// is taken: 13,378 squared levels are 179 MB, their RGB 536,912,652
     /// bytes, past the 512 MiB cap, and no buffer is taken; the levels of a
     /// frame within it take one buffer of the RGB size.
     #[test]
