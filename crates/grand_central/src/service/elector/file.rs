@@ -9,11 +9,9 @@
 //! file is waited out by a replica that saw its record held, for that
 //! record's duration, and taken above the highest term that replica saw. A
 //! take of a file that holds no record leads one renew deadline later: a
-//! holder still alive has fenced itself by then. A replica started after the
-//! loss takes it at term one. A gateway's term floor above that term then
-//! moves the lease above it, one hand-over a rising floor, while the floor
-//! is believed (up to 65,536 above the term); past that the floors refuse
-//! the controller until the gateways restart: keep the file.
+//! holder still alive has fenced itself by then. Controllers save the term
+//! and last renewal in `<path>.term` so a restore cannot repeat an id or
+//! hide a renewal from a standby that saw the restored record earlier.
 //! Local filesystems only: the lock is the standard library's advisory lock,
 //! which a network filesystem need not honour between hosts.
 
@@ -55,14 +53,14 @@ impl FileLease {
         }
     }
 
-    fn read_record(&self) -> Result<Option<LeaseRecord>, ElectError> {
+    fn read_record(&self, empty_is_free: bool) -> Result<Option<LeaseRecord>, ElectError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(self.io(err)),
         };
-        // An empty file (a `touch`ed path) is a lease nobody holds.
-        if bytes.iter().all(u8::is_ascii_whitespace) {
+        // An empty lease is free. An empty term file has lost the bound we need.
+        if empty_is_free && bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
         serde_json::from_slice(&bytes)
@@ -71,6 +69,24 @@ impl FileLease {
                 place: self.place(),
                 detail: err.to_string(),
             })
+    }
+
+    pub(super) fn read_term(&self) -> Result<LeaseRecord, ElectError> {
+        match LeaseRecord::checked(self.read_record(false)?)? {
+            None => Ok(LeaseRecord::default()),
+            Some(record) if record.term != 0 && record == saved_term(&record) => Ok(record),
+            _ => Err(ElectError::Malformed {
+                place: self.place(),
+                detail: "expected the last issued term".to_owned(),
+            }),
+        }
+    }
+}
+
+fn saved_term(record: &LeaseRecord) -> LeaseRecord {
+    LeaseRecord {
+        renewed_at_micros: record.renewed_at_micros,
+        ..LeaseRecord::term_only(record.term)
     }
 }
 
@@ -83,15 +99,22 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-impl LeaseBackend for FileLease {
-    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
-        self.read_record()
-    }
+#[derive(Clone, Copy)]
+enum WriteKind<'a> {
+    Lease,
+    Term,
+    Refresh {
+        issued: &'a FileLease,
+        last: &'a LeaseRecord,
+    },
+}
 
-    fn write(
-        &mut self,
+impl FileLease {
+    fn replace(
+        &self,
         expected: Option<&LeaseRecord>,
         record: &LeaseRecord,
+        kind: WriteKind<'_>,
     ) -> Result<ConditionalWriteOutcome, ElectError> {
         // Opened, never truncated: a truncate rewrites the lock file's inode
         // at every write of the lease, and on a disk under load that waits
@@ -104,28 +127,106 @@ impl LeaseBackend for FileLease {
             .map_err(|err| self.io(err))?;
         // Released when `lock` drops, on every path out of here.
         lock.lock().map_err(|err| self.io(err))?;
-        if self.read_record()?.as_ref() != expected {
+        if self.read_record(!matches!(kind, WriteKind::Term))?.as_ref() != expected {
             return Ok(ConditionalWriteOutcome::Moved);
         }
+        let tmp = File::create(&self.tmp).map_err(|err| self.io(err))?;
+        let written = self.write_and_rename(tmp, expected, record, kind);
+        if !matches!(written, Ok(ConditionalWriteOutcome::Done)) {
+            // The lock still keeps the next writer from reusing this path.
+            let _ = fs::remove_file(&self.tmp);
+            return written;
+        }
+        // A refresh has already saved the term. Once durable, a visible
+        // renewal must extend the fence or it can starve every standby.
+        let durable = matches!(kind, WriteKind::Refresh { .. })
+            || expected.is_some_and(|old| {
+                old.term == record.term
+                    && old.holder == record.holder
+                    && old.acquired_at_micros == record.acquired_at_micros
+            });
+        #[cfg(not(test))]
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = tests::sync_directory;
+        let synced = File::open(directory_of(&self.path)).and_then(|dir| sync(&dir));
+        if !durable {
+            synced.map_err(|err| self.io(err))?;
+        }
+        Ok(ConditionalWriteOutcome::Done)
+    }
+
+    fn write_and_rename(
+        &self,
+        mut tmp: File,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+        kind: WriteKind<'_>,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
         let mut line = serde_json::to_vec(record).map_err(|err| ElectError::Malformed {
             place: self.place(),
             detail: err.to_string(),
         })?;
         line.push(b'\n');
-        let mut tmp = File::create(&self.tmp).map_err(|err| self.io(err))?;
         tmp.write_all(&line).map_err(|err| self.io(err))?;
         tmp.sync_all().map_err(|err| self.io(err))?;
         drop(tmp);
+        if let WriteKind::Refresh { issued, last } = kind {
+            issued.save_term(last, record)?;
+            if self.read_record(true)?.as_ref() != expected {
+                return Ok(ConditionalWriteOutcome::Moved);
+            }
+        }
         fs::rename(&self.tmp, &self.path).map_err(|err| self.io(err))?;
-        // A rename can be visible before it survives a crash. The elector retries a landed write.
-        #[cfg(not(test))]
-        let sync = File::sync_all;
-        #[cfg(test)]
-        let sync = tests::sync_directory;
-        File::open(directory_of(&self.path))
-            .and_then(|dir| sync(&dir))
-            .map_err(|err| self.io(err))?;
         Ok(ConditionalWriteOutcome::Done)
+    }
+
+    pub(super) fn refresh(
+        &self,
+        expected: Option<&LeaseRecord>,
+        next: &LeaseRecord,
+        issued: &Self,
+        last: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        let outcome = self.replace(expected, next, WriteKind::Refresh { issued, last })?;
+        if outcome == ConditionalWriteOutcome::Done && issued.read_term()? != saved_term(next) {
+            return Err(issued.changed());
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn save_term(
+        &self,
+        last: &LeaseRecord,
+        next: &LeaseRecord,
+    ) -> Result<(), ElectError> {
+        let expected = (last.term != 0).then_some(last);
+        let record = saved_term(next);
+        let saved = self.replace(expected, &record, WriteKind::Term)?;
+        if saved == ConditionalWriteOutcome::Moved || self.read_term()? != record {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    fn changed(&self) -> ElectError {
+        self.io(io::Error::other(
+            "the saved term or renewal changed during the write",
+        ))
+    }
+}
+
+impl LeaseBackend for FileLease {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.read_record(true)
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        self.replace(expected, record, WriteKind::Lease)
     }
 
     fn place(&self) -> String {

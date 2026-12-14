@@ -244,8 +244,12 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   A drain ends with the registration it named, and only a patch or a second drain keeps it.
 
 - An incarnation packs the leader's 31-bit term above a 33-bit count.
-  The count adds one to the sum of a random base and the store's membership epoch.
-  Within one run and term, the count increases while the base and epoch each stay below 2^32.
+  The count starts at a random base below 2^32 plus the store's membership epoch plus one.
+  Status and overload changes advance that epoch too.
+
+- A registration reserves a count for each new or replaced rank before writing any row.
+  Later changes to the epoch cannot spend those counts.
+  If the counts would exceed 2^33 minus one, the controller returns `RESOURCE_EXHAUSTED` and leaves every rank unchanged.
 
 ### Watches and snapshots
 
@@ -548,12 +552,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Preserve the record because the clock cannot recover a lost term ahead of it.
 
 - An election never publishes a stored term outside the 31-bit range.
-  A file election commits a take only after syncing both the lease and `<lease-file>.term` and checking that the lease still matches.
-  A failed save stays pending while the lease matches the attempt.
+  A file election checks both files and starts the term only after saving it durably in `<lease-file>.term`.
+  A retry saves the term before refreshing the lease so a standby can take over if the save keeps failing.
 
 - Keep `<lease-file>.term` when restoring the lease.
-  A renewal can open the fence only under the saved term.
-  A release below that term cannot prove that the previous holder stopped, so the new holder waits one renewal deadline before leading.
+  It records the term and the latest renewal time.
+  A holder checks the term before renewing and both files before extending its lead.
+  If the term is missing or unreadable, the holder stops renewing.
+
+- A restored lease can hide a later renewal, and a gateway floor can raise a release's term.
+  A standby checks the expired renewal or the releasing holder's original term against the saved record.
+  A mismatch or a pending take costs one renewal deadline before leading.
 
 - Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
   Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.
@@ -1146,7 +1155,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 **A file lease on slow storage.**
 
-- A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
+- Each renewal syncs and renames the saved term file and the lease file.
+  Directory sync is best effort once the term is durable.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
 
 - While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.

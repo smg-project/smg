@@ -228,8 +228,11 @@ pub enum LeaseError {
         last = TERM_CEILING - 1
     )]
     ClockPastLastTerm(u64),
-    /// The saved term does not fit in a lease id.
-    #[error("the last shared term must be below {TERM_CEILING}")]
+    /// The saved term leaves no successor that fits in a lease id.
+    #[error(
+        "the last shared term must be at most {last} to leave a 31-bit successor",
+        last = TERM_CEILING - 2
+    )]
     InvalidSharedTerm,
     /// A lone controller would start at or below the last shared term.
     #[error("the clock term {term} must pass the last shared term {last} before starting alone")]
@@ -248,11 +251,8 @@ fn start_term(at: SystemTime, election: &ElectionConfig) -> Result<u64, LeaseErr
         return Err(LeaseError::ClockPastLastTerm(term));
     }
     if let Some(last) = election.last_shared_term {
-        if last >= TERM_CEILING {
-            return Err(LeaseError::InvalidSharedTerm);
-        }
+        term_said(Some(last)).map_err(|_| LeaseError::InvalidSharedTerm)?;
         if election.lease.is_shared() {
-            term_said(Some(last))?;
             return Ok(term.max(last + 1));
         }
         if term <= last {

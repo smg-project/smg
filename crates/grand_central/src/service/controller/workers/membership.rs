@@ -55,7 +55,7 @@ use crate::{
         replication::{Entry, Event as Written, Log},
     },
     store::{
-        membership::{self, life, FactPastBound, WorkerFactsChange},
+        membership::{self, life, FactPastBound, Incarnations, WorkerFactsChange},
         LeadWord, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts, WorkerPatch,
         WorkerRow, WorkerStatus,
     },
@@ -70,12 +70,15 @@ use crate::{
 /// call was admitted under.
 const LEADS_NO_TERM: &str =
     "this replica's store does not lead the term the call was admitted under";
+const INCARNATION_LIMIT: FactPastBound = FactPastBound {
+    fact: "incarnation",
+    why: "the worker incarnation count is exhausted",
+};
 
 /// The control calls that write worker membership, over one store.
 pub(crate) struct MembershipCalls {
     store: Arc<MemoryStore>,
-    /// Where this run's count of lives starts: below 2^39, drawn once. Two runs' counts under one
-    /// term meet with odds near a run's writes over 2^38.
+    /// Each run draws a base below `membership::HALF` in case a term recurs.
     base: u64,
     /// The log the store journals to: where an answer reads its place.
     log: Arc<Log>,
@@ -133,7 +136,7 @@ impl MembershipCalls {
     }
 
     /// The door over `store`, its log and `objects`, its count starting at
-    /// `base`, below 2^39: a run draws it, a case fixes it.
+    /// `base`, below `membership::HALF`. A run draws it, a case fixes it.
     pub(crate) fn based(
         store: Arc<MemoryStore>,
         log: Arc<Log>,
@@ -310,7 +313,34 @@ impl MembershipCalls {
     /// read of the log that admitted the call ([`Log::leads`]) is made again here, in the turn.
     fn next_life(&self, admitted: u64) -> Result<u64, Status> {
         self.check_term(admitted)?;
-        Ok(self.life(admitted))
+        match life(admitted, self.base, self.store.epoch()) {
+            0 => Err(Status::resource_exhausted(INCARNATION_LIMIT.why)),
+            number => Ok(number),
+        }
+    }
+
+    fn check_registration(
+        &self,
+        term: u64,
+        lives: &Incarnations,
+    ) -> Result<(), MembershipWriteRefused> {
+        self.check_term(term)
+            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))?;
+        if !lives.fits() {
+            return Err(MembershipWriteRefused::Past(INCARNATION_LIMIT));
+        }
+        Ok(())
+    }
+
+    fn reserved_life(
+        &self,
+        term: u64,
+        lives: &Incarnations,
+    ) -> Result<u64, MembershipWriteRefused> {
+        self.check_registration(term, lives)?;
+        lives
+            .next(self.store.epoch())
+            .ok_or(MembershipWriteRefused::Past(INCARNATION_LIMIT))
     }
 
     fn check_term(&self, admitted: u64) -> Result<(), Status> {
@@ -326,10 +356,6 @@ impl MembershipCalls {
     /// refused as one whose row another writer moved: the table did not hold what the holder read.
     fn unwritten(&self, admitted: u64) -> Status {
         self.check_term(admitted).err().unwrap_or_else(moved)
-    }
-
-    fn life(&self, term: u64) -> u64 {
-        life(term, self.base, self.store.epoch())
     }
 
     /// Run `call` in the door's turn: one call at a time, from its read to
@@ -659,6 +685,9 @@ const AS_RANKS: &str =
 fn refused(refusal: &MembershipWriteRefused) -> Status {
     match refusal {
         MembershipWriteRefused::NotRegistrant(why) => Status::permission_denied(why.as_str()),
+        MembershipWriteRefused::Past(INCARNATION_LIMIT) => {
+            Status::resource_exhausted(INCARNATION_LIMIT.why)
+        }
         MembershipWriteRefused::Past(past) => {
             Status::invalid_argument(format!("{}: {}", past.fact, past.why))
         }
@@ -695,6 +724,7 @@ struct CallTurn<'a> {
     door: &'a MembershipCalls,
     by: &'a Principal,
     term: u64,
+    lives: Incarnations,
     laid: RefCell<Vec<Entry>>,
 }
 
@@ -747,15 +777,11 @@ impl Turn for CallTurn<'_> {
     }
 
     fn check_term(&self) -> Result<(), MembershipWriteRefused> {
-        self.door
-            .check_term(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.door.check_registration(self.term, &self.lives)
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        self.door
-            .next_life(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.door.reserved_life(self.term, &self.lives)
     }
 
     /// The call's own rules spoke where each rank's facts were read.
@@ -784,6 +810,7 @@ impl MembershipCalls {
         mode: Mode,
     ) -> Result<proto::WorkerEvent, Status> {
         let width = worker_wire::width(spec).map_err(invalid)?;
+        let lives = Incarnations::new(admitted, self.base, self.store.epoch());
         let mut ready: Vec<Ready> = Vec::with_capacity(usize::from(width));
         let mut stood = Vec::with_capacity(usize::from(width));
         for rank in 0..width {
@@ -824,6 +851,7 @@ impl MembershipCalls {
                 }
             };
             worker_wire::room(&facts, &facts.labels, maker, "spec").map_err(invalid)?;
+            lives.include(laid.map(|(_, change)| change));
             ready.push((facts, laid));
             stood.push(standing);
         }
@@ -831,6 +859,7 @@ impl MembershipCalls {
             door: self,
             by,
             term: admitted,
+            lives,
             laid: RefCell::new(Vec::new()),
         };
         let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready).map_err(|refusal| {
@@ -940,7 +969,7 @@ impl ReplicaMembershipWriter {
         built: &[Arc<dyn Worker>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         self.call(Self::REGISTRATION, None, |term| {
-            let turn = ReplicaTurn { host: self, term };
+            let turn = self.turn(term);
             let wrote = lay(&turn, maker, expect, rows)?;
             // The outcomes start with one a stated row, in the rows' order.
             for (worker, made) in built.iter().zip(&wrote) {
@@ -965,6 +994,15 @@ impl ReplicaMembershipWriter {
 
     fn audit(&self, call: &'static str, wrote: MembershipWriteOutcome, asker: Option<&str>) {
         self.door.audit(call, &self.by, wrote, asker);
+    }
+
+    fn turn(&self, term: u64) -> ReplicaTurn<'_> {
+        ReplicaTurn {
+            host: self,
+            term,
+            // Each write checks leadership first. An unchanged row needs no number.
+            lives: Incarnations::starting_at(self.door.next_life(term).unwrap_or(0)),
+        }
     }
 
     fn removal(
@@ -992,6 +1030,7 @@ impl ReplicaMembershipWriter {
 struct ReplicaTurn<'a> {
     host: &'a ReplicaMembershipWriter,
     term: u64,
+    lives: Incarnations,
 }
 
 impl Turn for ReplicaTurn<'_> {
@@ -1028,17 +1067,11 @@ impl Turn for ReplicaTurn<'_> {
     }
 
     fn check_term(&self) -> Result<(), MembershipWriteRefused> {
-        self.host
-            .door
-            .check_term(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.host.door.check_registration(self.term, &self.lives)
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        self.host
-            .door
-            .next_life(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.host.door.reserved_life(self.term, &self.lives)
     }
 
     fn room(&self, facts: &WorkerFacts, maker: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -1050,7 +1083,12 @@ impl Turn for ReplicaTurn<'_> {
                     fact: refusal.path,
                     why: refusal.why,
                 })
-            })
+            })?;
+        self.lives.include(
+            self.row_under(&facts.key)
+                .map(|row| row.compare_new_facts(facts)),
+        );
+        Ok(())
     }
 
     fn told(&self, wrote: MembershipWriteOutcome) {
@@ -1068,7 +1106,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         state: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.call(Self::REGISTRATION, None, |term| {
-            lay_one(&ReplicaTurn { host: self, term }, maker, expect, url, state)
+            lay_one(&self.turn(term), maker, expect, url, state)
         })
     }
 
@@ -1093,7 +1131,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.removal("worker drain", by, |term| {
-            drain(&ReplicaTurn { host: self, term }, by, url, seen)
+            drain(&self.turn(term), by, url, seen)
         })
     }
 
@@ -1104,7 +1142,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.removal("worker removal", by, |term| {
-            take(&ReplicaTurn { host: self, term }, by, url, seen)
+            take(&self.turn(term), by, url, seen)
         })
     }
 }

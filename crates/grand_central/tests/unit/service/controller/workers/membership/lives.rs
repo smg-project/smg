@@ -6,14 +6,12 @@
 
 use super::*;
 
-/// The bound of a base and of an epoch by its number, 2^32: a case reads
-/// it here and not through the door's constant, so that constant's value
-/// stands on a case.
+/// Keep the base bound independent of the implementation.
 const BOUND: u64 = 1 << 32;
 
 #[test]
 fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
-    use super::super::{ReplicaTurn, Turn};
+    use super::super::Turn;
     use crate::store::membership::FactPastBound;
 
     let (store, door) = door_in(TERM + 1);
@@ -63,10 +61,7 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
         new
     );
 
-    let turn = ReplicaTurn {
-        host: &leading,
-        term: TERM + 1,
-    };
+    let turn = leading.turn(TERM + 1);
     let heavy = WorkerFacts {
         models: vec!["m".repeat(256); 64],
         ..found_facts()
@@ -89,10 +84,7 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
     assert_eq!(store.all_rows(), (0, Vec::new()));
     // A life is asked a row at a time: once the term has moved the turn
     // makes none, at whichever row of a registration asks it.
-    let turn = ReplicaTurn {
-        host: &hosted,
-        term: TERM,
-    };
+    let turn = hosted.turn(TERM);
     assert_eq!(
         turn.life(),
         Err(MembershipWriteRefused::NotLeading(
@@ -110,8 +102,7 @@ fn a_life_is_numbered_by_the_term_above_the_stores_epoch() {
         (7 << 33) | 18,
         "from its base"
     );
-    // The highest base with the highest epoch fills the low bits and
-    // carries nothing into the term's.
+    // Even the highest base leaves room for this many writes.
     let highest = super::super::life(7, BOUND - 1, BOUND - 1);
     assert_eq!(highest, (7 << 33) | ((1 << 33) - 1));
     assert!(
@@ -193,24 +184,174 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "a term past its 31 bits")]
-fn a_term_past_its_bits_is_asserted_in_a_debug_build() {
-    let _ = life(1 << 31, 0);
+fn a_term_or_base_outside_its_bits_cannot_mint_a_life() {
+    for (term, base) in [(1 << 31, 0), (7, BOUND), (7, u64::MAX), (u64::MAX, 0)] {
+        assert_eq!(super::super::life(term, base, 0), 0);
+    }
+}
+
+const LAST: u64 = (1 << 33) - 1;
+const RESTORED: u64 = TERM + 2;
+
+fn with_counts_left(count: u64) -> (Arc<MemoryStore>, Arc<MembershipCalls>) {
+    let (store, door) = door();
+    assert!(store.restore_from(store::StoreCheckpoint {
+        at: Position {
+            seq: LAST,
+            term: TERM + 1,
+        },
+        epoch: LAST - count,
+        rows: Vec::new(),
+    }));
+    store.set_term(RESTORED);
+    (store, Arc::new(door))
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "an epoch past its 32 bits")]
-fn an_epoch_past_its_bits_is_asserted_in_a_debug_build() {
-    let _ = life(7, BOUND);
+fn an_exhausted_incarnation_refuses_the_write_and_keeps_the_last_registration() {
+    let (store, door) = with_counts_left(1);
+    let first = door
+        .register(&operator(), under(RESTORED), &ask(spec(URL), Mode::Add))
+        .expect("the last count fits");
+    let row = row_of(&first);
+    assert_eq!(row.incarnation, (RESTORED << 33) | LAST);
+    for (url, mode) in [(URL, Mode::Replace), ("grpc://other:8000", Mode::Add)] {
+        let refused = door
+            .register(&operator(), under(RESTORED), &ask(spec(url), mode))
+            .expect_err("no count remains");
+        assert_eq!(refused.code(), Code::ResourceExhausted);
+        assert_eq!(store.epoch(), LAST);
+        assert_eq!(
+            door.objects.read_row_under(URL).map(|row| row.id.0),
+            Some(row.id)
+        );
+    }
+    let hosted = ReplicaMembershipWriter::new(door, operator(), under(RESTORED));
+    let other = "grpc://other:8000";
+    let refusal = hosted
+        .found(&Registrant::Control, Precondition::Absent, other, &|_| {
+            WorkerFacts {
+                key: other.to_owned(),
+                engine: other.to_owned(),
+                ..found_facts()
+            }
+        })
+        .expect_err("the replica writer has no count either");
+    assert_eq!(
+        super::super::refused(&refusal).code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(store.epoch(), LAST);
+}
+
+fn register_ranks(
+    door: &Arc<MembershipCalls>,
+    hosted: bool,
+    mode: Mode,
+    width: u16,
+    probes: bool,
+) -> Result<(), Code> {
+    if !hosted {
+        let mut spec = wide(URL, u32::from(width));
+        if !probes {
+            spec.health_policy = unchecked(URL).health_policy;
+        }
+        return door
+            .register(&operator(), under(RESTORED), &ask(spec, mode))
+            .map(drop)
+            .map_err(|status| status.code());
+    }
+    let writer = ReplicaMembershipWriter::new(Arc::clone(door), operator(), under(RESTORED));
+    let expect = if mode == Mode::Add {
+        Precondition::Absent
+    } else {
+        Precondition::Any
+    };
+    let ranks: Vec<_> = (0..width)
+        .map(|rank| {
+            let mut facts = found_facts();
+            facts.key = format!("{URL}@{rank}");
+            facts.dp_size = width;
+            facts.dp_rank = rank;
+            facts.health.probes = probes;
+            if mode == Mode::Replace {
+                facts.role = Role::Decode;
+            }
+            facts
+        })
+        .collect();
+    let states: Vec<_> = ranks
+        .iter()
+        .map(|facts| move |_: Option<&WorkerFacts>| facts.clone())
+        .collect();
+    let rows: Vec<_> = ranks
+        .iter()
+        .zip(&states)
+        .map(|(facts, state)| Stated {
+            url: &facts.key,
+            state,
+        })
+        .collect();
+    writer
+        .rows(&Registrant::Control, expect, &rows)
+        .map(drop)
+        .map_err(|reason| super::super::refused(&reason).code())
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "a base past its 32 bits")]
-fn a_base_past_its_bits_is_asserted_in_a_debug_build() {
-    let _ = super::super::life(7, BOUND, 0);
+fn both_writers_reserve_every_new_incarnation_before_writing_any_rank() {
+    for hosted in [false, true] {
+        for (room, probes) in [(1, true), (0, true), (1, false), (2, true), (2, false)] {
+            let (store, door) = with_counts_left(room);
+            let before = (store.epoch(), door.place());
+            let answer = register_ranks(&door, hosted, Mode::Add, 2, probes);
+            let rank = |rank| door.objects.read_row_under(&format!("{URL}@{rank}"));
+            if room < 2 {
+                assert_eq!(
+                    (store.epoch(), door.place()),
+                    before,
+                    "hosted {hosted}, room {room}"
+                );
+                assert!(rank(0).is_none() && rank(1).is_none());
+                assert_eq!(answer, Err(Code::ResourceExhausted));
+            } else {
+                answer.expect("connect signals cannot use a reserved count");
+                let last = (RESTORED << 33) | LAST;
+                assert_eq!(rank(0).expect("first").facts.incarnation, last - 1);
+                assert_eq!(rank(1).expect("second").facts.incarnation, last);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_new_lives_need_counts_when_replacing_or_resizing_ranks() {
+    for hosted in [false, true] {
+        for (room, mode, width, fits) in [
+            (2, Mode::Upsert, 2, true),
+            (2, Mode::Upsert, 3, false),
+            (3, Mode::Upsert, 3, true),
+            (3, Mode::Upsert, 4, false),
+            (3, Mode::Replace, 2, false),
+            (4, Mode::Replace, 2, true),
+        ] {
+            let (store, door) = with_counts_left(room);
+            register_ranks(&door, hosted, Mode::Add, 2, true).expect("two original ranks");
+            let before = (door.objects.all_rows(&store), door.place());
+            let answer = register_ranks(&door, hosted, mode, width, true);
+            if fits {
+                answer.expect("one count per new rank");
+                let last = door
+                    .objects
+                    .read_row_under(&format!("{URL}@{}", width - 1))
+                    .expect("last rank");
+                assert_eq!(last.facts.incarnation, (RESTORED << 33) | LAST);
+            } else {
+                assert_eq!((door.objects.all_rows(&store), door.place()), before);
+                assert_eq!(answer, Err(Code::ResourceExhausted));
+            }
+        }
+    }
 }
 
 #[test]

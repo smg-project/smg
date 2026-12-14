@@ -8,6 +8,8 @@
     reason = "the store's table of worker records leaves the crate, and its types with it"
 )]
 
+#[cfg(feature = "controller")]
+use std::cell::{Cell, OnceCell};
 use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
@@ -373,39 +375,70 @@ pub(crate) fn blank(name: &str) -> bool {
 /// [`LeaseId::TERM_BITS`].
 pub(crate) const EPOCH_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
-/// The bound of a base and of an epoch, each: their sum and one stay inside
-/// the low bits.
+/// Bases in the lower half leave at least half the counts for writes.
 pub const HALF: u64 = 1 << (EPOCH_BITS - 1);
+const LAST_COUNT: u64 = (1 << EPOCH_BITS) - 1;
 
-/// The number of the life a registration makes under `term` in a store that
-/// stands at `epoch`, at a door whose count starts at `base`.
-///
-/// Every life the store held was numbered at an earlier epoch of this term
-/// or under an earlier term, and a registration moves the epoch, so no two
-/// lives share a number, the later of two lives of one run under one term
-/// has the higher one, and the id of a URL's next life is one no life of it
-/// had. Another run under the same term counts from another base. A term
-/// past 2^31, or a base or an epoch past 2^32, would carry into the other's
-/// bits, and a number that wraps repeats: a debug build asserts the three
-/// bounds (a term a second for 68 years, ten writes a second for thirteen
-/// years).
+/// Each registration advances the epoch, so a later life under the same
+/// term has a higher count. Runs draw their own bases in case a term recurs.
+/// Status and overload writes also advance the epoch. A count must never
+/// carry into the term. Zero means a part did not fit and must not be registered.
 pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
-    debug_assert!(
-        term >> (u64::BITS - EPOCH_BITS) == 0,
-        "a term past its {} bits: {term}",
-        u64::BITS - EPOCH_BITS
-    );
-    debug_assert!(
-        base < HALF,
-        "a base past its {} bits: {base}",
-        EPOCH_BITS - 1
-    );
-    debug_assert!(
-        epoch < HALF,
-        "an epoch past its {} bits: {epoch}",
-        EPOCH_BITS - 1
-    );
-    (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
+    if term >= 1 << LeaseId::TERM_BITS || base >= HALF || epoch >= LAST_COUNT - base {
+        return 0;
+    }
+    (term << EPOCH_BITS) | (base + epoch + 1)
+}
+
+/// Reserve the first number and room for every new rank before writing.
+/// Changes between ranks advance the count only as far as the reservation permits.
+#[cfg(feature = "controller")]
+pub(crate) struct Incarnations {
+    first: u64,
+    first_epoch: OnceCell<u64>,
+    remaining: Cell<u64>,
+}
+
+#[cfg(feature = "controller")]
+impl Incarnations {
+    pub(crate) fn new(term: u64, base: u64, epoch: u64) -> Self {
+        Self::starting_at(life(term, base, epoch))
+    }
+
+    pub(crate) fn starting_at(first: u64) -> Self {
+        Self {
+            first,
+            first_epoch: OnceCell::new(),
+            remaining: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn include(&self, change: Option<WorkerFactsChange>) {
+        if matches!(change, None | Some(WorkerFactsChange::Another)) {
+            self.remaining.set(self.remaining.get() + 1);
+        }
+    }
+
+    fn available(&self) -> u64 {
+        if self.first == 0 {
+            return 0;
+        }
+        LAST_COUNT - (self.first & LAST_COUNT) + 1
+    }
+
+    pub(crate) fn fits(&self) -> bool {
+        self.remaining.get() <= self.available()
+    }
+
+    pub(crate) fn next(&self, epoch: u64) -> Option<u64> {
+        let count = self.remaining.get();
+        if count == 0 || !self.fits() {
+            return None;
+        }
+        let advanced = epoch.checked_sub(*self.first_epoch.get_or_init(|| epoch))?;
+        self.remaining.set(count - 1);
+        Some(self.first + advanced.min(self.available() - count))
+    }
 }
 
 /// A draw of where a run's count starts, below [`HALF`]: 32 bits of a hash

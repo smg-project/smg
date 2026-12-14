@@ -193,8 +193,7 @@ fn the_floors_of_every_process_lifetime_stop_at_the_reach() {
             break;
         }
         lifetimes += 1;
-        // Sixteen budgets are every term: a mark that held none of
-        // these floors back ends the case here.
+        // The reach must stop rising floors before consecutive budgets exhaust all terms.
         assert!(
             lifetimes < TERM_CEILING / FLOORS_SPENT_MAX,
             "the floors of {lifetimes} lifetimes moved the lease to {term}"

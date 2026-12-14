@@ -51,6 +51,9 @@ const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:30103";
     name = VERSION.name,
     version = VERSION.version,
     about = "SMG Grand Central: the owner of the routing data, serving decisions to the gateways",
+    after_help = "Before disabling election or replacing its records, stop all replicas and save the highest term. \
+        Set SMG_GRAND_CENTRAL_LAST_SHARED_TERM to that decimal term on each replacement. \
+        A lone controller's clock must pass it before startup.",
     group = clap::ArgGroup::new("spec_source").required(true).multiple(false).args(["spec_file", "spec_store"])
 )]
 struct Cli {
@@ -358,7 +361,7 @@ impl Cli {
 
     /// [`Cli::config`] with the caller's environment for election and discovery.
     fn config_with(&self, env: impl Fn(&str) -> Option<OsString>) -> Result<Config, ConfigError> {
-        use crate::service::elector::TERM_CEILING;
+        use crate::service::elector::term_said;
 
         let identity = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some((cert, key)),
@@ -426,9 +429,9 @@ impl Cli {
                 value
                     .to_str()
                     .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|&term| term < TERM_CEILING)
+                    .filter(|&term| term_said(Some(term)).is_ok())
                     .ok_or(ConfigError::ElectionSettings(
-                        "SMG_GRAND_CENTRAL_LAST_SHARED_TERM must be a decimal 31-bit term",
+                        "SMG_GRAND_CENTRAL_LAST_SHARED_TERM must be a decimal term with a 31-bit successor",
                     ))
             })
             .transpose()?;

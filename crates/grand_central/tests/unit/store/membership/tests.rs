@@ -215,6 +215,52 @@ fn a_life_number_holds_31_bits_of_term_over_33_of_count_at_the_top_of_both() {
 }
 
 #[test]
+fn a_life_uses_the_remaining_count_bits_without_ever_wrapping() {
+    let last = (1 << 33) - 1;
+    for base in [0, 1, HALF - 1] {
+        let full = last - base;
+        for (epoch, expected) in [
+            (full - 2, (7 << 33) | (last - 1)),
+            (full - 1, (7 << 33) | last),
+            (full, 0),
+            (full + 1, 0),
+            (u64::MAX, 0),
+        ] {
+            assert_eq!(life(7, base, epoch), expected, "base {base}, epoch {epoch}");
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_reservation_keeps_its_first_count_and_room_for_later_ranks() {
+    use super::Incarnations;
+
+    let term = (1 << 31) - 1;
+    let base = HALF - 1;
+    for (room, gap, first, second) in [
+        (1, 1, None, None),
+        (2, 1, Some(u64::MAX - 1), Some(u64::MAX)),
+        (4, 2, Some(u64::MAX - 3), Some(u64::MAX - 1)),
+        (4, 8, Some(u64::MAX - 3), Some(u64::MAX)),
+    ] {
+        let epoch = HALF - room;
+        let lives = Incarnations::new(term, base, epoch);
+        lives.include(None);
+        lives.include(Some(WorkerFactsChange::InPlace));
+        lives.include(Some(WorkerFactsChange::Another));
+        assert_eq!(lives.fits(), first.is_some());
+        assert_eq!(lives.next(epoch + 1), first, "room {room}");
+        assert_eq!(
+            lives.next(epoch + 1 + gap),
+            second,
+            "room {room}, gap {gap}"
+        );
+        assert_eq!(lives.next(epoch + 2 + gap), None);
+    }
+}
+
+#[test]
 fn a_run_draws_its_base_below_the_bound() {
     assert!(base() < HALF);
     assert!(base() < HALF);

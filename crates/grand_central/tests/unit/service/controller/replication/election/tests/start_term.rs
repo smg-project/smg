@@ -11,6 +11,8 @@ use crate::service::elector::FileLease;
 
 #[test]
 fn every_start_must_pass_the_saved_term_even_before_a_gateway_connects() {
+    use crate::service::controller::config::tests::valid;
+
     let at = UNIX_EPOCH + TERMS_FROM + Duration::from_millis(100_000_999);
     for (last, alone, shared) in [
         (None, Some(100_000), Some(100_000)),
@@ -34,16 +36,19 @@ fn every_start_must_pass_the_saved_term_even_before_a_gateway_connects() {
                 shared,
             ),
         ] {
-            let config = ElectionConfig {
-                lease,
-                last_shared_term: last,
-                ..ElectionConfig::default()
-            };
+            let mut config = valid();
+            config.election.lease = lease;
+            config.election.last_shared_term = last;
             assert_eq!(
-                start_term(at, &config).ok(),
+                config.validate().is_ok(),
+                shared.is_some(),
+                "a successor must fit before bind, regardless of the clock or lease: {last:?}"
+            );
+            assert_eq!(
+                start_term(at, &config.election).ok(),
                 expected,
                 "{} after {last:?}",
-                config.lease
+                config.election.lease
             );
         }
     }
@@ -439,8 +444,8 @@ fn a_bad_term_never_reaches_a_gateway_and_repair_needs_no_restart() -> Result<()
 #[test]
 fn a_take_retries_its_unsaved_term_without_following_itself() -> Result<(), ElectError> {
     let dir = tempfile::tempdir().expect("a lease directory");
-    let term = dir.path().join("lease.term.tmp");
-    let lease = dir.path().join("lease.tmp");
+    let term_tmp = dir.path().join("lease.term.tmp");
+    let lease_tmp = dir.path().join("lease.tmp");
     let mut candidate = Elector::on_file(
         FileLease::new(dir.path().join("lease")),
         "replica".to_owned(),
@@ -448,10 +453,11 @@ fn a_take_retries_its_unsaved_term_without_following_itself() -> Result<(), Elec
     )?;
     candidate.starts_at(99, set_wall(100_000).1)?;
     let store = Arc::new(MemoryStore::new());
-    for blocked in [&term, &term, &lease, &lease, &term] {
+    for blocked in [&term_tmp, &term_tmp, &lease_tmp, &lease_tmp, &term_tmp] {
         fs::create_dir(blocked).expect("block the write before rename");
         let seen = one_step(&mut candidate, &store);
         fs::remove_dir(blocked).expect("allow the next write");
+        assert!(!lease_tmp.exists(), "a failed save left a staged renewal");
         assert_eq!(seen.term, 101, "the election write landed");
         assert!(
             !seen.looked && seen.holder.is_empty(),
@@ -506,12 +512,68 @@ fn a_restored_holder_cannot_renew_over_a_newer_saved_term() -> Result<(), ElectE
             );
             assert!(!first.is_holder());
             assert_eq!(first.highest_term(), 2);
+            assert_eq!(file.read()?, Some(snapshot), "no stale renewal");
             assert_eq!(first.fence().leader_term(later), None);
             assert_eq!(next.fence().leader_term(later), Some(2));
         } else {
             assert_eq!(step, TickOutcome::Renewed { term: 1 });
             assert_eq!(first.fence().leader_term(later), Some(1));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_raised_release_only_proves_the_original_holder_stopped() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + Duration::from_secs(3_600);
+    let takeover = start + settings.duration;
+    for (stale, floor, legacy) in [
+        (true, 2, false),
+        (true, 7, false),
+        (true, 7, true),
+        (false, 7, false),
+    ] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let candidate =
+            |name: &str| Elector::on_file(FileLease::new(&path), name.to_owned(), settings);
+        let mut first = candidate("a")?;
+        let mut second = candidate("b")?;
+        let mut file = FileLease::new(&path);
+        assert_eq!(taken(first.tick(start)?), Some(1));
+        let old = file.read()?.expect("the first take");
+        assert!(matches!(second.tick(start)?, TickOutcome::Following { .. }));
+        assert_eq!(taken(second.tick(takeover)?), Some(2));
+        let later = takeover + Duration::from_millis(1);
+        if stale {
+            let current = file.read()?.expect("the second take");
+            assert_eq!(
+                file.write(Some(&current), &old)?,
+                ConditionalWriteOutcome::Done
+            );
+            assert!(first.step_down(Some(floor), later)?);
+        } else {
+            assert!(second.step_down(Some(floor), later)?);
+        }
+        if legacy {
+            let released = file.read()?.expect("the raised release");
+            let mut anonymous = released.clone();
+            anonymous.released_by = None;
+            assert_eq!(
+                file.write(Some(&released), &anonymous)?,
+                ConditionalWriteOutcome::Done
+            );
+        }
+        let mut fresh = candidate("c")?;
+        assert_eq!(taken(fresh.tick(later)?), Some(floor + 1));
+        assert_eq!(fresh.waits_to_lead(), stale, "floor {floor}");
+        let end = takeover + settings.renew_deadline;
+        assert_eq!(second.fence().leader_term(end), stale.then_some(2));
+        assert_eq!(
+            fresh.fence().leader_term(end),
+            (!stale).then_some(floor + 1)
+        );
     }
     Ok(())
 }

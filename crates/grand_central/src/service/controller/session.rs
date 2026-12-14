@@ -788,11 +788,10 @@ async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers)
     }
 }
 
-/// Refuses a frame whose floor is above the term this replica leads under (it missed its loss, or
-/// its lease was wiped beside a gateway that remembers). A rising floor is said to the election
-/// (`floors`): the leader gives the lease up and the next take is above it. An [`unbelieved`] floor
-/// is refused by its field's name; one past the budget of terms a process moves on floors, or past
-/// every process's reach, in the usual words. Neither is said to the election.
+/// A higher floor can reveal a missed loss or a wiped lease. An [`unbelieved`]
+/// floor names the bad field. Floors beyond the budget or reach leave the lease
+/// alone. Until its clock passes the floor, a lone leader keeps the lease and
+/// tells the gateway when to retry.
 fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status> {
     if floor <= term {
         return None;

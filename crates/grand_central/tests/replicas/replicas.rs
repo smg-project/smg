@@ -489,6 +489,22 @@ async fn a_new_process_passes_the_last_take_after_a_release_is_restored() {
 }
 
 #[test]
+fn election_help_names_the_term_to_save_before_switching_to_one_controller() {
+    use std::process::Command;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_smg-grand-central"))
+        .arg("--help")
+        .output()
+        .expect("the controller runs");
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("SMG_GRAND_CENTRAL_LAST_SHARED_TERM"),
+        "{help}"
+    );
+}
+
+#[test]
 fn a_lone_start_checks_the_final_shared_term_before_opening_its_spec() {
     use std::process::Command;
 
@@ -496,6 +512,7 @@ fn a_lone_start_checks_the_final_shared_term_before_opening_its_spec() {
     let dir = replicas::lease_dir();
     for (last, stage, expected) in [
         ("2147483646", "start refused", "last shared term 2147483646"),
+        ("2147483647", "configuration refused", SETTING),
         ("2147483648", "configuration refused", SETTING),
         ("-1", "configuration refused", SETTING),
         ("", "configuration refused", SETTING),

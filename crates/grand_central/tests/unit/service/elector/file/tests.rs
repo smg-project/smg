@@ -38,8 +38,8 @@ pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
 
 #[cfg(feature = "controller")]
 #[test]
-fn neither_rename_commits_a_take_without_its_directory_sync() -> Result<(), ElectError> {
-    for (fail_at, retry) in [(1, 160), (2, 161)] {
+fn a_take_requires_directory_sync_until_its_term_is_durable() -> Result<(), ElectError> {
+    for (fail_at, floor, retry) in [(1, None, 160), (1, Some(160), 161), (2, None, 161)] {
         let dir = tempfile::tempdir().expect("a lease directory");
         let path = dir.path().join("lease");
         let mut candidate = Elector::on_file(
@@ -58,7 +58,12 @@ fn neither_rename_commits_a_take_without_its_directory_sync() -> Result<(), Elec
         let mut saved = FileLease::new(dir.path().join("lease.term"));
         assert_eq!(FileLease::new(&path).read()?.expect("renamed").term, 160);
         assert_eq!(saved.read()?.is_some(), fail_at == 2);
+        if floor.is_some() {
+            candidate.step_down(floor, now)?;
+        }
+        AT_SYNC.set(Some((2, Box::new(fail))));
         assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: retry });
+        assert!(AT_SYNC.take().is_none(), "the lease refresh was not synced");
         assert_eq!(saved.read()?.expect("saved before use").term, retry);
         assert!(candidate.waits_to_lead());
     }
@@ -67,30 +72,145 @@ fn neither_rename_commits_a_take_without_its_directory_sync() -> Result<(), Elec
 
 #[cfg(feature = "controller")]
 #[test]
+fn a_renewal_of_a_durable_term_survives_directory_sync_failures() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + AHEAD;
+    for (controller, fail_at) in [(true, 1), (true, 2), (false, 1)] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        FileLease::new(&path).write(None, &LeaseRecord::term_only(40))?;
+        let replica = |name: &str| {
+            if controller {
+                Elector::on_file(FileLease::new(&path), name.to_owned(), settings)
+            } else {
+                Elector::new(Box::new(FileLease::new(&path)), name, settings)
+            }
+        };
+        let mut leader = replica("a")?;
+        let mut standby = replica("b")?;
+        assert_eq!(leader.tick(start)?, TickOutcome::Acquired { term: 41 });
+        let mut now = start;
+        while now < start + settings.duration * 2 {
+            now += settings.renew_period;
+            let fail = || Err(io::Error::other("directory sync failed after rename"));
+            AT_SYNC.set(Some((fail_at, Box::new(fail))));
+            assert_eq!(leader.tick(now)?, TickOutcome::Renewed { term: 41 });
+            assert!(AT_SYNC.take().is_none(), "sync {fail_at} was never tried");
+            assert_eq!(leader.fence().leader_term(now), Some(41));
+            assert!(matches!(
+                standby.tick(now)?,
+                TickOutcome::Following { term: 41, .. }
+            ));
+        }
+        let expiry = now + settings.duration;
+        assert_eq!(standby.tick(expiry)?, TickOutcome::Acquired { term: 42 });
+        assert_eq!(leader.fence().leader_term(expiry), None);
+        assert_eq!(standby.fence().leader_term(expiry), Some(42));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn an_expired_record_proves_expiry_only_for_the_latest_renewal() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + AHEAD;
+    for (prior, restored) in [(0, true), (1, true), (0, false), (1, false)] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut file = FileLease::new(&path);
+        file.write(None, &LeaseRecord::term_only(40))?;
+        let replica =
+            |name: &str| Elector::on_file(FileLease::new(&path), name.to_owned(), settings);
+        let mut leader = replica("a")?;
+        let mut standby = replica("b")?;
+        assert_eq!(leader.tick(start)?, TickOutcome::Acquired { term: 41 });
+        let seen = start + settings.renew_period * prior;
+        if prior != 0 {
+            leader.tick(seen)?;
+        }
+        let snapshot = file.read()?.expect("a held lease");
+        assert!(matches!(
+            standby.tick(seen)?,
+            TickOutcome::Following { term: 41, .. }
+        ));
+        if restored {
+            for period in 1..=2 {
+                leader.tick(seen + settings.renew_period * period)?;
+            }
+            let current = file.read()?.expect("the latest renewal");
+            assert_eq!(
+                file.write(Some(&current), &snapshot)?,
+                ConditionalWriteOutcome::Done
+            );
+        }
+        let expiry = seen + settings.duration;
+        assert_eq!(standby.tick(expiry)?, TickOutcome::Acquired { term: 42 });
+        assert_eq!(leader.fence().leader_term(expiry), restored.then_some(41));
+        assert_eq!(
+            standby.fence().leader_term(expiry),
+            (!restored).then_some(42)
+        );
+        let next = expiry + settings.renew_period;
+        assert_eq!(standby.tick(next)?, TickOutcome::Renewed { term: 42 });
+        assert_eq!(leader.fence().leader_term(next), restored.then_some(41));
+        assert_eq!(standby.fence().leader_term(next), (!restored).then_some(42));
+        let opens = expiry + settings.renew_deadline;
+        assert_eq!(leader.fence().leader_term(opens), None);
+        assert_eq!(standby.fence().leader_term(opens), Some(42));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
 fn a_conflicting_record_during_either_write_cannot_open_the_fence() -> Result<(), ElectError> {
-    for (renew, at, other) in [
-        (false, 1, "lease.term"),
-        (false, 2, "lease"),
-        (true, 1, "lease.term"),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Take,
+        Retry,
+        Renew,
+    }
+    for (action, at, other) in [
+        (Step::Take, 1, "lease"),
+        (Step::Take, 1, "lease.term"),
+        (Step::Take, 2, "lease"),
+        (Step::Take, 2, "lease.term"),
+        (Step::Retry, 1, "lease.term"),
+        (Step::Retry, 1, "lease"),
+        (Step::Retry, 2, "lease.term"),
+        (Step::Retry, 2, "lease"),
+        (Step::Renew, 1, "lease"),
+        (Step::Renew, 1, "lease.term"),
+        (Step::Renew, 2, "lease"),
+        (Step::Renew, 2, "lease.term"),
     ] {
         let dir = tempfile::tempdir().expect("a lease directory");
         let mut file = FileLease::new(dir.path().join("lease"));
         file.write(None, &LeaseRecord::term_only(40))?;
         let mut candidate = Elector::on_file(file, "a".to_owned(), ElectionSettings::default())?;
         let start = Instant::now() + AHEAD;
-        if renew {
-            assert_eq!(candidate.tick(start)?, TickOutcome::Acquired { term: 41 });
+        match action {
+            Step::Take => {}
+            Step::Retry => {
+                AT_SYNC.set(Some((1, Box::new(|| Err(io::Error::other("lost answer"))))));
+                assert!(matches!(candidate.tick(start), Err(ElectError::Io { .. })));
+            }
+            Step::Renew => {
+                assert_eq!(candidate.tick(start)?, TickOutcome::Acquired { term: 41 });
+            }
         }
-        let other = dir.path().join(other);
+        let path = dir.path().join(other);
         let newer = serde_json::to_vec(&LeaseRecord::term_only(42)).expect("a term");
-        AT_SYNC.set(Some((at, Box::new(move || fs::write(other, newer)))));
+        AT_SYNC.set(Some((at, Box::new(move || fs::write(path, newer)))));
         let now = start + 4 * S;
         let step = candidate.tick_taking(now, |_| panic!("the store started after a conflict"));
+        assert!(!dir.path().join("lease.tmp").exists(), "{other} at {at}");
         assert!(!candidate.is_holder());
         assert_eq!(candidate.fence().leader_term(now), None);
-        if renew {
+        if action == Step::Renew {
             assert!(matches!(step?, TickOutcome::Lost { term: 41, .. }));
-        } else if at == 1 {
+        } else if other == "lease.term" {
             assert!(matches!(step, Err(ElectError::Io { .. })), "{step:?}");
             assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: 43 });
             assert!(candidate.waits_to_lead());
@@ -99,6 +219,161 @@ fn a_conflicting_record_during_either_write_cannot_open_the_fence() -> Result<()
             assert_eq!(step?, TickOutcome::Raced);
         }
         assert_eq!(candidate.highest_term(), 42);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_conflicting_save_always_waits_out_the_previous_leader() -> Result<(), ElectError> {
+    use std::time::UNIX_EPOCH;
+
+    use parking_lot::Mutex;
+
+    use crate::service::elector::TERMS_FROM;
+
+    let settings = ElectionSettings::default();
+    let now = Instant::now() + AHEAD;
+    for (saved, expected, renewal) in [
+        (99, 100, false),
+        (100, 101, false),
+        (101, 102, false),
+        (99, 100, true),
+    ] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let release = LeaseRecord::term_only(40);
+        FileLease::new(&path).write(None, &release)?;
+        let mut first = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
+        let mut candidate = Elector::on_file(FileLease::new(&path), "b".to_owned(), settings)?;
+        let epoch = UNIX_EPOCH + TERMS_FROM;
+        first.starts_at(saved, move || epoch + Duration::from_secs(saved))?;
+        let restore = if renewal {
+            let seen = now - settings.duration;
+            first.tick(seen)?;
+            assert!(matches!(
+                candidate.tick(seen)?,
+                TickOutcome::Following { .. }
+            ));
+            first.observed().expect("the prior renewal").clone()
+        } else {
+            release
+        };
+        let previous = first.fence();
+        let first = Mutex::new(first);
+        // A takes or renews between B's read and write. Only the lease is restored.
+        candidate.starts_at(99, move || {
+            let mut leader = first.lock();
+            if !leader.is_holder() || leader.observed() == Some(&restore) {
+                leader.tick(now).expect("the competing write");
+                assert_eq!(leader.fence().leader_term(now), Some(saved));
+                assert_eq!(
+                    FileLease::new(&path)
+                        .write(leader.observed(), &restore)
+                        .expect("restore the earlier record"),
+                    ConditionalWriteOutcome::Done
+                );
+            }
+            epoch + Duration::from_secs(100)
+        })?;
+        let failed = candidate.tick_taking(now, |_| panic!("a conflicting take started the log"));
+        assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
+        let retry = now + settings.renew_period;
+        assert_eq!(
+            candidate.tick(retry)?,
+            TickOutcome::Acquired { term: expected }
+        );
+        let opens = retry + settings.renew_deadline;
+        assert_eq!(previous.leader_term(retry), Some(saved));
+        assert_eq!(candidate.fence().leader_term(retry), None, "saved {saved}");
+        assert_eq!(
+            candidate.tick(retry + settings.renew_period)?,
+            TickOutcome::Renewed { term: expected }
+        );
+        assert_eq!(
+            candidate
+                .fence()
+                .leader_term(opens - Duration::from_nanos(1)),
+            None
+        );
+        assert_eq!(previous.leader_term(opens), None);
+        assert_eq!(candidate.fence().leader_term(opens), Some(expected));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_local_term_file_error_cannot_keep_a_standby_from_taking_over() -> Result<(), ElectError> {
+    let settings = ElectionSettings::default();
+    let start = Instant::now() + AHEAD;
+    for (blocked, holder) in [
+        ("lease.term.lock", false),
+        ("lease.term.tmp", false),
+        ("lease.term", true),
+        ("lease.term.lock", true),
+        ("lease.term.tmp", true),
+        ("directory sync", false),
+    ] {
+        let dir = tempfile::tempdir().expect("a lease directory");
+        let path = dir.path().join("lease");
+        let mut lease = FileLease::new(&path);
+        lease.write(None, &LeaseRecord::term_only(40))?;
+        let mut faulty = Elector::on_file(FileLease::new(&path), "a".to_owned(), settings)?;
+        let mut standby = Elector::on_file(FileLease::new(&path), "b".to_owned(), settings)?;
+        if holder {
+            assert_eq!(faulty.tick(start)?, TickOutcome::Acquired { term: 41 });
+        }
+        let fault = dir.path().join(blocked);
+        let kept = dir.path().join("kept");
+        let mut now = start;
+        loop {
+            let before = lease.read()?;
+            if fault.exists() {
+                fs::rename(&fault, &kept).expect("hide the file from the holder");
+            }
+            if blocked == "directory sync" {
+                let save = if now == start { 2 } else { 1 };
+                let fail = || Err(io::Error::other("term sync failed"));
+                AT_SYNC.set(Some((save, Box::new(fail))));
+            } else {
+                fs::create_dir(&fault).expect("block access for one replica");
+            }
+            let failed = faulty.tick_taking(now, |_| panic!("an unverified take started the log"));
+            if blocked != "directory sync" {
+                fs::remove_dir(&fault).expect("restore access for the standby");
+            }
+            if kept.exists() {
+                fs::rename(&kept, &fault).expect("restore the file");
+            }
+            assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
+            if holder || now > start {
+                assert_eq!(lease.read()?, before, "{blocked} at {now:?}");
+            }
+            if now >= start + settings.duration {
+                break;
+            }
+            let step = standby.tick(now)?;
+            assert!(
+                matches!(step, TickOutcome::Following { term: 41, .. }),
+                "{step:?}"
+            );
+            now += settings.renew_period;
+        }
+        let saved = FileLease::new(dir.path().join("lease.term"))
+            .read()?
+            .map_or(0, |record| record.term);
+        let term = saved.max(41) + 1;
+        assert_eq!(
+            standby.tick(now)?,
+            TickOutcome::Acquired { term },
+            "{blocked}"
+        );
+        assert_eq!(faulty.fence().leader_term(now), None);
+        assert_eq!(standby.waits_to_lead(), saved > 41);
+        let opens = now + settings.renew_deadline;
+        assert_eq!(standby.tick(opens)?, TickOutcome::Renewed { term });
+        assert_eq!(standby.fence().leader_term(opens), Some(term));
     }
     Ok(())
 }
