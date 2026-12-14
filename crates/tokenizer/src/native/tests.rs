@@ -3954,12 +3954,15 @@ fn the_seed_with_the_proof_holds_what_the_seed_without_it_holds() {
     assert!(proved > 0, "no shape reached the walk");
 }
 
-/// A load walks the file's merges where they are in learned order, and
+/// A load walks the file's merges once where they are in learned order, and
 /// only there: the merges are taken out of the file's read before the model
 /// that holds the read moves into the built tokenizer. A reversed list, a
 /// list under `ignore_merges` and a model with merge dropout (which gets no
-/// seed) are not walked. (The v1 pipeline, behind its
-/// feature, takes these files before the direct encoder.)
+/// seed) are not walked at all. A walked load seeds each entry with the ids
+/// `tokenizers` encodes it to: its own id where the merges form it, the
+/// merge of its bytes where an earlier merge cuts across it. (The v1
+/// pipeline, behind its feature, takes these files before the direct
+/// encoder.)
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_load_walks_merges_in_learned_order_and_no_others() {
@@ -3968,10 +3971,10 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
     // loader builds one of the read's merges (the branch that takes the
     // merges before that model replaces the read). Else the model is built
     // as the section is read, the vocabulary in id order or not.
-    let walked_on_load = |merges: &[(String, String)],
-                          (ignore_merges, dropout): (bool, Option<f64>),
-                          in_order: bool,
-                          listed: bool| {
+    let walks_on_load = |merges: &[(String, String)],
+                         (ignore_merges, dropout): (bool, Option<f64>),
+                         in_order: bool,
+                         listed: bool| {
         let (mut vocab, _) = alphabet_vocab_for_files();
         for (a, b) in merges {
             let id = vocab.len();
@@ -4016,24 +4019,50 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
         let native = tokenizer.native_encoder().expect("the direct path");
         // A model with merge dropout has no merge table on this path.
         assert_eq!(native.merges.is_some(), dropout.is_none_or(|p| p == 0.0));
-        native
+        let walks = native
             .merges
             .as_ref()
-            .is_some_and(|table| table.walks.load(Ordering::Relaxed) == 1)
+            .map_or(0, |table| table.walks.load(Ordering::Relaxed));
+        if walks > 0 {
+            let reference = tokenizers::Tokenizer::from_file(&path).expect("the library loads it");
+            let (mut whole, mut split) = (0, 0);
+            let letters = entries
+                .iter()
+                .filter(|(entry, _)| entry.bytes().all(|byte| byte.is_ascii_lowercase()));
+            for (entry, id) in letters {
+                let Some(key) = ShortPieceKey::of(entry.as_bytes()) else {
+                    continue;
+                };
+                let expected = reference.encode(entry.as_str(), false).expect("encodes");
+                let mut ids = Vec::new();
+                assert!(native.seed.ids_into(key, &mut ids), "{entry:?} is seeded");
+                assert_eq!(ids, expected.get_ids(), "{entry:?}");
+                if ids == [*id as u32] {
+                    whole += 1;
+                } else {
+                    split += 1;
+                }
+            }
+            assert!(
+                whole > 0 && split > 0,
+                "entries the merges form and entries they split: {whole} and {split}"
+            );
+        }
+        walks
     };
     let learned = learned_merges_for_files(300);
     for (in_order, listed) in [(true, true), (true, false), (false, false)] {
         let case = format!("in order {in_order}, listed {listed}");
-        let walked = |merges: &[(String, String)], settings| {
-            walked_on_load(merges, settings, in_order, listed)
+        let walks = |merges: &[(String, String)], settings| {
+            walks_on_load(merges, settings, in_order, listed)
         };
-        assert!(walked(&learned, (false, None)), "{case}");
-        assert!(walked(&learned, (false, Some(0.0))), "dropout 0, {case}");
+        assert_eq!(walks(&learned, (false, None)), 1, "{case}");
+        assert_eq!(walks(&learned, (false, Some(0.0))), 1, "dropout 0, {case}");
         let mut reversed = learned.clone();
         reversed.reverse();
-        assert!(!walked(&reversed, (false, None)), "reversed, {case}");
-        assert!(!walked(&learned, (true, None)), "ignore_merges, {case}");
-        assert!(!walked(&learned, (false, Some(0.1))), "dropout, {case}");
+        assert_eq!(walks(&reversed, (false, None)), 0, "reversed, {case}");
+        assert_eq!(walks(&learned, (true, None)), 0, "ignore_merges, {case}");
+        assert_eq!(walks(&learned, (false, Some(0.1))), 0, "dropout, {case}");
     }
 }
 

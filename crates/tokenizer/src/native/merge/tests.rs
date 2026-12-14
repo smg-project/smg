@@ -1251,8 +1251,20 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
     let model = ModelWrapper::BPE(bpe);
     let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::NativeEncoder::vocabulary_seed_proven(&model, None, &alphabet, &table, &every)
+        super::super::NativeEncoder::vocabulary_seed_proven(
+            &model,
+            None,
+            &alphabet,
+            &table,
+            &every,
+            std::time::Instant::now(),
+        )
     }));
+    assert_eq!(
+        seeded.is_err(),
+        cfg!(debug_assertions),
+        "the seed checks the proof where debug assertions are on, and only there"
+    );
     match seeded {
         Err(panic) => {
             let message = panic
