@@ -9965,9 +9965,13 @@ mod tests {
     /// and through a map of its own a channel (some values negative, one of
     /// them zero), every byte value in every channel, every width from 1 to
     /// 48 and every sixteenth up to 2048, heights kept, grown and shrunk over
-    /// whole and short bands, and strips of one row.
+    /// whole and short bands, and strips of one row. Every strip handed to
+    /// `full` is compared, and the strips together are the whole output of
+    /// a run in one strip.
     #[test]
     fn a_kept_torch_width_reads_as_its_width_pass() {
+        // Rows whose every strip goes to one collector.
+        type StripRows<'a> = TorchAaRows<'a, &'a mut dyn FnMut(&[f32])>;
         let mapped = |channel: usize, byte: u8| match channel {
             0 => f32::from(byte) * 0.75 - 3.0,
             1 => 250.0 - f32::from(byte),
@@ -9977,7 +9981,14 @@ mod tests {
         let widths = (1..=48_usize).chain((64..=2048).step_by(16));
         for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
             for width in widths.clone() {
-                for (height, out_h, strip) in [(1, 1, 1), (9, 16, 16), (17, 17, 1), (8, 3, 3)] {
+                for (height, out_h, strip) in [
+                    (1, 1, 1),
+                    (9, 16, 16),
+                    (9, 16, 1),
+                    (17, 17, 1),
+                    (8, 3, 3),
+                    (8, 3, 1),
+                ] {
                     let data: Vec<u8> = (0..width * height * 3)
                         .map(|i| u8::try_from((i * 151 + i / 7) % 256).unwrap())
                         .collect();
@@ -9987,16 +9998,22 @@ mod tests {
                         bounds: &x_bounds,
                         weights: &x_weights,
                     };
-                    let rows = || TorchAaRows {
-                        axis: TorchAaAxis {
-                            bounds: &y_bounds,
-                            weights: &y_weights,
-                        },
-                        strip,
-                        full: |_: &[f32]| (),
-                        out: Vec::new(),
-                    };
                     assert!(torch_aa_width_is_kept(width, &x));
+                    // Every strip `run` hands to `full`, one after another.
+                    let strips = |strip: usize, run: &mut dyn FnMut(StripRows<'_>) -> Vec<f32>| {
+                        let mut got = Vec::new();
+                        let mut push = |rows: &[f32]| got.extend_from_slice(rows);
+                        run(TorchAaRows {
+                            axis: TorchAaAxis {
+                                bounds: &y_bounds,
+                                weights: &y_weights,
+                            },
+                            strip,
+                            full: &mut push,
+                            out: Vec::new(),
+                        });
+                        bits(&got)
+                    };
                     for (name, sample) in [
                         (
                             "bytes",
@@ -10004,23 +10021,35 @@ mod tests {
                         ),
                         ("maps", &mapped as &dyn Fn(usize, u8) -> f32),
                     ] {
-                        let want = bits(&torch_aa_passes(&data, width, &x, &mut rows(), sample));
-                        let kept = bits(&torch_aa_passes_of::<_, true>(
-                            &data,
-                            width,
-                            &x,
-                            &mut rows(),
-                            sample,
-                        ));
-                        let entry = bits(&torch_aa_resize(&data, width, &x, rows(), sample));
-                        for (body, got) in [("the generic body", kept), ("the entry point", entry)]
-                        {
-                            assert_eq!(got.len(), want.len());
-                            if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                        let whole = strips(out_h, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        assert_eq!(whole.len(), out_h * width * 3);
+                        let want = strips(strip, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        let kept = strips(strip, &mut |mut rows| {
+                            torch_aa_passes_of::<_, true>(&data, width, &x, &mut rows, sample)
+                        });
+                        let entry = strips(strip, &mut |rows| {
+                            torch_aa_resize(&data, width, &x, rows, sample)
+                        });
+                        for (body, got) in [
+                            ("the width pass in strips", want),
+                            ("the generic body", kept),
+                            ("the entry point", entry),
+                        ] {
+                            assert_eq!(
+                                got.len(),
+                                whole.len(),
+                                "{width}x{height} -> {width}x{out_h}, {name}, through {body}"
+                            );
+                            if let Some(i) = (0..whole.len()).find(|&i| got[i] != whole[i]) {
                                 panic!(
-                                    "{width}x{height} -> {width}x{out_h}, {name}, through {body}: \
-                                     value {i} is {:#010x}, the width pass's {:#010x}",
-                                    got[i], want[i]
+                                    "{width}x{height} -> {width}x{out_h} in strips of {strip}, \
+                                     {name}, through {body}: value {i} is {:#010x}, the width \
+                                     pass's {:#010x}",
+                                    got[i], whole[i]
                                 );
                             }
                         }
