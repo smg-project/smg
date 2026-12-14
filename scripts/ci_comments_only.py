@@ -2,9 +2,11 @@
 """Whether a change edits nothing but comments in Rust sources.
 
 A comment is not part of the program, so a change that edits comments alone builds what the
-commit it was made on built. The one thing it can move is a line number (`line!()`, a panic's
-location), which no end-to-end test compares. The PR Test workflow skips the lanes on GPU runners
-(the card tier) for such a pull request; a push inherits them by the version-only rule
+commit it was made on built, but for two things. A line number can move (`line!()`, a panic's
+location), which no end-to-end test compares. Grand Central's build id changes, since
+crates/grand_central/build_id.rs hashes that crate's sources whole; peers built from one tree,
+as in one run, still agree. The PR Test workflow skips the lanes on GPU runners (the card tier)
+for such a pull request; a push inherits them by the version-only rule
 (scripts/ci_version_only.py), from a commit whose own run outside a pull request passed.
 
 This script is the decision. Every file changed between the two commits must be a `.rs` file, a
@@ -17,9 +19,10 @@ is not comment-only.
 
 Doc comments (`///`, `//!`, `/** */`, `/*! */`) are `#[doc]` attributes to the compiler: they
 reach every macro on their item. A doc comment counts as a comment only in a file that writes
-none of DOC_READERS as a derive or an attribute; a macro written by another macro's expansion is
-not seen (no macro of the workspace writes one). A `#[doc = "..."]` written as an attribute is
-code.
+none of DOC_READERS as a derive or an attribute, by its own name or by one a `use … as` item of
+the head gives it (`use clap::Parser as Options;`, found on one line, as rustfmt writes it). A
+macro written by another macro's expansion is not seen (no macro of the workspace writes one).
+A `#[doc = "..."]` written as an attribute is code.
 
 A code block in a doc comment is a doctest. Doctests run on a CPU lane, as do the lint, the unit
 tests and the docs build, and this verdict skips none of them; the GPU lanes run the built
@@ -35,10 +38,11 @@ more, and why, is printed), 2 = the commits or their files could not be read.
 from __future__ import annotations
 
 import argparse
+import functools
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,6 +67,9 @@ RAW_STRING = re.compile(r'[bc]?r(#*)"')
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
 ATTRIBUTE = re.compile(r"#\s*!?\s*\[")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A `use` or `extern crate` item, and a name it gives another (`Parser as Options`).
+USE_ITEM = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*")
+RENAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
 REGULAR_FILE = ("100644", "100755")
 STATUS = {"A": "added", "D": "removed", "T": "its type changed"}
 
@@ -78,6 +85,7 @@ class Code:
     words: tuple[str, ...]  # comments removed, a literal whole
     with_docs: tuple[str, ...]  # the words with each doc comment in its place, as one word
     attribute_names: frozenset[str]  # every name written inside an attribute
+    renames: frozenset[tuple[str, str]]  # (name, new name) of every `use … as`
 
 
 @dataclass(frozen=True)
@@ -167,6 +175,17 @@ def attribute_names(code: str) -> frozenset[str]:
     return frozenset(names)
 
 
+def renames(code: str) -> frozenset[tuple[str, str]]:
+    """Every (name, new name) a `use` or `extern crate` item of ``code`` writes; `as _` names
+    nothing."""
+    return frozenset(
+        (name, new)
+        for item in USE_ITEM.finditer(code)
+        for name, new in RENAME.findall(item.group())
+        if new != "_"
+    )
+
+
 def read(text: str) -> Code:
     """The code of a Rust text, its doc comments in place, and the names its attributes write."""
     words: list[tuple[bool, str]] = []  # (a doc comment, the word)
@@ -185,10 +204,12 @@ def read(text: str) -> Code:
         blanked.append(piece if kind == "code" else " ")
     if word:
         words.append((False, "".join(word)))
+    code = "".join(blanked)
     return Code(
         words=tuple(each for doc, each in words if not doc),
         with_docs=tuple(each for _, each in words),
-        attribute_names=attribute_names("".join(blanked)),
+        attribute_names=attribute_names(code),
+        renames=renames(code),
     )
 
 
@@ -211,13 +232,46 @@ def changed(repository: Path, base: str, head: str) -> list[Change]:
 
 def source(repository: Path, blob: str) -> Code:
     try:
-        return read(git(repository, "cat-file", "blob", blob).decode("utf-8"))
+        # the compiler drops a byte order mark before it looks for a shebang line
+        return read(git(repository, "cat-file", "blob", blob).decode("utf-8-sig"))
     except UnicodeDecodeError as error:
         raise Unlexed("not UTF-8") from error
 
 
-def file_reason(repository: Path, change: Change) -> str | None:
-    """Why a changed file is more than a comment change; None when it is not."""
+def doc_readers(repository: Path, head: str) -> dict[str, str]:
+    """DOC_READERS with every name a `use … as` item in the Rust files of ``head`` gives one of
+    them, mapped to what that reader makes of the doc text."""
+    readers = dict(DOC_READERS)
+    new = list(readers)
+    while new:
+        pattern = f"(^|[^A-Za-z0-9_])({'|'.join(new)})[[:space:]]+as[[:space:]]"
+        listed = subprocess.run(
+            ["git", "-C", str(repository), "grep", "-l", "-z", "-E", pattern, head, "--", "*.rs"],
+            capture_output=True,
+        )
+        if listed.returncode > 1:  # 1 is no line found
+            raise subprocess.CalledProcessError(
+                listed.returncode, listed.args, listed.stdout, listed.stderr
+            )
+        new = []
+        for blob in filter(None, listed.stdout.decode("utf-8", "replace").split("\0")):
+            text = git(repository, "cat-file", "blob", blob).decode("utf-8-sig", "replace")
+            try:
+                pairs = read(text).renames
+            except Unlexed:
+                pairs = renames(text)  # comments and literals kept: more names, never fewer
+            for name, renamed in pairs:
+                if name in readers and renamed not in readers:
+                    readers[renamed] = readers[name]
+                    new.append(renamed)
+    return readers
+
+
+def file_reason(
+    repository: Path, change: Change, readers: Callable[[], dict[str, str]]
+) -> str | None:
+    """Why a changed file is more than a comment change; None when it is not. ``readers`` gives
+    the doc readers of the head, read when a doc comment changed."""
     if not change.path.endswith(".rs"):
         return "not a Rust file"
     if change.status != "M":
@@ -233,9 +287,9 @@ def file_reason(repository: Path, change: Change) -> str | None:
     if before.words != after.words:
         return "the code changed"
     if before.with_docs != after.with_docs:
-        readers = sorted(after.attribute_names & DOC_READERS.keys())
-        if readers:
-            return f"a doc comment changed where {readers[0]} reads it ({DOC_READERS[readers[0]]})"
+        named = sorted(after.attribute_names & readers().keys())
+        if named:
+            return f"a doc comment changed where {named[0]} reads it ({readers()[named[0]]})"
     return None
 
 
@@ -244,8 +298,9 @@ def classify(repository: Path, base: str, head: str) -> Verdict:
     changes = changed(repository, base, head)
     if not changes:
         return Verdict(False, f"nothing changed between {base} and {head}")
+    readers = functools.cache(functools.partial(doc_readers, repository, head))
     for change in changes:
-        reason = file_reason(repository, change)
+        reason = file_reason(repository, change, readers)
         if reason:
             return Verdict(False, f"{change.path}: {reason}")
     return Verdict(True, f"{len(changes)} file(s) differ in comments alone")

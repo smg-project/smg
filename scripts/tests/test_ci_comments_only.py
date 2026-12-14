@@ -270,6 +270,53 @@ def test_a_reader_is_found_as_a_derive_an_attribute_by_its_path_or_behind_cfg_at
     assert not code.attribute_names & mod.DOC_READERS.keys()
 
 
+def cli(use: str, derive: str = "Options") -> str:
+    """The clap file with its `use clap::Parser;` and its derive's `Parser` written otherwise."""
+    return CLI.replace("use clap::Parser;", use).replace("Debug, Parser", f"Debug, {derive}")
+
+
+FLAGS = {"src/flags.rs": "pub use clap::Parser as Options;\n"}
+RENAMED_CASES = [
+    # (id, the files, the name a doc edit in src/cli.rs is refused by, or None for comment-only)
+    ("in its own use item", {"src/cli.rs": cli("use clap::Parser as Options;")}, "Options"),
+    ("in a use tree", {"src/cli.rs": cli("use clap::{Parser as Options, ValueEnum};")}, "Options"),
+    ("in another file", {**FLAGS, "src/cli.rs": cli("use crate::flags::Options;")}, "Options"),
+    (
+        "twice",
+        {**FLAGS, "src/cli.rs": cli("use crate::flags::Options as Flags;", "Flags")},
+        "Flags",
+    ),
+    ("a crate", {"src/cli.rs": cli("use clap as flags;", "flags::Parser")}, "Parser"),
+    (
+        "in a file the lexer cannot read",
+        {
+            "src/script.rs": "#!/usr/bin/env run\npub use clap::Parser as Options;\n",
+            "src/cli.rs": cli("use crate::script::Options;"),
+        },
+        "Options",
+    ),
+    ("in a comment alone", {"src/cli.rs": cli("use other::Options; // Parser as Options")}, None),
+    ("a macro that is no reader", {"src/cli.rs": cli("use other::Derive as Options;")}, None),
+]
+
+
+@pytest.mark.parametrize(
+    "files,reader", [case[1:] for case in RENAMED_CASES], ids=[case[0] for case in RENAMED_CASES]
+)
+def test_a_reader_renamed_by_a_use_item_reads_doc_comments_by_its_new_name(
+    mod, tree: Tree, files: dict[str, str], reader: str | None
+) -> None:
+    tree.base = tree.head(files)
+    doc_edit = files["src/cli.rs"].replace("/// The port to listen on.", "/// The port.")
+    done = verdict(mod, tree, tree.head({"src/cli.rs": doc_edit}))
+    if reader is None:
+        assert done.comment_only, done.reason
+    else:
+        assert done.reason == (
+            f"src/cli.rs: a doc comment changed where {reader} reads it (clap: the --help text)"
+        )
+
+
 def test_a_file_that_is_not_a_rust_file_modified_in_place_is_not(mod, tree: Tree) -> None:
     added = tree.head({"src/new.rs": "// new\nfn new() {}\n"})
     assert verdict(mod, tree, added).reason == "src/new.rs: added"
@@ -301,11 +348,15 @@ def test_a_text_the_lexer_cannot_read_to_its_end_is_not(mod, tree: Tree) -> None
     tree.base = tree.head({"src/raw.rs": b"// \xff\nfn f() {}\n"})
     head = tree.head({"src/raw.rs": b"// \xfe\nfn f() {}\n"})
     assert verdict(mod, tree, head).reason == "src/raw.rs: not readable as Rust: not UTF-8"
-    tree.base = tree.head({"src/main.rs": "#!/usr/bin/env run\n// one\nfn main() {}\n"})
-    head = tree.head({"src/main.rs": "#!/usr/bin/env run\n// two\nfn main() {}\n"})
-    assert verdict(mod, tree, head).reason == (
-        "src/main.rs: not readable as Rust: a shebang line, which the compiler skips whole"
-    )
+    # the compiler drops a byte order mark before it looks for a shebang line
+    for bom in ("", "﻿"):
+        tree.base = tree.head(
+            {"src/main.rs": f"{bom}#!/usr/bin/env run\n#[cfg(any())]\nfn f() {{}}\n"}
+        )
+        head = tree.head({"src/main.rs": f"{bom}#!/usr/bin/env run #[cfg(any())]\nfn f() {{}}\n"})
+        assert verdict(mod, tree, head).reason == (
+            "src/main.rs: not readable as Rust: a shebang line, which the compiler skips whole"
+        ), repr(bom)
 
 
 def test_nothing_changed_is_not(mod, tree: Tree) -> None:
@@ -469,20 +520,56 @@ def test_the_comment_only_step_writes_the_classifiers_verdict(workflow, tmp_path
     assert (output, summary) == ("comment-only=false\n", "")
 
 
-def test_a_comment_only_push_inherits_by_the_version_only_lookup(workflow, tmp_path: Path) -> None:
-    """The version-only step looks the base's passed run up for a comment-only push, without
-    classifying it again; with no such run every lane runs."""
+LOOKUP_CASES = [
+    # (id, the gh stub's body, whether the card tier is inherited, the log line)
+    ("a passed run", 'echo "https://example.invalid/runs/7"', True, "card tier inherited from"),
+    ("no passed run", "exit 0", False, "no passed non-PR run of this workflow: every lane"),
+    (
+        "an error reply",
+        'echo \'{"message": "Not Found", "status": "404"}\'\nexit 1',
+        False,
+        "cannot read the runs of",
+    ),
+    (
+        "a run, then a failure",
+        'echo "https://example.invalid/runs/7"\nexit 1',
+        False,
+        "cannot read",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "gh,inherited,line", [case[1:] for case in LOOKUP_CASES], ids=[case[0] for case in LOOKUP_CASES]
+)
+def test_the_card_tier_is_inherited_only_from_a_run_the_lookup_read_and_found(
+    workflow, tmp_path: Path, gh: str, inherited: bool, line: str
+) -> None:
+    """One lookup serves a version-only change and a comment-only push, which is not classified
+    again: a failed read inherits nothing, whatever it printed."""
     script = workflow[2]["version-only"]["run"]
-    found = {"git": "exit 0", "gh": 'echo "https://example.invalid/runs/7"'}
-    env = {"FORCE_FULL": "false", "BASE": BASE_SHA, "COMMENT_ONLY_PUSH": "true"}
-    done, output, summary = run_step(script, tmp_path, found, **env)
-    assert "python3 called" not in done.stderr
-    assert output == f"card-tier-from={BASE_SHA}\n"
-    assert summary == f"card tier inherited from {BASE_SHA} (https://example.invalid/runs/7)\n"
-    none = {"git": "exit 0", "gh": "exit 0"}
-    done, output, summary = run_step(script, tmp_path, none, **env)
-    assert "no passed non-PR run of this workflow: every lane" in done.stdout
-    assert (output, summary) == ("card-tier-from=\n", "")
+    callers = {
+        "version-only": ({"python3": "exit 0"}, "false"),
+        "comment-only push": ({}, "true"),
+    }
+    for caller, (stubs, comment_only_push) in callers.items():
+        done, output, summary = run_step(
+            script,
+            tmp_path,
+            {**stubs, "git": "exit 0", "gh": gh},
+            FORCE_FULL="false",
+            BASE=BASE_SHA,
+            COMMENT_ONLY_PUSH=comment_only_push,
+        )
+        assert "python3 called" not in done.stderr, caller
+        assert line in done.stdout, caller
+        if inherited:
+            assert output == f"card-tier-from={BASE_SHA}\n", caller
+            assert summary == (
+                f"card tier inherited from {BASE_SHA} (https://example.invalid/runs/7)\n"
+            ), caller
+        else:
+            assert (output, summary) == ("card-tier-from=\n", ""), caller
 
 
 def run_lanes_step(script: str, tmp_path: Path, **env: str) -> dict[str, str]:

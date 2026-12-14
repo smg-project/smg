@@ -1207,10 +1207,12 @@ jobs:
             echo "cannot fetch $BASE: every lane"
           elif [ "$COMMENT_ONLY_PUSH" = "true" ] || python3 scripts/ci_version_only.py "$BASE" HEAD; then
             # the newest passed run of the base outside a pull request: a pull request's run can
-            # pass with the card lanes skipped, a push, schedule, or dispatch run never does
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
-                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty' 2>/dev/null || true)
-            if [ -n "$run" ]; then
+            # pass with the card lanes skipped, a push, schedule, or dispatch run never does.
+            # gh prints an error reply's body, so only a read that succeeded is looked at.
+            if ! run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
+                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty'); then
+              echo "cannot read the runs of $BASE: every lane"
+            elif [ -n "$run" ]; then
               from=$BASE
               echo "card tier inherited from $BASE ($run)" | tee -a "$GITHUB_STEP_SUMMARY"
             else
