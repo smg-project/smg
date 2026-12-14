@@ -1355,7 +1355,8 @@ mod tests {
 
         // Wrap the 512-entry load timeline so `t0` is evicted (`fresh == None`).
         adjust_load(&worker, -5);
-        while worker.load_at_window(t0, t0).is_some() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while worker.load_at_window(t0, t0).is_some() && Instant::now() < deadline {
             worker.increment_load();
             worker.decrement_load();
         }

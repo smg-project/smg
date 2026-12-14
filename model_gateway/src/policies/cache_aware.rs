@@ -269,10 +269,12 @@ impl<'a> SpillPoolContext<'a> {
     ) -> Option<f64> {
         let r = self.reported?;
         let baseline = fresh.effective_load(local, 0.0);
-        let contributed = self
-            .sampled_indices
-            .is_none_or(|sample| sample.binary_search(&idx).is_ok());
-        if contributed && fresh.all_fresh && eff < baseline {
+        if fresh.all_fresh
+            && eff < baseline
+            && self
+                .sampled_indices
+                .is_none_or(|sample| sample.binary_search(&idx).is_ok())
+        {
             Some((r.avg_load - (baseline - eff) as f64 / r.count as f64).max(0.0))
         } else {
             Some(r.avg_load)
@@ -2687,34 +2689,30 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let decode = info.role == WorkerRole::Decode;
         let priced = self.config.balance_prefix_margin_tokens > 0 && !decode;
-        let safe_affinity: Vec<usize> = affinity_candidates
-            .iter()
-            .filter(|&&(idx, held_tokens)| {
-                let held_tokens = if decode { 0.0 } else { held_tokens };
-                !self.candidate_requires_spill(workers, idx, spill, held_tokens, priced)
-            })
-            .map(|&(idx, _)| idx)
-            .collect();
+        let mut safe_affinity = Vec::with_capacity(affinity_candidates.len());
+        let mut all_held_by_price = priced;
+        for &(idx, held_tokens) in affinity_candidates {
+            let held_tokens = if decode { 0.0 } else { held_tokens };
+            if self.candidate_requires_spill(workers, idx, spill, held_tokens, priced) {
+                continue;
+            }
+            safe_affinity.push(idx);
+            if all_held_by_price {
+                let worker = &workers[idx];
+                all_held_by_price = self.over_dual_count_gate(
+                    idx,
+                    worker.load(),
+                    spill.fresh_load(worker),
+                    spill,
+                    held_tokens,
+                    0.0,
+                );
+            }
+        }
         if !safe_affinity.is_empty() {
             // Kept only by the held prefix: the swing-sized margin alone
             // would have spilled every safe holder.
-            if priced
-                && safe_affinity.iter().all(|&idx| {
-                    let held_tokens = affinity_candidates
-                        .iter()
-                        .find(|&&(holder, _)| holder == idx)
-                        .map_or(0.0, |&(_, held)| held);
-                    let worker = &workers[idx];
-                    self.over_dual_count_gate(
-                        idx,
-                        worker.load(),
-                        spill.fresh_load(worker),
-                        spill,
-                        held_tokens,
-                        0.0,
-                    )
-                })
-            {
+            if all_held_by_price {
                 Metrics::record_cache_aware_prefix_margin_held();
             }
             return self.select_expected_wait_on_holders(
