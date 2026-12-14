@@ -318,7 +318,7 @@ fn hostile() -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// The general arm as it read a GIF before the decode by indices: the
+/// The general arm's road for a GIF without the decode by indices: the
 /// `image` crate's decoder behind the same reservation, into the crate's own
 /// zeroed vector, then the policy.
 fn by_the_image_decoder(
@@ -493,8 +493,7 @@ fn a_frame_past_what_the_screen_left_of_the_limit_is_refused() {
 
 /// A screen whose RGBA image is past the allocation limit is refused by the
 /// reservation, as the general arm refuses it, ahead of the frame: the frame
-/// here has no colour table, which the frame read refuses, and no buffer is
-/// taken before that read.
+/// here has no colour table, which the frame read refuses.
 #[test]
 fn a_gif_past_the_allocation_limit_is_refused_before_its_frame_is_read() {
     let file = without_global_table(encoded(
@@ -518,15 +517,16 @@ fn a_gif_past_the_allocation_limit_is_refused_before_its_frame_is_read() {
     }
 }
 
-/// `gif` is pinned to the version `image` resolves (the crate's `Cargo.toml`),
-/// so the decode by indices and the `image` crate's decoder it reproduces run
-/// the same `gif`: the workspace's lock holds one `gif`, at the pin. A bump of
-/// `image` or of the pin that leaves two `gif`s, or the pin at another
-/// version, fails here, as does a lock that cannot be read or holds no `gif`.
+/// The crate's `gif` requirement (its `Cargo.toml`) resolves to the `gif`
+/// `image` resolves, so the decode by indices and the `image` crate's decoder
+/// it reproduces run the same `gif`: the workspace's lock holds one `gif`,
+/// and that one meets the requirement. A bump of `image` or of the
+/// requirement that leaves two `gif`s, or one the requirement does not
+/// accept, fails here, as does a lock that cannot be read or holds no `gif`.
 /// Built outside the workspace the crate has no lock beside it (the file is
 /// not found), and the test passes.
 #[test]
-fn the_gif_pin_is_the_one_gif_of_the_lock() {
+fn the_gif_requirement_resolves_to_the_one_gif_of_the_lock() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock = match std::fs::read_to_string(crate_dir.join("../../Cargo.lock")) {
         Ok(lock) => lock,
@@ -534,10 +534,10 @@ fn the_gif_pin_is_the_one_gif_of_the_lock() {
         Err(error) => panic!("the workspace's lock cannot be read: {error}"),
     };
     let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("the manifest");
-    let pin = manifest
+    let requirement = manifest
         .lines()
-        .find_map(|line| line.strip_prefix("gif = \"=")?.strip_suffix('"'))
-        .expect("the gif pin");
+        .find_map(|line| line.strip_prefix("gif = \"")?.strip_suffix('"'))
+        .expect("the gif requirement");
     let versions: Vec<&str> = lock
         .split("[[package]]")
         .filter_map(|package| {
@@ -546,7 +546,24 @@ fn the_gif_pin_is_the_one_gif_of_the_lock() {
             lines.find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
         })
         .collect();
-    assert_eq!(versions, [pin], "one gif in the lock, at the pin");
+    let numbers = |version: &str| -> Vec<u64> {
+        version
+            .split('.')
+            .map(|part| part.parse().expect("a version number"))
+            .collect()
+    };
+    let wanted = numbers(requirement);
+    // A caret requirement of 0.x: the same minor version, at least its patch.
+    let accepted = |version: &&str| {
+        let found = numbers(version);
+        found[..2] == wanted[..2] && found[2] >= wanted[2]
+    };
+    assert!(
+        versions.len() == 1 && versions.iter().all(accepted),
+        "the lock holds the gif versions {versions:?} for the requirement {requirement}: \
+         move the gif requirement in crates/multimodal/Cargo.toml to the version image \
+         resolves, so the lock holds one gif"
+    );
 }
 
 /// A first frame of no pixels whose screen is `width` by `height`.

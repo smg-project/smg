@@ -6617,8 +6617,10 @@ const GIF_OF_AN_EMPTY_FRAME: &[u8] = &[
 /// `gif` crate's refusal of an empty RGBA read, which the `gif` crate offers
 /// no way to build but to make it refuse that read. It is made once a
 /// process, from [`GIF_OF_AN_EMPTY_FRAME`] (32 bytes), and shared
-/// ([`SharedGifError`]): a call makes no decoder and reads no file. `None`
-/// where the `gif` crate does not refuse that read, or refuses before it.
+/// ([`SharedGifError`]): a later call makes no decoder and reads no file. A
+/// call that arrives while another thread makes it waits for it once
+/// (`OnceLock`), the length of that one read. `None` where the `gif` crate
+/// does not refuse that read, or refuses before it.
 fn gif_empty_read() -> Option<image::ImageError> {
     static REFUSAL: OnceLock<Option<Arc<gif::DecodingError>>> = OnceLock::new();
     let refusal = REFUSAL.get_or_init(|| {
