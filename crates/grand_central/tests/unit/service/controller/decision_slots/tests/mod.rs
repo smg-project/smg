@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use super::{
-    decode_call, watched, Clock, DecideStats, Deciding, DecisionCall, DecisionSlots, FiledBeside,
-    Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
+    FiledBeside, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -73,6 +73,45 @@ use crate::{
         KvTables, Members, Objects,
     },
 };
+
+impl DecideStats {
+    pub(in crate::service::controller) fn count(&self, key: DecideCounter) -> u64 {
+        let mut found = None;
+        self.observe(|counter, value| {
+            if counter == key {
+                found = Some(value);
+            }
+        });
+        found.expect("the scrape includes this counter")
+    }
+
+    pub(in crate::service::controller) fn set_distinct_counts(&self) {
+        let all = self.busy.iter().chain([
+            &self.faults,
+            &self.pair_sides,
+            &self.texts,
+            &self.gone,
+            &self.dropped_full,
+            &self.dropped_gone,
+            &self.outlasted,
+            &self.unleased,
+            &self.awaited,
+            &self.again[0],
+            &self.again[1],
+            &self.no_member,
+        ]);
+        for (count, value) in all.zip(1..) {
+            count.store(value, Ordering::Relaxed);
+        }
+        // The two counts kept in parts are read as the sums of their
+        // deciders' parts.
+        let (first, fourth) = (self.part(0), self.part(3));
+        first.undialed.store(14, Ordering::Relaxed);
+        fourth.undialed.store(17, Ordering::Relaxed);
+        first.hashes_cut.store(20, Ordering::Relaxed);
+        fourth.hashes_cut.store(22, Ordering::Relaxed);
+    }
+}
 
 impl DecisionSlots {
     /// What a decider's thread tells at its unwind, told by a case.

@@ -20,10 +20,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -44,7 +41,7 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -479,7 +476,7 @@ struct DecideCounters {
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
-    /// `none`, `ended`: in the order of [`DecideStats::again`].
+    /// `none`, `ended`.
     again: [Counter; 2],
     undialed: Counter,
     outlasted: Counter,
@@ -856,32 +853,26 @@ impl Metrics {
 
     /// Sets the decide counters from the deciders' and the streams' atomics.
     fn observe_decides(&self, counts: &DecideStats) {
-        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        for (counter, count) in self.decides.busy.iter().zip(&counts.busy) {
-            counter.absolute(read(count));
-        }
-        let causes = [
-            &counts.faults,
-            &counts.pair_sides,
-            &counts.texts,
-            &counts.gone,
-            &counts.unleased,
-            &counts.awaited,
-            &counts.no_member,
-        ];
-        for (counter, count) in self.decides.no_decision.iter().zip(causes) {
-            counter.absolute(read(count));
-        }
-        self.decides.hashes_cut.absolute(counts.hashes_cut());
-        let dropped = [&counts.dropped_full, &counts.dropped_gone];
-        for (counter, count) in self.decides.dropped.iter().zip(dropped) {
-            counter.absolute(read(count));
-        }
-        for (counter, count) in self.decides.again.iter().zip(&counts.again) {
-            counter.absolute(read(count));
-        }
-        self.decides.undialed.absolute(counts.undialed());
-        self.decides.outlasted.absolute(read(&counts.outlasted));
+        let counters = &self.decides;
+        counts.observe(|key, value| {
+            let counter = match key {
+                DecideCounter::Busy(reason) => &counters.busy[reason],
+                DecideCounter::Fault => &counters.no_decision[0],
+                DecideCounter::PairSide => &counters.no_decision[1],
+                DecideCounter::PromptText => &counters.no_decision[2],
+                DecideCounter::DeciderGone => &counters.no_decision[3],
+                DecideCounter::LeaseIdsSpent => &counters.no_decision[4],
+                DecideCounter::DocumentAwaited => &counters.no_decision[5],
+                DecideCounter::NoMember => &counters.no_decision[6],
+                DecideCounter::HashesCut => &counters.hashes_cut,
+                DecideCounter::QueueFull => &counters.dropped[0],
+                DecideCounter::StreamGone => &counters.dropped[1],
+                DecideCounter::AskedAgain(lease) => &counters.again[lease],
+                DecideCounter::Undialed => &counters.undialed,
+                DecideCounter::BudgetOutlasted => &counters.outlasted,
+            };
+            counter.absolute(value);
+        });
     }
 
     /// Sets the store's series from one read of its counts, the lifecycle

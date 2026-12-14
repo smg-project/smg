@@ -74,7 +74,7 @@ fn a_changed_label_is_written_in_place_and_a_changed_role_is_another_life() {
     assert_eq!(standing.facts.labels, labelled.labels);
     assert_eq!(standing.revision, 2);
 
-    let before = store.epoch();
+    assert_eq!(store.epoch(), 2);
     let wrote = door.found_one(&maker, URL, &|_| WorkerFacts {
         role: Role::Decode,
         ..labelled.clone()
@@ -90,10 +90,8 @@ fn a_changed_label_is_written_in_place_and_a_changed_role_is_another_life() {
     assert_ne!(row.id, old.id);
     assert_eq!(store.row(old.id), None);
     assert_eq!(row.maker, maker);
-    assert_eq!(
-        row.facts.incarnation,
-        membership::life(0, door.base, before)
-    );
+    assert_eq!(row.facts.incarnation, old.facts.incarnation + 1);
+    assert_eq!(store.epoch(), 3);
     assert_eq!((row.facts.role, row.revision), (Role::Decode, 1));
 }
 
