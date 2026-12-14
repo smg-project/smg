@@ -56,6 +56,7 @@ impl Said {
         let words = Arc::new(words);
         let door = ElectionNotifier {
             words: Arc::downgrade(&words),
+            lone_pace: None,
         };
         let said = Self {
             _words: words,

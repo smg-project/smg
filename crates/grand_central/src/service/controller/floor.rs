@@ -2,10 +2,10 @@
 //! Gateways learn terms from every replica's `Leader` answer and raise
 //! their floor. A leader shown a floor above its own term has not
 //! noticed that it lost, or leads under a lease that was wiped beside a
-//! gateway that remembers. Its session refuses the frame, as before, and
-//! says the floor to the election: the leader gives the lease up and the
-//! floor counts among the terms its run saw, so the next take is above it.
-//! A term never goes back while a gateway that saw it lives.
+//! gateway that remembers. Its session refuses the frame. A floor the
+//! election accepts makes the leader give up the lease and take above it.
+//! A lone leader refuses a floor until its second passes. A retry can
+//! then raise the term without blocking every gateway on a future floor.
 //!
 //! A floor is believed as told, within a range. One further above the term
 //! than [`FLOOR_BELIEVED`], or one whose next term the election cannot
@@ -70,8 +70,7 @@ pub(crate) const FLOORS_SPENT_MAX: u64 = 16 * FLOOR_BELIEVED;
 /// nothing.
 pub(crate) const FLOOR_REACH: u64 = TERM_CEILING / 2;
 
-// A floor under the reach leaves a term to take: the election's door
-// refuses no word the floors say.
+// A floor under the reach always leaves a term to take.
 const _: () = assert!(FLOOR_REACH < TERM_CEILING - 1);
 
 /// What became of a believed floor above the term ([`Floors::say`]).
@@ -79,7 +78,7 @@ const _: () = assert!(FLOOR_REACH < TERM_CEILING - 1);
 pub(crate) enum Told {
     /// Said to the election.
     Said,
-    /// Not said: one as high was said, or the election does not run yet.
+    /// A duplicate or lower floor, a second a lone replica has yet to pass, or no election.
     Kept,
     /// Not said: the budget has too few terms left for it. `first` at the
     /// first floor it could not hold.
@@ -122,12 +121,8 @@ impl Floors {
         let _ = self.door.set(door);
     }
 
-    /// Says `floor`, a believed floor above `term`, unless one as high was
-    /// said, the election does not run yet, its take would land past the
-    /// reach or the budget cannot hold it.
-    /// The lease moves up from the higher of the term and the floor last
-    /// said to the next take's term, one above the floor: that many terms
-    /// are spent.
+    /// Charge an accepted floor up to one above it, starting from the higher
+    /// of the leading term and the last accepted floor. A clock jump costs no budget.
     pub(crate) fn say(&self, floor: u64, term: u64) -> Told {
         let Some(door) = self.door.get() else {
             return Told::Kept;
@@ -136,7 +131,6 @@ impl Floors {
         if words.said >= floor {
             return Told::Kept;
         }
-        // The take after a floor's word is one above the floor.
         if floor >= FLOOR_REACH {
             let first = !words.past;
             words.past = true;
@@ -148,10 +142,11 @@ impl Floors {
             words.out = true;
             return Told::Spent { first };
         }
+        let Ok(true) = door.saw(floor) else {
+            return Told::Kept;
+        };
         words.spent += moved;
         words.said = floor;
-        // Under the reach the door refuses no term.
-        let _ = door.saw(floor);
         Told::Said
     }
 }

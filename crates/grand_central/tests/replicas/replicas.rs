@@ -462,6 +462,43 @@ async fn a_gateway_from_a_lone_controller_is_welcomed_over_an_old_lease_file() {
     record.check().expect("one leader per term");
 }
 
+#[test]
+fn a_lone_start_checks_the_final_shared_term_before_opening_its_spec() {
+    use std::process::Command;
+
+    let dir = replicas::lease_dir();
+    for (last, expected) in [
+        ("2147483646", "last shared term 2147483646"),
+        ("invalid", "SMG_GRAND_CENTRAL_LAST_SHARED_TERM"),
+        ("1", "missing.yaml"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_smg-grand-central"))
+            .args(["--controller-id", "lone", "--runtime-worker-threads", "1"])
+            .args([
+                "--gateway-listen",
+                "127.0.0.1:0",
+                "--control-listen",
+                "127.0.0.1:0",
+            ])
+            .args([
+                "--replication-listen",
+                "127.0.0.1:0",
+                "--admin-listen",
+                "127.0.0.1:0",
+            ])
+            .arg("--spec-file")
+            .arg(dir.path().join("missing.yaml"))
+            .env_remove("RUST_LOG")
+            .env("SMG_GRAND_CENTRAL_LAST_SHARED_TERM", last)
+            .output()
+            .expect("the controller runs");
+        let log = [output.stdout, output.stderr].concat();
+        let log = String::from_utf8_lossy(&log);
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(log.contains(expected), "last term {last} led to {log}");
+    }
+}
+
 /// A gateway's term floor above the leader's term (design 10.1), over two
 /// replicas and one lease file. The gateway holds a term the lease does not:
 /// its `Hello` under that floor is refused, the leader gives the lease up,

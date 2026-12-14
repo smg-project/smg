@@ -133,9 +133,8 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
     served.expect("a clean stop");
 }
 
-/// The refused `Hello` sets the floor. Once the next term's second passes, a retry gets `Welcome`.
 #[tokio::test]
-async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() {
+async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_raise_its_term() {
     const GATEWAY: &str = "gateway-a";
     let mut controller = Controller::bind(config()).await.expect("bind");
     controller
@@ -156,22 +155,18 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let start = client
+        let leader = client
             .leader(LeaderRequest::default())
             .await
             .expect("Leader is served")
-            .into_inner()
-            .term;
-        let floor = start + 7;
-        // One `Hello` under the floor on a stream of its own: the term of
-        // the Welcome that answers it, `None` for another frame or the
-        // stream's end, or the status that ended the stream.
-        let hello = || {
+            .into_inner();
+        let start = leader.term;
+        let hello = |gateway: &'static str, floor| {
             let mut client = client.clone();
             async move {
                 let (frames, sent) = mpsc::channel(4);
                 let mut answers = client
-                    .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                    .session(stating(Some(gateway), ReceiverStream::new(sent)))
                     .await?
                     .into_inner();
                 let sent = frames
@@ -181,7 +176,7 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                         built.term_floor = floor;
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
-                            hello.gateway_id = GATEWAY.to_owned();
+                            hello.gateway_id = gateway.to_owned();
                             hello.protocol_min = 2;
                             hello.protocol_max = 2;
                             hello
@@ -201,28 +196,42 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
             }
         };
 
-        let refused = hello()
-            .await
-            .expect_err("a floor above the first take's term");
+        let high = start + 65_536;
+        let refused = hello("gateway-b", high).await.expect_err("a future floor");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert_eq!(
             refused.message(),
-            format!("the gateway's term floor {floor} is above this controller's term {start}")
+            format!("the gateway's term floor {high} is above this controller's term {start}")
+        );
+        let still = client
+            .clone()
+            .leader(LeaderRequest::default())
+            .await
+            .expect("Leader")
+            .into_inner();
+        assert!(still.is_leader);
+        assert_eq!(
+            (still.controller_id, still.term),
+            (leader.controller_id, start)
+        );
+        assert_eq!(
+            hello(GATEWAY, start).await.expect("another gateway"),
+            Some(start)
         );
 
-        // Until the retake a Hello is refused again or told NotLeader.
-        let said = Instant::now();
-        let term = loop {
-            if let Ok(Some(term)) = hello().await {
-                break term;
+        let floor = start + 1;
+        let term = timeout(Duration::from_secs(30), async {
+            loop {
+                match hello(GATEWAY, floor).await {
+                    Ok(Some(term)) => break term,
+                    Err(status) => assert_eq!(status.code(), Code::FailedPrecondition, "{status}"),
+                    Ok(None) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert!(
-                said.elapsed() < Duration::from_secs(30),
-                "no Welcome under the floor {:?} after it was said",
-                said.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        })
+        .await
+        .expect("a retry gets Welcome after the clock passes the floor");
         assert_eq!(term, floor + 1, "the take after the floor's word");
 
         stop.send(()).expect("the serve is listening for the stop");

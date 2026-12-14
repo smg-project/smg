@@ -44,12 +44,17 @@ fn a_lease_names_its_place() {
 
 #[tokio::test]
 async fn the_process_place_makes_an_elector_alone_that_leads_at_its_take() {
+    use std::time::UNIX_EPOCH;
+
     let mut alone = elector(
         &ElectionConfig::default(),
         "controller-0@127.0.0.1:1".to_owned(),
     )
     .await
     .expect("the process place needs nothing");
+    alone
+        .starts_at(40, || UNIX_EPOCH + TERMS_FROM + Duration::from_secs(41))
+        .expect("the start second has passed");
     let now = Instant::now();
     alone.tick(now).expect("the take");
     let term = alone

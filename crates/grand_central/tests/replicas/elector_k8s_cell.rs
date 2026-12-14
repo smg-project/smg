@@ -454,6 +454,47 @@ fn three_processes_over_one_lease_object_hand_over_once_per_term() {
     );
 }
 
+#[test]
+fn lease_transitions_count_acquisitions_even_when_terms_jump() {
+    let shared = Shared::default();
+    let url = format!("http://{}", serve(Arc::clone(&shared)));
+    let check = |term: u64, transitions| {
+        let stored = shared.lock();
+        let object = stored.object.as_ref().expect("a Lease");
+        let annotations = object.metadata.annotations.as_ref().expect("annotations");
+        assert_eq!(annotations.get(TERM_ANNOTATION), Some(&term.to_string()));
+        assert_eq!(
+            object.spec.as_ref().expect("a spec").lease_transitions,
+            Some(transitions),
+            "term {term}"
+        );
+    };
+    let mut replica = candidate(&url, HOLDER);
+    let elector = &mut replica.elector;
+    let mut now = Instant::now() + Duration::from_secs(60);
+    assert!(!elector.step_down(Some(99_999), now).expect("initial floor"));
+    for (term, floor, transitions) in [
+        (100_000, 186_399, 0),
+        (186_400, 186_401, 1),
+        (186_402, 186_403, 2),
+    ] {
+        assert_eq!(
+            elector.tick(now).expect("take"),
+            TickOutcome::Acquired { term }
+        );
+        check(term, transitions);
+        now += settings().renew_deadline;
+        assert_eq!(
+            elector.tick(now).expect("renew"),
+            TickOutcome::Renewed { term }
+        );
+        check(term, transitions);
+        assert!(elector.step_down(Some(floor), now).expect("release"));
+        check(floor, transitions);
+        now += settings().duration;
+    }
+}
+
 // The binary over the stand-in.
 
 #[cfg(feature = "controller")]

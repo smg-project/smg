@@ -80,6 +80,7 @@
 //! comes behind the last read is read behind that step.
 
 use std::{
+    ffi::OsString,
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -99,8 +100,8 @@ use crate::service::elector::KubernetesLease;
 use crate::{
     service::{
         elector::{
-            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Take,
-            TickOutcome, TERMS_FROM, TERM_CEILING,
+            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Pace,
+            Take, TickOutcome, TERMS_FROM, TERM_CEILING,
         },
         replication::{Log, NotLeading},
     },
@@ -225,38 +226,35 @@ pub enum LeaseError {
         last = TERM_CEILING - 1
     )]
     ClockPastLastTerm(u64),
+    #[error("{LAST_SHARED_TERM} must be a decimal term below {TERM_CEILING}")]
+    InvalidSharedTerm,
+    #[error("the clock term {term} must pass the last shared term {last} before starting alone")]
+    ClockBehindLease { term: u64, last: u64 },
 }
 
 /// The date a controller's start term counts its seconds from, as [`TERMS_FROM`] is.
 const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
 
-/// The term a controller process starts at: the whole seconds `wall` reads
-/// since [`TERMS_FROM`]. It returns once `wall` has passed into the next
-/// second, so the run issues no lease in the second it read, and a later
-/// start reads a higher term. A term no lease id holds refuses the start.
-pub(crate) async fn start_term(wall: impl Fn() -> SystemTime) -> Result<u64, LeaseError> {
-    let term = term_at(wall())?;
-    loop {
-        let since = since_terms_from(wall())?;
-        if since.as_secs() > term {
-            return Ok(term);
-        }
-        tokio::time::sleep(
-            Duration::from_secs(1) - Duration::from_nanos(since.subsec_nanos().into()),
-        )
-        .await;
-    }
-}
+/// Disabling election can delete the Lease before the lone controller starts.
+const LAST_SHARED_TERM: &str = "SMG_GRAND_CENTRAL_LAST_SHARED_TERM";
 
-fn since_terms_from(at: SystemTime) -> Result<Duration, LeaseError> {
-    at.duration_since(UNIX_EPOCH + TERMS_FROM)
-        .map_err(|_| LeaseError::ClockBeforeTerms)
-}
-
-fn term_at(at: SystemTime) -> Result<u64, LeaseError> {
-    let term = since_terms_from(at)?.as_secs();
+fn start_term(at: SystemTime, previous: Option<OsString>) -> Result<u64, LeaseError> {
+    let term = at
+        .duration_since(UNIX_EPOCH + TERMS_FROM)
+        .map_err(|_| LeaseError::ClockBeforeTerms)?
+        .as_secs();
     if term >= TERM_CEILING {
         return Err(LeaseError::ClockPastLastTerm(term));
+    }
+    if let Some(previous) = previous {
+        let last = previous
+            .to_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&last| last < TERM_CEILING)
+            .ok_or(LeaseError::InvalidSharedTerm)?;
+        if term <= last {
+            return Err(LeaseError::ClockBehindLease { term, last });
+        }
     }
     Ok(term)
 }
@@ -269,11 +267,12 @@ pub(crate) async fn elector(
     identity: String,
 ) -> Result<Elector, LeaseError> {
     let mut elector = opened(election, identity).await?;
-    let start = if elector.is_alone() {
-        start_term(SystemTime::now).await?
+    let previous = if elector.is_alone() {
+        std::env::var_os(LAST_SHARED_TERM)
     } else {
-        term_at(SystemTime::now())?
+        None
     };
+    let start = start_term(SystemTime::now(), previous)?;
     elector.starts_at(start, SystemTime::now)?;
     Ok(elector)
 }
@@ -587,6 +586,7 @@ pub(crate) struct Running {
     /// The one strong holder of the words: a door holds them weakly, so
     /// the thread hears its channel close when this handle is dropped.
     words: Arc<mpsc::Sender<Word>>,
+    lone_pace: Option<Pace>,
     /// Taken once the thread's end was seen.
     end: Option<oneshot::Receiver<()>>,
 }
@@ -606,6 +606,7 @@ impl Running {
     pub(crate) fn door(&self) -> ElectionNotifier {
         ElectionNotifier {
             words: Arc::downgrade(&self.words),
+            lone_pace: self.lone_pace.clone(),
         }
     }
 
@@ -619,16 +620,6 @@ impl Running {
             self.end = None;
         }
     }
-}
-
-/// A word to leave on `words`: the term `above` a caller says it saw, which
-/// must leave one to take ([`term_said`]): one that does not is the term
-/// error, and no word is said.
-fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
-    term_said(Some(above))?;
-    // A thread that is gone holds no lease.
-    let _ = words.send(Word::StepDown(Some(above)));
-    Ok(())
 }
 
 /// Tells the election a term from outside its run loop: one a caller saw,
@@ -647,19 +638,26 @@ fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
 #[derive(Clone)]
 pub(crate) struct ElectionNotifier {
     words: Weak<mpsc::Sender<Word>>,
+    lone_pace: Option<Pace>,
 }
 
 impl ElectionNotifier {
-    /// A term `above` that a caller says it saw, a gateway's floor or a
-    /// standby's. A word may not spend the last term: a term whose next is
-    /// not below the ceiling ([`crate::service::elector::TERM_CEILING`]) is the term
-    /// error, and no word is said. Behind a handle that is gone nobody
-    /// leads: the term is judged the same and said to no one.
-    pub(crate) fn saw(&self, above: u64) -> Result<(), ElectError> {
-        match self.words.upgrade() {
-            Some(words) => leave(&words, above),
-            None => term_said(Some(above)),
+    /// Whether the election heard this floor. A floor must leave a term to take.
+    /// A lone leader keeps serving until the floor's second has passed, so
+    /// waiting for the next term costs at most the rest of the current second.
+    pub(crate) fn saw(&self, above: u64) -> Result<bool, ElectError> {
+        term_said(Some(above))?;
+        if self
+            .lone_pace
+            .as_ref()
+            .is_some_and(|pace| pace.wait_for(above).is_some())
+        {
+            return Ok(false);
         }
+        Ok(self
+            .words
+            .upgrade()
+            .is_some_and(|words| words.send(Word::StepDown(Some(above))).is_ok()))
     }
 
     /// The planned hand-over of the lease held under the term `under`: its
@@ -711,16 +709,16 @@ impl ElectionNotifier {
 /// Starts the election thread over `elector`: the term goes to `store` at
 /// every take, each step's sight of the lease to `standing`.
 pub(crate) fn start(
-    elector: Elector,
+    mut elector: Elector,
     store: Arc<MemoryStore>,
     standing: watch::Sender<ElectionObservation>,
 ) -> io::Result<Running> {
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
+    let lone_pace = elector.begin_serving().map_err(io::Error::other)?;
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
-            let mut elector = elector;
             let result = catch_unwind(AssertUnwindSafe(|| {
                 run_loop(&mut elector, &store, &standing, &heard)
             }));
@@ -744,6 +742,7 @@ pub(crate) fn start(
         })?;
     Ok(Running {
         words: Arc::new(words),
+        lone_pace,
         end: Some(ended),
     })
 }
@@ -833,7 +832,7 @@ fn run_loop(
         match ticked {
             Ok(tick) => {
                 failing = false;
-                seen.looked = true;
+                seen.looked |= elector.clock_wait().is_none();
                 match &tick {
                     TickOutcome::Acquired { .. } => {
                         stamped = Some(began);
@@ -1121,6 +1120,7 @@ fn report(
     let now = match tick {
         TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
         TickOutcome::Gone { .. } => Streak::Gone,
+        TickOutcome::Waiting { term: 0 } if elector.clock_wait().is_some() => Streak::None,
         TickOutcome::Waiting { .. } => elector
             .clock_wait()
             .map_or(Streak::Waiting, |(term, _)| Streak::Clock(term)),

@@ -297,12 +297,16 @@ fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectErro
     };
     let seconds = i32::try_from(whole)
         .map_err(|_| ElectError::Settings("the duration must fit the Lease's seconds"))?;
+    let acquire_time = micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?;
+    let transition =
+        !record.is_released() && base.acquire_time.is_some() && base.acquire_time != acquire_time;
+    let transitions = base.lease_transitions.unwrap_or_default();
     Ok(LeaseSpec {
         holder_identity: (!record.holder.is_empty()).then(|| record.holder.clone()),
         lease_duration_seconds: (seconds != 0).then_some(seconds),
-        acquire_time: micro_time(record.acquired_at_micros).map_err(ElectError::Settings)?,
+        acquire_time,
         renew_time: micro_time(record.renewed_at_micros).map_err(ElectError::Settings)?,
-        lease_transitions: Some(i32::try_from(record.term.saturating_sub(1)).unwrap_or(i32::MAX)),
+        lease_transitions: Some(transitions.saturating_add(i32::from(transition))),
         ..base
     })
 }

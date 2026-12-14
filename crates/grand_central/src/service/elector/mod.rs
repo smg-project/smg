@@ -582,10 +582,9 @@ pub struct Elector {
     /// passes to another identity: the refusal lasts as long as the writing
     /// does.
     strangers: u32,
-    /// The highest term this run saw stored or wrote: a record that vanished
-    /// (a deleted object, a lost file) is taken at the term after it, so
-    /// terms only grow while any candidate that saw them is alive.
-    highest_term: u64,
+    /// A floor can exceed a healthy record. Detect regressions against stored terms alone.
+    highest_stored_term: u64,
+    floor: u64,
     /// The highest wall stamp this run saw stored or wrote: a take's acquire
     /// stamp is above it, also past a lost record or a clock stepped back.
     highest_stamp: u64,
@@ -671,21 +670,26 @@ pub struct Elector {
     clock_wait: Option<(u64, Duration)>,
 }
 
-/// A lone elector takes only terms whose seconds have passed, so a later
-/// start reads a higher term while the clock moves forward. A shared lease
-/// carries its term across restarts, so a slow clock never delays a takeover.
-struct Pace {
+/// A lone elector waits out each term's second so a later start reads a
+/// higher term while the clock advances. A shared lease needs no clock wait.
+#[derive(Clone)]
+pub(crate) struct Pace {
     start: u64,
-    /// The wall clock, for an elector alone; `None` over a shared place.
-    wall: Option<Box<dyn Fn() -> SystemTime + Send>>,
+    wall: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
 impl Pace {
-    fn wait_for(&self, term: u64) -> Option<Duration> {
-        let wall = self.wall.as_ref()?;
+    fn second(&self) -> Option<u64> {
+        (self.wall)()
+            .duration_since(UNIX_EPOCH + TERMS_FROM)
+            .ok()
+            .map(|elapsed| elapsed.as_secs())
+    }
+
+    pub(crate) fn wait_for(&self, term: u64) -> Option<Duration> {
         let after = UNIX_EPOCH + TERMS_FROM + Duration::from_secs(term + 1);
         after
-            .duration_since(wall())
+            .duration_since((self.wall)())
             .ok()
             .filter(|left| !left.is_zero())
     }
@@ -728,7 +732,8 @@ impl Elector {
             held: None,
             attempted: None,
             strangers: 0,
-            highest_term: 0,
+            highest_stored_term: 0,
+            floor: 0,
             highest_stamp: 0,
             last_held: None,
             gone_since: None,
@@ -821,7 +826,7 @@ impl Elector {
 
     /// A held record below the highest known term cannot name the leader.
     fn hold_take(&mut self, take: Take, term: u64, alone: bool, now: Instant) {
-        self.take_in_doubt = term < self.highest_term;
+        self.take_in_doubt = term < self.highest_term();
         if let Some(tell) = &self.tell {
             tell((!self.take_in_doubt).then_some((&take, term)));
         }
@@ -1028,15 +1033,28 @@ impl Elector {
     pub(crate) fn starts_at(
         &mut self,
         term: u64,
-        wall: impl Fn() -> SystemTime + Send + 'static,
+        wall: impl Fn() -> SystemTime + Send + Sync + 'static,
     ) -> Result<(), ElectError> {
         term_said(Some(term.saturating_sub(1)))?;
-        let wall: Box<dyn Fn() -> SystemTime + Send> = Box::new(wall);
         self.pace = Some(Pace {
             start: term,
-            wall: self.alone.then_some(wall),
+            wall: Arc::new(wall),
         });
         Ok(())
+    }
+
+    /// Two lone controllers may bind together. Only serving is serialized by the spec store.
+    #[cfg(feature = "controller")]
+    pub(crate) fn begin_serving(&mut self) -> Result<Option<Pace>, ElectError> {
+        let Some(pace) = self.pace.as_mut().filter(|_| self.alone) else {
+            return Ok(None);
+        };
+        let second = pace.second().ok_or(ElectError::Settings(
+            "the wall clock reads before the start of controller terms",
+        ))?;
+        term_said(Some(second.saturating_sub(1)))?;
+        pace.start = pace.start.max(second);
+        Ok(Some(pace.clone()))
     }
 
     /// The term and time left at a paced take, so the loop can retry before the next renewal.
@@ -1049,7 +1067,7 @@ impl Elector {
     /// is above it, or at it where a write this run attempted is found landed,
     /// and the standing names no holder under a lower one.
     pub fn highest_term(&self) -> u64 {
-        self.highest_term
+        self.highest_stored_term.max(self.floor)
     }
 
     /// One step of the election at `now`: a holder renews, a candidate takes
@@ -1144,7 +1162,7 @@ impl Elector {
         // above: the next holder leads above it, whoever it is.
         let released = LeaseRecord {
             holder: String::new(),
-            term: self.highest_term.max(mine.term),
+            term: self.highest_term().max(mine.term),
             acquired_at_micros: mine.acquired_at_micros,
             renewed_at_micros: next_wall_micros(mine.renewed_at_micros)?,
             duration_ms: whole_millis_up(self.owed().max(self.stated))?,
@@ -1236,7 +1254,7 @@ impl Elector {
     pub fn step_down(&mut self, above: Option<u64>, now: Instant) -> Result<bool, ElectError> {
         term_said(above)?;
         self.step_at(now);
-        self.highest_term = self.highest_term.max(above.unwrap_or(0));
+        self.floor = self.floor.max(above.unwrap_or(0));
         let duration = match &self.held {
             Some(mine) if above.is_none_or(|term| term > mine.term) => mine.duration(),
             Some(_) => return Ok(false),
@@ -1274,7 +1292,7 @@ impl Elector {
         let (Some(_), Some(observation)) = (above, self.observed.as_ref()) else {
             return Ok(false);
         };
-        let term = self.highest_term;
+        let term = self.highest_term();
         let seen = observation.record.clone();
         if gone || !seen.is_released() || seen.term == 0 || seen.term >= term {
             return Ok(false);
@@ -1307,7 +1325,11 @@ impl Elector {
             .highest_stamp
             .max(next.acquired_at_micros)
             .max(next.renewed_at_micros);
-        self.backend.write(current, next)
+        let outcome = self.backend.write(current, next)?;
+        if outcome == ConditionalWriteOutcome::Done {
+            self.highest_stored_term = self.highest_stored_term.max(next.term);
+        }
+        Ok(outcome)
     }
 
     /// A step of a holder that was told to leave and whose release has not
@@ -1319,7 +1341,7 @@ impl Elector {
     ) -> Result<TickOutcome, ElectError> {
         if self.release()? {
             return Ok(TickOutcome::Waiting {
-                term: self.highest_term,
+                term: self.highest_term(),
             });
         }
         // The record moved before a release landed: another candidate took
@@ -1368,7 +1390,7 @@ impl Elector {
                 self.held_take.as_ref().is_some_and(|&(_, alone, _)| alone)
             } else {
                 self.named = None;
-                record.term > self.highest_term
+                record.term > self.highest_term()
             };
             self.hold_take(take, record.term, alone, now);
             self.last_held = Some((record.term, record.duration()));
@@ -1386,7 +1408,7 @@ impl Elector {
             self.strangers = 0;
             return;
         };
-        self.highest_term = self.highest_term.max(record.term);
+        self.highest_stored_term = self.highest_stored_term.max(record.term);
         self.highest_stamp = self
             .highest_stamp
             .max(record.acquired_at_micros)
@@ -1556,8 +1578,26 @@ impl Elector {
         since.is_some_and(|since| unsynced.is_some_and(|unsynced| unsynced(since)))
     }
 
+    /// A take reaches the start second and exceeds all records and accepted floors.
+    /// A restored record can look unchanged, so recheck every shared take and
+    /// pass the current second when the record is missing, empty or older.
+    fn next_term(&self, current: Option<&LeaseRecord>) -> u64 {
+        let next = self.highest_term().saturating_add(1);
+        let Some(pace) = &self.pace else {
+            return next;
+        };
+        let next = next.max(pace.start);
+        if self.alone {
+            return next;
+        }
+        let second = pace.second().unwrap_or_default();
+        let lost =
+            current.is_none_or(|record| record.term == 0 || record.term < self.highest_stored_term);
+        next.max(second.saturating_add(u64::from(lost)))
+    }
+
     /// Each wait runs from a first sight, dated at its read's end, to `seen`,
-    /// this read's end; `now`, before the read, dates the fence and hold.
+    /// this read's end. `now`, before the read, dates the fence and hold.
     fn acquire(
         &mut self,
         current: Option<LeaseRecord>,
@@ -1566,12 +1606,6 @@ impl Elector {
         ready: bool,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
-        // A shared record may predate a lone controller. Each new take must
-        // reach the start term and exceed every term seen or accepted as a floor.
-        let next_term = self
-            .highest_term
-            .saturating_add(1)
-            .max(self.pace.as_ref().map_or(0, |pace| pace.start));
         self.waits_out_of_sync = false;
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
@@ -1608,7 +1642,7 @@ impl Elector {
         // its run saw, so the lease is left as the word would have had it.
         if let Some(mine) = current
             .clone()
-            .filter(|record| landed && record.term < self.highest_term)
+            .filter(|record| landed && record.term < self.highest_term())
         {
             self.attempted = None;
             self.held = Some(mine.clone());
@@ -1620,9 +1654,9 @@ impl Elector {
             self.opens = Some(self.opening(self.waits, now));
             return self.leave(current, &mine);
         }
-        let (term, acquired_at_micros) = match &current {
+        let adopted = match &current {
             // Never seen held, or waited out.
-            None => (next_term, 0),
+            None => None,
             // A record with no holder is waited out for the duration it
             // says, from this run's first sight of it. A holder's release
             // says none and is taken at once, unless its own take still
@@ -1657,18 +1691,16 @@ impl Elector {
                     // later holder wrote, and neither is a record gone.
                     if self.hold.is_some_and(|until| now < until) {
                         return Ok(TickOutcome::Waiting {
-                            term: self.highest_term,
+                            term: self.highest_term(),
                         });
                     }
                     self.waits_out_of_sync = waited >= wait;
                     return Ok(TickOutcome::Gone { term: record.term });
                 }
-                (next_term, 0)
+                None
             }
             // The write this run attempted landed after all: its own lease.
-            Some(record) if self.attempted.as_ref() == Some(record) => {
-                (record.term, record.acquired_at_micros)
-            }
+            Some(record) if landed => Some((record.term, record.acquired_at_micros)),
             // A record under this identity that this run did not write: the
             // earlier run's last write, or another candidate's under a
             // duplicated identity. Either writer's fence may be open to its
@@ -1696,7 +1728,7 @@ impl Elector {
                     });
                 }
                 self.strangers = 0;
-                (next_term, 0)
+                None
             }
             Some(record) => {
                 let since = self.observed.as_ref().map_or(seen, |o| o.since);
@@ -1707,22 +1739,29 @@ impl Elector {
                         term: record.term,
                     });
                 }
-                (next_term, 0)
+                None
             }
         };
         if !ready || (!landed && self.hold.is_some_and(|until| now < until)) {
             return Ok(TickOutcome::Waiting {
-                term: self.highest_term,
+                term: self.highest_term(),
             });
         }
+        let (term, acquired_at_micros) =
+            adopted.unwrap_or_else(|| (self.next_term(current.as_ref()), 0));
         // After the last term, waiting for another second cannot make the next term fit.
         if term >= TERM_CEILING {
             return Err(ElectError::Term(term));
         }
-        if let Some(left) = self.pace.as_ref().and_then(|pace| pace.wait_for(term)) {
+        if let Some(left) = self
+            .pace
+            .as_ref()
+            .filter(|_| self.alone)
+            .and_then(|pace| pace.wait_for(term))
+        {
             self.clock_wait = Some((term, left));
             return Ok(TickOutcome::Waiting {
-                term: self.highest_term,
+                term: self.highest_term(),
             });
         }
         let wall = next_wall_micros(self.highest_stamp)?;
@@ -1762,7 +1801,6 @@ impl Elector {
                 self.attempted = None;
                 self.hold = None;
                 self.took();
-                self.highest_term = self.highest_term.max(term);
                 // This run's own record is one it saw held: if it vanishes
                 // before the next step reads it, it is waited out as well.
                 self.last_held = Some((term, record.duration()));

@@ -243,6 +243,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A replace or an upsert that is taken over a draining row is the URL's next incarnation, whatever its facts.
   A drain ends with the registration it named, and only a patch or a second drain keeps it.
 
+- An incarnation packs the leader's 31-bit term above a 33-bit count.
+  The count adds one to the sum of a random base and the store's membership epoch.
+  Within one run and term, the count increases while the base and epoch each stay below 2^32.
+
 ### Watches and snapshots
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches.
@@ -523,17 +527,24 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- Each controller reads the whole seconds since 2026-01-01 at midnight UTC when it starts.
-  It takes the greater of that number and one above the highest term it has seen or accepted as a floor.
+- The starting term counts whole seconds since 2026-01-01 at midnight UTC.
+  Each take reaches at least the starting second and exceeds every term the controller has seen or accepted as a floor.
 
-- A lone controller takes a term only after that term's second passes.
-  This keeps terms distinct across restarts while the clock moves forward.
-  An accepted floor ahead of the clock can leave the deployment without a leader for about 18 hours.
-  The warning names the next term.
+- A lone controller rechecks its clock when serving starts, after locking any spec store.
+  It takes each term after that second passes.
+  Successive runs get distinct terms while the clock advances.
+  A warning names the next term if a retake must wait.
 
-- A shared lease keeps its term across restarts.
-  Even an old lease file or Kubernetes Lease gets at least the new holder's starting second.
-  A standby can follow a lower term and take over without waiting for its clock.
+- A lone controller refuses a gateway floor at or above the current clock second and keeps leading.
+  The refusal spends no terms.
+  A retry can raise the term once the clock passes that floor, subject to the usual limits.
+
+- A standby can follow a lower term and take over without waiting for its clock.
+  Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
+
+- A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
+  It still waits for any holder to expire.
+  Preserve the record because the clock cannot recover a lost term ahead of it.
 
 - Upgrade all controllers and gateways together.
   A controller with 24 term bits cannot lead at term 16,777,216 or higher.
@@ -545,12 +556,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - Turning off election in Helm deletes the Lease.
   First scale the Deployment to zero and wait for all replicas to stop.
-  Read the final term from the Lease's `smg.policy/term` annotation.
-  The controller writes the term minus one to `leaseTransitions`, so a jump in term inflates that count.
+  Save the final term from the Lease's `smg.policy/term` annotation.
+  The `leaseTransitions` field counts acquisitions after the first, regardless of term jumps.
 
-- For a lease file, stop all replicas and read the file's `term`.
-  In either case, start the lone controller only when its clock reads a higher second.
-  Otherwise it can reuse an id a gateway still holds.
+- For a lease file, stop all replicas and save the file's `term`.
+
+- When disabling election, set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on the lone controller to that saved decimal term.
+  In Helm, pass it as a string through `grandCentral.extraEnv`.
+  The controller refuses to start until its clock passes that term.
+
+- A lone controller without that setting cannot detect the switch.
+  Skipping the handoff can reuse an id a gateway still holds.
 
 - A controller started anew counts its lease ids from the first of its new term.
 

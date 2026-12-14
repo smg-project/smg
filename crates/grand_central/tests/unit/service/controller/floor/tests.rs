@@ -1,5 +1,21 @@
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+
+use tokio::sync::watch;
+
 use super::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH};
-use crate::service::{controller::replication::election::tests::Said, elector::TERM_CEILING};
+use crate::{
+    service::{
+        controller::replication::election::{start, tests::Said, ElectionObservation},
+        elector::{ElectionSettings, Elector, MemoryLease, TERMS_FROM, TERM_CEILING},
+    },
+    store::MemoryStore,
+};
 
 impl Floors {
     /// The terms spent so far.
@@ -34,6 +50,44 @@ fn a_floor_above_a_clock_term_is_taken_inside_the_range_and_refused_past_it() {
     assert_eq!(said.terms(), [term + 7]);
     let far = unbelieved(term + FLOOR_BELIEVED + 1, term).expect("past the range");
     assert!(far.starts_with("term_floor is 30065537: "), "{far}");
+}
+
+#[tokio::test]
+async fn only_a_lone_controller_rejects_floors_until_their_second_passes() {
+    for alone in [true, false] {
+        let settings = ElectionSettings::default();
+        let mut elector = if alone {
+            Elector::alone("a", settings)
+        } else {
+            Elector::new(Box::new(MemoryLease::new()), "a", settings)
+        }
+        .expect("valid settings");
+        let millis = Arc::new(AtomicU64::new(40_000));
+        let wall = Arc::clone(&millis);
+        elector
+            .starts_at(40, move || {
+                UNIX_EPOCH + TERMS_FROM + Duration::from_millis(wall.load(Ordering::Relaxed))
+            })
+            .expect("a start term");
+        let (standing, _) = watch::channel(ElectionObservation::default());
+        let mut running = start(elector, Arc::new(MemoryStore::new()), standing).expect("election");
+        let floors = Floors::default();
+        floors.open(running.door());
+        for (at, floor, lone, shared) in [
+            (47_999, 48, Told::Kept, Told::Said),
+            (47_999, 47, Told::Kept, Told::Kept),
+            (47_999, 46, Told::Said, Told::Kept),
+            (48_000, 47, Told::Said, Told::Kept),
+        ] {
+            millis.store(at, Ordering::Relaxed);
+            assert_eq!(floors.say(floor, 40), if alone { lone } else { shared });
+            if alone && lone == Told::Kept {
+                assert_eq!(floors.spent(), 0);
+            }
+        }
+        running.stop();
+        running.ended().await;
+    }
 }
 
 #[test]
