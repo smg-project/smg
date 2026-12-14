@@ -50,8 +50,10 @@ VIEW = {
 }
 
 
-def test_a_pointer_at_the_rules_place_passes(tmp_path):
-    assert faults(tmp_path, VIEW) == []
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_pointer_at_the_rules_place_passes(tmp_path, prefix):
+    files = {**VIEW, "src/view.rs": VIEW["src/view.rs"].replace("#[cfg(", f"#[{prefix}cfg(")}
+    assert faults(tmp_path, files) == []
 
 
 def test_a_folder_named_like_a_source_file_is_no_source_file(tmp_path):
@@ -68,11 +70,13 @@ def test_a_package_without_the_unit_folder_is_not_bound(tmp_path):
     assert faults(tmp_path, files) == []
 
 
-def test_a_case_and_a_test_modules_body_under_src_are_faults(tmp_path):
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_case_and_a_test_modules_body_under_src_are_faults(tmp_path, prefix):
     files = dict(VIEW)
     files["src/lib.rs"] = (
-        "mod view;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn inside() {}\n}\n"
-        '#[tokio::test(flavor = "multi_thread")]\nasync fn loose() {}\n#[test]\nfn second() {}\n'
+        f"mod view;\n#[{prefix}cfg(test)]\nmod tests {{\n    #[test]\n    fn inside() {{}}\n}}\n"
+        f'#[{prefix}tokio::{prefix}test(flavor = "multi_thread")]\nasync fn loose() {{}}\n'
+        f"#[{prefix}test]\nfn second() {{}}\n"
     )
     assert faults(tmp_path, files) == [
         "src/lib.rs:2: a test module's body under src: it stands in a file under tests/unit",
@@ -180,10 +184,11 @@ def test_an_attribute_is_read_to_its_closing_bracket(tmp_path):
         'feature = "test"',
     ],
 )
-def test_a_gate_that_holds_without_test_is_product_codes(tmp_path, gate):
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_gate_that_holds_without_test_is_product_codes(tmp_path, gate, prefix):
     files = dict(VIEW)
     files["src/lib.rs"] = (
-        f"mod view;\n#[cfg({gate})]\nmod support {{\n    pub fn helper() {{}}\n}}\n"
+        f"mod view;\n#[{prefix}cfg({gate})]\nmod support {{\n    pub fn helper() {{}}\n}}\n"
     )
     assert faults(tmp_path, files) == []
 
@@ -783,6 +788,7 @@ def test_only_a_package_nested_under_tests_holds_its_own_files(tmp_path, manifes
     assert faults(tmp_path, files) == [f"{inner}/{path}: {UNBUILT}" for path in unbuilt]
 
 
+CACHE_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n"
 # Each tree and the files the check reports in it: the walk passes by what tools write.
 WALKED = [
     pytest.param(
@@ -813,6 +819,35 @@ WALKED = [
         id="the build output beside the package's manifest",
     ),
     pytest.param(
+        {
+            "tests/target/CACHEDIR.TAG": CACHE_TAG,
+            "tests/target/debug/build/pkg/out/groups.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="the tagged build output away from a manifest",
+    ),
+    pytest.param(
+        {
+            **VIEW,
+            "tests/unit/build-cache/CACHEDIR.TAG": CACHE_TAG,
+            "tests/unit/build-cache/debug/build/pkg/out/groups.rs": "",
+            "tests/unit/build-cache/package/dep-0.1.0/Cargo.toml": '[package]\nname = "dep"\n',
+            "tests/unit/build-cache/package/dep-0.1.0/tests/fixtures/lost.rs": "",
+        },
+        [],
+        id="the tagged build output under unit tests",
+    ),
+    pytest.param(
+        {
+            "tests/build-cache/debug/.cargo-lock": "",
+            "tests/build-cache/debug/build/pkg/out/groups.rs": "",
+            "tests/build-cache/lost.rs": "",
+        },
+        ["tests/build-cache/lost.rs"],
+        id="the build profile with a lock and no tag",
+    ),
+    pytest.param(
         {"tests/web/node_modules/dep/lost.rs": "", "tests/web/__pycache__/lost.rs": ""},
         [],
         id="what other tools install",
@@ -828,9 +863,13 @@ WALKED = [
         id="a module folder named target",
     ),
     pytest.param(
-        {"tests/target/main.rs": "", "tests/target/lost.rs": ""},
+        {
+            "tests/target/CACHEDIR.TAG": "a fixture\n",
+            "tests/target/main.rs": "",
+            "tests/target/lost.rs": "",
+        },
         ["tests/target/lost.rs"],
-        id="a test program named target",
+        id="a test program named target with a file named CACHEDIR.TAG",
     ),
 ]
 

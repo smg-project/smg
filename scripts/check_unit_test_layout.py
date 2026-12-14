@@ -73,16 +73,19 @@ RULE = "scripts/check_unit_test_layout.py"
 # Folders that `folders` does not enter wherever they stand, with every folder
 # whose name begins with a dot: what other tools install.
 SKIPPED = {"node_modules", "__pycache__"}
-IDENT = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
+CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+# Rust gives an attribute the same name in either identifier spelling.
+RAW_PREFIX = r"(?:r#)?"
+IDENT = RAW_PREFIX + r"[A-Za-z_][A-Za-z0-9_]*"
 MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r")\s*(?P<end>[;{])")
-CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
+CASE = re.compile(rf"#\[\s*(?:{IDENT}\s*::\s*)*{RAW_PREFIX}test\s*[(\]]")
 # A macro whose input the compiler does not read as code where it stands: the
 # rules of a `macro_rules!`, and what `stringify!` turns into a string.
 QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[({\[]")
-# The head of an attribute's content: a path, which ends where its string
-# literal begins (`string_at` reads the literal), and a `cfg_attr`.
-PATH_ITEM = re.compile(r'\s*(?:r#)?path\s*=\s*(?=r#*"|")')
-CFG_ATTR = re.compile(r"\s*(?:r#)?cfg_attr\s*\(")
+# A path match ends where `string_at` reads its literal.
+PATH_ITEM = re.compile(rf'\s*{RAW_PREFIX}path\s*=\s*(?=r#*"|")')
+CFG_ATTR = re.compile(rf"\s*{RAW_PREFIX}cfg_attr\s*\(")
+CFG = re.compile(rf"#\[\s*{RAW_PREFIX}cfg\s*\(")
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
 # The word of a `mod` line or an `include!`, as a text holds it even where a
@@ -251,10 +254,12 @@ def only_in_tests(predicate):
 
 def gates_to_tests(attribute):
     """Whether an attribute holds its item to test builds alone."""
-    code = "".join(blanked(attribute).split())
-    if not (code.startswith("#[cfg(") and code.endswith(")]")):
+    code = blanked(attribute)
+    head = CFG.match(code)
+    if not head:
         return False
-    return only_in_tests(code[len("#[cfg(") : -len(")]")])
+    predicate = "".join(code[head.end() :].split())
+    return predicate.endswith(")]") and only_in_tests(predicate[:-2])
 
 
 def raw(name):
@@ -730,9 +735,7 @@ def check_package(package, label, sources, moving=False):
             )
     # The rule names a file by a pointer or a `mod` line; an `include!` names none.
     named = loaded(package, pointers, sources, includes=False)
-    for path in sorted((package / UNIT).rglob("*.rs")):
-        if not path.is_file():
-            continue
+    for path in rust_files(package / UNIT):
         rel = path.relative_to(package).as_posix()
         if rel == f"{UNIT}/main.rs":
             faults.append(f"{label}/{rel}: cargo reads this file as a test program of its own")
@@ -753,10 +756,9 @@ def check_test_files(package, label, sources, bound):
     built = loaded(package, [target.path for target in targets_of(package)], sources)
     nested = packages(package / "tests")
     faults = []
-    files = sorted(path for folder in folders(package / "tests") for path in folder.glob("*.rs"))
-    for path in files:
+    for path in rust_files(package / "tests"):
         rel = path.relative_to(package).as_posix()
-        if not path.is_file() or rel in built or (bound and rel.startswith(UNIT + "/")):
+        if rel in built or (bound and rel.startswith(UNIT + "/")):
             continue
         if any(inner in path.parents for inner in nested):
             continue
@@ -766,14 +768,25 @@ def check_test_files(package, label, sources, bound):
     return faults
 
 
+def rust_files(root):
+    return sorted(
+        path for folder in folders(root) for path in folder.glob("*.rs") if path.is_file()
+    )
+
+
 def folders(root):
-    """`root` and each folder under it that the check enters: not a link, not
-    one of `SKIPPED`, not one whose name begins with a dot, and not a `target`
-    beside a manifest, where cargo writes its build output. Any other `target`
-    is a module's folder."""
+    """Walk past links, dot folders and `SKIPPED`. Skip `target` beside a
+    manifest and any folder with a valid cache tag or a Cargo profile lock."""
     pending = [root]
     while pending:
         folder = pending.pop()
+        if (folder / ".cargo-lock").is_file():
+            continue
+        tag = folder / "CACHEDIR.TAG"
+        if tag.is_file():
+            with tag.open("rb") as marker:
+                if marker.read(len(CACHE_TAG_SIGNATURE)) == CACHE_TAG_SIGNATURE:
+                    continue
         yield folder
         output = "target" if (folder / "Cargo.toml").is_file() else None
         for child in folder.iterdir():
