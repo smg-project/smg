@@ -659,7 +659,18 @@ To bound the work in flight, a load limit reads a `load.` metric beside its `sen
 A failed poll leaves the last sample and its original time intact.
 A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
 A limit on sends alone needs neither.
-So a worker with no report yet, such as one just registered, is overloaded under a `load.` limit; with no scheduler, no request waits for that report.
+
+**A worker starts idle until its first report.**
+At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.
+If the worker has no report or withdrawal, the monitor starts it with an idle record for admission alone.
+A `load.` limit counts it as idle until the record goes stale or the engine answers.
+The starting record acknowledges no sends.
+
+Only the latest successful poll can withdraw a pinned rank by omitting it.
+A failed fetch for another model leaves that answer in force, even if the failure reaches the monitor first.
+A push received since that poll began keeps the rank's record.
+A registry rebuild preserves the last publication for each registration without refreshing its sample.
+A full stop clears those records, so the next start can count the same workers anew.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.
