@@ -167,7 +167,7 @@ pub(crate) enum Line {
     Audit(Digest),
 }
 
-/// A read can inspect a document without allocating a new generation.
+/// Only `Run` rejects a changed spec when it needs an implicit generation number and none is left.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Purpose {
     Run,
@@ -575,9 +575,9 @@ impl DocumentManager {
         Ok(ApplyOutcome::Generation(generation))
     }
 
-    /// Callers hold `applying` for all entries (apply, bind, write and follower).
-    /// Report success under `held`, then count and log once. Run the optional hook once after
-    /// logging, outside `held` but under `applying` for entry order. Failed or deferred entries
+    /// Every generation this manager publishes enters here while the caller holds `applying`.
+    /// Report success under `held`, then count and log once. Next, run the optional hook once per
+    /// generation outside `held` but under `applying` for entry order. Failed or deferred entries
     /// skip the hook. A hook panic leaves the generation in force, counted and logged.
     fn enter(
         &self,
