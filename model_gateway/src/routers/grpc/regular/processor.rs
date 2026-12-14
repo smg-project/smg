@@ -15,7 +15,6 @@ use openai_protocol::{
     completion::{CompletionChoice, CompletionResponse},
     generate::{GenerateMetaInfo, GenerateResponse},
     messages::{self, Message},
-    worker::RuntimeType,
 };
 use symphony::{adapt, Events};
 use tracing::{error, warn};
@@ -51,37 +50,7 @@ tokio::task_local! {
 pub(in crate::routers::grpc) enum RankLayout {
     #[default]
     Ranked,
-    Padded,
     LegacyVllm,
-}
-
-impl RankLayout {
-    // ZMQ shares a proto across engines with different candidate orders.
-    pub(in crate::routers::grpc) fn for_runtime(runtime: RuntimeType) -> Self {
-        match runtime {
-            RuntimeType::TokenSpeed => Self::Padded,
-            _ => Self::Ranked,
-        }
-    }
-}
-
-fn trim_completion_ranks(complete: &mut ProtoGenerateComplete, requested: usize) {
-    let layout = SCORE_LAYOUT.try_with(Cell::get).unwrap_or_default();
-    macro_rules! trim {
-        ($completion:ident) => {
-            if let Some(scores) = &mut $completion.output_logprobs {
-                for row in &mut scores.top_logprobs {
-                    row.token_ids.truncate(requested);
-                    row.values.truncate(requested);
-                }
-            }
-        };
-    }
-    match complete {
-        ProtoGenerateComplete::TokenSpeed(reply) => trim!(reply),
-        ProtoGenerateComplete::Vllm(reply) if layout == RankLayout::Padded => trim!(reply),
-        _ => {}
-    }
 }
 
 /// Unified response processor for both routers
@@ -671,7 +640,7 @@ impl ResponseProcessor {
 
             // Arrival order, not `complete.index()`: SGLang non-streaming
             // Complete frames carry index 0 for every choice.
-            for (i, mut complete) in all_responses.into_iter().enumerate() {
+            for (i, complete) in all_responses.into_iter().enumerate() {
                 let decoded = decode_complete(
                     stop_decoder,
                     complete.output_ids(),
@@ -717,9 +686,6 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
-                if let Some(count) = completion_req.logprobs {
-                    trim_completion_ranks(&mut complete, count as usize);
-                }
                 let scored = completion_req.logprobs.and_then(|top_logprobs| {
                     complete
                         .output_logprobs()

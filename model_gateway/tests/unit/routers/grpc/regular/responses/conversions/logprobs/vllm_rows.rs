@@ -1,4 +1,48 @@
+use std::collections::BTreeSet;
+
+use engine_zmq_client::protocol::vllm::{
+    logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
+    output::{EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs},
+};
+
 use super::*;
+
+pub(super) fn engine_batch(request_id: String, sample_rank: u32, filled: u32) -> EngineCoreOutputs {
+    let entries = std::iter::once(sample_rank)
+        .chain(1..=filled)
+        .map(|rank| TokenLogprob {
+            token_id: if rank == sample_rank { 100 } else { 100 + rank },
+            logprob: -(rank as f32),
+            rank,
+        })
+        .collect();
+    EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: request_id.as_str().into(),
+            new_token_ids: vec![100],
+            new_logprobs: Some(Logprobs {
+                positions: vec![PositionLogprobs { entries }],
+            }),
+            finish_reason: Some(EngineCoreFinishReason::Length),
+            ..Default::default()
+        }],
+        finished_requests: Some(BTreeSet::from([request_id])),
+        ..Default::default()
+    })
+}
+
+pub(super) fn scored_chunk(bytes: &[u8]) -> serde_json::Value {
+    let mut chunks = std::str::from_utf8(bytes)
+        .expect("chat stream")
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).expect("chat chunk"))
+        .filter(|chunk| chunk["choices"][0]["logprobs"]["content"][0].is_object());
+    let chunk = chunks.next().expect("one scored token");
+    assert!(chunks.next().is_none(), "the score was repeated");
+    chunk
+}
 
 #[tracing_test::traced_test]
 #[tokio::test]
@@ -10,6 +54,7 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
         (0, -0.5, "", RankLayout::Ranked, ""),
         (1, -0.5, "a", RankLayout::Ranked, "a"),
         (1, -1.5, "b", RankLayout::Ranked, "b"),
+        (2, -0.5, "a", RankLayout::Ranked, "a"),
         (2, -1.5, "ba", RankLayout::Ranked, "ba"),
         (2, -3.0, "bc", RankLayout::Ranked, "bc"),
         (2, -3.0, "b", RankLayout::Ranked, "b"),
@@ -52,7 +97,10 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
             ..Default::default()
         }));
         let choice = SCORE_LAYOUT
-            .scope(layout.into(), read_choice(&spec, &tokenizer, &complete))
+            .scope(
+                layout.into(),
+                read_choice(&spec, &tokenizer, &tokenizer, &complete),
+            )
             .await
             .expect("answer");
         let output = scored_output(choice, &request);

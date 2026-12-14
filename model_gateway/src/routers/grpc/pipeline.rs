@@ -672,14 +672,6 @@ impl RequestPipeline {
                 }
             };
             Metrics::record_request_buffers_released_early(plan.wire_len());
-            if !dctx.streaming
-                && (matches!(&spec, ResponseSpec::Chat(chat) if chat.logprobs)
-                    || matches!(&spec, ResponseSpec::Completion(request) if request.logprobs.is_some()))
-            {
-                let _ = processor::SCORE_LAYOUT.try_with(|layout| {
-                    layout.set(processor::RankLayout::for_runtime(dctx.wire.runtime));
-                });
-            }
 
             // Keep the original failure and metrics, without sleeping for a
             // retry that cannot safely replay an encoder's replica-bound
@@ -1221,7 +1213,6 @@ impl RequestPipeline {
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
         };
-        let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
             Ok(RunOutcome::Final(mut dctx, start)) => match dctx.response.final_response.take() {

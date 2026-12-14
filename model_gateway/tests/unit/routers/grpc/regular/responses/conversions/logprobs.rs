@@ -49,9 +49,14 @@ async fn choice_with_alternative(
     finish: &str,
     alternative: u32,
 ) -> Result<ChatChoice, String> {
+    let complete = scored_completion(ids, finish, alternative);
+    read_choice(spec, &tokenizer, &tokenizer, &complete).await
+}
+
+fn scored_completion(ids: Vec<u32>, finish: &str, alternative: u32) -> ProtoGenerateComplete {
     use smg_grpc_client::mlx_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
 
-    let complete = ProtoGenerateComplete::Mlx(GenerateComplete {
+    ProtoGenerateComplete::Mlx(GenerateComplete {
         output_ids: ids.clone(),
         finish_reason: finish.to_string(),
         output_logprobs: Some(OutputLogProbs {
@@ -66,17 +71,17 @@ async fn choice_with_alternative(
             token_ids: ids,
         }),
         ..Default::default()
-    });
-    read_choice(spec, &tokenizer, &complete).await
+    })
 }
 
 async fn read_choice(
     spec: &ChatResponseSpec,
+    parser: &Arc<dyn TokenizerTrait>,
     tokenizer: &Arc<dyn TokenizerTrait>,
     complete: &ProtoGenerateComplete,
 ) -> Result<ChatChoice, String> {
     let mut decoder = create_stop_decoder(
-        tokenizer,
+        parser,
         spec.stop.as_ref(),
         spec.stop_token_ids.as_ref(),
         spec.skip_special_tokens,
@@ -165,7 +170,7 @@ async fn a_visible_score_requires_the_entire_sampled_sequence_in_order() {
             ..Default::default()
         }));
         for complete in std::iter::once(columns).chain(records) {
-            let choice = read_choice(&spec, &tokenizer, &complete)
+            let choice = read_choice(&spec, &tokenizer, &tokenizer, &complete)
                 .await
                 .expect("the answer survives a score mismatch");
             let output = scored_output(choice, &request);
@@ -228,7 +233,7 @@ async fn ranked_rows_need_one_slot_per_sample_even_when_the_first_slot_is_empty(
             }),
             ..Default::default()
         });
-        let choice = read_choice(&spec, &tokenizer, &complete)
+        let choice = read_choice(&spec, &tokenizer, &tokenizer, &complete)
             .await
             .expect("the sampled scores survive missing alternatives");
         let output = scored_output(choice, &request);
@@ -277,7 +282,7 @@ async fn only_finite_samples_and_alternatives_reach_the_wire() {
                 }),
                 ..Default::default()
             });
-            let choice = read_choice(&spec, &tokenizer, &complete)
+            let choice = read_choice(&spec, &tokenizer, &tokenizer, &complete)
                 .await
                 .expect("the answer survives a non-finite score");
             let output = scored_output(choice, &request);
@@ -349,7 +354,7 @@ async fn zero_alternatives_still_asks_mlx_for_the_sampled_score() {
 
 #[tokio::test]
 async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
-    use std::{collections::BTreeSet, time::Duration};
+    use std::time::Duration;
 
     use axum::body::to_bytes;
     use engine_servicer::{
@@ -359,21 +364,12 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
     use engine_zmq_client::{
         codec::{decode_msgpack, encode_msgpack},
         mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MOCK_DEADLINE},
-        protocol::{
-            tokenspeed::{
-                output::{
-                    BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, OUTPUT_TOP_LOGPROBS_IDX,
-                    OUTPUT_TOP_LOGPROBS_VAL,
-                },
-                request::TokenizedGenerateReqInput,
+        protocol::tokenspeed::{
+            output::{
+                BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, OUTPUT_TOP_LOGPROBS_IDX,
+                OUTPUT_TOP_LOGPROBS_VAL,
             },
-            vllm::{
-                logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
-                output::{
-                    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
-                    RequestBatchOutputs,
-                },
-            },
+            request::TokenizedGenerateReqInput,
         },
         EngineId,
     };
@@ -404,12 +400,14 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
     enum Expected {
         Responses(&'static str),
         Completion(serde_json::Value),
+        Chat { stream: bool, ranks: &'static str },
     }
-    use Expected::{Completion, Responses};
+    use Expected::{Chat, Completion, Responses};
 
     let outside = json!({"a": -3.0, "b": -0.25});
     let tied = json!({"a": -3.0, "b": -3.0});
     let vllm = json!({"a": -5.0, "b": -1.0});
+    let short = |stream| Chat { stream, ranks: "a" };
     const MODEL: &str = "test-model";
     for (runtime, mode, ranked, limit, sample_rank, expected) in [
         (TokenSpeed, Zmq, false, 1, 3, Responses("")),
@@ -419,11 +417,16 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
         (TokenSpeed, Grpc, false, 1, 3, Responses("")),
         (TokenSpeed, Grpc, true, 0, 3, Responses("")),
         (TokenSpeed, Grpc, true, 1, 3, Responses("b")),
+        (TokenSpeed, Zmq, true, 1, 1, short(false)),
+        (TokenSpeed, Grpc, true, 1, 1, short(false)),
         (TokenSpeed, Zmq, true, 1, 1, Completion(json!({"a": -3.0}))),
         (TokenSpeed, Grpc, true, 1, 1, Completion(json!({"a": -3.0}))),
         (TokenSpeed, Zmq, true, 1, 3, Completion(outside)),
         (TokenSpeed, Grpc, true, 2, 1, Completion(tied)),
         (Vllm, Zmq, true, 1, 5, Completion(vllm)),
+        (Vllm, Zmq, true, 2, 1, short(false)),
+        (Vllm, Zmq, true, 2, 1, short(true)),
+        (Vllm, Zmq, true, 2, 1, Responses("a")),
         (Vllm, Zmq, true, 1, 5, Responses("b")),
         (Vllm, Zmq, true, 5, 5, Responses("bcdea")),
         (Vllm, Zmq, true, 5, 6, Responses("bcdef")),
@@ -432,6 +435,9 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
         (Vllm, Zmq, true, 20, 21, Responses("bcdefghijklmnopqrstu")),
         (Vllm, Grpc, true, 1, 1, Responses("a")),
         (Vllm, Grpc, true, 1, 5, Responses("b")),
+        (Vllm, Grpc, true, 2, 1, short(false)),
+        (Vllm, Grpc, true, 2, 1, short(true)),
+        (Vllm, Grpc, true, 2, 1, Responses("a")),
         (Vllm, Grpc, true, 2, 4, Responses("b")),
     ] {
         let mut ready = default_ready_response();
@@ -559,30 +565,10 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                     .logprobs;
                 assert_eq!(count, Some(limit as i32));
                 let filled = match &expected {
-                    Responses(ranks) => ranks.len() as u32,
+                    Responses(ranks) | Chat { ranks, .. } => ranks.len() as u32,
                     Completion(_) => limit,
                 };
-                let entries = std::iter::once(sample_rank)
-                    .chain(1..=filled)
-                    .map(|rank| TokenLogprob {
-                        token_id: if rank == sample_rank { 100 } else { 100 + rank },
-                        logprob: -(rank as f32),
-                        rank,
-                    })
-                    .collect();
-                let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-                    outputs: vec![EngineCoreOutput {
-                        request_id: request.request_id.as_str().into(),
-                        new_token_ids: vec![100],
-                        new_logprobs: Some(Logprobs {
-                            positions: vec![PositionLogprobs { entries }],
-                        }),
-                        finish_reason: Some(EngineCoreFinishReason::Length),
-                        ..Default::default()
-                    }],
-                    finished_requests: Some(BTreeSet::from([request.request_id])),
-                    ..Default::default()
-                });
+                let batch = vllm_rows::engine_batch(request.request_id, sample_rank, filled);
                 output.send_outputs(&batch).await.expect("vLLM answer");
             } else {
                 let frames = input.recv_frames().await.expect("TokenSpeed request");
@@ -590,6 +576,7 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                     decode_msgpack(&frames[1]).expect("TokenSpeed payload");
                 assert_eq!(request.input_ids, [1]);
                 assert!(request.return_logprob);
+                assert_eq!(request.sampling_params.max_new_tokens, Some(1));
                 let wire_count = if ranked && limit > 0 { 2 } else { 0 };
                 assert_eq!(request.top_logprobs_num, wire_count);
                 let mut batch = json!([
@@ -608,7 +595,7 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                     4,
                     100
                 ]);
-                if ranked {
+                if wire_count > 0 {
                     let columns = if sample_rank == 1 {
                         [json!([[[-3.0, -3.0]]]), json!([[[100, 101]]])]
                     } else {
@@ -622,10 +609,19 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
                     .expect("TokenSpeed answer");
             }
         };
-        let mut response = match &expected {
+        let response = match &expected {
+            Chat { stream, .. } => {
+                let request = serde_json::from_value(json!({
+                    "model": MODEL, "stream": stream, "max_tokens": 1,
+                    "logprobs": true, "top_logprobs": limit,
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }))
+                .expect("a chat with ranked tokens");
+                router.route_chat(None, &tenant, Arc::new(request), MODEL)
+            }
             Responses(_) => {
                 let request = serde_json::from_value(json!({
-                    "model": MODEL, "input": "Hello", "store": false,
+                    "model": MODEL, "input": "Hello", "store": false, "max_output_tokens": 1,
                     "include": ["message.output_text.logprobs"], "top_logprobs": limit
                 }))
                 .expect("a request for ranked tokens");
@@ -633,37 +629,53 @@ async fn responses_and_completions_keep_the_requested_ranks_on_each_wire() {
             }
             Completion(_) => {
                 let request = serde_json::from_value(json!({
-                    "model": MODEL, "prompt": "Hello", "logprobs": limit
+                    "model": MODEL, "prompt": "Hello", "logprobs": limit, "max_tokens": 1
                 }))
                 .expect("a completion with ranked tokens");
                 router.route_completion(None, &tenant, request, MODEL)
             }
         };
-        let response = tokio::select! {
-            () = answer => response.await,
-            early = &mut response => early,
+        let read = async {
+            let response = response.await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response");
+            (status, bytes)
         };
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("response");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("response body");
+        tokio::pin!(read);
+        let (status, bytes) = tokio::select! {
+            () = answer => read.await,
+            early = &mut read => early,
+        };
         assert!(
             status.is_success(),
-            "{mode:?} {runtime:?} ranked={ranked} limit={limit} {status} {body}"
+            "{mode:?} {runtime:?} ranked={ranked} limit={limit} {status} {bytes:?}"
         );
-        let expected = match expected {
+        let body: serde_json::Value = match &expected {
+            Chat { stream: true, .. } => vllm_rows::scored_chunk(&bytes),
+            _ => serde_json::from_slice(&bytes).expect("response body"),
+        };
+        let (row, expected) = match expected {
             Completion(map) => {
                 let choice = &body["choices"][0];
                 assert_eq!(choice["text"], "a", "{body}");
                 assert_eq!(choice["logprobs"]["top_logprobs"], json!([map]), "{body}");
                 continue;
             }
-            Responses(tokens) => tokens,
+            Chat { ranks, .. } => {
+                let rows = body["choices"][0]["logprobs"]["content"]
+                    .as_array()
+                    .expect("chat scores");
+                assert_eq!(rows.len(), 1, "{body}");
+                (&rows[0], ranks)
+            }
+            Responses(tokens) => {
+                let part = &body["output"][0]["content"][0];
+                assert_eq!(part["text"], "a", "{body}");
+                (&part["logprobs"][0], tokens)
+            }
         };
-        let part = &body["output"][0]["content"][0];
-        assert_eq!(part["text"], "a", "{body}");
-        let row = &part["logprobs"][0];
         assert_eq!(row["token"], "a", "{body}");
         let sample = if runtime == Vllm {
             -(sample_rank as f32)
@@ -1242,14 +1254,8 @@ impl Decoder for Counted {
         prefix_index: &mut usize,
         skip: bool,
     ) -> anyhow::Result<Option<String>> {
-        let size = ids.len() + 1;
-        let step = self
-            .inner
-            .decode_step(id, ids, prefix, prefix_index, skip)?;
-        if step.is_some() {
-            self.decoded.fetch_add(size, Ordering::Relaxed);
-        }
-        Ok(step)
+        self.decoded.fetch_add(ids.len() + 1, Ordering::Relaxed);
+        self.inner.decode_step(id, ids, prefix, prefix_index, skip)
     }
 
     fn finish_decode(
@@ -1302,8 +1308,8 @@ async fn aligned_byte_ranks_need_no_decoder_replay() {
             decoded: AtomicUsize::new(0),
             panic_outside: None,
         });
-        let sequence = Sequence::new_with_options(tokenizer.clone(), true);
-        let (_, ends, _) = token_boundaries(&ids, sequence, &source, source.len())
+        let scorer: Arc<dyn TokenizerTrait> = tokenizer.clone();
+        let (_, ends, _) = token_boundaries(&ids, &scorer, true, &source, source.len())
             .await
             .expect("aligned byte ranks");
         assert_eq!(ends[..4], [0, 1, 2, 6]);
@@ -1387,7 +1393,7 @@ async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_word
                 let mut ids = vec![id; size + 2];
                 ids[0] = 1;
                 ids[size + 1] = 2;
-                let choice = scored_choice(&spec, counted.clone(), ids, "length").await;
+                let choice = raw_bytes::counted_choice(&spec, counted, ids, 0).await;
                 let decoded = counted.decoded.swap(0, Ordering::Relaxed);
                 let output = scored_output(choice, &request);
                 let part = &output[0]["content"][0];
@@ -1415,7 +1421,7 @@ async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_word
         ids[0] = 1;
         ids[65] = 2;
         for (tokenizer, first_alternative) in [(&rewriting, "i"), (&sparse, " there")] {
-            let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
+            let choice = raw_bytes::counted_choice(&spec, tokenizer, ids.clone(), 0).await;
             let decoded = tokenizer.decoded.swap(0, Ordering::Relaxed);
             let output = scored_output(choice, &request);
             let part = &output[0]["content"][0];

@@ -5,9 +5,10 @@ use openai_protocol::{
 use tonic::Request;
 use tracing::{debug, warn};
 
+pub use crate::abort_on_drop::RANKED_LOGPROBS_HEADER;
 use crate::{
     channel::Channel,
-    framed::{call_with_framed_body, response_stream, vllm_frames},
+    framed::{call_with_frames, vllm_frames},
     request_fields::{
         body_format, completion_constraint, logit_bias_by_token_id, plain_constraint,
         seeded_folded_i32, seeded_i32, stop_strings, ConstraintKind, OutputConstraint,
@@ -30,9 +31,6 @@ pub mod proto {
 /// alias for the generic `crate::AbortOnDropStream`.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, VllmEngineClient>;
-
-/// A vLLM Generate response at version `1` carries only ranked output candidates.
-pub const RANKED_LOGPROBS_HEADER: &str = "smg-vllm-ranked-logprobs";
 
 /// gRPC client for vLLM scheduler
 #[derive(Clone)]
@@ -489,21 +487,15 @@ impl VllmEngineClient {
                 warn!("Failed to inject trace context: {}", e);
             }
             let (metadata, _extensions, ()) = carrier.into_parts();
-            let response = call_with_framed_body(
+            let response = call_with_frames::<Box<proto::GenerateResponse>>(
                 self.channel(),
                 "/vllm.grpc.engine.VllmEngine/Generate",
                 metadata.into_headers(),
                 frames,
+                None,
             )
             .await?;
-            let ranked = response
-                .headers()
-                .get(RANKED_LOGPROBS_HEADER)
-                .is_some_and(|version| version == "1");
-            let mut stream =
-                AbortOnDropStream::new(response_stream(response, None)?, request_id, self.clone());
-            stream.set_ranked_output_logprobs(ranked);
-            Ok(stream)
+            Ok(AbortOnDropStream::new(response, request_id, self.clone()))
         }
     }
 }

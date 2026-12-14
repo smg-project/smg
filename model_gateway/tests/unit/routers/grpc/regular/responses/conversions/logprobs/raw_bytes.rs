@@ -1,11 +1,25 @@
 use super::*;
 
-/// One row per decoder shape a review found: raw bytes score a token where the
-/// decoder writes them as they are, or where a held release is exactly them.
+// Measure every scoring step separately from the stop decoder's first read.
+pub(super) async fn counted_choice(
+    spec: &ChatResponseSpec,
+    counted: &Arc<Counted>,
+    ids: Vec<u32>,
+    candidate: u32,
+) -> ChatChoice {
+    let scorer: Arc<dyn TokenizerTrait> = counted.clone();
+    let complete = scored_completion(ids, "length", candidate);
+    read_choice(spec, &counted.inner, &scorer, &complete)
+        .await
+        .expect("a scored choice")
+}
+
+/// A score covers the bytes that token adds at its position in the decoder chain.
 #[tokio::test]
 async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
     let (request, spec) = scoring_request(1);
     let replace = |pattern: &str, content: &str| json!({"type": "Replace", "pattern": {"String": pattern}, "content": content});
+    let regex = |pattern: &str, content: &str| json!({"type": "Replace", "pattern": {"Regex": pattern}, "content": content});
     let sequence = |decoders: serde_json::Value| json!({"type": "Sequence", "decoders": decoders});
     let fallback_then = |rule| sequence(json!([{"type": "ByteFallback"}, {"type": "Fuse"}, rule]));
     let byte_level_then = |rule| {
@@ -15,30 +29,79 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
         }, rule]))
     };
     let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+    let metaspace =
+        json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true});
     let sentencepiece = sequence(json!([
         replace("▁", " "), {"type": "ByteFallback"}, {"type": "Fuse"}, strip
     ]));
     let split =
         json!({"▁Hello": 0, "<0xC3>": 1, "<0xA9>": 2, "▁there": 3, "<0xA8>": 4, "[UNK]": 5});
     let swallowed = json!({"a": 0, "�x": 1, "b": 2, "[UNK]": 3});
+    let run =
+        json!({"<0x68>": 0, "<0xC3>": 1, "<0xA9>": 2, "t": 3, "T": 4, "<0xA8>": 5, "[UNK]": 6});
+    let rewritten = vec![
+        (-1.0, b"h".as_slice(), b"T".as_slice()),
+        (-2.0, b"\xc3", b"T"),
+        (-3.0, b"\xa9", b"T"),
+    ];
     let split_rows = vec![
         (-1.0, b"Hello".as_slice(), b"there".as_slice()),
         (-2.0, b"\xc3", b" there"),
         (-3.0, b"\xa9", b" there"),
     ];
+    let unchanged_split = vec![
+        (-1.0, b"\xc3".as_slice(), b"\xa8".as_slice()),
+        (-2.0, b"\xa9", b"\xa8"),
+    ];
     let mut failed = Vec::new();
     for (case, decoder, vocab, ids, candidate, text, expected) in [
         (
             "Metaspace ahead of ByteFallback",
-            sequence(json!([
-                {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
-                {"type": "ByteFallback"}, {"type": "Fuse"}
-            ])),
+            sequence(json!([metaspace, {"type": "ByteFallback"}, {"type": "Fuse"}])),
             split.clone(),
             vec![0, 1, 2],
             3,
             "Helloé",
             Some(split_rows.clone()),
+        ),
+        (
+            "a noninitial Metaspace marker separates a replacement",
+            sequence(
+                json!([metaspace, {"type": "ByteFallback"}, {"type": "Fuse"}, replace("ab", "X")]),
+            ),
+            json!({"�": 0, "a▁": 1, "c": 2, "b": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "�a c",
+            Some(vec![
+                (-1.0, "�".as_bytes(), b"b".as_slice()),
+                (-2.0, b"a ", b"b"),
+                (-3.0, b"c", b"b"),
+            ]),
+        ),
+        (
+            "a replacement gets the leading space before Strip",
+            sequence(json!([{"type": "ByteFallback"}, {"type": "Fuse"}, replace(" ", "_"), strip])),
+            json!({"x": 0, " world": 1, "[UNK]": 2}),
+            vec![0, 0],
+            1,
+            "xx",
+            Some(vec![
+                (-1.0, b"x".as_slice(), b"_world".as_slice()),
+                (-2.0, b"x", b"_world"),
+            ]),
+        ),
+        (
+            "Strip gets the leading space before a replacement",
+            sequence(json!([{"type": "ByteFallback"}, {"type": "Fuse"}, strip, replace(" ", "_")])),
+            json!({"x": 0, " world": 1, "[UNK]": 2}),
+            vec![0, 0],
+            1,
+            "xx",
+            Some(vec![
+                (-1.0, b"x".as_slice(), b"world".as_slice()),
+                (-2.0, b"x", b"_world"),
+            ]),
         ),
         (
             "the sentencepiece chain",
@@ -87,6 +150,37 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             Some(vec![
                 (-1.0, b"Hello".as_slice(), b"y".as_slice()),
                 (-2.0, b"x", b"y"),
+            ]),
+        ),
+        (
+            "a replacement interrupts a pending byte after a complete byte",
+            fallback_then(replace("t", "T")),
+            run.clone(),
+            vec![0, 1, 2],
+            3,
+            "hé",
+            Some(rewritten.clone()),
+        ),
+        (
+            "a literal interrupts the same pending byte",
+            fallback_then(replace("t", "T")),
+            run.clone(),
+            vec![0, 1, 2],
+            4,
+            "hé",
+            Some(rewritten),
+        ),
+        (
+            "a replacement completes a pending byte after a complete byte",
+            fallback_then(replace("è", "X")),
+            run,
+            vec![0, 1, 7, 2],
+            5,
+            "hé",
+            Some(vec![
+                (-1.0, b"h".as_slice(), b"\xa8".as_slice()),
+                (-2.0, b"\xc3", b"\xa8"),
+                (-4.0, b"\xa9", b"X"),
             ]),
         ),
         (
@@ -162,6 +256,57 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             ]),
         ),
         (
+            "a regex leaves the complete split character alone",
+            byte_level_then(regex("t+", "X")),
+            json!({"Ã": 0, "©": 1, "¨": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "é",
+            Some(unchanged_split.clone()),
+        ),
+        (
+            "a leading strip keeps the bytes of the split character behind it",
+            byte_level_then(strip.clone()),
+            json!({"ĠÃ": 0, "©": 1, "¨": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "é",
+            Some(unchanged_split.clone()),
+        ),
+        (
+            "a regex rewrites only the prefix before a split character",
+            byte_level_then(regex("t+", "X")),
+            json!({"t": 0, "Ã": 1, "©": 2, "¨": 3, "[UNK]": 4}),
+            vec![0, 1, 2],
+            3,
+            "Xé",
+            Some(vec![
+                (-1.0, b"X".as_slice(), b"\xa8".as_slice()),
+                (-2.0, b"\xc3", b"\xa8"),
+                (-3.0, b"\xa9", b"\xa8"),
+            ]),
+        ),
+        (
+            "a regex can mention the split character without matching it",
+            byte_level_then(regex("^é+t$", "X")),
+            json!({"Ã": 0, "©": 1, "¨": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "é",
+            Some(unchanged_split),
+        ),
+        (
+            "a regex sees each piece before Fuse",
+            sequence(json!([
+                {"type": "ByteFallback"}, regex("^a$", ""), regex("^b$", "ab"), {"type": "Fuse"}
+            ])),
+            json!({"a": 0, "b": 1, "[UNK]": 2}),
+            vec![0, 1],
+            1,
+            "ab",
+            Some(vec![(-2.0, b"ab".as_slice(), b"ab".as_slice())]),
+        ),
+        (
             "a length cut ahead of a replacement",
             byte_level_then(replace("t", "�")),
             json!({"h": 0, "Ġà": 1, "[UNK]": 2}),
@@ -180,6 +325,36 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             None,
         ),
         (
+            "a rewrite cannot hide a cut through the same token",
+            byte_level_then(replace("a", "XY")),
+            json!({"h": 0, "aà": 1, "[UNK]": 2}),
+            vec![0, 1],
+            0,
+            "hXY",
+            None,
+        ),
+        (
+            "a rewritten character sharing only the first byte cannot split",
+            fallback_then(replace("é", "ê")),
+            json!({"<0xC3>": 0, "<0xA9>": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "ê",
+            None,
+        ),
+        (
+            "a rewrite following the continuation leaves the split intact",
+            byte_level_then(replace("t", "X")),
+            json!({"Ã": 0, "©t": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "éX",
+            Some(vec![
+                (-1.0, b"\xc3".as_slice(), b"x".as_slice()),
+                (-2.0, b"\xa9X", b"x"),
+            ]),
+        ),
+        (
             "a held release a later replacement rewrites",
             sequence(json!([
                 {"type": "ByteFallback"}, replace("a", ""), replace("b", "ab"), {"type": "Fuse"}
@@ -189,6 +364,15 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             1,
             "ab",
             Some(vec![(-2.0, b"ab".as_slice(), b"ab".as_slice())]),
+        ),
+        (
+            "a cut between tokens keeps the complete token before it",
+            byte_level_then(replace("t", "�")),
+            json!({"t": 0, "à": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "�",
+            Some(vec![(-1.0, "�".as_bytes(), b"x".as_slice())]),
         ),
     ] {
         let tokenizer = hf_tokenizer(decoder, vocab);
@@ -226,40 +410,95 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+#[tokio::test]
+async fn a_replayed_piece_owns_only_its_part_of_a_completed_character() {
+    let (request, spec) = scoring_request(1);
+    for (prefix, sampled, candidate, pattern, replacement, expected) in [
+        ("Ã", "©", "©t", "t", "X", b"\xa9X".as_slice()),
+        ("hÃ", "©", "¨t", "t", "X", b"\xa8X"),
+        ("â", "Ĥ¬", "Ĥ¬t", "t", "X", b"\x82\xacX"),
+        ("ðŁ", "ĺĢ", "ĺĢt", "t", "X", b"\x98\x80X"),
+        ("Ã", "©", "¨", "è", "ê", "ê".as_bytes()),
+        ("Ã", "©", "t", "t", "é", "é".as_bytes()),
+    ] {
+        let tokenizer = hf_tokenizer(
+            json!({"type": "Sequence", "decoders": [
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+                {"type": "Replace", "pattern": {"String": pattern}, "content": replacement}
+            ]}),
+            json!({(prefix): 0, (sampled): 1, (candidate): 2, "[UNK]": 3}),
+        );
+        let choice = choice_with_alternative(&spec, tokenizer, vec![0, 1], "length", 2)
+            .await
+            .expect("a scored choice");
+        let output = scored_output(choice, &request);
+        let row = &output[0]["content"][0]["logprobs"][1];
+        assert_eq!(
+            row["top_logprobs"][0],
+            json!({"token": String::from_utf8_lossy(expected), "bytes": expected, "logprob": -0.5}),
+            "{prefix} + {candidate} with {pattern} → {replacement}"
+        );
+    }
+}
+
 /// Every piece boundary here splits an `é`, so the stream holds until its end.
 #[tokio::test]
 async fn split_characters_under_a_replacement_keep_decode_work_linear() {
-    let inner = hf_tokenizer(
-        json!({"type": "Sequence", "decoders": [
-            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
-            {"type": "Replace", "pattern": {"String": "t"}, "content": "�"}
-        ]}),
-        json!({"Ã": 0, "©Ã": 1, "©": 2, "x": 3, "t": 4, "[UNK]": 5}),
-    );
+    let tokenizer = |pattern: serde_json::Value| {
+        hf_tokenizer(
+            json!({"type": "Sequence", "decoders": [
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+                {"type": "Replace", "pattern": pattern, "content": "�"}
+            ]}),
+            json!({"Ã": 0, "©Ã": 1, "©": 2, "x": 3, "t": 4, "[UNK]": 5}),
+        )
+    };
     let mut ids = vec![1; 4097];
     ids[0] = 0;
     ids[4096] = 2;
     let source = "é".repeat(4096);
-    let sequence = Sequence::new_with_options(inner.clone(), true);
-    let (_, _, windows) = token_boundaries(&ids, sequence, &source, source.len())
-        .await
-        .expect("boundaries");
-    let windows = windows.prepare(&inner).await.expect("prepared");
-    assert_eq!(
-        windows.ranges.iter().map(|range| range.len()).max(),
-        Some(2)
-    );
+    for pattern in [json!({"String": "t"}), json!({"Regex": "t+"})] {
+        let counted = Arc::new(Counted {
+            inner: tokenizer(pattern.clone()),
+            decoded: AtomicUsize::new(0),
+            panic_outside: None,
+        });
+        let scorer: Arc<dyn TokenizerTrait> = counted.clone();
+        let (text, _, windows) = token_boundaries(&ids, &scorer, true, &source, source.len())
+            .await
+            .expect("boundaries");
+        let decoded = counted.decoded.load(Ordering::Relaxed);
+        assert_eq!(text, source);
+        assert!(
+            decoded <= 3 * ids.len(),
+            "{decoded} IDs decoded for {pattern}"
+        );
+        assert_eq!(
+            windows.ranges.iter().map(|range| range.len()).max(),
+            Some(2)
+        );
+        let chain = decoder_chain(scorer.as_ref()).expect("a decoder chain");
+        let mut reads = 0;
+        assert_eq!(windows.ranges.len(), ids.len());
+        for window in &windows.ranges[1..] {
+            let replay = windows.context[window.clone()]
+                .iter()
+                .copied()
+                .chain([4])
+                .inspect(|_| reads += 1);
+            assert_eq!(chain.preserved_start(replay, b"\xc3", b"t"), None);
+        }
+        assert!(reads <= 3 * ids.len(), "{reads} pieces for {pattern}");
+    }
+    let inner = tokenizer(json!({"String": "t"}));
     let (request, spec) = scoring_request(1);
-    for candidate in [3, 4] {
+    for (candidate, expected) in [(3, "x"), (4, "�")] {
         let counted = Arc::new(Counted {
             inner: inner.clone(),
             decoded: AtomicUsize::new(0),
             panic_outside: None,
         });
-        let choice =
-            choice_with_alternative(&spec, counted.clone(), ids.clone(), "length", candidate)
-                .await
-                .expect("a choice");
+        let choice = counted_choice(&spec, &counted, ids.clone(), candidate).await;
         let decoded = counted.decoded.load(Ordering::Relaxed);
         assert!(
             decoded <= 16 * ids.len(),
@@ -271,10 +510,12 @@ async fn split_characters_under_a_replacement_keep_decode_work_linear() {
             .expect("every token scored");
         assert_eq!(rows.len(), ids.len());
         for position in [1, 2, 4096] {
-            let whole =
-                decode_at(inner.as_ref(), &ids[..position], candidate, true, &[]).expect("decode");
             let bytes = &rows[position]["top_logprobs"][0]["bytes"];
-            assert_eq!(bytes, &json!(whole.as_bytes()), "{candidate} at {position}");
+            assert_eq!(
+                bytes,
+                &json!(expected.as_bytes()),
+                "{candidate} at {position}"
+            );
         }
     }
 }

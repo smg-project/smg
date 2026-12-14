@@ -1486,8 +1486,8 @@ impl ZmqEngineClient {
             logprobs: declared.logprobs,
             yields: &self.meta.pin_yield,
         };
-        // Sub-streams submitted before a mid-loop failure are dropped with the
-        // error, which auto-aborts their engine-side requests.
+        let limit = req.top_logprobs_num;
+        // A mid-loop error drops earlier streams and auto-aborts their engine requests.
         let mut streams = Vec::new();
         for (index, sub) in fan_out_tokenspeed_requests(req).enumerate() {
             let request = translate_request_tokenspeed_for(sub, &connection)
@@ -1518,7 +1518,7 @@ impl ZmqEngineClient {
                 }
             }
             .map_err(zmq_status)?;
-            streams.push(TokenSpeedGenerateStream::new(stream, index as u32, usage));
+            streams.push(TokenSpeedGenerateStream::new(stream, index, limit, usage));
         }
         Ok(streams)
     }
