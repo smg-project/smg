@@ -8,10 +8,8 @@ use std::{
 
 pub const DEFAULT_TENANT_HEADER_NAME: &str = "x-smg-tenant-id";
 
-/// The longest tenant id accepted from a trusted header or a tenant API key:
-/// the canonical key built from it (`header:<id>`, `auth:<id>`) is stored
-/// with every response and conversation, in a 255-byte column on the
-/// SQL backends.
+/// Byte limit for tenant IDs from trusted headers or tenant API keys. With `header:` or `auth:`,
+/// each key must fit the 255-byte SQL column on every response and conversation.
 pub const MAX_TENANT_ID_LEN: usize = 200;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -25,9 +23,8 @@ pub enum TenantIdentity {
 }
 
 impl TenantIdentity {
-    /// The canonical key, allocated once: a prefixed form is laid out on the
-    /// stack and copied into the key's shared text, the anonymous key is one
-    /// kept value, an explicit key shares the text it was given.
+    /// Serving IDs need one allocation for a prefixed key. Anonymous and explicit keys reuse
+    /// shared text.
     #[must_use]
     pub fn into_key(self) -> TenantKey {
         match self {
@@ -41,12 +38,10 @@ impl TenantIdentity {
     }
 }
 
-/// The key of a caller the gateway knows nothing about.
 static ANONYMOUS_TENANT_KEY: LazyLock<TenantKey> = LazyLock::new(|| TenantKey::new("anonymous"));
 
-/// `<prefix><id>` as one allocation: formatted onto the stack (a serving-path
-/// id is at most [`MAX_TENANT_ID_LEN`] bytes), then copied once into the key;
-/// a longer text takes the two-step path through a `String`.
+/// Serving IDs up to [`MAX_TENANT_ID_LEN`] bytes fit on the stack with their prefix.
+/// Longer text that overflows the buffer falls back to a `String`.
 fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
     let mut text = StackText::<256>::default();
     if write!(text, "{prefix}{id}").is_ok() {
@@ -57,12 +52,10 @@ fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
     TenantKey::from(format!("{prefix}{id}"))
 }
 
-/// The longest key of an IPv4 caller: `ip:` and four three-digit octets.
 const IPV4_KEY_LEN: usize = "ip:255.255.255.255".len();
 
-/// `ip:<a.b.c.d>`, the text [`prefixed_key`] writes for the address, with
-/// the octets laid out as digits by hand: every request that names no tenant
-/// takes this key, and the format machinery cost about twice the rest of it.
+/// Match [`prefixed_key`] for `ip:<a.b.c.d>` without paying formatting costs on the common
+/// path for requests with no named tenant.
 fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
     let mut text = [0u8; IPV4_KEY_LEN];
     text[..3].copy_from_slice(b"ip:");
@@ -89,8 +82,7 @@ fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
     }
 }
 
-/// A fixed-capacity text buffer on the stack, written through [`fmt::Write`];
-/// a write past the capacity fails and leaves the buffer as it was.
+/// `write_str` copies whole UTF-8 strings and fails on overflow without changing the buffer.
 struct StackText<const N: usize> {
     bytes: [u8; N],
     len: usize,
@@ -106,8 +98,6 @@ impl<const N: usize> Default for StackText<N> {
 }
 
 impl<const N: usize> StackText<N> {
-    /// The text written so far (every write copies whole strings, so the
-    /// bytes are always a valid text).
     fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.bytes[..self.len]).ok()
     }
@@ -162,10 +152,9 @@ impl DataPlaneCaller {
     }
 }
 
-/// The configured tenant ID of a caller authenticated with a per-tenant API
-/// key (`tenant_api_keys`), carried as a [`RouteRequestMeta`] extension for
-/// bounded-cardinality tenant observability. Absent for shared `--api-key`,
-/// header, IP, and anonymous callers.
+/// [`RouteRequestMeta`] carries this configured ID only for callers authenticated through
+/// `tenant_api_keys`, keeping tenant metrics bounded. Shared `--api-key`, header, IP and
+/// anonymous callers have no such extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedTenantId(Arc<str>);
 
@@ -210,14 +199,11 @@ pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
         return valid_id(id);
     }
     if let Some(id) = key.strip_prefix("header:") {
-        // Must match what a real header can decode to: trimmed, and
-        // within HeaderValue::to_str()'s alphabet (HTAB or 0x20..=0x7E --
-        // verified empirically; non-ASCII always fails to_str()).
+        // Match trimmed `HeaderValue::to_str()` output (HTAB or 0x20..=0x7E).
         return valid_id(id) && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
     }
     if let Some(addr) = key.strip_prefix("ip:") {
-        // Must round-trip: parse() accepts non-canonical forms (e.g.
-        // expanded IPv6) that into_key() would never produce.
+        // `parse()` also accepts forms `into_key()` never emits, such as expanded IPv6.
         return addr
             .parse::<IpAddr>()
             .is_ok_and(|parsed| parsed.to_string() == addr);
@@ -225,12 +211,8 @@ pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
     false
 }
 
-/// Whether `key` is of the form a request resolves to by the tenant header
-/// alone (`header:<id>`). The serving path builds that form only where
-/// `tenant_resolution.trust_tenant_header` is set, so a start check that
-/// reads keys an operator wrote refuses one of this form while the header
-/// is not trusted: the rate limit's file and a policy spec's
-/// `match.tenant` ask this one test.
+/// Serving requests produce `header:` keys only with `tenant_resolution.trust_tenant_header`.
+/// At startup, rate limit files and policy `match.tenant` must reject this prefix otherwise.
 #[must_use]
 pub fn is_header_tenant_key(key: &str) -> bool {
     key.starts_with("header:")
