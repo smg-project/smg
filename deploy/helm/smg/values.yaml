@@ -51,7 +51,10 @@ router:
   #    joins maps key by key, so a document given over reused values, or in
   #    a second values file, keeps every key the new one leaves out: give
   #    the document whole, in one place. To take a document away from a
-  #    release that has one, set policySpec to null: {} joins the old map.
+  #    release that has one, set policySpec to null and upgrade with
+  #    --reset-then-reuse-values or --reset-values, and give the release's
+  #    other overrides again. {} joins the old map, and under --reuse-values
+  #    a null does not clear it either.
   policySpec: {}
 
   # -- The address of a Grand Central controller's gateway listener, as
