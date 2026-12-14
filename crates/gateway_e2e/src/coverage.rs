@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use crate::cell::{Cell, Expectation, Loaded, SPEC_FILE};
+use crate::cell::{Cell, Loaded, SPEC_FILE};
 
 const SCHEMA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -65,7 +65,7 @@ impl Coverage {
             .collect();
         let mut cells_by_kind: BTreeMap<String, Vec<String>> = CELL_FILE_KINDS
             .into_iter()
-            .map(|kind| (kind.to_owned(), Vec::new()))
+            .map(|kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
             let spec = read_spec(cell)
@@ -260,13 +260,11 @@ fn kinds_of(cell: &Cell) -> BTreeSet<String> {
         .script
         .iter()
         .map(|step| format!("script[].{}", step.word()));
-    let expectations = cell.expect.iter().map(|entry| match &entry.expectation {
-        Expectation::Answers(_) => "expect[].answers",
-        Expectation::Received(_) => "expect[].received",
-        Expectation::Peak(_) => "expect[].peak",
-        Expectation::Metric(_) => "expect[].metric",
-    });
-    steps.chain(expectations.map(str::to_owned)).collect()
+    let expectations = cell
+        .expect
+        .iter()
+        .map(|entry| format!("expect[].{}", entry.word()));
+    steps.chain(expectations).collect()
 }
 
 fn table<'a>(heading: &str, rows: impl Iterator<Item = (&'a str, &'a [String])> + Clone) -> String {
