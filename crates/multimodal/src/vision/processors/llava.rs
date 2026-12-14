@@ -1419,7 +1419,11 @@ fn batch_patches_by_formula<'a>(
 ) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
     let num_images = samples_per_image.len();
     let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
-    if max_patches == 0 {
+    // The first patch is prepared before the wire is reserved, as the table
+    // walk prepares it, so that a wire the allocator cannot give is refused
+    // after the patch's own buffers are taken and not met in them.
+    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
+    if first.is_none() {
         return Err(TransformError::EmptyBatch);
     }
     let shape = [num_images, max_patches, 3, side as usize, side as usize];
@@ -1440,7 +1444,7 @@ fn batch_patches_by_formula<'a>(
     let mut patches = wire.chunks_exact_mut(3 * plane_bytes);
     for samples in samples_per_image {
         for (sample, cells) in samples.iter().zip(patches.by_ref()) {
-            let patch = pixels(sample);
+            let patch = first.take().unwrap_or_else(|| pixels(sample));
             let (patch_w, patch_h) = patch.dimensions();
             if (patch_w, patch_h) != (side, side) {
                 return Err(TransformError::InvalidShape {

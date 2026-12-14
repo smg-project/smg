@@ -2121,9 +2121,97 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
                 .expect("the call's thread")
         });
         assert_eq!(shape, [1, 5, 3, 336, 336], "{dtype}");
-        assert_eq!(count.large, LLAVA_NEXT_WIRE_LARGE, "{dtype}: {count:?}");
+        assert_eq!(
+            count.large,
+            LLAVA_NEXT_WIRE_LARGE.here(),
+            "{dtype}: {count:?}"
+        );
     }
 }
 
 /// The large buffers of [`a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`].
 const LLAVA_NEXT_WIRE_LARGE: usize = 11;
+
+/// LLaVA-NeXT's one-pass wire is reserved after the first patch is prepared, on the
+/// `bfloat16` road (the patch formula on x86-64 with AVX2) as on the `float32` one (the
+/// table walk), so that a wire the allocator cannot give is a `ReserveRefused` and not an
+/// aborting allocation of the patch behind it. Samples of 1024 squared resized to 336 and
+/// filled back to 1024 make each patch's buffers large; the two roads' large requests,
+/// counted on a thread of their own with nothing idle in the pool, come in the same order
+/// and differ only in the wire's own size.
+#[test]
+fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
+    use common::counting_alloc::{record, recorded};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig::from_json(
+        r#"{"crop_size": {"height": 1024, "width": 1024}, "do_center_crop": true,
+            "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+            "do_resize": true,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "resample": 3, "rescale_factor": 0.00392156862745098,
+            "size": {"shortest_edge": 336}}"#,
+    )
+    .expect("config");
+    let model = serde_json::json!({ "model_type": "llava_next" });
+    let metadata = ModelMetadata {
+        model_id: "llava-next",
+        tokenizer: &NoTokenizer,
+        config: &model,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the llava_next spec");
+    let processor = spec
+        .vision_processor(&model, &config, Modality::Image)
+        .expect("the llava_next processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1080, 720, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let requests = |dtype: EncoderDtype| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let recording = record();
+                    let inputs = processor
+                        .preprocess_wire(&[&image], dtype)
+                        .expect("a float dtype is written in one pass")
+                        .expect("the wire");
+                    drop(recording);
+                    let wire = match &inputs.encoder_input {
+                        EncoderInput::Wire { bytes, .. } => bytes.capacity(),
+                        _ => panic!("{dtype}: no wire"),
+                    };
+                    returned(inputs);
+                    let (sizes, seen) = recorded();
+                    assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
+                    (sizes, wire)
+                })
+                .join()
+                .expect("the call's thread")
+        })
+    };
+    let (formula, formula_wire) = requests(EncoderDtype::BFloat16);
+    let (table, table_wire) = requests(EncoderDtype::Float32);
+    assert_eq!(formula.len(), table.len(), "{formula:?} against {table:?}");
+    let differing: Vec<usize> = (0..formula.len())
+        .filter(|&index| formula[index] != table[index])
+        .collect();
+    assert_eq!(differing.len(), 1, "{formula:?} against {table:?}");
+    let at = differing[0];
+    assert_eq!(
+        (formula[at], table[at]),
+        (formula_wire, table_wire),
+        "the requests differ in the wire alone"
+    );
+    assert!(
+        formula[..at].contains(&(3 * 1024 * 1024)),
+        "a patch's canvas is taken before the wire: {formula:?}"
+    );
+}
