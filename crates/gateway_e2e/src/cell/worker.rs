@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use super::REQUEST_NUMBER;
+use super::{expectations::COUNT_WORDS, first_written, not_supported_yet, REQUEST_NUMBER};
+use crate::written::{key_written, Written};
 
 /// One mock worker: a process of its own that speaks HTTP to the gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -17,6 +18,21 @@ pub struct Worker {
     /// own: how this worker behaves.
     #[serde(default)]
     pub args: Vec<String>,
+    /// The wire the worker speaks.
+    #[serde(default, deserialize_with = "key_written")]
+    pub wire: Written<Wire>,
+    /// The part of a request the worker serves. Unwritten, the whole.
+    #[serde(default, deserialize_with = "key_written")]
+    pub role: Written<Role>,
+    /// The worker's data-parallel ranks. Unwritten, one.
+    #[serde(default, deserialize_with = "key_written")]
+    pub ranks: Written<u32>,
+    /// The external provider the worker is registered as.
+    #[serde(default, deserialize_with = "key_written")]
+    pub provider: Written<Provider>,
+    /// When the worker starts. Unwritten, with the bed.
+    #[serde(default, deserialize_with = "key_written")]
+    pub joins: Written<Joins>,
 }
 
 impl Worker {
@@ -32,6 +48,20 @@ impl Worker {
             name != REQUEST_NUMBER,
             "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
         );
+        ensure!(
+            !COUNT_WORDS.contains(&name),
+            "the worker name `{name}` is a word of the format"
+        );
+        let unsupported = first_written([
+            (self.wire.is_some(), "`workers[].wire`"),
+            (self.role.is_some(), "`workers[].role`"),
+            (self.ranks.is_some(), "`workers[].ranks`"),
+            (self.provider.is_some(), "`workers[].provider`"),
+            (self.joins.is_some(), "`workers[].joins`"),
+        ]);
+        if let Some(word) = unsupported {
+            return Err(not_supported_yet(word)).with_context(|| format!("the worker `{name}`"));
+        }
         ensure!(workers.insert(name), "two workers are named `{name}`");
         // The worker's address, ports and listeners are the harness's:
         // every flag that moves or opens one ends in one of these.
@@ -52,4 +82,40 @@ fn is_plain_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The wire between the gateway and a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wire {
+    Http,
+    Grpc,
+}
+
+/// The part of a request a worker serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Single,
+    Prefill,
+    Decode,
+    Encode,
+}
+
+/// An external provider's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    /// OpenAI's API, which the mock worker's chat route speaks.
+    Openai,
+}
+
+/// When a worker starts and is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Joins {
+    /// With the bed.
+    AtStart,
+    /// At a `join` step.
+    Later,
 }

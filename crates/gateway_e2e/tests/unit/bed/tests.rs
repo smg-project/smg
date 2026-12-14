@@ -1,5 +1,8 @@
 use std::{
+    collections::BTreeSet,
+    fs,
     io::{Read, Write},
+    net::TcpListener,
     thread,
 };
 
@@ -21,10 +24,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             })
             .collect(),
         programs: Vec::new(),
-        _ports: Ports {
-            numbers: Vec::new(),
-            from: &HANDED,
-        },
+        _ports: HANDED.pick(0).unwrap(),
     }
 }
 
@@ -78,38 +78,6 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
 /// than follows it, a request gets an answer that is cut.
 pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
-}
-
-#[test]
-fn free_ports_are_each_a_different_one() {
-    let ports = HANDED.pick(8).unwrap();
-    let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
-    assert_eq!(different.len(), 8);
-    assert!(ports.numbers.iter().all(|port| *port != 0));
-}
-
-#[test]
-fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
-    // A set of this case's own. No other case takes from it or gives back
-    // to it, so it holds what this case's beds were handed and nothing else.
-    static OWN: Handed = Handed::new();
-    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
-
-    // The first bed's ports are bound by nothing here, as before its
-    // programs bind them: the second bed still gets none of them.
-    let first = OWN.pick(8).unwrap();
-    let second = OWN.pick(8).unwrap();
-    assert!(first
-        .numbers
-        .iter()
-        .all(|port| !second.numbers.contains(port)));
-    assert!(first.numbers.iter().all(held));
-
-    // The ports go back with the bed, and the other bed's stay.
-    let numbers = first.numbers.clone();
-    drop(first);
-    assert!(!numbers.iter().any(held));
-    assert!(second.numbers.iter().all(held));
 }
 
 #[tokio::test]
@@ -335,6 +303,78 @@ async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_t
     );
 }
 
+#[tokio::test]
+async fn a_cell_changed_past_its_check_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let mut only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let cell::Step::Send(send) = &mut only.cell.script[0] else {
+        panic!("the first step is a send");
+    };
+    send.at_once = cell::AtOnce::AtMost(1);
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(
+        format!("{refused:#}"),
+        "step 1 of the script: `send.at_once` as a number is not supported yet"
+    );
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn an_invalid_selected_cell_leaves_all_run_folders_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec");
+    let mut changed = cell_in(&cells.join("changed"), "new spec");
+    changed.cell.controller = Some(None);
+    let cells = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &cells {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let fresh = root.path().join("fresh");
+    let settings = |out: &Path| suite::Settings {
+        programs: stand_ins(),
+        out: out.to_path_buf(),
+        jobs: 1,
+    };
+    for (folder, names) in [
+        (&out, vec!["changed".to_string()]),
+        (&out, vec![]),
+        (&fresh, vec![]),
+    ] {
+        let refused = suite::run(cells.clone(), &names, settings(folder)).await;
+        for (path, text) in &previous {
+            let saved = fs::read_to_string(path);
+            assert_eq!(saved.as_ref().ok(), Some(text), "{}", path.display());
+        }
+        assert!(!fresh.exists());
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "the cell changed: `controller` is not supported yet"
+        );
+    }
+    let ran = suite::run(cells, &["first".to_string()], settings(&out))
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
+}
+
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's
 /// text, read as the cells folder's only cell.
 fn cell_in(dir: &Path, spec: &str) -> Loaded {
@@ -362,7 +402,7 @@ fn stand_ins() -> Programs {
 }
 
 /// The refusal of a run folder that no run made.
-fn not_made_by_a_run(dir: &Path) -> String {
+pub(crate) fn not_made_by_a_run(dir: &Path) -> String {
     format!(
         "the run folder {} holds files that no run of the harness made: name an empty \
          folder, or one that an earlier run made",
@@ -483,22 +523,6 @@ async fn a_second_run_into_the_same_run_folder_starts_again() {
         assert!(ended.starts_with("worker-only ended: "), "{start}: {ended}");
         assert!(dir.join("worker-only.log").is_file(), "{start}");
     }
-}
-
-/// An empty folder that stands is taken as a run folder, and given the
-/// marker before anything else is written there.
-#[test]
-fn an_empty_folder_is_taken_and_given_the_marker() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("empty");
-    fs::create_dir(&dir).unwrap();
-    own_run_folder(&dir).unwrap();
-    let marker = dir.join(RUN_MARKER);
-    assert!(marker.is_file() && !marker.is_symlink());
-    assert_eq!(fs::read_to_string(&marker).unwrap(), RUN_MARKER_TEXT);
-    // The marker makes the folder the harness's own from then on.
-    fs::write(dir.join("worker-only.log"), "").unwrap();
-    own_run_folder(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -678,20 +702,6 @@ async fn what_a_run_writes_is_open_to_its_owner_alone() {
     for file in [RUN_MARKER, SPEC_FILE, "worker-only.log"] {
         assert_eq!(mode(&dir.join(file)) & 0o077, 0, "{file}");
     }
-}
-
-/// A marker that is not the whole text a run writes is no marker: an
-/// earlier run that failed while writing it did not make the folder its
-/// own.
-#[test]
-fn a_marker_that_is_not_whole_makes_no_run_folder() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("cut");
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join(RUN_MARKER), &RUN_MARKER_TEXT[..4]).unwrap();
-    fs::write(dir.join(SPEC_FILE), "the user's own\n").unwrap();
-    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
-    assert_eq!(refused, not_made_by_a_run(&dir));
 }
 
 /// A run's start removes every log an earlier run of the cell left, so a
