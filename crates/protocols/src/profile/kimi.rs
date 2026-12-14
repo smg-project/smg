@@ -301,9 +301,10 @@ fn validate_strict_tool_schemas(
     Ok(())
 }
 
-/// Smallest demand first, each schema may spend what its own values buy, cut to
-/// an equal share of the work the smaller ones left unspent. Equal demands share
-/// one cut, so no verdict depends on the order of tools.
+/// Phase by phase, so no tool's later work spends what another's requirements
+/// need. In each phase, smallest demand first, a schema may spend what its own
+/// values buy, cut to an equal share of the work the smaller ones left unspent.
+/// Equal demands share one cut, so no verdict depends on the order of tools.
 fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
     let demands: Vec<_> = schemas
         .iter()
@@ -311,19 +312,22 @@ fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
         .collect();
     let mut order: Vec<_> = (0..schemas.len()).collect();
     order.sort_by_key(|&at| demands[at]);
-    let mut endless = vec![false; schemas.len()];
-    let (mut left, mut waiting) = (WORK_PER_REQUEST, schemas.len());
-    for equal in order.chunk_by(|&a, &b| demands[a] == demands[b]) {
-        let share = left / waiting;
-        for &at in equal {
-            let budget = demands[at].min(share);
-            let graph = SchemaGraph::read(schemas[at], budget);
-            left -= budget - graph.left;
-            endless[at] = graph.has_endless_schema();
+    let mut graphs: Vec<_> = schemas.iter().map(|&root| SchemaGraph::new(root)).collect();
+    let mut spent = vec![0; schemas.len()];
+    let mut left = WORK_PER_REQUEST;
+    for phases in 0..=PHASES {
+        let mut waiting = schemas.len();
+        for equal in order.chunk_by(|&a, &b| demands[a] == demands[b]) {
+            let share = left / waiting;
+            for &at in equal {
+                let used = graphs[at].read(phases, (demands[at] - spent[at]).min(share));
+                spent[at] += used;
+                left -= used;
+            }
+            waiting -= equal.len();
         }
-        waiting -= equal.len();
     }
-    endless
+    graphs.iter().map(SchemaGraph::has_endless_schema).collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -445,7 +449,7 @@ struct SchemaGraph<'a> {
     aliases: HashMap<*const Value, &'a Value>,
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     required: VecDeque<NodeToRead<'a>>,
-    deferred: [VecDeque<Deferred<'a>>; Phase::Optional as usize + 1],
+    deferred: [VecDeque<Deferred<'a>>; PHASES],
     left: usize,
     stopped: bool,
 }
@@ -459,6 +463,8 @@ enum Phase {
     Expansions,
     Optional,
 }
+
+const PHASES: usize = Phase::Optional as usize + 1;
 
 type Branches<'a> = IndexMap<*const Value, &'a Value>;
 type IdKey = (Vec<*const Value>, Kinds, Vec<*const Value>);
@@ -592,7 +598,7 @@ fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
 }
 
 impl<'a> SchemaGraph<'a> {
-    fn read(root: &'a Value, budget: usize) -> Self {
+    fn new(root: &'a Value) -> Self {
         let dialect = Dialect::declared(root);
         let mut graph = Self {
             root,
@@ -601,12 +607,21 @@ impl<'a> SchemaGraph<'a> {
                 .and_then(|map| dialect.resource_id(map))
                 .and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
             dialect,
-            left: budget,
             ..Self::default()
         };
         graph.index_resources();
-        graph.stopped = graph.read_nodes().is_err();
         graph
+    }
+
+    /// Reads what the first `phases` phases queue on `budget` more steps and
+    /// returns the steps spent. A walk that ran out stays stopped.
+    fn read(&mut self, phases: usize, budget: usize) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        self.left = budget;
+        self.stopped = self.read_nodes(phases).is_err();
+        budget - self.left
     }
 
     /// A nested resource can change both the base URI and the dialect. Leave it
@@ -661,13 +676,16 @@ impl<'a> SchemaGraph<'a> {
         }
     }
 
-    fn read_nodes(&mut self) -> WalkResult {
-        self.id(&[self.root], ANY, &[])?;
+    fn read_nodes(&mut self, phases: usize) -> WalkResult {
+        if self.nodes.is_empty() {
+            self.id(&[self.root], ANY, &[])?;
+        }
         loop {
             while let Some(next) = self.required.pop_front() {
                 self.read_node(next)?;
             }
-            let Some(task) = self.deferred.iter_mut().find_map(VecDeque::pop_front) else {
+            let mut queued = self.deferred[..phases].iter_mut();
+            let Some(task) = queued.find_map(VecDeque::pop_front) else {
                 return Ok(());
             };
             match task {

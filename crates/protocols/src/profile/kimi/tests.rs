@@ -5,7 +5,9 @@ use super::*;
 /// Reads a schema as the only strict tool of its request.
 fn read(schema: &Value) -> SchemaGraph<'_> {
     let demand = WORK_PER_VALUE * values_in(schema).count();
-    SchemaGraph::read(schema, demand.min(WORK_PER_REQUEST))
+    let mut graph = SchemaGraph::new(schema);
+    graph.read(PHASES, demand.min(WORK_PER_REQUEST));
+    graph
 }
 
 #[test]
@@ -610,13 +612,16 @@ fn a_ruled_out_empty_container_needs_one_entry() {
     }
 }
 
-/// Each strict tool keeps the work its own size buys, whatever the tools beside it
-/// spend, and work a smaller tool leaves unspent passes to the larger ones.
+/// Every tool's requirements are read before any tool's optional work, and work
+/// a smaller tool leaves unspent passes to the larger ones.
 #[test]
 fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
     let idle = json!({"type": "object", "examples": vec![json!({}); 4_096]});
-    for (other, padding) in [(heavy, 0), (idle, 22_000)] {
+    let fields: Map<String, Value> = (0..32).map(|i| (format!("p{i}"), json!({}))).collect();
+    let alias = json!({"additionalProperties": {"$ref": "#/properties/p0"}});
+    let optional = json!({"type": "object", "properties": fields, "allOf": vec![alias; 64]});
+    for (other, padding) in [(heavy, 0), (idle, 22_000), (optional, 42_500)] {
         let cycle = json!({"type": "object", "required": ["next"],
                            "properties": {"next": {"$ref": "#"}},
                            "allOf": vec![json!({}); padding]});
