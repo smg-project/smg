@@ -1184,24 +1184,27 @@ fn is_normalized(text: &str, form: Normalizer) -> bool {
 /// when it is in that form already: only a stretch that is not settled and
 /// not in the form goes through the crate's normalizer (its iterator
 /// reports a byte-offset shift with each character, which this path has no
-/// use for), the other stretches are copied. A stretch is read by the NFC
-/// quick check where the form is NFC and the caller has one (its tables
-/// place most characters; the library reads the windows they cannot), by
-/// the library's check for the form otherwise.
+/// use for), the other stretches are copied. Where the form is NFC and the
+/// caller has the quick check, [`NfcQuick::normalize`] does this by the
+/// quick check's walk (its tables place most characters; the library reads
+/// the stretches they cannot), and the text between the stretches it writes
+/// is copied whole; otherwise each stretch is read by the library's check
+/// for the form. NFKC keeps this stretch-wise path: the walk's tables are
+/// NFC's quick check, and NFKC's answers No for every compatibility
+/// character that NFC calls Yes, so the walk would need tables of its own.
 fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> Cow<'a, str> {
-    let in_form = |stretch: &str| match (form, quick) {
-        (Normalizer::Nfc, Some(quick)) => quick.is_nfc(stretch),
-        _ => form.holds(stretch),
-    };
+    if let (Normalizer::Nfc, Some(quick)) = (form, quick) {
+        return quick.normalize(text);
+    }
     let mut owned: Option<String> = None;
     for (start, stretch, settled) in stretches(text) {
-        if settled || in_form(stretch) {
+        if settled || form.holds(stretch) {
             if let Some(out) = &mut owned {
                 out.push_str(stretch);
             }
         } else {
             let out = owned.get_or_insert_with(|| {
-                let mut out = String::with_capacity(text.len() + 16);
+                let mut out = String::with_capacity(normalized_capacity(text));
                 out.push_str(&text[..start]);
                 out
             });
@@ -1209,6 +1212,13 @@ fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> C
         }
     }
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// What a buffer for `text` normalized is made with: its length and room
+/// for a few characters that grow, saturated (a `str` is at most
+/// `isize::MAX` bytes, so the sum never reaches the bound).
+fn normalized_capacity(text: &str) -> usize {
+    text.len().saturating_add(16)
 }
 
 /// GPT-2's `bytes_to_unicode`: the alphabet character for each byte.
