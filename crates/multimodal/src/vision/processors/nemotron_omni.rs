@@ -2062,6 +2062,11 @@ mod tests {
             NemotronGeometry::from_model_config(&broken),
             Err(NemotronConfigError::Invalid("/norm_std"))
         );
+        broken["norm_std"] = json!([1.0, -0.5, 1.0]);
+        assert_eq!(
+            NemotronGeometry::from_model_config(&broken),
+            Err(NemotronConfigError::Invalid("/norm_std"))
+        );
         let mut fractional = config("omni");
         fractional["vision_config"]["args"]["max_num_patches"] = json!(0.5);
         assert_eq!(
