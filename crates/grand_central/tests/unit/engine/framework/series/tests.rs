@@ -33,7 +33,7 @@ fn count(
 /// One load limit as the engine tells it: the load limit at `.2` of the
 /// admission `.0` in the pool of the model `.1`, what its workers hold over
 /// what they can hold, and the workers it counts.
-type LoadLimit<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
+type LoadLimit<'a> = ((&'a str, &'a str, &'a str, usize), (f64, f64), u32);
 
 /// The tickets of `admission` as the engine tells them where none ended:
 /// each of `bands` at zero, the contract's four by number and the others
@@ -64,7 +64,7 @@ fn page(
         text.tickets(told, *waiting);
     }
     for (names, (used, limit), workers) in load_limits {
-        text.load_limit(*names, ratio(*used, *limit), *workers);
+        text.load_limit(*names, ratio(*used, *limit), (*workers, 0));
     }
     let mut out = String::from(earlier);
     text.write(&mut out);
@@ -99,7 +99,7 @@ fn a_page_holds_each_family_once_with_its_rows() {
         count("low", None, AdmissionResult::WouldHold, 0),
     ];
     let tickets = [(no_ticket("low", &[Some(-100), None]), 0)];
-    let load_limits = [(("low", "sample-model", 0), (3.0, 12.0), 4)];
+    let load_limits = [(("low", "sample-model", "single", 0), (3.0, 12.0), 4)];
     let expected = "\
 # HELP smg_policy_admission_requests_total Requests of a held band by their first answer.
 # TYPE smg_policy_admission_requests_total counter
@@ -139,12 +139,15 @@ smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"3600\"} 0
 smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"+Inf\"} 0
 smg_policy_admission_wait_seconds_sum{admission=\"low\"} 0
 smg_policy_admission_wait_seconds_count{admission=\"low\"} 0
-# HELP smg_policy_admission_load_limit_use_ratio A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.
+# HELP smg_policy_admission_load_limit_use_ratio The summed load of the workers that a load limit counts, over their summed limits. Each worker is judged by itself, so a value under 1 does not say that every worker has capacity. An encoders' load limit with no list that holds a worker reads 0.
 # TYPE smg_policy_admission_load_limit_use_ratio gauge
-smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 0.25
+smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"sample-model\",role=\"single\",load_limit=\"0\"} 0.25
 # HELP smg_policy_admission_load_limit_workers The workers a load limit counts. Zero says its reports are stale.
 # TYPE smg_policy_admission_load_limit_workers gauge
-smg_policy_admission_load_limit_workers{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 4
+smg_policy_admission_load_limit_workers{admission=\"low\",model=\"sample-model\",role=\"single\",load_limit=\"0\"} 4
+# HELP smg_policy_admission_load_limit_workers_without_window The workers a load limit counts that state no running window. Each always has capacity, and the use ratio leaves it out.
+# TYPE smg_policy_admission_load_limit_workers_without_window gauge
+smg_policy_admission_load_limit_workers_without_window{admission=\"low\",model=\"sample-model\",role=\"single\",load_limit=\"0\"} 0
 ";
     assert_eq!(page(&counts, &tickets, &load_limits), expected);
 }
@@ -312,23 +315,21 @@ fn a_bound_of_the_wait_is_labelled_by_the_seconds_it_is_counted_by() {
     }
 }
 
-/// A load limit that counts no worker has no ceiling to stand under. Its
-/// pool has no room, so its ratio reads 1, where a crossed load limit
-/// begins, and its workers read zero: the alarm of stale reports. A load
-/// limit over its ceiling reads above 1.
 #[test]
-fn a_line_with_no_worker_reads_a_crossed_line() {
+fn a_load_limit_with_no_worker_reads_one() {
     let load_limits = [
-        (("low", "m", 0), (0.0, 0.0), 0),
-        (("low", "m", 1), (9.0, 6.0), 3),
+        (("low", "m", "prefill", 0), (0.0, 0.0), 0),
+        (("low", "m", "decode", 0), (9.0, 6.0), 3),
     ];
     assert_eq!(
         rows(&page(&[], &[], &load_limits)),
         [
-            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"0\"} 1",
-            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"1\"} 1.5",
-            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"0\"} 0",
-            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"1\"} 3",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",role=\"prefill\",load_limit=\"0\"} 1",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",role=\"decode\",load_limit=\"0\"} 1.5",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",role=\"prefill\",load_limit=\"0\"} 0",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",role=\"decode\",load_limit=\"0\"} 3",
+            "smg_policy_admission_load_limit_workers_without_window{admission=\"low\",model=\"m\",role=\"prefill\",load_limit=\"0\"} 0",
+            "smg_policy_admission_load_limit_workers_without_window{admission=\"low\",model=\"m\",role=\"decode\",load_limit=\"0\"} 0",
         ]
     );
 }
@@ -339,7 +340,7 @@ fn a_line_with_no_worker_reads_a_crossed_line() {
 #[test]
 fn a_label_value_is_escaped() {
     let odd = "a\"b\\c\nd";
-    let load_limits = [((odd, odd, 0), (1.0, 2.0), 1)];
+    let load_limits = [((odd, odd, "single", 0), (1.0, 2.0), 1)];
     let counts = [count(odd, None, AdmissionResult::WouldHold, 1)];
     let told = page(&counts, &[(no_ticket(odd, &[None]), 0)], &load_limits);
     let wait = |row: &&str| row.starts_with("smg_policy_admission_wait_seconds");
@@ -359,8 +360,9 @@ fn a_label_value_is_escaped() {
             "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"client\"} 0",
             "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"abandoned\"} 0",
             "smg_policy_admission_held{admission=\"a\\\"b\\\\c\\nd\"} 0",
-            "smg_policy_admission_load_limit_use_ratio{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 0.5",
-            "smg_policy_admission_load_limit_workers{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 1",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",role=\"single\",load_limit=\"0\"} 0.5",
+            "smg_policy_admission_load_limit_workers{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",role=\"single\",load_limit=\"0\"} 1",
+            "smg_policy_admission_load_limit_workers_without_window{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",role=\"single\",load_limit=\"0\"} 0",
         ]
     );
     assert_eq!(escaped("plain-model"), "plain-model");

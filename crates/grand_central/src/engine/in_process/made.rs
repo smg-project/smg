@@ -25,7 +25,7 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     call::{Call, ASKED_AGAIN},
-    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
+    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, Ticket, WorkerRule},
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -318,6 +318,22 @@ impl<'r, 'a> Made<'r, 'a> {
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
     }
 
+    /// For a retry on its call's first ask that is plain but for its attempt, the workers it tried,
+    /// what it demands and its route's rule, the facts for one pick ([`PlaceRequest::retry_facts`]).
+    /// The pass picks among the workers the rule takes, off the workers tried
+    /// ([`super::PoolMembers::pick_retry`]).
+    ///
+    /// `None` for every other request: a first attempt, a call's later ask (it names the missed
+    /// workers), a request held to places of its list, and one that carries an encode item or asks
+    /// its decode again.
+    pub(super) fn retried(&self) -> Option<(Plain, Retried<'a>)> {
+        let request = self.request;
+        if !request.is_retry() || !self.missed.is_empty() || self.places.is_some() {
+            return None;
+        }
+        request.retry_facts()
+    }
+
     /// Keeps the answer of a noted pick's one read of its worker ([`super::single::noted`]): the
     /// worker at `place` read eligible, so the call's walk sends to it with no second read
     /// ([`Sent`]). A pick that holds no lease is handed on that one read too.
@@ -503,9 +519,10 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// What a binding's match reads of the request, in facts that hold nothing else: model, phase,
     /// tenant, priority band, the view's headers and the prompt's size, each as the making states
-    /// it ([`RequestMaker::make`], [`matched_of`]). So these facts find the binding the decision
-    /// finds, with no request made. A match reads no key and nothing a key changes, so the facts
-    /// can be stated ahead of the keys ([`Self::sources_by_request`]).
+    /// it ([`RequestMaker::make`], [`matched_of`]; the band as the document makes it,
+    /// [`PlaceRequest::stated_band`]). So these facts find the binding the decision finds, with no request made.
+    /// A match reads no key and nothing a key changes, so the facts can be stated ahead of the
+    /// keys ([`Self::sources_by_request`]).
     ///
     /// Under a document a binding of which matches by estimated uncached tokens, the facts also
     /// state that estimate's inputs, the call's one ([`Self::estimated`]), as the making does.
@@ -522,6 +539,7 @@ impl<'r, 'a> Made<'r, 'a> {
     fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
+            priority: self.request.stated_band(spec),
             ..matched_of(self.request)
         }
     }
@@ -630,6 +648,7 @@ impl<'r, 'a> Made<'r, 'a> {
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
             let mut facts = matched_of(self.request);
+            facts.priority = self.request.stated_band(spec);
             hashes.write_to(&mut facts);
             facts.now_micros = clock.micros(Instant::now());
             super::overlap::deepest_held(
@@ -1271,6 +1290,27 @@ impl Made<'_, '_> {
         sent.keep(place, sendable);
         kept.set(sent);
         sendable
+    }
+
+    /// Whether the request's route's rule `admits` takes `worker`, asked
+    /// inside the engine's pass for a retry's one pick
+    /// ([`super::PoolMembers::pick_retry`]), and `None` where the rule
+    /// panicked. The pass runs under the engine's catch, which counts a
+    /// panic as a fault of its own and answers a refusal. The rule's panic
+    /// is caught here first and kept, as that of a rule asked inside a
+    /// decision is ([`Self::asks`]): the call raises it behind the pass.
+    pub(super) fn asked_at_a_pick(
+        &self,
+        admits: WorkerRule<'_>,
+        worker: &dyn Worker,
+    ) -> Option<bool> {
+        match catch_unwind(AssertUnwindSafe(|| admits(worker))) {
+            Ok(admitted) => Some(admitted),
+            Err(panic) => {
+                drop(self.panicked.set(panic));
+                None
+            }
+        }
     }
 }
 

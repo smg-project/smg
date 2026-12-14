@@ -453,10 +453,7 @@ impl ProtoGenerateRequest {
         }
     }
 
-    /// Set the request's cache salt and extra key. A wire without a field
-    /// leaves it out. Worker selection sends a request with a field only to a
-    /// worker whose label lists it and whose wire carries it
-    /// ([`Self::cache_partition_fields`]). The LoRA adapter does not change here.
+    /// Write the fields the wire carries. The LoRA adapter stays unchanged.
     pub fn set_cache_partition(&mut self, partition: CachePartition<'_>) {
         match self {
             Self::Vllm(req) => req.cache_salt = partition.cache_salt.map(str::to_owned),
@@ -467,21 +464,6 @@ impl ProtoGenerateRequest {
                 }));
             }
             Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => {}
-        }
-    }
-
-    /// The cache partition fields that [`Self::set_cache_partition`] writes on
-    /// the wire of `runtime`. A runtime without a gRPC wire has none.
-    pub fn cache_partition_fields(runtime: RuntimeType) -> &'static [&'static str] {
-        match runtime {
-            RuntimeType::Vllm => &["cache_salt"],
-            RuntimeType::Sglang => &["cache_salt", "extra_key"],
-            RuntimeType::Trtllm
-            | RuntimeType::Mlx
-            | RuntimeType::TokenSpeed
-            | RuntimeType::Unspecified
-            | RuntimeType::Generic
-            | RuntimeType::External => &[],
         }
     }
 

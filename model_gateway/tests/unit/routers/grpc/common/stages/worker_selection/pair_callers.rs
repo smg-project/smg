@@ -30,10 +30,7 @@ use super::{
 };
 use crate::{
     config::RouterConfig,
-    middleware::{
-        scheduler::{Class, StaticTenantPolicyResolver},
-        TenantRequestMeta,
-    },
+    middleware::TenantRequestMeta,
     policies::{
         kv_index::{
             event_monitor::{bench_support::IndexFeed, KvEventMonitor},
@@ -78,8 +75,7 @@ impl Scorer for SaysProfile {
 /// `pd-pair` bindings differ in their prefill profile: the pairs of
 /// [`OWN_TENANT`] go to `own`, every other pair in the band of
 /// `interactive` or over it to `high`, and the rest to `rest`. Each
-/// profile's scorer says its name. The catalog is that of a gateway whose
-/// scheduler is on, and every tenant's highest class is `system`.
+/// profile's scorer says its name. The catalog states a request's tenant.
 fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
         format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"decode"}}"#)
@@ -92,15 +88,14 @@ fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
         high = sides("high"),
         rest = sides("rest"),
     );
-    let stating = |stages: StageRegistry| stages.stating_tenants().stating_priorities();
-    pair_stage_under(stating, &bindings)
+    pair_stage_under(StageRegistry::stating_tenants, &bindings)
 }
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under the
 /// spec of `bindings`. Its profiles are `own`, `high` and `rest`, each with
 /// a scorer that says its name, and `decode`, which says nothing. The spec
 /// is checked over the table `table` makes of the stock stages and those
-/// scorers. Every tenant's highest class is `system`.
+/// scorers. The spec caps every tenant at 200.
 fn pair_stage_under(
     table: impl FnOnce(StageRegistry) -> StageRegistry,
     bindings: &str,
@@ -118,7 +113,7 @@ fn pair_stage_under(
     let stages = table(stages);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "tenants":{{"{OWN_TENANT}":{{}}}},
+            "tenants":{{"{OWN_TENANT}":{{}},"*":{{"max_priority":200}}}},
             "profiles":{{"own":{{"score":["own"],"pick":"best"}},
                          "high":{{"score":["high"],"pick":"best"}},
                          "rest":{{"score":["rest"],"pick":"best"}},
@@ -127,10 +122,10 @@ fn pair_stage_under(
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = &stage.policy_registry;
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    policies.callers().set_classes(classes);
-    engine_on(policies, spec.expect("the table takes the spec"));
+    engine_on(
+        &stage.policy_registry,
+        spec.expect("the table takes the spec"),
+    );
     (stage, registry, said)
 }
 
@@ -166,7 +161,8 @@ pub(super) fn said_since(said: &Said) -> Vec<&'static str> {
 /// A pair's first selection states the request's caller off its input, with
 /// a budget and with none: the tenant's own profile takes the pairs of its
 /// tenant and no other's, and the bands' profile another tenant's pair in a
-/// band over `default`. A pair whose input holds no meta states no caller.
+/// band over `default`. A pair with no tenant meta still matches by its
+/// priority header.
 #[tokio::test]
 async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = pair_stage();
@@ -176,7 +172,8 @@ async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
             (Some(OWN_TENANT), Some("interactive"), "own"),
             (Some("auth:other"), None, "rest"),
             (Some("auth:other"), Some("interactive"), "high"),
-            (None, Some("interactive"), "rest"),
+            (None, Some("interactive"), "high"),
+            (None, None, "rest"),
         ] {
             let mut ctx = pair_ctx(&registry, tenant, class, budget);
             stage.execute(&mut ctx).await.expect("a pair");
@@ -188,8 +185,8 @@ async fn a_pairs_first_selection_is_decided_by_the_binding_its_caller_names() {
 
 /// A pair's retry holds the request no more. It states the body's limit
 /// as the decode's first answer kept it, under the budget the demand
-/// holds, and the caller again off the meta the build kept. So the binding
-/// its caller names decides each retry as it decided the first attempt.
+/// holds. The build kept the caller's meta and the priority header, so
+/// the same binding decides each retry as decided the first attempt.
 /// The caller is read where the retry is made, as a single retry reads it:
 /// a retry whose meta names another tenant goes by that tenant's binding.
 #[tokio::test]

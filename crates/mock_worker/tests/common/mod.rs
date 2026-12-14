@@ -37,6 +37,32 @@ pub async fn get_json(client: &reqwest::Client, url: &str) -> anyhow::Result<Val
         .await?)
 }
 
+pub async fn wait_for_status(
+    http: &reqwest::Client,
+    url: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_status(|| get_json(http, url), ready),
+    )
+    .await
+    .with_context(|| format!("waiting for the worker at {url}"))?
+}
+
+pub async fn poll_status(
+    mut read: impl AsyncFnMut() -> anyhow::Result<Value>,
+    ready: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    loop {
+        let status = read().await?;
+        if ready(&status) {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A port nothing listens on right now (bound and released).
 pub fn free_port() -> anyhow::Result<u16> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")

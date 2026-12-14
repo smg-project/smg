@@ -18,6 +18,8 @@ use clap::{Args, Parser, Subcommand};
 use gateway_e2e::{
     bed::{self, Programs},
     cell::{self, Loaded},
+    coverage::Coverage,
+    documents,
     suite::{self, Outcome, Settings},
 };
 use tokio::runtime::Builder;
@@ -42,8 +44,25 @@ struct Cli {
 enum Cmd {
     /// Run cells, each on a gateway and mock workers of its own
     Run(RunCmd),
+    /// Check policy documents and routing flags without starting workers
+    Documents {
+        /// Gateway binary (defaults to `smg` beside this program)
+        #[arg(long)]
+        gateway_bin: Option<PathBuf>,
+        /// Run folder, new or empty, kept after the run (defaults to a private
+        /// temporary folder, removed when every case passed)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Cases to run at once (defaults to half the cores, at most 8)
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Case names as group/case (runs every case by default)
+        names: Vec<String>,
+    },
     /// List the cells, each with what it shows
     List(CellsArgs),
+    /// Count the cells that use each path and choice of the policy spec
+    Coverage(CoverageCmd),
 }
 
 #[derive(Args, Debug)]
@@ -67,7 +86,8 @@ struct RunCmd {
     mock_worker_bin: Option<PathBuf>,
 
     /// The run folder, for each cell's logs and what it saw (default: a new
-    /// private folder under the system's temporary folder)
+    /// private folder under the system's temporary folder, removed when every
+    /// cell passed)
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -77,6 +97,17 @@ struct RunCmd {
 
     /// The cells to run, by name (default: every cell)
     names: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct CoverageCmd {
+    #[command(flatten)]
+    cells: CellsArgs,
+
+    /// Fail where `coverage-gaps.txt` is not exactly the paths and choices
+    /// that no cell uses
+    #[arg(long)]
+    check: bool,
 }
 
 pub(crate) fn main() -> ExitCode {
@@ -98,7 +129,45 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Run(args) => run_cells(args),
+        Cmd::Coverage(args) => coverage(args),
+        Cmd::Documents {
+            gateway_bin,
+            out,
+            jobs,
+            names,
+        } => {
+            let gateway = program(gateway_bin, "smg")?;
+            let runtime = Builder::new_current_thread().enable_all().build()?;
+            let (out, made, outcomes) =
+                runtime.block_on(documents::run(&gateway, &names, out.as_deref(), jobs))?;
+            let code = report(&outcomes);
+            match suite::close_run_folder(&out, made, &outcomes) {
+                Ok(Some(line)) => println!("{line}"),
+                Ok(None) => {}
+                Err(error) => eprintln!("gateway-e2e: {error:#}"),
+            }
+            Ok(code)
+        }
     }
+}
+
+fn coverage(args: CoverageCmd) -> Result<ExitCode> {
+    let coverage = Coverage::read(&load(&args.cells.cells, &[])?)?;
+    if !args.check {
+        print!("{}", coverage.tables());
+        println!("{}", coverage.totals());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let findings = coverage.findings();
+    for finding in &findings {
+        println!("{finding}");
+    }
+    println!("{}", coverage.totals());
+    Ok(if findings.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// The cells of `root`, read and checked: every cell, whichever `names`
@@ -123,9 +192,12 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         gateway: program(args.gateway_bin, "smg")?,
         mock_worker: program(args.mock_worker_bin, "mock-worker")?,
     };
-    let out = match args.out {
-        Some(out) => out,
-        None => suite::new_run_folder()?,
+    let (out, made) = match args.out {
+        Some(out) => (out, None),
+        None => {
+            let (out, folder) = suite::new_run_folder()?;
+            (out, Some(folder))
+        }
     };
     // The run folder as the run writes to it. The path given may go through
     // a folder that does not stand: no reader of the first line could follow
@@ -144,7 +216,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     );
     let settings = Settings {
         programs,
-        out,
+        out: out.clone(),
         jobs,
     };
     let runtime = Builder::new_multi_thread()
@@ -152,7 +224,14 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .build()
         .context("building the async runtime")?;
     let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
-    Ok(report(&outcomes))
+    let code = report(&outcomes);
+    // A folder that could not be removed leaves the cells' verdict as it is.
+    match suite::close_run_folder(&out, made, &outcomes) {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(error) => eprintln!("gateway-e2e: {error:#}"),
+    }
+    Ok(code)
 }
 
 /// A program's path: the one named, or the default beside this program.

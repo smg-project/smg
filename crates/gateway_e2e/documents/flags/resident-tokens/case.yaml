@@ -1,0 +1,3 @@
+kind: printed
+flags: [--policy, power_of_two, --power-of-two-load-metric, "resident_tokens:256"]
+expected: spec.yaml

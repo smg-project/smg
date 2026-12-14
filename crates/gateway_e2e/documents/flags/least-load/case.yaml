@@ -1,0 +1,11 @@
+kind: printed
+flags:
+  - --policy
+  - least_load
+  - --least-load-kv-pressure-weight
+  - "0.5"
+  - --least-load-default-throughput
+  - "1024"
+  - --least-load-mean-prefill-tokens
+  - "512"
+expected: spec.yaml

@@ -36,7 +36,7 @@
 //!
 //! Run with (one pinned core, outside the measurement set; a core per loop
 //! with `T6_THREADS`):
-//!   taskset -c 100 cargo bench -p smg --bench kv_index_decision
+//!   taskset -c 100 cargo bench -p smg --features test-util --bench kv_index_decision
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
