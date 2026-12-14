@@ -165,7 +165,9 @@ CHECKS: dict[str, Check] = {
             "Monitor cannot reach Prometheus",
             "Prometheus did not answer or listed no H100 nodes, so every node check was "
             "skipped this run.",
-            "`kubectl -n monitoring get pods | grep prometheus`. The monitor recovers on its own.",
+            "`kubectl -n monitoring get pods | grep prometheus`. If the detail says "
+            "`no H100 nodes found`, Prometheus answered: check kube-state-metrics, then the "
+            "`nvidia.com/gpu` capacity in `kubectl describe node`.",
         ),
         Check(
             "node_cordoned",
@@ -329,7 +331,7 @@ def h100_nodes(prom: Prom) -> set[str]:
     """
     nodes = {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)} - {""}
     if not nodes:
-        raise PromError("no H100 nodes found; is kube-state-metrics up?")
+        raise PromError("no H100 nodes found")
     return nodes
 
 

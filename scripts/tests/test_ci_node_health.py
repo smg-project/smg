@@ -100,6 +100,16 @@ def test_h100_nodes_ignores_a_sample_that_names_no_node(mod):
         mod.h100_nodes(FakeProm({mod.H100_NODES_QUERY: [unlabeled]}))
 
 
+def test_blind_first_action_covers_an_answered_but_empty_discovery(mod):
+    """Prometheus answered, so the first action neither blames it nor promises a recovery."""
+    with pytest.raises(mod.PromError) as empty:
+        mod.h100_nodes(FakeProm({}))
+    action = mod.CHECKS["monitor_blind"].first_action
+    assert f"`{empty.value}`" in action
+    assert "kube-state-metrics" in action and "nvidia.com/gpu" in action
+    assert "recovers on its own" not in action
+
+
 def test_prom_findings_filters_to_h100_nodes(mod):
     q = _promql(mod, "node_cordoned")
     prom = FakeProm(
